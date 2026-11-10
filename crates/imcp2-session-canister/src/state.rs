@@ -45,8 +45,8 @@ use imcp2_session_api::{
     Status, StatusResult, Touch, TouchOk, TouchResult, ABANDON_AFTER, CODE_LOCK_LEN,
     CODE_PROOF_LEN, CONSUME_WINDOW, DEFAULT_PAGE_LIMIT, EVICTION_SCAN, ID_LEN, KEY_CHECK_LEN,
     KEY_LEN, MAX_GET_KEYS, MAX_GRANT_ACCEPTED, MAX_NAMESPACES, MAX_PAGE_LIMIT, MAX_SEALED_LEN,
-    MAX_TOUCH_BATCH, NAMESPACE_LEN, REASON_ADMIN_PURGE, REASON_EVICTED, REASON_IDLE,
-    TOMBSTONE_GRACE,
+    MAX_TOUCH_BATCH, MIN_SEALED_LEN, NAMESPACE_LEN, REASON_ADMIN_PURGE, REASON_EVICTED,
+    REASON_IDLE, SEALED_KID_OFFSET, TOMBSTONE_GRACE,
 };
 use sha2::{Digest, Sha256};
 
@@ -75,10 +75,6 @@ const NANOS_PER_SEC: u64 = 1_000_000_000;
 /// been examined yet. A real change count is never 0 (creation and the install
 /// itself are changes), so the first probe recognizes it.
 pub(crate) const HISTORY_UNSEEN: u64 = 0;
-
-/// Byte of the sealed envelope (`fmt ‖ purpose ‖ kid ‖ ..`) holding the key
-/// id, which `admin_purge_sessions{kid}` matches against.
-const SEALED_KID_OFFSET: usize = 2;
 
 /// How many distinct callers the callers table records. Only principals that
 /// passed the `authorized` check are recorded and the allow-list holds at most
@@ -306,9 +302,11 @@ impl<M: Memory + Clone> State<M> {
         let key: RecKey = fixed("key", &arg.key).map_err(invalid)?;
         let op_id = fixed::<ID_LEN>("op_id", &arg.op_id).map_err(invalid)?;
         let code_lock = fixed::<CODE_LOCK_LEN>("code_lock", &arg.code_lock).map_err(invalid)?;
-        if arg.sealed.is_empty() || arg.sealed.len() > MAX_SEALED_LEN {
+        // At least the envelope's header, so that a purge by key id can
+        // classify every record (`SEALED_KID_OFFSET`).
+        if !(MIN_SEALED_LEN..=MAX_SEALED_LEN).contains(&arg.sealed.len()) {
             return Err(invalid(format!(
-                "sealed: expected 1..={MAX_SEALED_LEN} bytes, got {}",
+                "sealed: expected {MIN_SEALED_LEN}..={MAX_SEALED_LEN} bytes, got {}",
                 arg.sealed.len()
             )));
         }
@@ -352,8 +350,8 @@ impl<M: Memory + Clone> State<M> {
     }
 
     /// Exchanges an authorization code: checks the code proof against the
-    /// record's lock, marks the record consumed, gives it a feed position and
-    /// returns it.
+    /// record's lock, marks the record consumed (its `last_active_at` becomes
+    /// the consumption time), gives it a feed position and returns it.
     ///
     /// The order of the checks is deliberate. The proof comes first, so nothing
     /// about the record's state is revealed without it, and a wrong proof
@@ -396,6 +394,11 @@ impl<M: Memory + Clone> State<M> {
         self.unconsumed.remove(&TimeKey { at: live.created, key });
         live.seq = seq;
         live.consumed = Some(Consumed { by: exchange_id, at: now });
+        // The exchange is the session's first use, and the consumption time is
+        // what every access token for it carries: a backend that has not
+        // reported the session yet judges its age from that time
+        // (`report_promptly`), so the canister must not hold an older one.
+        live.last_active = now;
         self.by_seq.insert(seq, key);
         self.by_last_active.insert(ActiveKey::new(&key, live.last_active), ());
         let record = live.to_record(&key);

@@ -627,6 +627,8 @@ fn put_validates_lengths_and_grant_bounds() {
     invalid(PutSessionArg { op_id: vec![1; 15], ..ok.clone() }, "op_id");
     invalid(PutSessionArg { code_lock: vec![1; 17], ..ok.clone() }, "code_lock");
     invalid(PutSessionArg { sealed: vec![], ..ok.clone() }, "sealed");
+    // Shorter than the header: no key id a purge could match.
+    invalid(PutSessionArg { sealed: vec![1; MIN_SEALED_LEN - 1], ..ok.clone() }, "sealed");
     invalid(PutSessionArg { sealed: vec![1; MAX_SEALED_LEN + 1], ..ok.clone() }, "sealed");
     invalid(PutSessionArg { grant_expires_at: T0 + MAX_GRANT_ACCEPTED + 1, ..ok.clone() }, "grant");
 
@@ -638,13 +640,49 @@ fn put_validates_lengths_and_grant_bounds() {
         fx.try_put(PutSessionArg { grant_expires_at: T0 - 1, ..ok.clone() }),
         Err(PutSessionError::GrantExpired)
     );
-    // The bounds themselves are accepted, and so is the largest blob.
+    // The bounds themselves are accepted, and so are the shortest and the
+    // largest blob.
     fx.try_put(PutSessionArg { grant_expires_at: T0 + 1, ..ok.clone() }).unwrap();
     let longest = PutSessionArg {
         sealed: vec![1; MAX_SEALED_LEN],
         ..put_arg(&key(1, 2), T0 + MAX_GRANT_ACCEPTED, 1)
     };
     fx.try_put(longest).unwrap();
+    let shortest =
+        PutSessionArg { sealed: vec![1, 1, 7], ..put_arg(&key(1, 3), T0 + MAX_GRANT_ACCEPTED, 7) };
+    assert_eq!(shortest.sealed.len(), MIN_SEALED_LEN);
+    fx.try_put(shortest).unwrap();
+    fx.check_invariants();
+}
+
+// The exchange is the session's first activity: a code consumed well after
+// its put leaves the record's `last_active_at` at the consumption time, which
+// is what the session's tokens carry and what a backend that has not reported
+// the session yet judges its age by (`report_promptly`). Eviction and the idle
+// deadline count from it too.
+#[test]
+fn consuming_a_code_records_the_session_s_first_activity() {
+    let mut fx = Fx::with(ConfigPatch {
+        idle_timeout_secs: Some(WEEK),
+        max_sessions_per_namespace: Some(2),
+        ..patch()
+    });
+    let k = key(1, 1);
+    fx.put(&k);
+    fx.advance(290);
+    let record = fx.consume(&k);
+    assert_eq!(record.consumed_at, Some(T0 + 290));
+    assert_eq!(record.last_active_at, T0 + 290);
+    assert_eq!(fx.live(&k).last_active, T0 + 290);
+    // Not evictable until `eviction_idle` after the exchange, not the put.
+    let other = key(1, 2);
+    fx.open(&other);
+    fx.advance(imcp2_session_api::eviction_idle(WEEK) - 1);
+    let third = put_arg(&key(1, 3), fx.now + DAY, 1);
+    assert_eq!(fx.try_put(third.clone()), Err(PutSessionError::CapacityExceeded));
+    fx.advance(1);
+    fx.try_put(third).unwrap();
+    assert!(matches!(fx.lookup(&k), Lookup::Deleted(_)), "evictable from the exchange on");
     fx.check_invariants();
 }
 
