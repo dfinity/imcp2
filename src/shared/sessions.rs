@@ -223,6 +223,10 @@ pub(super) struct Inner {
     pub(super) metrics: SharedMetrics,
     pub(super) mirror: Mirror,
     pub(super) touches: TouchMap,
+    /// Set when a request needs its session's activity reported at once
+    /// ([`TouchMap::note`]); the sync loop's next round then flushes, spaced
+    /// by `PROMPT_FLUSH_SPACING`, and clears it.
+    pub(super) prompt_flush: AtomicBool,
     pub(super) exchange: ExchangeCache,
     /// The canister's key checks as last fetched replicated; `None` until the
     /// first fetch. Shared by `Arc` so an open does not copy the list.
@@ -328,6 +332,7 @@ impl SharedSessions {
             metrics,
             mirror: Mirror::new(cfg.mirror_cap),
             touches: TouchMap::new(),
+            prompt_flush: AtomicBool::new(false),
             exchange,
             key_checks: Mutex::new(None),
             sync: Mutex::new(SyncState::default()),
@@ -781,18 +786,25 @@ impl SharedSessions {
 
     /// Note an authenticated request of the session `token` names, so its
     /// activity is reported to the canister when that can matter (only when
-    /// the idle timeout is lowered well below the 30-day default).
+    /// the idle timeout is lowered well below the 30-day default). A session
+    /// coming back after a long idle period is reported on the sync loop's
+    /// next round instead of at its next periodic flush, so that a put at a
+    /// capacity cap is unlikely to evict it in between
+    /// ([`report_promptly`](imcp2_session_api::report_promptly)).
     pub(crate) fn note_activity(&self, ns: &[u8; 16], token: &TokenPayload) {
         let key = record_key(ns, &token.sid_uuid);
         let grant_expires_at = token.grant_exp_ns / 1_000_000_000;
         let idle = self.0.idle_timeout_secs();
-        self.0.touches.note(
+        let prompt = self.0.touches.note(
             &key,
             self.0.clock.now_s(),
             grant_expires_at,
             token.consumed_at_s,
             idle,
         );
+        if prompt {
+            self.0.prompt_flush.store(true, Ordering::Release);
+        }
     }
 
     /// The shared-mode metrics, for the flow's own counters (such as

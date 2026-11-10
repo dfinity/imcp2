@@ -7,13 +7,23 @@
 //!   timeout. At the 30-day default it does not (grant expiry always comes
 //!   first), so by default this node makes no touch calls.
 //! - **Not for a session that cannot go idle before its grant expires:** an
-//!   entry is kept only while `reported + idle + granularity + IDLE_SLACK <
-//!   grant_expires_at`, where `reported` is the last activity the canister
-//!   knows of. Past that, its idle deadline already lies beyond its expiry.
+//!   entry is kept only while [`reporting_matters`] (`reported + idle +
+//!   granularity + IDLE_SLACK < grant_expires_at + CLOCK_SKEW`), where
+//!   `reported` is the last activity this node reported. Past that, even the
+//!   earliest idle deadline the canister may hold (it caps reports at its own
+//!   time, up to `CLOCK_SKEW` behind this node's) lies beyond the expiry.
 //! - **Coarsely:** a session is reported again only once its activity has
 //!   advanced by the [`touch_granularity`] since the last report, which the
 //!   canister's idle deadline adds back, and in batches of at most
 //!   [`MAX_TOUCH_BATCH`], at most [`MAX_FLUSH_BATCHES`] per flush.
+//! - **Promptly when a session comes back after a long idle period:** once its
+//!   reported activity is old enough that the canister could evict it (its
+//!   namespace or the whole store being at its cap) before the next periodic
+//!   flush lands ([`report_promptly`]), [`TouchMap::note`] says so, and the
+//!   sync loop flushes on its next round instead (but no sooner than
+//!   `PROMPT_FLUSH_SPACING` after the previous flush).
+//!   Such a session's report is among the stalest, so it goes in the first
+//!   batch.
 //!
 //! A session stays tracked until its grant expires even once no report can
 //! matter for it any more, so that what it last reported keeps suppressing new
@@ -34,7 +44,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 
 use imcp2_session_api::{
-    idle_deadline, touch_granularity, touches_effective, Key, Touch, CLOCK_SKEW, MAX_TOUCH_BATCH,
+    report_promptly, reporting_matters, touch_granularity, touches_effective, Key, Touch,
+    CLOCK_SKEW, MAX_TOUCH_BATCH,
 };
 
 use super::mirror::lock;
@@ -92,6 +103,14 @@ impl TouchMap {
     /// `grant_expires_at`. `seed_reported_s` is what the canister is known to
     /// hold for a session not tracked yet (its last activity, or its consumption
     /// time); a tracked session judges by its own reported value.
+    ///
+    /// Returns whether the activity should be reported at once rather than at
+    /// the next periodic flush ([`report_promptly`]): the session's reported
+    /// activity is old enough that the canister could evict it at a full
+    /// namespace before that flush lands. The caller then asks the sync loop
+    /// for a prompt flush. A session seen here for the first time is judged by
+    /// `seed_reported_s`, which may be older than what another node reported
+    /// since; its report is then only sent sooner, not added.
     pub(crate) fn note(
         &self,
         key: &[u8; 32],
@@ -99,16 +118,17 @@ impl TouchMap {
         grant_expires_at: u64,
         seed_reported_s: u64,
         idle_timeout_secs: u64,
-    ) {
+    ) -> bool {
         if !touches_effective(idle_timeout_secs) || now_s >= grant_expires_at {
-            return;
+            return false;
         }
         let mut state = lock(&self.state);
         let held = state.entries.get(key).map(|held| held.rebased(now_s));
         let reported_s = held.map_or(seed_reported_s, |held| held.reported_s);
-        if !worth_reporting(reported_s, grant_expires_at, idle_timeout_secs) {
-            return;
+        if !reporting_matters(reported_s, grant_expires_at, idle_timeout_secs) {
+            return false;
         }
+        let prompt = report_promptly(now_s, reported_s, idle_timeout_secs);
         if let Some(held) = held {
             if held.grant_expires_at != grant_expires_at {
                 state.by_expiry.remove(&(held.grant_expires_at, *key));
@@ -120,7 +140,7 @@ impl TouchMap {
                 grant_expires_at,
             };
             state.entries.insert(*key, entry);
-            return;
+            return prompt;
         }
         if state.entries.len() >= self.cap {
             state.prune(now_s);
@@ -136,6 +156,7 @@ impl TouchMap {
         }
         state.by_expiry.insert((grant_expires_at, *key));
         state.entries.insert(*key, TouchState { last_seen_s: now_s, reported_s, grant_expires_at });
+        prompt
     }
 
     /// The touches to send now, in batches for `touch_sessions`: every session
@@ -276,7 +297,7 @@ impl TouchState {
     /// before the grant expires.
     fn due(&self, idle_timeout_secs: u64) -> bool {
         self.last_seen_s >= self.reported_s.saturating_add(touch_granularity(idle_timeout_secs))
-            && worth_reporting(self.reported_s, self.grant_expires_at, idle_timeout_secs)
+            && reporting_matters(self.reported_s, self.grant_expires_at, idle_timeout_secs)
     }
 }
 
@@ -294,13 +315,6 @@ impl State {
         }
         pruned
     }
-}
-
-/// Whether reporting activity can still matter for a session the canister
-/// believes active at `reported_s`: only while its idle deadline (ignoring the
-/// floor, which only pushes it later) falls before its grant expiry.
-fn worth_reporting(reported_s: u64, grant_expires_at: u64, idle_timeout_secs: u64) -> bool {
-    idle_deadline(reported_s, 0, idle_timeout_secs) < grant_expires_at
 }
 
 #[cfg(test)]
@@ -374,12 +388,17 @@ mod tests {
         assert!(touches.next_flush(T0 + DAY, DEFAULT_IDLE_TIMEOUT).is_empty());
     }
 
-    // Noted only while `reported + idle + gran + slack < grant_expires_at`.
+    // Noted only while `reported + idle + gran + slack < grant_expires_at +
+    // CLOCK_SKEW` (`reporting_matters`).
     #[test]
     fn a_session_is_noted_only_while_a_report_can_move_its_deadline() {
         let touches = TouchMap::new();
-        touches.note(&key(1), T0, T0 + SPAN, T0, IDLE);
-        assert_eq!(touches.len(), 0, "the deadline already falls at the expiry");
+        touches.note(&key(1), T0, T0 + SPAN - CLOCK_SKEW, T0, IDLE);
+        assert_eq!(touches.len(), 0, "even a deadline CLOCK_SKEW early falls at the expiry");
+        // Within the skew: the canister may hold the report up to CLOCK_SKEW
+        // earlier than this node's clock says, so it may still matter.
+        touches.note(&key(2), T0, T0 + SPAN - CLOCK_SKEW + 1, T0, IDLE);
+        assert_eq!(touches.len(), 1);
         touches.note(&key(1), T0, T0 + SPAN + 1, T0, IDLE);
         assert_eq!(
             touches.get(&key(1)),
@@ -393,6 +412,28 @@ mod tests {
         // Activity never moves backwards.
         touches.note(&key(1), T0 + 1, T0 + SPAN + 1, T0, IDLE);
         assert_eq!(touches.get(&key(1)).unwrap().last_seen_s, T0 + 5);
+    }
+
+    // A note asks for a prompt report exactly once the reported activity is
+    // `granularity + MIN_EVICT_IDLE - CLOCK_SKEW` old (`report_promptly`),
+    // and stops asking once the report is marked.
+    #[test]
+    fn a_note_asks_for_a_prompt_report_once_the_session_could_be_evicted_first() {
+        use imcp2_session_api::MIN_EVICT_IDLE;
+        let threshold = GRAN + MIN_EVICT_IDLE - CLOCK_SKEW;
+        let touches = TouchMap::new();
+        assert!(!touches.note(&key(1), T0 + threshold - 1, GRANT, T0, IDLE));
+        assert!(touches.note(&key(2), T0 + threshold, GRANT, T0, IDLE));
+        // Asked again until the report lands...
+        assert!(touches.note(&key(2), T0 + threshold + 1, GRANT, T0, IDLE));
+        let batches = touches.next_flush(T0 + threshold + 1, IDLE);
+        assert_eq!(keys(&batches), vec![key(1).to_vec(), key(2).to_vec()]);
+        touches.mark_reported(&batches[0]);
+        // ...and not after it.
+        assert!(!touches.note(&key(2), T0 + threshold + 2, GRANT, T0, IDLE));
+        // Never while touches cannot matter.
+        let defaults = TouchMap::new();
+        assert!(!defaults.note(&key(3), T0 + 30 * DAY, GRANT, T0, DEFAULT_IDLE_TIMEOUT));
     }
 
     #[test]
@@ -445,15 +486,15 @@ mod tests {
     #[test]
     fn a_session_whose_deadline_passed_its_expiry_sends_nothing_more() {
         let touches = TouchMap::new();
-        let grant = T0 + 2 * GRAN + SPAN;
+        let grant = T0 + 2 * GRAN + SPAN - CLOCK_SKEW;
         touches.note(&key(1), T0 + GRAN, grant, T0, IDLE);
         let batch = touches.next_flush(T0 + GRAN, IDLE).remove(0);
         touches.mark_reported(&batch);
-        // reported + SPAN = grant - GRAN < grant: still worth reporting.
+        // reported + SPAN = grant + CLOCK_SKEW - GRAN: still worth reporting.
         touches.note(&key(1), T0 + 2 * GRAN, grant, T0, IDLE);
         let batch = touches.next_flush(T0 + 2 * GRAN, IDLE).remove(0);
         touches.mark_reported(&batch);
-        // reported + SPAN = grant: no report can matter any more.
+        // reported + SPAN = grant + CLOCK_SKEW: no report can matter any more.
         touches.note(&key(1), T0 + 3 * GRAN, grant, T0, IDLE);
         assert_eq!(touches.get(&key(1)).unwrap().last_seen_s, T0 + 2 * GRAN, "not even noted");
         assert!(touches.next_flush(T0 + 3 * GRAN, IDLE).is_empty());

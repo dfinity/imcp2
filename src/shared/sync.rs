@@ -71,6 +71,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::atomic::Ordering;
 use std::sync::Weak;
 use std::time::Duration;
 
@@ -110,6 +111,11 @@ const BACKOFF_MAX: Duration = Duration::from_secs(60);
 const KEY_CHECKS_BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// How often housekeeping runs.
 pub(super) const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(60);
+/// The shortest pause between two touch flushes when a request asked for a
+/// prompt one (`Inner::prompt_flush`): bounds the extra update calls to one per
+/// this interval per node, and the time a resumed session's report may wait
+/// for its round.
+pub(super) const PROMPT_FLUSH_SPACING: Duration = Duration::from_secs(5);
 /// How soon a failed status read is retried (sooner than `status_interval`,
 /// so the canister gauges do not stay empty for long after a start in an
 /// outage).
@@ -439,9 +445,13 @@ impl Inner {
         let (synced, flush_due, status_due, housekeeping_due, presync_sweep_due) = {
             let now = self.pacer_ns();
             let sync = lock(&self.sync);
+            // The periodic flush, or a prompt one a request asked for
+            // (`TouchMap::note`), at most `PROMPT_FLUSH_SPACING` apart.
+            let prompt = self.prompt_flush.load(Ordering::Acquire)
+                && elapsed(sync.last_flush_ns, now, PROMPT_FLUSH_SPACING);
             (
                 sync.initial_synced,
-                elapsed(sync.last_flush_ns, now, self.timing.touch_flush_interval),
+                prompt || elapsed(sync.last_flush_ns, now, self.timing.touch_flush_interval),
                 now >= sync.status_next_ns,
                 elapsed(sync.last_housekeeping_ns, now, HOUSEKEEPING_INTERVAL),
                 elapsed(sync.last_presync_sweep_ns, now, HOUSEKEEPING_INTERVAL),
@@ -461,10 +471,18 @@ impl Inner {
         }
         if synced {
             if flush_due {
+                // The period counts from the start of a flush, however long it
+                // takes (up to MAX_FLUSH_BATCHES calls), so that a report noted
+                // now is sent within one interval, as `report_promptly`
+                // assumes. The flag is cleared before the flush, so a request
+                // noted while it runs asks again. A failed flush is retried by
+                // the next one, periodic or prompt; the batches go stalest
+                // first, so a resumed session leads.
+                lock(&self.sync).last_flush_ns = Some(self.pacer_ns());
+                self.prompt_flush.store(false, Ordering::Release);
                 if let Err(err) = self.flush_touches().await {
                     tracing::warn!(error = %err, "reporting session activity failed");
                 }
-                lock(&self.sync).last_flush_ns = Some(self.pacer_ns());
             }
             if status_due {
                 let next = match self.fetch_status().await {
@@ -1082,6 +1100,7 @@ mod tests {
 
     use imcp2_session_api::{
         method, touch_granularity, Change, ConfigPatch, KeyCheck, Lookup, PurgeFilter, Tombstone,
+        CLOCK_SKEW, MIN_EVICT_IDLE,
     };
     use prometheus::Registry;
 
@@ -1093,10 +1112,11 @@ mod tests {
     use super::super::metrics::CallMode;
     use super::super::resolve::Resolution;
     use super::super::seal::{Nonce, Purpose};
+    use super::super::sessions::PutFailure;
     use super::super::sessions::{SharedSessions, SharedSessionsConfig};
     use super::super::test_support::{
-        exchange_token, gather, grant, metric_value, put, test_agent, test_identities, test_ns,
-        AutoPacer, ClusterSpec, Pacing, TestCluster, TestNode,
+        connect, consume, exchange_token, gather, grant, metric_value, put, test_agent,
+        test_identities, test_ns, AutoPacer, ClusterSpec, Pacing, TestCluster, TestNode,
     };
     use super::*;
 
@@ -1841,6 +1861,167 @@ mod tests {
         a.shared.note_activity(&a.ns, &fresh);
         assert_eq!(inner.flush_touches().await.unwrap(), 0);
         assert_eq!(touches(), 1);
+    }
+
+    /// A cluster of `nodes` on the manual pacer whose canister runs a 7-day
+    /// idle timeout (touches on) and caps a namespace at `cap` sessions, every
+    /// node synced.
+    async fn touching_cluster(nodes: usize, cap: u64) -> TestCluster {
+        let spec = ClusterSpec { nodes, pacing: Pacing::Manual, ..ClusterSpec::default() };
+        let cluster = TestCluster::with_spec(spec);
+        let patch = ConfigPatch {
+            idle_timeout_secs: Some(7 * 86_400),
+            max_sessions_per_namespace: Some(cap),
+            ..ConfigPatch::default()
+        };
+        cluster.canister.admin_update_config(patch).unwrap();
+        for i in 0..nodes {
+            let inner = cluster.node(i).shared.inner();
+            inner.round().await;
+            inner.round().await;
+            assert!(cluster.node(i).shared.status().touches_effective);
+        }
+        cluster
+    }
+
+    // A session whose reported activity is old enough to be evicted before
+    // the next periodic flush lands is reported on the loop's next round
+    // (`report_promptly`), not up to a minute later; prompt flushes stay
+    // PROMPT_FLUSH_SPACING apart, and a recent session asks for none.
+    #[tokio::test]
+    async fn a_session_back_after_a_long_idle_is_reported_on_the_next_round() {
+        let cluster = touching_cluster(1, 1_000).await;
+        let a = cluster.node(0);
+        let inner = a.shared.inner();
+        let touches = || cluster.canister.calls(method::TOUCH_SESSIONS, CallMode::Update);
+        let first = grant(a, Duration::from_secs(20 * 86_400)).await;
+        let second = grant(a, Duration::from_secs(20 * 86_400)).await;
+        cluster.clock.advance(5 * HOUR);
+        inner.round().await; // the periodic flush: nothing noted, nothing sent
+        let before = touches();
+
+        cluster.clock.advance(PROMPT_FLUSH_SPACING);
+        a.shared.note_activity(&a.ns, &first.token);
+        let noted_at = cluster.clock.now_s();
+        cluster.clock.advance(SEC);
+        inner.round().await;
+        assert_eq!(touches(), before + 1, "reported on the next round, not a minute later");
+        match inner.get_one(&first.key, ReadMode::Replicated).await.unwrap().0 {
+            Lookup::Live(record) => assert_eq!(record.last_active_at, noted_at),
+            other => panic!("{other:?}"),
+        }
+
+        // The next one waits for the spacing, not for the periodic flush.
+        a.shared.note_activity(&a.ns, &second.token);
+        cluster.clock.advance(SEC);
+        inner.round().await;
+        assert_eq!(touches(), before + 1, "within PROMPT_FLUSH_SPACING of the last flush");
+        cluster.clock.advance(PROMPT_FLUSH_SPACING - SEC);
+        inner.round().await;
+        assert_eq!(touches(), before + 2);
+
+        // A session due for a report, but not old enough to need a prompt
+        // one (4 h: past the 3.5 h granularity, short of the 16 140 s
+        // threshold), waits for the periodic flush: the flag was cleared and
+        // nothing raised it again.
+        let due = grant(a, Duration::from_secs(20 * 86_400)).await;
+        cluster.clock.advance(4 * HOUR);
+        inner.round().await; // the periodic flush, nothing due yet
+        let before = touches();
+        cluster.clock.advance(PROMPT_FLUSH_SPACING);
+        a.shared.note_activity(&a.ns, &due.token);
+        cluster.clock.advance(SEC);
+        inner.round().await;
+        assert_eq!(touches(), before, "no prompt flush for a session in no danger");
+        cluster.clock.advance(Duration::from_secs(60));
+        inner.round().await;
+        assert_eq!(touches(), before + 1, "the periodic flush sends it");
+    }
+
+    // A session not reported since its sign-in is judged by its consumption
+    // time, which the canister records as its first activity
+    // (`consume_code`). So a code exchanged 290 s after its put does not make
+    // the session look younger to the node than to the canister: just below
+    // the prompt threshold by the node's count, it is not yet evictable by
+    // the canister's, and the periodic flush reports it before it is.
+    #[tokio::test]
+    async fn a_late_exchange_does_not_make_a_session_look_younger_than_the_canister_judges_it() {
+        let cluster = touching_cluster(2, 2).await;
+        let (a, b) = (cluster.node(0), cluster.node(1));
+        let pending = put(a, Duration::from_secs(20 * 86_400)).await;
+        cluster.clock.advance(Duration::from_secs(290));
+        let resumed = consume(a, pending).await;
+        assert_eq!(resumed.record.last_active_at, resumed.token.consumed_at_s);
+        cluster.clock.advance(SEC);
+        let idle = grant(a, Duration::from_secs(20 * 86_400)).await;
+        let threshold = touch_granularity(7 * 86_400) + MIN_EVICT_IDLE - CLOCK_SKEW;
+        // The node's age for `resumed` reaches threshold - 1: no prompt report.
+        cluster.clock.advance(Duration::from_secs(threshold - 2));
+        a.shared.inner().round().await; // the periodic flush, nothing noted yet
+        assert_eq!(cluster.clock.now_s() - resumed.token.consumed_at_s, threshold - 1);
+        a.shared.note_activity(&a.ns, &resumed.token);
+        assert!(!a.shared.inner().prompt_flush.load(Ordering::Acquire));
+        let try_put = || async {
+            let (_, arg) = connect(b, Duration::from_secs(20 * 86_400)).unwrap();
+            b.shared.put_session(arg).await
+        };
+        assert!(matches!(try_put().await, Err(PutFailure::CapacityExceeded)), "not yet evictable");
+        // The periodic flush lands within the interval...
+        cluster.clock.advance(Duration::from_secs(60));
+        a.shared.inner().round().await;
+        // ...so once age alone would allow eviction, it takes the idle session.
+        cluster.clock.advance(Duration::from_secs(190));
+        try_put().await.expect("evicts the idle session");
+        let inner = b.shared.inner();
+        assert!(matches!(
+            inner.get_one(&resumed.key, ReadMode::Replicated).await.unwrap().0,
+            Lookup::Live(_)
+        ));
+        assert!(matches!(
+            inner.get_one(&idle.key, ReadMode::Replicated).await.unwrap().0,
+            Lookup::Deleted(_)
+        ));
+    }
+
+    // At a full namespace (or store) a put evicts the session reported least
+    // recently.
+    // Without its prompt report, a session whose user came back after 5 hours
+    // would be that one while its new activity waited for the flush; with
+    // it, the put evicts the session that really is idle.
+    #[tokio::test]
+    async fn a_resumed_session_is_reported_before_a_put_at_the_cap_can_evict_it() {
+        // Which of the two sessions a put at the cap evicts, with or without
+        // node A's round after the resumed session's request.
+        async fn evicted_after_resume(report_round: bool) -> (bool, bool) {
+            let cluster = touching_cluster(2, 2).await;
+            let (a, b) = (cluster.node(0), cluster.node(1));
+            let resumed = grant(a, Duration::from_secs(20 * 86_400)).await;
+            cluster.clock.advance(SEC);
+            let idle = grant(a, Duration::from_secs(20 * 86_400)).await;
+            cluster.clock.advance(5 * HOUR);
+            a.shared.inner().round().await;
+            cluster.clock.advance(PROMPT_FLUSH_SPACING);
+            a.shared.note_activity(&a.ns, &resumed.token);
+            if report_round {
+                a.shared.inner().round().await;
+            }
+            put(b, Duration::from_secs(20 * 86_400)).await;
+            let gone = |lookup: Lookup| match lookup {
+                Lookup::Deleted(t) => {
+                    assert_eq!(t.reason, imcp2_session_api::REASON_EVICTED);
+                    true
+                }
+                Lookup::Live(_) => false,
+                Lookup::Absent => panic!("absent"),
+            };
+            let inner = b.shared.inner();
+            let resumed_gone =
+                gone(inner.get_one(&resumed.key, ReadMode::Replicated).await.unwrap().0);
+            let idle_gone = gone(inner.get_one(&idle.key, ReadMode::Replicated).await.unwrap().0);
+            (resumed_gone, idle_gone)
+        }
+        assert_eq!(evicted_after_resume(false).await, (true, false), "the race, without it");
+        assert_eq!(evicted_after_resume(true).await, (false, true), "the idle one goes instead");
     }
 
     // The status read fills the canister gauges under the attached
