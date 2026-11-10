@@ -115,6 +115,12 @@ use imcp2_core::identities::Identities;
 pub use imcp2_core::iiconnect::AUTH_CALLBACKS_WELL_KNOWN;
 use imcp2_core::iiconnect::{self, RedeemBody};
 
+// What the handlers below do instead when the server shares its sessions with
+// other processes (`McpServer::with_shared_sessions`). A child module, so it
+// reads this file's private helpers and error screens rather than widening them.
+mod shared_flow;
+pub(crate) use shared_flow::SharedHandle;
+
 /// The verified session id of an authenticated MCP session: [`require_token`]
 /// validates the bearer token and stashes this on the request; the
 /// [`bearer_session_resolver`] hands it to the tool layer. The whole
@@ -175,8 +181,10 @@ const MAX_CLIENTS: usize = 10_000;
 /// bounded at roughly `MAX_CLIENTS × MAX_REDIRECT_URIS × MAX_REDIRECT_URI_LEN`.
 /// A real client registers a few short redirect URLs, so the ceilings are
 /// generous: 16 URIs, each within the 2 KB URL length most stacks already impose.
-const MAX_REDIRECT_URIS: usize = 16;
-const MAX_REDIRECT_URI_LEN: usize = 2_048;
+/// The self-describing `imcp2_dcr1.` client ids (`crate::shared::dcr`) are held
+/// to the same bounds.
+pub(crate) const MAX_REDIRECT_URIS: usize = 16;
+pub(crate) const MAX_REDIRECT_URI_LEN: usize = 2_048;
 
 /// Bounds on what a SINGLE `/oauth/authorize` request stores in its pending
 /// connect ([`AuthzPending`]). The endpoint is unauthenticated, and
@@ -262,7 +270,10 @@ fn now_secs() -> u64 {
 /// long-lived (they cache their `client_id`), so registrations must survive a
 /// restart — unlike codes/tokens/connects, which are short-lived and stay in
 /// memory. The directory is injected via config, not read from the environment,
-/// so the embedding application owns where operational files live.
+/// so the embedding application owns where operational files live. A server
+/// that shares its sessions adds nothing to it (its client ids describe
+/// themselves), but still honours the `client-*` registrations it holds, on this
+/// node only.
 const CLIENTS_FILENAME: &str = "oauth-clients.json";
 
 /// The temp path a client-store write stages to before the atomic rename: the
@@ -1568,6 +1579,13 @@ pub struct AuthStore {
     /// Whether URL `client_id`s are accepted and CIMD advertised
     /// ([`crate::McpConfig::cimd_enabled`]).
     cimd_enabled: bool,
+    /// Set when this server shares its sessions with other processes
+    /// (`McpServer::with_shared_sessions`): the handlers then mint and accept
+    /// the self-contained shared values (`imcp2_dcr1.` client ids, sealed
+    /// cookies, codes and tokens) through [`shared_flow`]. `None` is the
+    /// per-process flow, exactly as before sharing existed; such a store
+    /// answers a shared code or token as it answers any unknown one.
+    shared: Option<SharedHandle>,
 }
 
 /// An auth-code connect awaiting the user's II handshake.
@@ -1707,6 +1725,7 @@ impl AuthStore {
             require_resource,
             cimd: CimdState::shared(),
             cimd_enabled,
+            shared: None,
         }
     }
 
@@ -1722,6 +1741,15 @@ impl AuthStore {
             self.require_resource,
             self.cimd_enabled,
         )
+    }
+
+    /// This store sharing its sessions through `handle`. Crate-internal: the
+    /// only way in is `McpServer::with_shared_sessions`, which also builds the
+    /// store's `Identities` for it (refusing unknown sessions, capped) before
+    /// anything clones them.
+    pub(crate) fn with_shared(mut self, handle: SharedHandle) -> Self {
+        self.shared = Some(handle);
+        self
     }
 
     /// This store with CIMD switched on or off, and with CIMD state of its own,
@@ -1747,7 +1775,9 @@ impl AuthStore {
     /// This instance's AS issuer: `{public_url}{mcp_path}` (an RFC 8414 *path
     /// issuer* whenever the router is nested below the root). Every OAuth
     /// endpoint lives under it, at `{issuer}/oauth/*`; the branding endpoints at
-    /// `{issuer}/branding*` ([`crate::branding`]) root here too.
+    /// `{issuer}/branding*` ([`crate::branding`]) root here too. Also what a
+    /// shared server's namespace is derived from, so codes and tokens never
+    /// cross instances.
     pub(crate) fn issuer(&self) -> String {
         format!("{}{}", self.public_url, self.mcp_path)
     }
@@ -1762,7 +1792,9 @@ impl AuthStore {
     /// Whether `redirect_uri` is acceptable for `client_id`. A CIMD client (its
     /// `client_id` is an https URL, [`cimd_client_id`], and CIMD is on) must be
     /// on a vetted vendor origin ([`cimd_origin_trusted`]) and is then checked
-    /// against its fetched, validated document; any other client must hold a
+    /// against its fetched, validated document. A self-describing `imcp2_dcr1.`
+    /// id (minted by a node in shared mode, `crate::shared::dcr`) is checked
+    /// against the redirect URIs it carries; any other client must hold a
     /// registration in the DCR store. Either way the redirect must match one the
     /// client registered (exactly, or port-agnostically for loopback per RFC 8252
     /// §7.3) AND pass the hosted-redirect allow-list. A DCR match also marks the
@@ -1770,6 +1802,20 @@ impl AuthStore {
     /// what keeps it ahead of the store's LRU eviction.
     async fn validate_client(&self, client_id: &str, redirect_uri: &str) -> ClientCheck {
         let Some(cimd_url) = cimd_client_id(client_id).filter(|_| self.cimd_enabled) else {
+            // Decoded whether or not this node shares sessions, so a client
+            // registered while sharing was on keeps working after it is turned
+            // off or a release is rolled back. It admits nothing open DCR would
+            // not: the id only says what the client would have registered, and
+            // `redirect_allowed` re-applies the hosted-redirect allow-list. Nothing
+            // is stored, so there is no registration to mark as used. An id that
+            // does not decode falls through to the store, which does not hold it.
+            if let Some(redirect_uris) = crate::shared::dcr::decode_client_id(client_id) {
+                return if redirect_allowed(Some(&ClientReg::new(redirect_uris)), redirect_uri) {
+                    ClientCheck::Allowed
+                } else {
+                    ClientCheck::Refused
+                };
+            }
             return if self.clients.redirect_allowed_for(client_id, redirect_uri).await {
                 ClientCheck::Allowed
             } else {
@@ -2022,6 +2068,9 @@ impl AuthStore {
             tokens.retain(|_, t| !t.remaining().is_zero());
             reaped.tokens = before - tokens.len();
         }
+        if let Some(handle) = &self.shared {
+            handle.reap_expired();
+        }
         if reaped.any() {
             tracing::debug!(
                 pending_connects = reaped.pending,
@@ -2138,6 +2187,16 @@ fn resource_matches_issuer(resource: &str, issuer: &str) -> bool {
     norm(&got) == norm(&want)
 }
 
+/// A single best-effort diagnostic for the "client sent a request we can't
+/// process" family of [`authorize`] errors (wrong response_type, missing or
+/// unsupported PKCE, an over-long input): the cause is almost always a client
+/// that is out of date or misconfigured.
+const MALFORMED_DIAGNOSTIC: &str = "Your MCP client sent a request this server can't process. \
+    The client may be out of date. Try updating it. If that doesn't help, remove the connector \
+    and add it again. Then sign in.";
+/// The headline of every [`authorize`] error screen but the "not approved" one.
+const SIGNIN_HEADLINE: &str = "We couldn't start your sign-in.";
+
 /// GET /oauth/authorize — the redirect-based entry point. Validates the client
 /// and PKCE, records a pending connect, and redirects the browser to II's `/mcp`
 /// handshake; II navigates back to our pinned callback page with the delegation.
@@ -2155,14 +2214,6 @@ pub async fn authorize(
     headers: axum::http::HeaderMap,
     Query(q): Query<AuthorizeQuery>,
 ) -> Response {
-    // A single best-effort diagnostic for the "client sent a request we can't
-    // process" family (wrong response_type, missing/unsupported PKCE): the cause
-    // is almost always a client that is out of date or misconfigured.
-    const MALFORMED_DIAGNOSTIC: &str = "Your MCP client sent a request this server can't process. \
-        The client may be out of date. Try updating it. If that doesn't help, remove the connector \
-        and add it again. Then sign in.";
-    const SIGNIN_HEADLINE: &str = "We couldn't start your sign-in.";
-
     // Only the authorization-code response type is supported.
     match q.response_type.as_deref() {
         Some("code") => {}
@@ -2296,16 +2347,7 @@ pub async fn authorize(
     // `/oauth/token`, so refusing it now only spares the user an II sign-in that
     // was bound to fail.
     if !is_s256_challenge(&code_challenge) {
-        return signin_error(
-            &headers,
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "code_challenge must be an unpadded base64url SHA-256 digest (RFC 7636 S256)",
-            SIGNIN_HEADLINE,
-            "Your MCP client's request carried a malformed security check (PKCE). The client may \
-             be out of date. Try updating it. If that doesn't help, remove the connector and add \
-             it again.",
-        );
+        return malformed_challenge(&headers);
     }
     if let Some(state) = q.state.as_deref().filter(|s| s.len() > MAX_CLIENT_STATE_LEN) {
         return signin_error(
@@ -2359,6 +2401,12 @@ pub async fn authorize(
         None => {}
     }
 
+    // Shared mode: the whole pending connect rides in the sealed cookie
+    // instead of this node's memory, so redeem may land on any node.
+    if let Some(handle) = &store.shared {
+        return shared_flow::start_connect(&store, handle, &headers, &q, &code_challenge);
+    }
+
     let session_id = format!("sess-{}", Uuid::new_v4());
     // Mint this connect's registration key `X` FIRST (before recording anything):
     // it is the step that can be refused when the session map is at capacity, and
@@ -2403,24 +2451,8 @@ pub async fn authorize(
         .await;
 
     // Redirect the browser to this instance's II handshake, setting the binding
-    // cookie. II navigates back to our pinned callback page once it certifies the
-    // delegation; SameSite=Lax lets the cookie ride that top-level cross-site GET
-    // back to us. Scoped to this instance's OAuth subtree (`{mcp_path}/oauth`).
-    // `Secure` only when served over HTTPS (production always is): a `Secure`
-    // cookie is dropped by browsers over plain HTTP, which would break the
-    // initiator check for local `http://localhost` development. `McpServer::new`
-    // normalizes `public_url` to a lowercase-scheme origin, but compare
-    // case-insensitively so this stays correct for a directly-built store too.
-    let is_https = store
-        .public_url
-        .split_once("://")
-        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"));
-    let secure = if is_https { "; Secure" } else { "" };
-    let set_cookie = format!(
-        "{CONNECT_COOKIE}={cookie}; Path={}/oauth; Max-Age={}; HttpOnly{secure}; SameSite=Lax",
-        store.mcp_path,
-        CONNECT_TTL.as_secs(),
-    );
+    // cookie (see [`connect_set_cookie`] for its attributes).
+    let set_cookie = connect_set_cookie(&store, &cookie, CONNECT_TTL).expect("valid cookie");
     let ii_url = ii_mcp_url(&store, &session_id, &reg_pubkey);
     // Redirect the consenting browser to the II connect link with a real HTTP
     // 302 (`Location`). The link's params ride in the URL fragment
@@ -2433,11 +2465,52 @@ pub async fn authorize(
     // authorize query carries only non-secret OAuth params, so that is tidiness,
     // not a leak fix).
     let mut resp = redirect_302(&ii_url);
-    resp.headers_mut().insert(
-        axum::http::header::SET_COOKIE,
-        axum::http::HeaderValue::from_str(&set_cookie).expect("valid cookie"),
-    );
+    resp.headers_mut().insert(axum::http::header::SET_COOKIE, set_cookie);
     resp
+}
+
+/// The refusal of a `code_challenge` that is not an S256 digest: it could never
+/// pass `/oauth/token`, so refusing it at authorize only spares the user an II
+/// sign-in that was bound to fail.
+fn malformed_challenge(headers: &axum::http::HeaderMap) -> Response {
+    signin_error(
+        headers,
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+        "code_challenge must be an unpadded base64url SHA-256 digest (RFC 7636 S256)",
+        SIGNIN_HEADLINE,
+        "Your MCP client's request carried a malformed security check (PKCE). The client may \
+         be out of date. Try updating it. If that doesn't help, remove the connector and add \
+         it again.",
+    )
+}
+
+/// The `Set-Cookie` value that sets our binding cookie to `value` for
+/// `max_age` (zero clears it). II navigates back to our pinned callback page
+/// once it certifies the delegation; SameSite=Lax lets the cookie ride that
+/// top-level cross-site GET back to us. Scoped to this instance's OAuth subtree
+/// (`{mcp_path}/oauth`). `Secure` only when served over HTTPS (production always
+/// is): a `Secure` cookie is dropped by browsers over plain HTTP, which would
+/// break the initiator check for local `http://localhost` development.
+/// `McpServer::new` normalizes `public_url` to a lowercase-scheme origin, but
+/// compare case-insensitively so this stays correct for a directly-built store
+/// too. `None` only if the configured mount path holds bytes no header may.
+fn connect_set_cookie(
+    store: &AuthStore,
+    value: &str,
+    max_age: Duration,
+) -> Option<axum::http::HeaderValue> {
+    let is_https = store
+        .public_url
+        .split_once("://")
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"));
+    let secure = if is_https { "; Secure" } else { "" };
+    let set_cookie = format!(
+        "{CONNECT_COOKIE}={value}; Path={}/oauth; Max-Age={}; HttpOnly{secure}; SameSite=Lax",
+        store.mcp_path,
+        max_age.as_secs(),
+    );
+    axum::http::HeaderValue::from_str(&set_cookie).ok()
 }
 
 /// Extract our binding cookie's value from a request's `Cookie` header.
@@ -2715,8 +2788,17 @@ fn not_allowlisted_page() -> Response {
     )
 }
 
-/// What the pinned page shows for a connect past [`CONNECT_TTL`].
-const CONNECT_EXPIRED_MSG: &str = "This connect request has expired. Restart from your client.";
+// What the pinned page shows when a redeem is refused, one line each, shared by
+// the per-process and the shared redeem so the two read the same.
+const REDEEM_UNKNOWN: &str =
+    "This connect request is unknown or already used. Restart from your client.";
+const REDEEM_EXPIRED: &str = "This connect request has expired. Restart from your client.";
+const REDEEM_OTHER_BROWSER: &str =
+    "This sign-in started in a different browser. Restart from your client.";
+const REDEEM_UNREADABLE: &str = "We couldn't read the sign-in response. Restart from your client.";
+const REDEEM_IN_PROGRESS: &str = "This connect request is already being processed. Wait a moment. \
+                                  If nothing happens, restart from your client.";
+const REDEEM_GONE: &str = "This connect request is no longer available. Restart from your client.";
 
 /// Reserve the authorization code for `state` once its redemption succeeded,
 /// under the `authz` lock: the code an earlier attempt already minted, else
@@ -2754,7 +2836,7 @@ async fn reserve_code(
     }
     // Outside the `authz` lock: the session map has its own.
     store.identities.discard_session(state).await;
-    Err("This connect request is no longer available. Restart from your client.")
+    Err(REDEEM_GONE)
 }
 
 /// A JSON error the pinned page reads and displays.
@@ -2874,6 +2956,10 @@ pub async fn connect_redeem(
     headers: axum::http::HeaderMap,
     Json(body): Json<RedeemBody>,
 ) -> Response {
+    // Shared mode: the connect is in the sealed cookie, not in `authz`.
+    if let Some(handle) = &store.shared {
+        return shared_flow::redeem(&store, handle, &headers, body).await;
+    }
     // Snapshot the pending connect without holding the lock across the network.
     let snap = {
         let authz = store.authz.read().await;
@@ -2899,21 +2985,17 @@ pub async fn connect_redeem(
         existing_code,
     )) = snap
     else {
-        return redeem_err(
-            "This connect request is unknown or already used. Restart from your client.",
-        );
+        return redeem_err(REDEEM_UNKNOWN);
     };
     if expired {
-        return redeem_err(CONNECT_EXPIRED_MSG);
+        return redeem_err(REDEEM_EXPIRED);
     }
     // Initiator proof: only the browser that STARTED this connect (holding the
     // `sid` cookie) may redeem. In the confused-deputy path the delegation lands
     // in the honest page in the VICTIM's browser, whose cookie does not match the
     // one `X` was bound to, so this aborts (see the design's security argument).
     if connect_cookie(&headers).as_deref() != Some(cookie.as_str()) {
-        return redeem_err(
-            "This sign-in started in a different browser. Restart from your client.",
-        );
+        return redeem_err(REDEEM_OTHER_BROWSER);
     }
     // Issuer for the RFC 9207 `iss` on every redirect below (byte-identical to the
     // AS metadata `issuer`).
@@ -2931,11 +3013,7 @@ pub async fn connect_redeem(
     // captured them at prepare and recovers them from caller() == P_reg).
     let (user_key, chain) = match iiconnect::parse_registration_delegation(&body.delegation) {
         Ok(v) => v,
-        Err(e) => {
-            return redeem_err(&format!(
-                "We couldn't read the sign-in response. Restart from your client. ({e})"
-            ))
-        }
+        Err(e) => return redeem_err(&format!("{REDEEM_UNREADABLE} ({e})")),
     };
     // Single-flight: atomically claim this connect's redemption so a double-submit
     // can't fire two concurrent mcp_register_v2 calls (and a request racing a
@@ -2948,18 +3026,9 @@ pub async fn connect_redeem(
             let redirect = build_redirect(&redirect_uri, &code, &client_state, &iss);
             return Json(json!({ "redirect": redirect })).into_response();
         }
-        RedeemClaim::InProgress => {
-            return redeem_err(
-                "This connect request is already being processed. Wait a moment. \
-                 If nothing happens, restart from your client.",
-            );
-        }
-        RedeemClaim::Expired => return redeem_err(CONNECT_EXPIRED_MSG),
-        RedeemClaim::Vanished => {
-            return redeem_err(
-                "This connect request is no longer available. Restart from your client.",
-            );
-        }
+        RedeemClaim::InProgress => return redeem_err(REDEEM_IN_PROGRESS),
+        RedeemClaim::Expired => return redeem_err(REDEEM_EXPIRED),
+        RedeemClaim::Vanished => return redeem_err(REDEEM_GONE),
     };
     // Redeem: build a DelegatedIdentity from priv(X) + the chain and make one
     // authenticated mcp_register_v2 call. Success proves consent AND registration.
@@ -3060,6 +3129,11 @@ async fn token_authorization_code(store: AuthStore, req: TokenForm) -> Response 
             );
         }
         None => {}
+    }
+    // A shared-mode code (`imcp2_ac1.…`) on a server that shares its sessions;
+    // anywhere else it is just a code `codes` does not hold.
+    if let Some(handle) = store.shared.as_ref().filter(|_| shared_flow::is_shared_code(&req.code)) {
+        return shared_flow::token(&store, handle, &req).await;
     }
     let grant = match store.codes.write().await.remove(&req.code) {
         Some(g) if !g.remaining().is_zero() => g,
@@ -3211,7 +3285,10 @@ fn granted_grant_types(requested: &[String]) -> Option<Vec<String>> {
 /// flow — the only grant we support. Requested `grant_types` are intersected
 /// with the supported set ([`granted_grant_types`]); a request whose
 /// intersection loses `authorization_code` is refused with
-/// `invalid_client_metadata` BEFORE anything is stored.
+/// `invalid_client_metadata` BEFORE anything is stored. A server that shares
+/// its sessions stores nothing at all: after the same checks it answers with a
+/// self-describing `imcp2_dcr1.` id that carries the redirect URIs, which any
+/// node checks from the id alone (`shared_flow::client_id_for`).
 pub async fn register(
     State(store): State<AuthStore>,
     Json(req): Json<RegisterRequest>,
@@ -3268,12 +3345,22 @@ pub async fn register(
         );
     }
 
-    let client_id = format!("client-{}", Uuid::new_v4());
-    // Bounded + coalesced-persistence insert (see [`ClientStore`]): the store is
-    // capped at MAX_CLIENTS by LRU, and the write-through is scheduled rather
-    // than done inline, so an unauthenticated registration flood can neither grow
-    // the map without limit nor amplify into a full re-serialization per request.
-    store.clients.register(client_id.clone(), ClientReg::new(req.redirect_uris.clone())).await;
+    let client_id = if store.shared.is_some() {
+        // Shared mode: the id carries the registration itself, so any node
+        // can check it and nothing is stored.
+        match shared_flow::client_id_for(&req.redirect_uris) {
+            Ok(client_id) => client_id,
+            Err(refused) => return *refused,
+        }
+    } else {
+        let client_id = format!("client-{}", Uuid::new_v4());
+        // Bounded + coalesced-persistence insert (see [`ClientStore`]): the store is
+        // capped at MAX_CLIENTS by LRU, and the write-through is scheduled rather
+        // than done inline, so an unauthenticated registration flood can neither grow
+        // the map without limit nor amplify into a full re-serialization per request.
+        store.clients.register(client_id.clone(), ClientReg::new(req.redirect_uris.clone())).await;
+        client_id
+    };
 
     // Public client (PKCE, no secret): OMIT client_secret entirely (returning
     // null breaks clients that validate it as a string).
@@ -3339,6 +3426,13 @@ pub async fn protected_resource_metadata(State(store): State<AuthStore>) -> Resp
 
 // ---- Bearer-token gate for /mcp -----------------------------------------
 
+/// The bearer-token gate in front of the MCP endpoint: a valid token puts its
+/// [`AuthedSession`] on the request; anything else is a 401 whose challenge
+/// sends the client to re-authorize. On a server that shares its sessions, a
+/// shared token (`imcp2_at1.…`) is resolved against the shared store instead
+/// (`shared_flow::authenticate`), which may also answer 503 (retry, no
+/// challenge) when it cannot decide now; `mcp-token-*` tokens keep this
+/// node's map in both modes.
 pub async fn require_token(
     State(store): State<AuthStore>,
     mut request: Request<Body>,
@@ -3353,6 +3447,20 @@ pub async fn require_token(
         });
 
     let had_token = token.is_some();
+    // A shared-mode token (`imcp2_at1.…`) on a server that shares its sessions;
+    // anywhere else it is just a token `tokens` does not hold (today's 401).
+    if let (Some(t), Some(handle)) = (token.as_deref(), store.shared.as_ref()) {
+        if shared_flow::is_shared_token(t) {
+            return match shared_flow::authenticate(handle, &store.identities, t).await {
+                shared_flow::Bearer::Session(session_id) => {
+                    request.extensions_mut().insert(AuthedSession { session_id });
+                    next.run(request).await
+                }
+                shared_flow::Bearer::Refused => invalid_token(had_token, &store),
+                shared_flow::Bearer::Unavailable => shared_flow::mcp_unavailable(),
+            };
+        }
+    }
     let session = match token {
         Some(t) => store.session_for_token(&t).await,
         None => None,
@@ -3370,16 +3478,22 @@ pub async fn require_token(
             request.extensions_mut().insert(AuthedSession { session_id });
             next.run(request).await
         }
-        None => (
-            StatusCode::UNAUTHORIZED,
-            [(
-                axum::http::header::WWW_AUTHENTICATE,
-                bearer_challenge(had_token, &store.resource_metadata_url()),
-            )],
-            Json(json!({ "error": "invalid_token" })),
-        )
-            .into_response(),
+        None => invalid_token(had_token, &store),
     }
+}
+
+/// The `/mcp` gate's 401: no token, or one that is not (or no longer) valid,
+/// with the challenge that sends the client to re-authorize.
+fn invalid_token(had_token: bool, store: &AuthStore) -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(
+            axum::http::header::WWW_AUTHENTICATE,
+            bearer_challenge(had_token, &store.resource_metadata_url()),
+        )],
+        Json(json!({ "error": "invalid_token" })),
+    )
+        .into_response()
 }
 
 /// Build the `WWW-Authenticate` challenge for a 401 on an MCP resource. Always
@@ -4996,6 +5110,123 @@ mod tests {
         let pending = authz.values().next().unwrap();
         assert_eq!(pending.code_challenge.as_deref(), Some(RFC7636_CHALLENGE));
         assert_eq!(sessions_left(&store, &probe).await, probe.len() - 1, "the probe sees a mint");
+    }
+
+    /// The self-describing id a shared-mode node mints for a client that
+    /// registered the Claude callback and a loopback callback.
+    fn dcr_client_id() -> String {
+        crate::shared::dcr::encode_client_id(&[
+            "https://claude.ai/api/mcp/auth_callback".to_string(),
+            "http://127.0.0.1:33418/callback".to_string(),
+        ])
+        .expect("a valid registration")
+    }
+
+    // A server that does not share sessions (as every test store here) still
+    // honours an `imcp2_dcr1.` id, so clients survive sharing being turned off:
+    // the redirects it carries pass exactly as registered ones would (loopback
+    // on any port), others do not, nothing is stored, and authorize goes on to II.
+    #[tokio::test]
+    async fn a_dcr_id_authorizes_without_a_stored_registration() {
+        use super::ClientCheck;
+        use axum::extract::{Query, State};
+        let store = test_store();
+        let id = dcr_client_id();
+        let check = |redirect: &'static str| store.validate_client(&id, redirect);
+        assert_eq!(check("https://claude.ai/api/mcp/auth_callback").await, ClientCheck::Allowed);
+        assert_eq!(check("http://127.0.0.1:33418/callback").await, ClientCheck::Allowed);
+        assert_eq!(check("http://127.0.0.1:51234/callback").await, ClientCheck::Allowed);
+        assert_eq!(check("http://127.0.0.1:51234/other").await, ClientCheck::Refused);
+        assert_eq!(check("https://claude.ai/api/mcp/auth_callback/x").await, ClientCheck::Refused);
+        assert_eq!(
+            check("https://chatgpt.com/connector_platform_oauth_redirect").await,
+            ClientCheck::Refused
+        );
+        assert!(store.clients.registrations.read().await.is_empty(), "nothing is stored");
+
+        let resp = super::authorize(
+            State(store.clone()),
+            axum::http::HeaderMap::new(),
+            Query(super::AuthorizeQuery {
+                client_id: id,
+                ..valid_authorize_query("https://claude.ai/api/mcp/auth_callback")
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::FOUND);
+        assert_eq!(store.authz.read().await.len(), 1);
+    }
+
+    // The id only says what the client would have registered; the hosted-redirect
+    // allow-list still decides. A redirect the allow-list refuses is refused even
+    // though the id lists it, exactly as it would be for a stored registration.
+    #[tokio::test]
+    async fn a_dcr_id_cannot_list_its_way_past_the_allow_list() {
+        use super::ClientCheck;
+        let store = test_store();
+        for refused in [
+            "https://evil.example/callback",
+            "http://claude.ai/api/mcp/auth_callback",
+            "https://claude.ai/page/somebody",
+            "http://127.0.0.1:33418/callback?code=injected",
+            "https://user@claude.ai/api/mcp/auth_callback",
+        ] {
+            assert!(!redirect_uri_permitted(refused), "{refused}");
+            let id = crate::shared::dcr::encode_client_id(&[refused.to_string()]).unwrap();
+            assert_eq!(
+                store.validate_client(&id, refused).await,
+                ClientCheck::Refused,
+                "{refused}"
+            );
+        }
+    }
+
+    // An id that does not decode is not a self-describing id at all: it takes the
+    // ordinary path, which refuses it as an unknown client, or (were such a string
+    // ever registered) honours the registration. Legacy `client-*` ids are untouched.
+    #[tokio::test]
+    async fn malformed_dcr_ids_and_legacy_ids_take_the_registration_path() {
+        use super::ClientCheck;
+        use axum::extract::{Query, State};
+        let store = test_store();
+        let redirect = "https://claude.ai/api/mcp/auth_callback";
+        let id = dcr_client_id();
+        let malformed = [
+            format!("{id}="),
+            id.replacen("imcp2_dcr1.", "imcp2_dcr1.!", 1),
+            id.replacen("imcp2_dcr1.", "imcp2_dcr2.", 1),
+            format!("{id}AA"),
+            "imcp2_dcr1.".to_string(),
+        ];
+        for bad in &malformed {
+            assert_eq!(store.validate_client(bad, redirect).await, ClientCheck::Refused, "{bad}");
+            // End to end, exactly the refusal an unknown `client-*` id gets: no
+            // redirect, `invalid_client`, and no pending connect recorded.
+            let resp = super::authorize(
+                State(store.clone()),
+                axum::http::HeaderMap::new(),
+                Query(super::AuthorizeQuery {
+                    client_id: bad.clone(),
+                    ..valid_authorize_query(redirect)
+                }),
+            )
+            .await;
+            assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST, "{bad}");
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let body = String::from_utf8(body.to_vec()).unwrap();
+            assert!(body.contains("\"invalid_client\""), "{bad}: {body}");
+            assert!(store.authz.read().await.is_empty(), "{bad}");
+        }
+        store.clients.seed(&malformed[0], vec![redirect]).await;
+        assert_eq!(store.validate_client(&malformed[0], redirect).await, ClientCheck::Allowed);
+
+        store.clients.seed("client-legacy", vec![redirect]).await;
+        assert_eq!(store.validate_client("client-legacy", redirect).await, ClientCheck::Allowed);
+        assert_eq!(
+            store.validate_client("client-legacy", "http://127.0.0.1:33418/callback").await,
+            ClientCheck::Refused
+        );
+        assert_eq!(store.validate_client("client-unknown", redirect).await, ClientCheck::Refused);
     }
 
     // The client's `state` is capped: over the cap is refused before anything is

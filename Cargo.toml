@@ -61,6 +61,15 @@ imcp2-session-api = { path = "crates/imcp2-session-api", version = "0.9.0" }
 ic-cdk = "0.20"
 ic-cdk-timers = "1.0"
 ic-stable-structures = "0.7"
+# Shared-sessions sealing (src/shared): XChaCha20-Poly1305 under HKDF-SHA256
+# subkeys, HMAC-SHA256 synthetic IVs. hkdf/hmac 0.12 speak digest 0.10, so
+# they pair with the sha2 0.10 line (already in the lockfile via ic-agent),
+# renamed so it cannot be confused with the workspace sha2 above.
+chacha20poly1305 = "0.10"
+hkdf = "0.12"
+hmac = "0.12"
+sha2_010 = { package = "sha2", version = "0.10" }
+zeroize = { version = "1", features = ["derive"] }
 thiserror = "2"
 # Candid `blob` fields encode as one byte string, not element by element.
 serde_bytes = "0.11"
@@ -100,6 +109,9 @@ http = "1"
 # the hosted composition: the OAuth 2.1 authorization server, the
 # streamable-HTTP transport, and the axum routers.
 imcp2-core = { workspace = true }
+# The session canister's Candid contract, for the shared-sessions client
+# (src/shared). Types only; the client itself lives here.
+imcp2-session-api = { workspace = true }
 rmcp = { workspace = true, features = [
     "server",
     "macros",
@@ -133,6 +145,13 @@ base64 = { workspace = true }
 hex = { workspace = true }
 getrandom = { workspace = true }
 urlencoding = { workspace = true }
+# Shared sessions (src/shared): sealing of the session records, connect
+# cookies, authorization codes and access tokens under the deployment keyring.
+chacha20poly1305 = { workspace = true }
+hkdf = { workspace = true }
+hmac = { workspace = true }
+sha2_010 = { workspace = true }
+zeroize = { workspace = true }
 url = { workspace = true }
 # Only for the PocketIC-backed end-to-end test (src/e2e_handshake.rs), behind
 # the `e2e` feature so the default build never compiles it. Client library for a
@@ -147,6 +166,12 @@ pocket-ic = { version = "15", optional = true }
 e2e = ["dep:pocket-ic"]
 
 [dev-dependencies]
+# The real canister state machine, run in-process by the shared-sessions tests
+# (src/shared: MemoryCanister). Path-only, so `cargo publish` strips it.
+imcp2-session-canister = { path = "crates/imcp2-session-canister" }
+# The binary's tests parse what `imcp2 shared-key-check` prints as the Candid
+# text dfx would, and type it against the canister's interface.
+candid_parser = { workspace = true }
 # Router-level contract tests (tests/routers.rs) drive the composed app with
 # tower::ServiceExt::oneshot and read bodies via http-body-util.
 tower = { version = "0.5", features = ["util"] }

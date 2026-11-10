@@ -47,6 +47,19 @@ Environment=OAUTH_CIMD_ENABLED=__OAUTH_CIMD_ENABLED__
 # is replaced each deploy. The store lands at %S/imcp2/oauth-clients.json.
 StateDirectory=imcp2
 Environment=IMCP2_STATE_DIR=%S/imcp2
+# Shared sessions are configured outside this file: when the deployment sets
+# IMCP2_SHARED_CANISTER_ID, deploy.sh installs the drop-in
+# imcp2.service.d/shared.conf (the canister id, plus the keyring and this
+# node's identity as LoadCredential= credentials); without it imcp2 runs
+# unshared, as before. With it, imcp2 refuses to start on a bad keyring or
+# identity file (see journalctl), answers GET /ready/shared on this port (for a
+# load balancer's choice of MCP upstreams only, never a liveness check), and
+# reports its link to the canister in /version's "shared" block. deploy.sh runs
+# the new binary's `imcp2 shared-config-check` on both files before it restarts
+# this service, so a bad one fails the deploy rather than looping here; after
+# changing either by hand, run it yourself before `systemctl restart imcp2`.
+# `imcp2 shared-key-check` (with IMCP2_SHARED_KEYS_FILE=/etc/imcp2/keys) prints
+# the key checks to publish; see docs/shared-sessions-operations.md.
 ExecStart=/opt/imcp2/imcp2
 Restart=always
 RestartSec=3
@@ -65,7 +78,9 @@ MemorySwapMax=0
 # short request handlers; keeps a `restart` from cutting live requests. The one
 # long request, a deploy, is not waited out: on SIGTERM the app interrupts each
 # running deploy at its next step, and the drain waits only for it to answer
-# with the canisters it had created.
+# with the canisters it had created. With shared sessions, pending activity
+# reports go to the canister for at most 5 s after the drain, alongside that
+# wait, so the two still fit inside it.
 KillSignal=SIGTERM
 TimeoutStopSec=30
 

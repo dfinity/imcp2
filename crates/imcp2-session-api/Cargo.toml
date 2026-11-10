@@ -8,10 +8,12 @@ repository = "https://github.com/dfinity/imcp2"
 homepage = "https://mcp.internetcomputer.org"
 keywords = ["mcp", "internet-computer", "icp", "candid"]
 categories = ["api-bindings"]
-# Not published yet: no published crate depends on it until imcp2 does, and its
-# first release needs a placeholder published by hand (so that its trusted
-# publisher can be configured) before `cargo publish --workspace` can upload it.
-publish = false
+# Published in lockstep with the other crates (imcp2 depends on it). The first
+# upload has to be a placeholder published by hand, so that its trusted
+# publisher can be configured before `cargo publish --workspace` runs from CI.
+# Setting this version to 0.0.1 alone does not resolve: the root Cargo.toml's
+# workspace pin requires ^0.7.0, so a throwaway copy changes both (and lets
+# Cargo.lock follow); see CONTRIBUTING.md, "Releasing".
 
 [dependencies]
 candid = { workspace = true }
