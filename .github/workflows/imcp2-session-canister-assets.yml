@@ -1,0 +1,130 @@
+# Attaches the session canister's release files to a `vX.Y.Z` release:
+# imcp2-session-canister.wasm.gz, its .sha256, imcp2_session.did and
+# build-info.txt, the same four a candidate's prerelease carries
+# (deploy-candidate.yml).
+#
+# Hung off `post-announce-jobs` in dist-workspace.toml: dist knows nothing of
+# canisters, and the release has to exist before anything can be attached to
+# it. `dist generate` keeps wiring this job into v-release.yml.
+#
+# The module is rebuilt from the tagged commit with the reproducible build
+# (scripts/build-session-canister-docker.sh), and checked against the candidate
+# this tag promotes: a `vX.Y.Z` tag points at an `rc-X.Y.Z-N` tag's commit,
+# whose prerelease carries the module that was staged, and the two builds must
+# agree byte for byte. A difference fails the run before anything is attached,
+# so a release never names a module other than the one its candidate staged.
+# (No candidate with a module, say for a release cut before candidates carried
+# one, is a warning, not a failure.) deploy-session-canister.yml installs from
+# either release only after rebuilding the module to the same digest.
+#
+# Two jobs, split by privilege as in imcp2-local-mcpb.yml. `build` compiles
+# the canister, which runs the build scripts of its whole dependency tree, so
+# it gets a read-only token. `publish` holds the write access and runs nothing
+# but a pinned action and `gh`. The caller's default `contents: write` covers
+# both shares, so this job needs no `github-custom-job-permissions` entry.
+name: imcp2 session canister release assets
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      PLAN: ${{ inputs.plan }}
+    steps:
+      # Pinned to a commit SHA, as every other action in this pipeline is.
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+
+      # GIT_SHA defaults to the checkout's HEAD: the tagged commit.
+      - name: Build the session canister
+        shell: bash
+        run: scripts/build-session-canister-docker.sh session-canister-out
+
+      - name: Check against the promoted candidate's module
+        shell: bash
+        env:
+          # Read-only here: it only reads the candidates' prereleases.
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="$(printf '%s' "$PLAN" | jq -er '.announcement_tag')"
+          version="${tag#v}"
+          head="$(git rev-parse HEAD)"
+          built="$(cut -d' ' -f1 session-canister-out/imcp2-session-canister.wasm.gz.sha256)"
+          echo "built $built from $head for $tag"
+
+          # Listed first, so that a failing API call fails the step rather than
+          # reading as "no candidate".
+          prereleases="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 \
+            --json tagName,isPrerelease --jq '.[] | select(.isPrerelease) | .tagName')"
+          checked=""
+          for rc in $(grep -Ex "rc-${version//./\\.}-[0-9]+" <<<"$prereleases" || true); do
+            # The commits API peels an annotated tag to its commit.
+            commit="$(gh api "repos/$GITHUB_REPOSITORY/commits/$rc" --jq .sha)"
+            [ "$commit" = "$head" ] || continue
+            dir="$RUNNER_TEMP/$rc"
+            if ! gh release download "$rc" --repo "$GITHUB_REPOSITORY" \
+                   --pattern imcp2-session-canister.wasm.gz.sha256 --dir "$dir"; then
+              echo "$rc points at this commit but its prerelease carries no session canister"
+              continue
+            fi
+            staged="$(cut -d' ' -f1 "$dir/imcp2-session-canister.wasm.gz.sha256")"
+            if [ "$staged" != "$built" ]; then
+              echo "::error::the module rebuilt for $tag ($built) differs from the one $rc published ($staged); the canister build is not reproducible across these runs, so nothing is attached" >&2
+              exit 1
+            fi
+            echo "matches the module $rc published"
+            checked="$rc"
+          done
+          if [ -z "$checked" ]; then
+            echo "::warning::no rc-${version}-N prerelease on this commit carries a session canister to compare with; attaching the rebuilt module unchecked"
+          fi
+
+      - name: Hand the files to the publish job
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: imcp2-session-canister
+          path: session-canister-out/
+          if-no-files-found: error
+          # A re-run of this job replaces its earlier upload.
+          overwrite: true
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      PLAN: ${{ inputs.plan }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Fetch the files
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: imcp2-session-canister
+          path: session-canister-out
+
+      - name: Attach to the release
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$(printf '%s' "$PLAN" | jq -er '.announcement_tag')"
+          ( cd session-canister-out && sha256sum --check --strict imcp2-session-canister.wasm.gz.sha256 )
+          # --clobber so a re-run replaces the assets rather than failing on them.
+          gh release upload "$tag" \
+            session-canister-out/imcp2-session-canister.wasm.gz \
+            session-canister-out/imcp2-session-canister.wasm.gz.sha256 \
+            session-canister-out/imcp2_session.did \
+            session-canister-out/build-info.txt \
+            --repo "$GITHUB_REPOSITORY" --clobber

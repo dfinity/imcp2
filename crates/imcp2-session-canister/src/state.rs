@@ -1,0 +1,1307 @@
+//! The canister's state machine: every method of the interface as a function
+//! of the stable state and an [`Env`].
+//!
+//! Nothing here calls the IC system API. Time, the caller, controller status,
+//! the restore counter, the cycle balance and the stable memory size all come
+//! in through [`Env`], so the same code runs in the wasm (with `Env` built from
+//! `ic_cdk` in `lib.rs`) and natively in tests and in imcp2's in-process
+//! `MemoryCanister` double, which therefore enforces exactly the same rules,
+//! access control included.
+//!
+//! **Atomicity.** No method awaits, so each runs to completion within one
+//! message. A method that returns `Err` after writing would keep the writes
+//! (only a trap rolls back), so every method validates and decides before it
+//! changes any session or configuration. The only writes that may precede a
+//! refusal are meant for every admitted call: the restore check, and the
+//! caller's last-seen time. A refused caller writes nothing at all.
+//!
+//! **Indexes.** Each record key is in [`State`]'s maps as follows; every
+//! mutation keeps all of them in step, and the tests check the invariants after
+//! every operation of a randomized model run:
+//!
+//! | Record | `by_seq` | `by_grant_exp` | `by_last_active` | `unconsumed` | `tomb_gc` |
+//! |---|---|---|---|---|---|
+//! | live, unconsumed | — | yes | — | yes | — |
+//! | live, consumed | yes | yes | yes | — | — |
+//! | tombstone | yes | — | — | — | yes |
+//!
+//! Only consumed records and tombstones are in the change feed: a sign-in that
+//! never reaches its token exchange never reaches any backend's mirror.
+
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::ops::Bound::{Excluded, Included, Unbounded};
+use std::time::Duration;
+
+use candid::{Nat, Principal};
+use ic_stable_structures::memory_manager::{MemoryManager, VirtualMemory};
+use ic_stable_structures::{BTreeMap, Cell, Memory};
+use imcp2_session_api::{
+    evictable, idle_deadline, idle_purge_cutoff, idle_purge_enabled, method, CallerStats, Change,
+    ChangesPage, CommonError, Config, ConfigPatch, ConfigResult, ConsumeCodeArg, ConsumeCodeError,
+    ConsumeCodeResult, ErrorInfo, GetSessionsOk, GetSessionsResult, InstallArg, Key, KeyCheck,
+    KeyChecks, KeyChecksResult, ListChangesArg, ListChangesResult, Lookup, NamespaceCount,
+    PurgeFilter, PurgeJob, PurgeJobResult, PutSessionArg, PutSessionError, PutSessionResult,
+    Status, StatusResult, Touch, TouchOk, TouchResult, ABANDON_AFTER, CODE_LOCK_LEN,
+    CODE_PROOF_LEN, CONSUME_WINDOW, DEFAULT_PAGE_LIMIT, EVICTION_SCAN, ID_LEN, KEY_CHECK_LEN,
+    KEY_LEN, MAX_GET_KEYS, MAX_GRANT_ACCEPTED, MAX_NAMESPACES, MAX_PAGE_LIMIT, MAX_SEALED_LEN,
+    MAX_TOUCH_BATCH, NAMESPACE_LEN, REASON_ADMIN_PURGE, REASON_EVICTED, REASON_IDLE,
+    TOMBSTONE_GRACE,
+};
+use sha2::{Digest, Sha256};
+
+use crate::history::History;
+use crate::storage::{
+    namespace, ActiveKey, CallerRec, CheckValue, Consumed, Header, Live, Namespace, NsCount,
+    PurgeState, Rec, RecKey, StoredConfig, StoredPurgeJob, TimeKey, Tomb, BY_GRANT_EXP_MEMORY,
+    BY_LAST_ACTIVE_MEMORY, BY_SEQ_MEMORY, CALLERS_MEMORY, CONFIG_MEMORY, HEADER_MEMORY,
+    KEY_CHECKS_MEMORY, NS_COUNTS_MEMORY, PURGE_JOB_MEMORY, RECORDS_MEMORY, RETIRED_KIDS_MEMORY,
+    SCHEMA, TOMB_GC_MEMORY, UNCONSUMED_MEMORY,
+};
+
+/// The crate version, reported by `get_status`.
+pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The commit the wasm was built from (`GIT_SHA` at build time, set by
+/// `scripts/build-session-canister.sh`), reported by `get_status`.
+pub(crate) const GIT_COMMIT: &str = match option_env!("GIT_SHA") {
+    Some(sha) => sha,
+    None => "unknown",
+};
+
+const NANOS_PER_SEC: u64 = 1_000_000_000;
+
+/// The restore watermark the wasm installs with: the canister history has not
+/// been examined yet. A real change count is never 0 (creation and the install
+/// itself are changes), so the first probe recognizes it.
+pub(crate) const HISTORY_UNSEEN: u64 = 0;
+
+/// Byte of the sealed envelope (`fmt ‖ purpose ‖ kid ‖ ..`) holding the key
+/// id, which `admin_purge_sessions{kid}` matches against.
+const SEALED_KID_OFFSET: usize = 2;
+
+/// How many distinct callers the callers table records. Only principals that
+/// passed the `authorized` check are recorded and the allow-list holds at most
+/// 32 at a time, so reaching this takes a thousand node identities rotated
+/// through the allow-list over the canister's life; the bound keeps the table
+/// (and `get_status`) small regardless.
+const MAX_CALLERS: u64 = 1_024;
+
+/// The `opened_by` of a record stored by a caller the full callers table could
+/// not record. `admin_purge_sessions{opened_by}` for a principal missing from a
+/// full table matches these, so a purge of a compromised identity errs towards
+/// purging too much rather than missing its records.
+const UNRECORDED_CALLER: u32 = u32::MAX;
+
+/// What the canister's environment says about the current message: everything
+/// the state machine would otherwise ask the system API for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Env {
+    /// IC time, nanoseconds since the Unix epoch.
+    pub now_ns: u64,
+    /// The caller of the current message.
+    pub caller: Principal,
+    /// Whether the caller is a controller of the canister.
+    pub is_controller: bool,
+    /// The restore counter: a value that changes, outside `init` and
+    /// `post_upgrade`, only when the stable state may have been rewound (see
+    /// [`State::check_restore`]). An in-process double bumps it when it loads
+    /// an older memory copy.
+    ///
+    /// The wasm does **not** pass `ic0.canister_version` here: the IC
+    /// increments that on every executed message, which would read as a
+    /// restore on every call. It passes the state's own watermark, so the
+    /// per-message check finds nothing, and detects snapshot loads from the
+    /// canister history instead (`history.rs`, `State::observe_history`).
+    pub canister_version: u64,
+    /// For `get_status`.
+    pub cycle_balance: u128,
+    /// For `get_status`.
+    pub stable_memory_bytes: u64,
+}
+
+impl Env {
+    fn now(&self) -> u64 {
+        self.now_ns / NANOS_PER_SEC
+    }
+}
+
+/// The outcome of one purge timer step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PurgeStep {
+    /// The batch budget ran out while removals were still due: the caller
+    /// should run another step right away instead of waiting for the interval.
+    pub more: bool,
+    /// Budget units spent: records removed, tombstoned, collected, or scanned
+    /// by an admin purge.
+    pub processed: u32,
+}
+
+/// Who may call a method. One table serves both the methods' own checks and
+/// `inspect_message`, so the ingress filter cannot drift from the rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Access {
+    /// Backends in `Config.authorized` (never the anonymous principal).
+    Authorized,
+    /// Backends, and the controllers (operators reading state).
+    AuthorizedOrController,
+    /// Controllers only.
+    Controller,
+}
+
+impl Access {
+    /// The access class of method `name`, or `None` for a name the interface
+    /// does not have.
+    pub(crate) fn of(name: &str) -> Option<Access> {
+        match name {
+            method::PUT_SESSION
+            | method::CONSUME_CODE
+            | method::TOUCH_SESSIONS
+            | method::GET_SESSIONS
+            | method::LIST_CHANGES => Some(Access::Authorized),
+            method::GET_KEY_CHECKS | method::GET_STATUS => Some(Access::AuthorizedOrController),
+            method::ADMIN_UPDATE_CONFIG
+            | method::ADMIN_SET_KEY_CHECK
+            | method::ADMIN_RETIRE_KID
+            | method::ADMIN_PURGE_SESSIONS => Some(Access::Controller),
+            _ => None,
+        }
+    }
+
+    fn admits(self, authorized: bool, controller: bool) -> bool {
+        match self {
+            Access::Authorized => authorized,
+            Access::AuthorizedOrController => authorized || controller,
+            Access::Controller => controller,
+        }
+    }
+}
+
+/// Whether `inspect_message` accepts an ingress message to method `name` from
+/// a caller of the given class.
+///
+/// It is a cost filter only (each method checks access itself; inter-canister
+/// calls never pass through it): it refuses unknown methods and callers the
+/// method would refuse anyway, before the canister pays for the message. Query
+/// methods are in the table because backends call `get_sessions`,
+/// `list_changes`, `get_key_checks` and `get_status` as **update** calls for
+/// authoritative answers, and an ingress update call to a query method does
+/// pass through `inspect_message` (a query call does not).
+pub(crate) fn ingress_allowed(name: &str, authorized: bool, controller: bool) -> bool {
+    Access::of(name).is_some_and(|a| a.admits(authorized, controller))
+}
+
+type Mem<M> = VirtualMemory<M>;
+
+/// The canister's whole persistent state, in stable structures over one
+/// `MemoryManager` (layout in `storage.rs`).
+pub struct State<M: Memory> {
+    config: Cell<StoredConfig, Mem<M>>,
+    header: Cell<Header, Mem<M>>,
+    records: BTreeMap<RecKey, Rec, Mem<M>>,
+    by_seq: BTreeMap<u64, RecKey, Mem<M>>,
+    by_grant_exp: BTreeMap<TimeKey, (), Mem<M>>,
+    by_last_active: BTreeMap<ActiveKey, (), Mem<M>>,
+    unconsumed: BTreeMap<TimeKey, (), Mem<M>>,
+    tomb_gc: BTreeMap<TimeKey, (), Mem<M>>,
+    ns_counts: BTreeMap<Namespace, NsCount, Mem<M>>,
+    key_checks: BTreeMap<u8, CheckValue, Mem<M>>,
+    retired_kids: BTreeMap<u8, (), Mem<M>>,
+    callers: BTreeMap<Principal, CallerRec, Mem<M>>,
+    purge_job: Cell<StoredPurgeJob, Mem<M>>,
+}
+
+impl<M: Memory + Clone> State<M> {
+    /// A fresh install (`canister_init`): the default configuration with the
+    /// `Init` patch applied, and the restore watermark at the current canister
+    /// version.
+    ///
+    /// Refuses an `Upgrade` argument, and memory that is not empty: on the IC
+    /// an install always starts from empty stable memory, so data here means
+    /// `load` was meant, and initializing would reset the feed head and epoch
+    /// under existing records.
+    pub fn init(memory: M, arg: InstallArg, env: &Env) -> Result<Self, String> {
+        let InstallArg::Init(patch) = arg else {
+            return Err("install argument: a fresh install takes `Init`, not `Upgrade`".into());
+        };
+        if memory.size() != 0 {
+            return Err("stable memory is not empty: an install starts from nothing".into());
+        }
+        let mut config = Config::default();
+        config.apply(&patch)?;
+        let mut state = Self::load(memory);
+        state.config.set(StoredConfig(config));
+        state.header.set(Header { version_watermark: env.canister_version, ..Header::default() });
+        Ok(state)
+    }
+
+    /// Reopens existing memory: `canister_post_upgrade` (followed by
+    /// [`State::post_upgrade`]) and test restores. Structures missing from the
+    /// memory (added by a newer layout) start empty.
+    pub fn load(memory: M) -> Self {
+        let mm = MemoryManager::init(memory);
+        State {
+            config: Cell::init(mm.get(CONFIG_MEMORY), StoredConfig(Config::default())),
+            header: Cell::init(mm.get(HEADER_MEMORY), Header::default()),
+            records: BTreeMap::init(mm.get(RECORDS_MEMORY)),
+            by_seq: BTreeMap::init(mm.get(BY_SEQ_MEMORY)),
+            by_grant_exp: BTreeMap::init(mm.get(BY_GRANT_EXP_MEMORY)),
+            by_last_active: BTreeMap::init(mm.get(BY_LAST_ACTIVE_MEMORY)),
+            unconsumed: BTreeMap::init(mm.get(UNCONSUMED_MEMORY)),
+            tomb_gc: BTreeMap::init(mm.get(TOMB_GC_MEMORY)),
+            ns_counts: BTreeMap::init(mm.get(NS_COUNTS_MEMORY)),
+            key_checks: BTreeMap::init(mm.get(KEY_CHECKS_MEMORY)),
+            retired_kids: BTreeMap::init(mm.get(RETIRED_KIDS_MEMORY)),
+            callers: BTreeMap::init(mm.get(CALLERS_MEMORY)),
+            purge_job: Cell::init(mm.get(PURGE_JOB_MEMORY), StoredPurgeJob(None)),
+        }
+    }
+
+    /// Completes an upgrade on [`State::load`]ed memory: validates and applies
+    /// the `Upgrade` patch, if any (lowering the idle timeout raises the idle
+    /// floor), and sets the restore watermark to the new canister version.
+    ///
+    /// Refuses an `Init` argument, which would silently discard the running
+    /// configuration, and memory of an unknown schema (a rollback across a
+    /// migration). The caller traps on `Err`, which fails the upgrade and keeps
+    /// the previous module.
+    ///
+    /// It does not run the restore check itself. In the wasm it is passed the
+    /// stored watermark, which it keeps, so the first history probe after the
+    /// upgrade examines every change since the last probe, a snapshot load
+    /// directly before the upgrade included (`State::observe_history`).
+    pub fn post_upgrade(&mut self, arg: InstallArg, env: &Env) -> Result<(), String> {
+        let InstallArg::Upgrade(patch) = arg else {
+            return Err("install argument: an upgrade takes `Upgrade`, not `Init`".into());
+        };
+        let schema = self.header.get().schema;
+        if schema != SCHEMA {
+            return Err(format!(
+                "stable memory has schema {schema}, this module reads schema {SCHEMA}"
+            ));
+        }
+        if let Some(patch) = patch {
+            self.apply_config(env, &patch)?;
+        }
+        self.update_header(|h| h.version_watermark = env.canister_version);
+        Ok(())
+    }
+
+    /// Stores a new session record at redeem, unconsumed and outside the feed.
+    ///
+    /// Create-only and idempotent per `op_id`: the same key with the same
+    /// `op_id` returns the stored record (whatever the retry's other fields),
+    /// so a redeem retried on any node adopts the one record; another `op_id`
+    /// is `AlreadyExists`, a tombstoned key `Deleted`. At a capacity cap it
+    /// evicts at most one record, and only one whose idleness can be trusted
+    /// (see [`evictable`]).
+    pub fn put_session(&mut self, env: &Env, arg: PutSessionArg) -> PutSessionResult {
+        if !self.admits(Access::Authorized, env) {
+            return Err(PutSessionError::Unauthorized);
+        }
+        self.check_restore(env);
+        self.note_caller(env, |_| {});
+        let now = env.now();
+        let invalid = PutSessionError::InvalidArgument;
+        let key: RecKey = fixed("key", &arg.key).map_err(invalid)?;
+        let op_id = fixed::<ID_LEN>("op_id", &arg.op_id).map_err(invalid)?;
+        let code_lock = fixed::<CODE_LOCK_LEN>("code_lock", &arg.code_lock).map_err(invalid)?;
+        if arg.sealed.is_empty() || arg.sealed.len() > MAX_SEALED_LEN {
+            return Err(invalid(format!(
+                "sealed: expected 1..={MAX_SEALED_LEN} bytes, got {}",
+                arg.sealed.len()
+            )));
+        }
+        match self.records.get(&key) {
+            Some(Rec::Live(live)) if live.op_id == op_id => return Ok(live.to_record(&key)),
+            Some(Rec::Live(_)) => return Err(PutSessionError::AlreadyExists),
+            Some(Rec::Tomb(_)) => return Err(PutSessionError::Deleted),
+            None => {}
+        }
+        if arg.grant_expires_at <= now {
+            return Err(PutSessionError::GrantExpired);
+        }
+        if arg.grant_expires_at > now.saturating_add(MAX_GRANT_ACCEPTED) {
+            return Err(invalid(format!(
+                "grant_expires_at: at most now + {MAX_GRANT_ACCEPTED} s ({}), got {}",
+                now.saturating_add(MAX_GRANT_ACCEPTED),
+                arg.grant_expires_at
+            )));
+        }
+        self.make_room(env, &namespace(&key))?;
+
+        let opened_by = self.note_caller(env, |c| c.opened += 1);
+        let live = Live {
+            seq: 0,
+            op_id,
+            code_lock,
+            consumed: None,
+            created: now,
+            grant_exp: arg.grant_expires_at,
+            last_active: now,
+            opened_by,
+            sealed: arg.sealed,
+        };
+        let record = live.to_record(&key);
+        self.unconsumed.insert(TimeKey { at: now, key }, ());
+        self.by_grant_exp.insert(TimeKey { at: live.grant_exp, key }, ());
+        self.records.insert(key, Rec::Live(live));
+        self.count_ns(&namespace(&key), |c| c.sessions += 1);
+        self.update_header(|h| h.counters.opened += 1);
+        Ok(record)
+    }
+
+    /// Exchanges an authorization code: checks the code proof against the
+    /// record's lock, marks the record consumed, gives it a feed position and
+    /// returns it.
+    ///
+    /// The order of the checks is deliberate. The proof comes first, so nothing
+    /// about the record's state is revealed without it, and a wrong proof
+    /// leaves the record untouched. A consumed record then answers by
+    /// `exchange_id` alone, without the window: the outcome of an exchange is
+    /// fixed once it happened, so a slow retry from any node gets the same
+    /// record (and so the same token), and another exchange is told the code
+    /// was used rather than that it expired.
+    pub fn consume_code(&mut self, env: &Env, arg: ConsumeCodeArg) -> ConsumeCodeResult {
+        if !self.admits(Access::Authorized, env) {
+            return Err(ConsumeCodeError::Unauthorized);
+        }
+        self.check_restore(env);
+        self.note_caller(env, |_| {});
+        let now = env.now();
+        let invalid = ConsumeCodeError::InvalidArgument;
+        let key: RecKey = fixed("key", &arg.key).map_err(invalid)?;
+        let exchange_id = fixed::<ID_LEN>("exchange_id", &arg.exchange_id).map_err(invalid)?;
+        let proof = fixed::<CODE_PROOF_LEN>("code_proof", &arg.code_proof).map_err(invalid)?;
+        let mut live = match self.records.get(&key) {
+            None => return Err(ConsumeCodeError::NotFound),
+            Some(Rec::Tomb(_)) => return Err(ConsumeCodeError::Deleted),
+            Some(Rec::Live(live)) => live,
+        };
+        if !proof_matches(&proof, &live.code_lock) {
+            return Err(ConsumeCodeError::BadProof);
+        }
+        if let Some(consumed) = live.consumed {
+            return if consumed.by == exchange_id {
+                Ok(live.to_record(&key))
+            } else {
+                Err(ConsumeCodeError::AlreadyConsumed)
+            };
+        }
+        if now > live.created.saturating_add(CONSUME_WINDOW) {
+            return Err(ConsumeCodeError::CodeExpired);
+        }
+
+        let seq = self.next_seq(env);
+        self.unconsumed.remove(&TimeKey { at: live.created, key });
+        live.seq = seq;
+        live.consumed = Some(Consumed { by: exchange_id, at: now });
+        self.by_seq.insert(seq, key);
+        self.by_last_active.insert(ActiveKey::new(&key, live.last_active), ());
+        let record = live.to_record(&key);
+        self.records.insert(key, Rec::Live(live));
+        self.note_caller(env, |c| c.consumed += 1);
+        self.update_header(|h| h.counters.consumed += 1);
+        Ok(record)
+    }
+
+    /// Reports activity: raises each consumed record's `last_active_at` to
+    /// `min(touch, now)` (never lowers it, and never trusts a backend clock
+    /// ahead of the canister's). Keys without a consumed live record (absent,
+    /// deleted, or still unconsumed, which no token can exist for) come back
+    /// in `unknown`; a touch never creates or resurrects anything.
+    pub fn touch_sessions(&mut self, env: &Env, touches: Vec<Touch>) -> TouchResult {
+        if !self.admits(Access::Authorized, env) {
+            return Err(CommonError::Unauthorized);
+        }
+        self.check_restore(env);
+        self.note_caller(env, |_| {});
+        if touches.len() > MAX_TOUCH_BATCH {
+            return Err(CommonError::InvalidArgument(format!(
+                "at most {MAX_TOUCH_BATCH} touches per call, got {}",
+                touches.len()
+            )));
+        }
+        // Every key is validated before the first write, so a malformed batch
+        // changes nothing.
+        let touches = touches
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| Ok((fixed_named::<KEY_LEN>(&t.key, || format!("touches[{i}].key"))?, t)))
+            .collect::<Result<Vec<_>, String>>()
+            .map_err(CommonError::InvalidArgument)?;
+        let now = env.now();
+        let mut updated = 0;
+        let mut unknown = Vec::new();
+        for (key, touch) in touches {
+            match self.records.get(&key) {
+                Some(Rec::Live(mut live)) if live.consumed.is_some() => {
+                    let at = touch.last_active_at.min(now);
+                    if at > live.last_active {
+                        self.by_last_active.remove(&ActiveKey::new(&key, live.last_active));
+                        self.by_last_active.insert(ActiveKey::new(&key, at), ());
+                        live.last_active = at;
+                        self.records.insert(key, Rec::Live(live));
+                        updated += 1;
+                    }
+                }
+                _ => unknown.push(touch.key),
+            }
+        }
+        Ok(TouchOk { updated, unknown })
+    }
+
+    /// Looks keys up, in request order. Unconsumed records are returned too: a
+    /// redeem replayed on another node recognizes its own put by `op_id`.
+    pub fn get_sessions(&self, env: &Env, keys: Vec<Key>) -> GetSessionsResult {
+        if !self.admits(Access::Authorized, env) {
+            return Err(CommonError::Unauthorized);
+        }
+        if keys.len() > MAX_GET_KEYS {
+            return Err(CommonError::InvalidArgument(format!(
+                "at most {MAX_GET_KEYS} keys per call, got {}",
+                keys.len()
+            )));
+        }
+        let items = keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| {
+                let key = fixed_named::<KEY_LEN>(key, || format!("keys[{i}]"))?;
+                Ok(match self.records.get(&key) {
+                    Some(Rec::Live(live)) => Lookup::Live(live.to_record(&key)),
+                    Some(Rec::Tomb(tomb)) => Lookup::Deleted(tomb.to_tombstone(&key)),
+                    None => Lookup::Absent,
+                })
+            })
+            .collect::<Result<_, String>>()
+            .map_err(CommonError::InvalidArgument)?;
+        Ok(GetSessionsOk { items, epoch: self.header.get().epoch, now_ns: env.now_ns })
+    }
+
+    /// A page of the compacted change feed: the current state of each key with
+    /// a feed position after `after`, in position order.
+    ///
+    /// `limit` defaults to [`DEFAULT_PAGE_LIMIT`] and is clamped to
+    /// `1..=`[`MAX_PAGE_LIMIT`] (a zero limit would page forever). `complete`
+    /// says nothing exists after `next_after`, which is then `max(after, head)`
+    /// rather than the last change, so a cursor also moves past positions that
+    /// compaction removed.
+    pub fn list_changes(&self, env: &Env, arg: ListChangesArg) -> ListChangesResult {
+        if !self.admits(Access::Authorized, env) {
+            return Err(CommonError::Unauthorized);
+        }
+        let limit = arg.limit.unwrap_or(DEFAULT_PAGE_LIMIT).clamp(1, MAX_PAGE_LIMIT) as usize;
+        let mut changes = Vec::new();
+        let mut last_seq = arg.after;
+        let mut complete = true;
+        for entry in self.by_seq.range((Excluded(arg.after), Unbounded)) {
+            if changes.len() == limit {
+                complete = false;
+                break;
+            }
+            let key = entry.value();
+            last_seq = *entry.key();
+            // Every feed position names a consumed record or a tombstone (the
+            // index invariants); a dangling one is skipped, not served.
+            match self.records.get(&key) {
+                Some(Rec::Live(live)) => changes.push(Change::Live(live.to_record(&key))),
+                Some(Rec::Tomb(tomb)) => changes.push(Change::Deleted(tomb.to_tombstone(&key))),
+                None => {}
+            }
+        }
+        let h = self.header.get();
+        let next_after = if complete { arg.after.max(h.head) } else { last_seq };
+        Ok(ChangesPage {
+            changes,
+            complete,
+            next_after,
+            head: h.head,
+            epoch: h.epoch,
+            now_ns: env.now_ns,
+            idle_timeout_secs: self.config().idle_timeout_secs,
+            idle_floor_at: h.idle_floor_at,
+            key_checks_version: h.key_checks_version,
+        })
+    }
+
+    /// The published key checks and retired kids.
+    pub fn get_key_checks(&self, env: &Env) -> KeyChecksResult {
+        if !self.admits(Access::AuthorizedOrController, env) {
+            return Err(CommonError::Unauthorized);
+        }
+        Ok(self.key_checks_view(env))
+    }
+
+    /// Everything an operator (or a backend's gauges) needs to see.
+    pub fn get_status(&self, env: &Env) -> StatusResult {
+        if !self.admits(Access::AuthorizedOrController, env) {
+            return Err(CommonError::Unauthorized);
+        }
+        let config = self.config().clone();
+        let h = self.header.get();
+        let per_namespace: Vec<NamespaceCount> = self
+            .ns_counts
+            .iter()
+            .map(|e| {
+                let c = e.value();
+                NamespaceCount {
+                    namespace: e.key().to_vec(),
+                    sessions: c.sessions,
+                    tombstones: c.tombstones,
+                }
+            })
+            .collect();
+        let callers = self
+            .callers
+            .iter()
+            .map(|e| {
+                let (caller, c) = (*e.key(), e.value());
+                CallerStats {
+                    caller,
+                    authorized: self.is_authorized(&caller),
+                    opened: c.opened,
+                    consumed: c.consumed,
+                    last_seen_at: c.last_seen_at,
+                }
+            })
+            .collect();
+        Ok(Status {
+            version: VERSION.to_string(),
+            git_commit: GIT_COMMIT.to_string(),
+            sessions: per_namespace.iter().map(|n| n.sessions).sum(),
+            tombstones: per_namespace.iter().map(|n| n.tombstones).sum(),
+            per_namespace,
+            head: h.head,
+            epoch: h.epoch,
+            idle_floor_at: h.idle_floor_at,
+            key_checks: self.key_checks_view(env),
+            callers,
+            purge_job: self.purge_job.get().0.as_ref().map(|s| s.job.clone()),
+            counters: h.counters.clone(),
+            last_purge_at: h.last_purge_at,
+            purge_backlog_secs: self.purge_backlog(env.now(), &config),
+            cycle_balance: Nat::from(env.cycle_balance),
+            stable_memory_bytes: env.stable_memory_bytes,
+            now_ns: env.now_ns,
+            config,
+        })
+    }
+
+    /// Validates and applies a configuration patch. Lowering the idle timeout
+    /// raises the idle floor to now: sessions were not touched under the
+    /// longer timeout (touches are only sent while they can matter), so their
+    /// `last_active_at` is stale, and the floor gives every one a full new
+    /// timeout. Raising it needs no floor. An empty patch changes nothing; the
+    /// caller still re-arms the purge timer and this still runs the restore
+    /// check, which is what the runbook uses it for after a snapshot load.
+    pub fn admin_update_config(&mut self, env: &Env, patch: ConfigPatch) -> ConfigResult {
+        if !self.admits(Access::Controller, env) {
+            return Err(CommonError::Unauthorized);
+        }
+        self.check_restore(env);
+        self.apply_config(env, &patch).map_err(CommonError::InvalidArgument)
+    }
+
+    /// Publishes the key check of a kid. Kid 0 is not a keyring kid (they are
+    /// 1–255) and a retired kid stays retired. The same value again changes
+    /// nothing (an admin-journal replay is a no-op); a different value needs
+    /// `replace`, so a typo cannot silently invalidate a key every backend is
+    /// sealing with. Each change bumps the key checks version, which tells the
+    /// backends to refetch.
+    pub fn admin_set_key_check(
+        &mut self,
+        env: &Env,
+        check: KeyCheck,
+        replace: bool,
+    ) -> KeyChecksResult {
+        if !self.admits(Access::Controller, env) {
+            return Err(CommonError::Unauthorized);
+        }
+        self.check_restore(env);
+        let kid = check.kid;
+        if kid == 0 {
+            return Err(CommonError::InvalidArgument("kid: 0 is not a key id (1..=255)".into()));
+        }
+        if self.retired_kids.contains_key(&kid) {
+            return Err(CommonError::InvalidArgument(format!(
+                "kid: {kid} is retired and cannot be published again"
+            )));
+        }
+        let value =
+            fixed::<KEY_CHECK_LEN>("check", &check.check).map_err(CommonError::InvalidArgument)?;
+        match self.key_checks.get(&kid) {
+            Some(existing) if existing == value => {}
+            Some(_) if !replace => {
+                return Err(CommonError::InvalidArgument(format!(
+                    "kid {kid} already has a different check; pass replace = true to replace it"
+                )));
+            }
+            _ => {
+                self.key_checks.insert(kid, value);
+                self.update_header(|h| h.key_checks_version += 1);
+            }
+        }
+        Ok(self.key_checks_view(env))
+    }
+
+    /// Retires a kid for good: its check is removed and every value sealed
+    /// under it becomes invalid on every backend. Retiring a retired kid is a
+    /// no-op (journal replays); retiring an unpublished one is allowed, to
+    /// refuse a kid before anyone uses it.
+    pub fn admin_retire_kid(&mut self, env: &Env, kid: u8) -> KeyChecksResult {
+        if !self.admits(Access::Controller, env) {
+            return Err(CommonError::Unauthorized);
+        }
+        self.check_restore(env);
+        if kid == 0 {
+            return Err(CommonError::InvalidArgument("kid: 0 is not a key id (1..=255)".into()));
+        }
+        if !self.retired_kids.contains_key(&kid) {
+            self.key_checks.remove(&kid);
+            self.retired_kids.insert(kid, ());
+            self.update_header(|h| h.key_checks_version += 1);
+        }
+        Ok(self.key_checks_view(env))
+    }
+
+    /// Starts an admin purge: the purge timer then turns every live record
+    /// matching all set fields of `filter` into a tombstone (reason
+    /// `admin_purge`), resuming across steps. One job runs at a time; starting
+    /// another while one runs is refused (`Other{code: "purge_in_progress"}`)
+    /// rather than abandoning it half done.
+    pub fn admin_purge_sessions(&mut self, env: &Env, filter: PurgeFilter) -> PurgeJobResult {
+        if !self.admits(Access::Controller, env) {
+            return Err(CommonError::Unauthorized);
+        }
+        self.check_restore(env);
+        if let Some(ns) = &filter.namespace {
+            if ns.len() != NAMESPACE_LEN {
+                return Err(CommonError::InvalidArgument(format!(
+                    "namespace: expected {NAMESPACE_LEN} bytes, got {}",
+                    ns.len()
+                )));
+            }
+        }
+        if let (Some(from), Some(to)) = (filter.created_from, filter.created_to) {
+            if from > to {
+                return Err(CommonError::InvalidArgument(format!(
+                    "created_from ({from}) is after created_to ({to})"
+                )));
+            }
+        }
+        if let Some(running) = self.purge_job.get().0.as_ref().filter(|s| !s.job.done) {
+            return Err(CommonError::Other(ErrorInfo {
+                code: "purge_in_progress".into(),
+                message: format!(
+                    "the purge started at {} has scanned {} records; wait for it to finish",
+                    running.job.started_at, running.job.scanned
+                ),
+            }));
+        }
+        let opened_by_index = filter.opened_by.as_ref().and_then(|p| match self.callers.get(p) {
+            Some(c) => Some(c.index),
+            None => (self.callers.len() >= MAX_CALLERS).then_some(UNRECORDED_CALLER),
+        });
+        let job = PurgeJob { filter, started_at: env.now(), scanned: 0, purged: 0, done: false };
+        self.purge_job.set(StoredPurgeJob(Some(PurgeState {
+            job: job.clone(),
+            opened_by_index,
+            cursor: None,
+        })));
+        Ok(job)
+    }
+
+    /// One purge timer step, spending at most `purge_batch` budget units, in
+    /// this order:
+    ///
+    /// 1. **Abandoned** unconsumed records (`created + ABANDON_AFTER <= now`),
+    ///    removed silently: they never entered the feed and no token exists.
+    /// 2. **Expired** records (`grant_exp <= now`), removed silently: every
+    ///    backend drops a session at its grant expiry on its own.
+    /// 3. **Idle** consumed records, per namespace, once [`idle_purge_enabled`]:
+    ///    tombstoned (reason `idle`) so the backends end them. Only when
+    ///    `history_observed` (below).
+    /// 4. **Tombstones** past `grant_exp + TOMBSTONE_GRACE`, collected with
+    ///    their feed position.
+    /// 5. The **admin purge** job, if one runs: a resumable scan.
+    ///
+    /// `history_observed` says whether this run's restore probe read the
+    /// canister history and handed it to `State::observe_history`. When it
+    /// did not (the `canister_info` call failed, or its reply did not decode),
+    /// the step skips phase 3. The idle phase is the only one that judges
+    /// `last_active` and `idle_floor_at`, and a snapshot load leaves both
+    /// stale until a probe detects the load: activity reported after the
+    /// snapshot is lost, and the floor the detection raises is not raised
+    /// yet. Running it then would tombstone users who were active minutes
+    /// before the load, and a tombstone is final on every backend, so a later
+    /// successful probe could not undo it. In the wasm the per-message
+    /// [`State::check_restore`] cannot see a load either (see
+    /// [`Env::canister_version`]), so the probe is the only evidence. The
+    /// other phases depend only on IC time and record fields, which a load
+    /// does not falsify, and still run. [`PurgeStep::more`] still counts
+    /// overdue idle records, so a step that spent its budget on the other
+    /// phases is followed by another run at once, whose probe tries again;
+    /// otherwise the next interval does. In-process doubles, whose probe
+    /// cannot fail, pass `true`.
+    ///
+    /// Not an endpoint: only the timer calls it, so there is no caller to
+    /// check. It runs the restore check like every update.
+    pub fn purge_step(&mut self, env: &Env, history_observed: bool) -> PurgeStep {
+        self.check_restore(env);
+        let now = env.now();
+        let budget = self.config().purge_batch;
+        let mut left = budget;
+        self.purge_abandoned(now, &mut left);
+        self.purge_expired(now, &mut left);
+        if history_observed {
+            self.purge_idle(env, &mut left);
+        }
+        self.collect_tombstones(now, &mut left);
+        self.advance_purge_job(env, &mut left);
+        self.update_header(|h| h.last_purge_at = now);
+        PurgeStep { more: left == 0 && self.has_due_work(now), processed: budget - left }
+    }
+
+    /// Detects a snapshot load. The watermark is the restore counter
+    /// ([`Env::canister_version`]) that `init`, `post_upgrade` or the last
+    /// detection saw; any other value means the stable state was rewound.
+    /// Then:
+    ///
+    /// * the epoch moves to `max(epoch + 1, counter)`, which backends take as
+    ///   "discard your mirror and resync". The counter is not part of the
+    ///   snapshot and only grows, so this keeps epochs unique even when the
+    ///   same snapshot is loaded twice: a plain `epoch + 1` would hand out the
+    ///   epoch of the first load again, and a backend that already synced it
+    ///   would never notice the second;
+    /// * the idle floor rises to now, since activity recorded after the
+    ///   snapshot was lost and the restored `last_active_at` values are stale.
+    ///
+    /// In the wasm the counter passed here is always the watermark itself, so
+    /// this finds nothing; the timer's history probe calls it with the
+    /// history's change count when that shows a load
+    /// (`State::observe_history`).
+    pub fn check_restore(&mut self, env: &Env) {
+        if self.header.get().version_watermark == env.canister_version {
+            return;
+        }
+        let now = env.now();
+        self.update_header(|h| {
+            h.epoch = h.epoch.saturating_add(1).max(env.canister_version);
+            h.idle_floor_at = h.idle_floor_at.max(now);
+            h.counters.restores_detected += 1;
+            h.version_watermark = env.canister_version;
+        });
+    }
+
+    /// How often the purge timer fires.
+    pub fn purge_interval(&self) -> Duration {
+        Duration::from_secs(u64::from(self.config().purge_interval_secs))
+    }
+
+    /// The current epoch, for `lib.rs` to log detected restores.
+    pub(crate) fn epoch(&self) -> u64 {
+        self.header.get().epoch
+    }
+
+    /// The restore watermark: what the wasm passes as
+    /// [`Env::canister_version`] (see there), and in the wasm the number of
+    /// canister history changes already examined.
+    pub(crate) fn restore_watermark(&self) -> u64 {
+        self.header.get().version_watermark
+    }
+
+    /// Applies a probe of the canister history (`history.rs`), the wasm's
+    /// restore signal. Changes past the watermark are examined once: if one
+    /// of them loaded a snapshot (or some are out of view), the restore check
+    /// runs with the history's change count as the counter; otherwise the
+    /// watermark just moves past them (upgrades, controller changes).
+    ///
+    /// A watermark of [`HISTORY_UNSEEN`] (a fresh install, which cannot query
+    /// the history synchronously) adopts the count without a check: earlier
+    /// changes belong to previous installs. A probe that is not ahead of the
+    /// watermark changes nothing: its reply was overtaken by a later probe's
+    /// (or a canister renaming reset the count, which is then ignored until it
+    /// passes the old one).
+    pub(crate) fn observe_history(&mut self, env: &Env, history: &History) {
+        let seen = self.restore_watermark();
+        if history.total_changes <= seen {
+            return;
+        }
+        if seen != HISTORY_UNSEEN && history.loaded_since(seen) {
+            self.check_restore(&Env { canister_version: history.total_changes, ..env.clone() });
+        } else {
+            self.update_header(|h| h.version_watermark = history.total_changes);
+        }
+    }
+
+    /// Whether `inspect_message` should accept an ingress message to `name`
+    /// from `caller`.
+    pub(crate) fn accepts_ingress(&self, name: &str, caller: &Principal, controller: bool) -> bool {
+        ingress_allowed(name, self.is_authorized(caller), controller)
+    }
+
+    // --- Access and callers --------------------------------------------------------
+
+    fn config(&self) -> &Config {
+        &self.config.get().0
+    }
+
+    fn is_authorized(&self, caller: &Principal) -> bool {
+        *caller != Principal::anonymous() && self.config().authorized.contains(caller)
+    }
+
+    fn admits(&self, access: Access, env: &Env) -> bool {
+        access.admits(self.is_authorized(&env.caller), env.is_controller)
+    }
+
+    /// Records a call by the (authorized) caller, applying `update` to its
+    /// statistics, and returns its index for `opened_by`. Assigns the next index
+    /// on first sight while the table has room; past that the caller is served
+    /// but not recorded.
+    fn note_caller(&mut self, env: &Env, update: impl FnOnce(&mut CallerRec)) -> u32 {
+        let mut rec = match self.callers.get(&env.caller) {
+            Some(rec) => rec,
+            None if self.callers.len() < MAX_CALLERS => CallerRec {
+                // Entries are never removed, so the count is the next index.
+                index: u32::try_from(self.callers.len()).unwrap_or(UNRECORDED_CALLER),
+                opened: 0,
+                consumed: 0,
+                last_seen_at: 0,
+            },
+            None => return UNRECORDED_CALLER,
+        };
+        rec.last_seen_at = env.now();
+        update(&mut rec);
+        self.callers.insert(env.caller, rec);
+        rec.index
+    }
+
+    // --- Configuration and bookkeeping -------------------------------------------------
+
+    fn apply_config(&mut self, env: &Env, patch: &ConfigPatch) -> Result<Config, String> {
+        let mut config = self.config().clone();
+        let previous_idle = config.idle_timeout_secs;
+        config.apply(patch)?;
+        if config.idle_timeout_secs < previous_idle {
+            let now = env.now();
+            self.update_header(|h| h.idle_floor_at = h.idle_floor_at.max(now));
+        }
+        self.config.set(StoredConfig(config.clone()));
+        Ok(config)
+    }
+
+    fn update_header(&mut self, update: impl FnOnce(&mut Header)) {
+        let mut header = self.header.get().clone();
+        update(&mut header);
+        self.header.set(header);
+    }
+
+    /// The next feed position: `max(head + 1, now_ns)`. The clock term keeps
+    /// positions growing past everything a backend has seen even after a
+    /// snapshot load rewound `head`.
+    fn next_seq(&mut self, env: &Env) -> u64 {
+        let seq = self.header.get().head.saturating_add(1).max(env.now_ns);
+        self.update_header(|h| h.head = seq);
+        seq
+    }
+
+    /// Updates a namespace's counts, dropping the entry once both are zero so
+    /// the namespace limit counts namespaces in use. Saturating: a count can
+    /// only underflow through a bug, and a wrong count must not trap every
+    /// later call.
+    fn count_ns(&mut self, ns: &Namespace, update: impl FnOnce(&mut NsCount)) {
+        let mut count = self.ns_counts.get(ns).unwrap_or_default();
+        update(&mut count);
+        if count == NsCount::default() {
+            self.ns_counts.remove(ns);
+        } else {
+            self.ns_counts.insert(*ns, count);
+        }
+    }
+
+    fn total_sessions(&self) -> u64 {
+        self.ns_counts.values().map(|c| c.sessions).sum()
+    }
+
+    fn key_checks_view(&self, env: &Env) -> KeyChecks {
+        KeyChecks {
+            version: self.header.get().key_checks_version,
+            checks: self
+                .key_checks
+                .iter()
+                .map(|e| KeyCheck { kid: *e.key(), check: e.value().to_vec() })
+                .collect(),
+            retired: self.retired_kids.keys().collect(),
+            now_ns: env.now_ns,
+        }
+    }
+
+    // --- Capacity ----------------------------------------------------------------------
+
+    /// Makes room for one more record in namespace `ns`, evicting at most one
+    /// record, or refuses with `CapacityExceeded`.
+    ///
+    /// A put needs one free slot under both caps. Evicting a record of `ns`
+    /// frees one under both, so a full namespace evicts from itself; a full
+    /// store with room in the namespace evicts the least recently active
+    /// record of any namespace. A store more than one over a cap (the caps were
+    /// lowered below the current counts) is refused: one put never evicts more
+    /// than one session. Everything is decided before the eviction, so a
+    /// refusal changes nothing.
+    ///
+    /// Eviction judges `last_active` and `idle_floor_at` as stored, and a put
+    /// never probes the canister history. Between a snapshot load and the first
+    /// probe that detects it, both are the snapshot's, so a put at a cap can
+    /// evict a record whose activity after the snapshot was rewound, which the
+    /// purge timer's idle phase is guarded against ([`State::purge_step`]).
+    /// No stored flag could close that window: a load rewinds the heap and
+    /// stable memory alike, and nothing runs when the canister starts, so a
+    /// "probe seen since the start" mark would come back from the snapshot
+    /// already set. The window ends with the first successful probe, which the
+    /// runbook's `admin_update_config(record {})` after a load triggers at
+    /// once (design record §4.7).
+    fn make_room(&mut self, env: &Env, ns: &Namespace) -> Result<(), PutSessionError> {
+        let in_ns = match self.ns_counts.get(ns) {
+            Some(count) => count.sessions,
+            None if self.ns_counts.len() >= MAX_NAMESPACES as u64 => {
+                return Err(PutSessionError::CapacityExceeded)
+            }
+            None => 0,
+        };
+        let config = self.config();
+        let ns_over = (in_ns + 1).saturating_sub(config.max_sessions_per_namespace);
+        let total_over = (self.total_sessions() + 1).saturating_sub(config.max_sessions);
+        let candidates = match (ns_over, total_over) {
+            (0, 0) => return Ok(()),
+            (1, 0 | 1) => self.least_active_in(ns),
+            (0, 1) => self.least_active_overall(),
+            _ => return Err(PutSessionError::CapacityExceeded),
+        };
+        let (key, live) =
+            self.first_evictable(env, candidates).ok_or(PutSessionError::CapacityExceeded)?;
+        self.tombstone(env, key, live, REASON_EVICTED);
+        self.update_header(|h| h.counters.evicted += 1);
+        Ok(())
+    }
+
+    /// The [`EVICTION_SCAN`] least recently active consumed records of `ns`.
+    fn least_active_in(&self, ns: &Namespace) -> Vec<ActiveKey> {
+        self.by_last_active
+            .keys_range(ActiveKey::first_of(ns)..=ActiveKey::last_of(ns, u64::MAX))
+            .take(EVICTION_SCAN)
+            .collect()
+    }
+
+    /// The [`EVICTION_SCAN`] least recently active consumed records of all
+    /// namespaces: a merge of the namespaces' heads (at most
+    /// [`MAX_NAMESPACES`]), so the cost does not depend on the store's size.
+    fn least_active_overall(&self) -> Vec<ActiveKey> {
+        let mut heads: Vec<_> = self
+            .ns_counts
+            .keys()
+            .map(|ns| {
+                self.by_last_active
+                    .keys_range(ActiveKey::first_of(&ns)..=ActiveKey::last_of(&ns, u64::MAX))
+            })
+            .collect();
+        let mut queue = BinaryHeap::new();
+        for (i, head) in heads.iter_mut().enumerate() {
+            if let Some(k) = head.next() {
+                queue.push(Reverse((k.last_active, k, i)));
+            }
+        }
+        let mut oldest = Vec::with_capacity(EVICTION_SCAN);
+        while oldest.len() < EVICTION_SCAN {
+            let Some(Reverse((_, k, i))) = queue.pop() else { break };
+            oldest.push(k);
+            if let Some(next) = heads[i].next() {
+                queue.push(Reverse((next.last_active, next, i)));
+            }
+        }
+        oldest
+    }
+
+    /// The first candidate whose idleness can be trusted ([`evictable`]).
+    fn first_evictable(&self, env: &Env, candidates: Vec<ActiveKey>) -> Option<(RecKey, Live)> {
+        let now = env.now();
+        let floor = self.header.get().idle_floor_at;
+        let idle = self.config().idle_timeout_secs;
+        candidates.into_iter().find_map(|candidate| {
+            let key = candidate.key();
+            match self.records.get(&key) {
+                Some(Rec::Live(live))
+                    if evictable(
+                        now,
+                        live.last_active,
+                        live.grant_exp,
+                        live.consumed.is_some(),
+                        floor,
+                        idle,
+                    ) =>
+                {
+                    Some((key, live))
+                }
+                _ => None,
+            }
+        })
+    }
+
+    // --- Record lifecycle ----------------------------------------------------------------
+
+    /// Removes a live record's index entries (not the record itself).
+    fn unindex_live(&mut self, key: &RecKey, live: &Live) {
+        if live.consumed.is_some() {
+            self.by_seq.remove(&live.seq);
+            self.by_last_active.remove(&ActiveKey::new(key, live.last_active));
+        } else {
+            self.unconsumed.remove(&TimeKey { at: live.created, key: *key });
+        }
+        self.by_grant_exp.remove(&TimeKey { at: live.grant_exp, key: *key });
+    }
+
+    /// Removes a live record without a trace in the feed.
+    fn remove_silently(&mut self, key: &RecKey, live: &Live) {
+        self.unindex_live(key, live);
+        self.records.remove(key);
+        self.count_ns(&namespace(key), |c| c.sessions = c.sessions.saturating_sub(1));
+    }
+
+    /// Replaces a live record with a tombstone at a new feed position, which
+    /// every backend applies as final, ending the session there.
+    fn tombstone(&mut self, env: &Env, key: RecKey, live: Live, reason: &str) {
+        self.unindex_live(&key, &live);
+        let seq = self.next_seq(env);
+        self.by_seq.insert(seq, key);
+        self.tomb_gc
+            .insert(TimeKey { at: live.grant_exp.saturating_add(TOMBSTONE_GRACE), key }, ());
+        self.records.insert(
+            key,
+            Rec::Tomb(Tomb {
+                seq,
+                deleted_at: env.now(),
+                grant_exp: live.grant_exp,
+                reason: reason.to_string(),
+            }),
+        );
+        self.count_ns(&namespace(&key), |c| {
+            c.sessions = c.sessions.saturating_sub(1);
+            c.tombstones += 1;
+        });
+    }
+
+    // --- Purge steps -----------------------------------------------------------------------
+    //
+    // Each step pops the due head of its index one entry at a time, removing
+    // the index entry before acting on the record. An index entry whose record
+    // does not match (impossible while the invariants hold) is thereby dropped
+    // instead of stalling the timer on it forever.
+
+    fn purge_abandoned(&mut self, now: u64, left: &mut u32) {
+        while *left > 0 {
+            let Some(head) = self.unconsumed.keys().next() else { return };
+            if head.at.saturating_add(ABANDON_AFTER) > now {
+                return;
+            }
+            self.unconsumed.remove(&head);
+            *left -= 1;
+            if let Some(Rec::Live(live)) = self.records.get(&head.key) {
+                if live.consumed.is_none() {
+                    self.remove_silently(&head.key, &live);
+                    self.update_header(|h| h.counters.abandoned += 1);
+                }
+            }
+        }
+    }
+
+    fn purge_expired(&mut self, now: u64, left: &mut u32) {
+        while *left > 0 {
+            let Some(head) = self.by_grant_exp.keys().next() else { return };
+            if head.at > now {
+                return;
+            }
+            self.by_grant_exp.remove(&head);
+            *left -= 1;
+            if let Some(Rec::Live(live)) = self.records.get(&head.key) {
+                self.remove_silently(&head.key, &live);
+                self.update_header(|h| h.counters.expired += 1);
+            }
+        }
+    }
+
+    fn purge_idle(&mut self, env: &Env, left: &mut u32) {
+        let now = env.now();
+        let idle = self.config().idle_timeout_secs;
+        if !idle_purge_enabled(now, self.header.get().idle_floor_at, idle) {
+            return;
+        }
+        let cutoff = idle_purge_cutoff(now, idle);
+        let namespaces: Vec<Namespace> = self.ns_counts.keys().collect();
+        for ns in namespaces {
+            while *left > 0 {
+                let range = ActiveKey::first_of(&ns)..=ActiveKey::last_of(&ns, cutoff);
+                let Some(head) = self.by_last_active.keys_range(range).next() else { break };
+                self.by_last_active.remove(&head);
+                *left -= 1;
+                let key = head.key();
+                if let Some(Rec::Live(live)) = self.records.get(&key) {
+                    self.tombstone(env, key, live, REASON_IDLE);
+                    self.update_header(|h| h.counters.idle_purged += 1);
+                }
+            }
+        }
+    }
+
+    fn collect_tombstones(&mut self, now: u64, left: &mut u32) {
+        while *left > 0 {
+            let Some(head) = self.tomb_gc.keys().next() else { return };
+            if head.at > now {
+                return;
+            }
+            self.tomb_gc.remove(&head);
+            *left -= 1;
+            if let Some(Rec::Tomb(tomb)) = self.records.get(&head.key) {
+                self.by_seq.remove(&tomb.seq);
+                self.records.remove(&head.key);
+                self.count_ns(&namespace(&head.key), |c| {
+                    c.tombstones = c.tombstones.saturating_sub(1)
+                });
+                self.update_header(|h| h.counters.tombstones_collected += 1);
+            }
+        }
+    }
+
+    /// Scans on from the job's cursor (within its namespace, when the filter
+    /// names one), one budget unit per record scanned, and tombstones every
+    /// matching live record.
+    fn advance_purge_job(&mut self, env: &Env, left: &mut u32) {
+        let Some(mut state) = self.purge_job.get().0.clone() else { return };
+        if state.job.done || *left == 0 {
+            return;
+        }
+        // A namespace filter scans only that namespace's key range (the
+        // namespace is the key's prefix); without one, the whole map.
+        let ns = state.job.filter.namespace.as_deref().map(<[u8; NAMESPACE_LEN]>::try_from);
+        let (start, end) = match ns {
+            Some(Ok(ns)) => {
+                let (mut lo, mut hi) = ([0; KEY_LEN], [0xFF; KEY_LEN]);
+                lo[..NAMESPACE_LEN].copy_from_slice(&ns);
+                hi[..NAMESPACE_LEN].copy_from_slice(&ns);
+                (Included(lo), Included(hi))
+            }
+            // The length was validated when the job started; were it not, the
+            // filter would match nothing and the full scan would just finish.
+            Some(Err(_)) | None => (Unbounded, Unbounded),
+        };
+        while *left > 0 {
+            let from = state.cursor.map_or(start, Excluded);
+            let next = self.records.range((from, end)).next().map(|e| (*e.key(), e.value()));
+            let Some((key, rec)) = next else {
+                state.job.done = true;
+                break;
+            };
+            state.cursor = Some(key);
+            state.job.scanned += 1;
+            *left -= 1;
+            if let Rec::Live(live) = rec {
+                if matches_filter(&state, &key, &live) {
+                    self.tombstone(env, key, live, REASON_ADMIN_PURGE);
+                    self.update_header(|h| h.counters.admin_purged += 1);
+                    state.job.purged += 1;
+                }
+            }
+        }
+        self.purge_job.set(StoredPurgeJob(Some(state)));
+    }
+
+    /// Whether any removal is due now: what decides [`PurgeStep::more`].
+    fn has_due_work(&self, now: u64) -> bool {
+        let idle = self.config().idle_timeout_secs;
+        let floor = self.header.get().idle_floor_at;
+        let due = |index: &BTreeMap<TimeKey, (), Mem<M>>, delay: u64| {
+            index.keys().next().is_some_and(|k| k.at.saturating_add(delay) <= now)
+        };
+        due(&self.unconsumed, ABANDON_AFTER)
+            || due(&self.by_grant_exp, 0)
+            || due(&self.tomb_gc, 0)
+            || (idle_purge_enabled(now, floor, idle) && {
+                let cutoff = idle_purge_cutoff(now, idle);
+                self.ns_counts.keys().any(|ns| {
+                    self.by_last_active
+                        .keys_range(ActiveKey::first_of(&ns)..=ActiveKey::last_of(&ns, cutoff))
+                        .next()
+                        .is_some()
+                })
+            })
+            || self.purge_job.get().0.as_ref().is_some_and(|s| !s.job.done)
+    }
+
+    /// How long the most overdue removal has been due, from the index heads
+    /// only (O(namespaces)): growth means the timer is falling behind.
+    fn purge_backlog(&self, now: u64, config: &Config) -> u64 {
+        let floor = self.header.get().idle_floor_at;
+        let head = |index: &BTreeMap<TimeKey, (), Mem<M>>| index.keys().next().map(|k| k.at);
+        let idle_dues = self.ns_counts.keys().filter_map(|ns| {
+            self.by_last_active
+                .keys_range(ActiveKey::first_of(&ns)..=ActiveKey::last_of(&ns, u64::MAX))
+                .next()
+                .map(|k| idle_deadline(k.last_active, floor, config.idle_timeout_secs))
+        });
+        let running_job = self.purge_job.get().0.as_ref().filter(|s| !s.job.done);
+        [
+            head(&self.unconsumed).map(|at| at.saturating_add(ABANDON_AFTER)),
+            head(&self.by_grant_exp),
+            head(&self.tomb_gc),
+            running_job.map(|s| s.job.started_at),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(idle_dues)
+        .filter(|due| *due <= now)
+        .map(|due| now - due)
+        .max()
+        .unwrap_or(0)
+    }
+}
+
+/// Whether a live record matches every set field of a purge job's filter.
+fn matches_filter(state: &PurgeState, key: &RecKey, live: &Live) -> bool {
+    let f = &state.job.filter;
+    f.namespace.as_deref().is_none_or(|ns| key[..NAMESPACE_LEN] == *ns)
+        && f.kid.is_none_or(|kid| live.sealed.get(SEALED_KID_OFFSET) == Some(&kid))
+        && match (&f.opened_by, state.opened_by_index) {
+            (None, _) => true,
+            (Some(_), Some(index)) => live.opened_by == index,
+            // The principal never stored anything.
+            (Some(_), None) => false,
+        }
+        && f.created_from.is_none_or(|from| live.created >= from)
+        && f.created_to.is_none_or(|to| live.created <= to)
+}
+
+/// `bytes` as an array of exactly `N` bytes, or the `InvalidArgument` message
+/// naming `field`.
+fn fixed<const N: usize>(field: &str, bytes: &[u8]) -> Result<[u8; N], String> {
+    fixed_named(bytes, || field.to_string())
+}
+
+/// [`fixed`] for an element of a list: the field name (`keys[7]`) is only
+/// formatted for the error, not for each of up to thousands of valid elements.
+fn fixed_named<const N: usize>(
+    bytes: &[u8],
+    field: impl FnOnce() -> String,
+) -> Result<[u8; N], String> {
+    bytes.try_into().map_err(|_| format!("{}: expected {N} bytes, got {}", field(), bytes.len()))
+}
+
+/// Whether `SHA-256(proof)[..16]` equals the record's code lock, in time
+/// independent of how many leading bytes match.
+fn proof_matches(proof: &[u8; CODE_PROOF_LEN], lock: &[u8; CODE_LOCK_LEN]) -> bool {
+    let digest = Sha256::digest(proof);
+    let diff = digest[..CODE_LOCK_LEN].iter().zip(lock).fold(0u8, |acc, (x, y)| acc | (x ^ y));
+    // Keeps the optimizer from turning the fold back into an early-exit compare.
+    std::hint::black_box(diff) == 0
+}
+
+#[cfg(test)]
+mod tests;

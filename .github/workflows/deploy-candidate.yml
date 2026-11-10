@@ -189,6 +189,39 @@ jobs:
       # Submission-specific, not host-specific (see deploy-native.yml).
       OPENAI_APPS_CHALLENGE_TOKEN: ${{ secrets.OPENAI_APPS_CHALLENGE_TOKEN }}
 
+  # The session canister module of this candidate, built from the tagged commit
+  # by the reproducible build CI checks (scripts/build-session-canister-docker.sh:
+  # the digest-pinned toolchain image of scripts/session-canister.Dockerfile).
+  # It is attached to the prerelease below, so that a canister is staged before
+  # it is promoted, but nothing here installs it: that is
+  # deploy-session-canister.yml, which rebuilds the module from this tag and
+  # refuses to install one whose digest differs from the .sha256 published here.
+  # Only on the tag-push path, the one that publishes.
+  session-canister:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      # GIT_SHA defaults to the checkout's HEAD: the tagged commit, which the
+      # module reports from get_status.
+      - name: Build the session canister
+        run: scripts/build-session-canister-docker.sh build-out/session-canister
+
+      - name: Upload the module
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: session-canister
+          path: build-out/session-canister/
+          retention-days: 7
+          if-no-files-found: error
+
   # Attach the binary that was actually deployed to a GitHub prerelease named after
   # the candidate. Without this the only copy is a workflow artifact, which expires
   # after 7 days, so the revision under test would stop being retrievable while it
@@ -197,12 +230,18 @@ jobs:
   # marker publish-crate.yml checks before promoting: the asset exists only if the
   # deploy succeeded, so keep its name (imcp2-linux-arm64) in step with that check.
   #
+  # The session canister's release files ride along (the module, its .sha256,
+  # imcp2_session.did and build-info.txt), so the prerelease also names the
+  # module this candidate would stage. Waiting for them means a canister that
+  # does not build holds the prerelease back, and with it the promotion, which
+  # is the point: a candidate is the whole of what a vX.Y.Z tag would release.
+  #
   # Runs only after deploy succeeds, because an asset here asserts "this is what
   # staging is running". And only on the tag-push path: a dispatch redeploys an
   # existing candidate whose prerelease already carries these assets, and
   # github.ref_name on a dispatch is the branch rather than the tag.
   publish:
-    needs: deploy
+    needs: [deploy, session-canister]
     # Combined with a status function on purpose: a bare event check gets an
     # implicit success() over the whole upstream chain, which contains a skipped
     # job on every path, and would never pass.
@@ -221,6 +260,9 @@ jobs:
       - name: Download the deployed binary
         run: gh run download "$GITHUB_RUN_ID" --name imcp2-binary --dir dist
 
+      - name: Download the session canister
+        run: gh run download "$GITHUB_RUN_ID" --name session-canister --dir dist
+
       - name: Name and checksum the asset
         env:
           ARCH: arm64
@@ -229,6 +271,8 @@ jobs:
           mv dist/imcp2 "dist/imcp2-linux-${ARCH}"
           ( cd dist && sha256sum "imcp2-linux-${ARCH}" > "imcp2-linux-${ARCH}.sha256" )
           cat "dist/imcp2-linux-${ARCH}.sha256"
+          # The build wrote the module's checksum; confirm it survived the trip.
+          ( cd dist && sha256sum --check --strict imcp2-session-canister.wasm.gz.sha256 )
 
       - name: Publish to the prerelease page
         env:
@@ -251,6 +295,13 @@ jobs:
           to pass. Verify with \`sha256sum -c imcp2-linux-arm64.sha256\`. Promoting
           this candidate (\`git tag vX.Y.Z $TAG^{}\`) publishes the crates and the
           local MCP binaries from this same commit.
+
+          The session canister module \`imcp2-session-canister.wasm.gz\` (with its
+          \`.sha256\`, its interface \`imcp2_session.did\` and \`build-info.txt\`)
+          is attached, not installed. It is built reproducibly from this commit
+          (\`scripts/build-session-canister-docker.sh\`), and the *Deploy session
+          canister* workflow installs it only after rebuilding it from this tag
+          to the same digest.
           EOF
           )"
           # Idempotent so a re-run repairs a partial publish rather than failing.

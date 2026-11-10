@@ -327,3 +327,12 @@ jobs:
       "attestations": "write"
       "contents": "write"
       "id-token": "write"
+
+  custom-imcp2-session-canister-assets:
+    needs:
+      - plan
+      - announce
+    uses: ./.github/workflows/imcp2-session-canister-assets.yml
+    with:
+      plan: ${{ needs.plan.outputs.val }}
+    secrets: inherit

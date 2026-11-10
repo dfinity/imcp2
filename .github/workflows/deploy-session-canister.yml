@@ -1,0 +1,417 @@
+# Operate the imcp2 session canister (crates/imcp2-session-canister) as its
+# controller: upgrade it to a release's module, or make one admin call on it.
+# Manual only, from the Actions tab (or `gh workflow run`).
+#
+# deploy  Rebuilds the module from the release tag with the reproducible build
+#         (scripts/build-session-canister-docker.sh) and refuses unless it
+#         rebuilds to the digest the tag's release published, then, as the
+#         controller: stop -> snapshot (replacing the previous deploy snapshot)
+#         -> install --mode upgrade with (variant { Upgrade = null }) -> start,
+#         and asserts the installed module hash and a get_status smoke test.
+#         A module that is already installed is left alone. Routine deploys
+#         never load a snapshot; to roll back, deploy the previous release
+#         (stable layouts are append-only). The snapshot is for disaster
+#         recovery, which is the runbook's, by hand.
+# admin   Calls one admin_* method with a Candid argument and records the
+#         call and its result in the run's summary. THE RUN HISTORY OF THIS
+#         MODE IS THE ADMIN JOURNAL: after a snapshot load the runbook replays
+#         every successful admin run made since the snapshot was taken, oldest
+#         first: key checks and retirements right after the load, then config
+#         and allow-list, and purges.
+#         The run name carries target, method and argument, and outlives the
+#         logs:
+#           gh run list --workflow deploy-session-canister.yml --limit 200 \
+#             --json displayTitle,conclusion,createdAt,url
+#         The summaries (canister, module, result, approver) are kept only as
+#         long as the repository's log retention; copy an entry somewhere
+#         durable if it must outlive that. A run that stopped before its
+#         "Admin call" step changed nothing, nor did a call the canister
+#         refused (Err). Once dfx has submitted the call, the IC executes it
+#         whatever becomes of the run, so a run that reached that step
+#         without a final Outcome row (cancelled, timed out, failed, its
+#         runner lost; the script marks the call "submitted" before it sends
+#         it) is treated like a failed call: compare its intent with
+#         get_status / get_key_checks, or replay it, since every admin method
+#         is idempotent or harmless to repeat.
+#
+# Inputs:
+#   tag       rc-X.Y.Z-N or vX.Y.Z. deploy: the release to install. admin: the
+#             release installed now; the run refuses if the canister runs any
+#             other module, and the release's imcp2_session.did types the call.
+#   target    staging or prod: which canister, through which environment.
+#   mode      deploy or admin.
+#   method    admin only: admin_update_config, admin_set_key_check,
+#             admin_retire_kid or admin_purge_sessions.
+#   argument  admin only: the method's whole Candid argument, e.g.
+#               admin_update_config   (record { idle_timeout_secs = opt 604800 })
+#               admin_update_config   (record {})   after a snapshot load
+#               admin_set_key_check   (record { kid = 2 : nat8; check = blob "\0a\0b..." }, false)
+#               admin_retire_kid      (1 : nat8)
+#               admin_purge_sessions  (record { kid = opt (1 : nat8) })
+#             (`imcp2 shared-key-check` prints the key-check record.)
+#
+# SETUP, once per target, in Settings -> Environments. The environments are
+# `session-canister-staging` and `session-canister-prod`, deliberately not the
+# `staging` environment the host deploy uses: that one has no reviewers, and
+# any job running in an environment can read its secrets. Each holds:
+#   secret    SESSION_CANISTER_CONTROLLER_PEM  PEM of a controller identity of
+#                                              that canister (what `dfx identity
+#                                              export` prints). Never anywhere else.
+#   variable  SESSION_CANISTER_ID              the canister id
+# and has these protection rules, which GitHub enforces outside this file, so
+# a doctored copy of it on some branch cannot skip them:
+#   * Required reviewers (and "Prevent self-review"): nothing reaches the
+#     controller key until someone other than the requester approves the run.
+#     The release job's summary shows the verified digest to approve against.
+#   * Deployment branches and tags: `main` only, so the workflow file and the
+#     script that receive the key are the reviewed ones.
+# Create both environments, rules included, before the first run: a run that
+# names an environment which does not exist yet creates it with no rules at
+# all (that run then fails for want of the secret, but the unprotected
+# environment stays behind).
+#
+# The controller key never meets the code being deployed: the module is built
+# in the `release` job, which has no environment and a read-only token, and the
+# `apply` job that holds the key runs only this file, scripts/deploy-session-
+# canister.sh from the same (dispatch) ref, and a dfx release verified by its
+# digest. The PEM is written to a mode-600 file under RUNNER_TEMP and imported
+# as a dfx identity; both copies are removed when the job ends, whatever the
+# outcome, and neither is ever printed.
+name: Deploy session canister
+
+run-name: >-
+  ${{ inputs.target }}: ${{ inputs.mode == 'admin' && format('{0} {1}', inputs.method, inputs.argument) || format('deploy {0}', inputs.tag) }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: >-
+          Release tag, rc-X.Y.Z-N or vX.Y.Z. deploy: the release to install.
+          admin: the release installed now (checked against the canister).
+        required: true
+        type: string
+      target:
+        description: Canister to act on (environment session-canister-<target>).
+        required: true
+        type: choice
+        options: [staging, prod]
+        default: staging
+      mode:
+        description: deploy (upgrade to the tag's module) or admin (one admin call).
+        required: true
+        type: choice
+        options: [deploy, admin]
+        default: deploy
+      method:
+        description: admin mode only. The method to call.
+        required: false
+        type: choice
+        options: [none, admin_update_config, admin_set_key_check, admin_retire_kid, admin_purge_sessions]
+        default: none
+      argument:
+        description: >-
+          admin mode only. The whole Candid argument, e.g.
+          (record { idle_timeout_secs = opt 604800 }) or (1 : nat8).
+        required: false
+        type: string
+        default: ''
+
+# One operation per canister at a time, never cancelled half-way. Not a queue:
+# GitHub keeps one pending run per group and a third dispatch evicts it, which
+# shows in the history as a cancelled run that changed nothing.
+concurrency:
+  group: session-canister-${{ inputs.target }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  # Unprivileged: no environment, a read-only token. Checks the inputs, reads
+  # the release's published digest and interface, and in deploy mode rebuilds
+  # the module from the tag and refuses unless the digests agree.
+  release:
+    name: Verify ${{ inputs.tag }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      tag: ${{ steps.inputs.outputs.tag }}
+      commit: ${{ steps.release.outputs.commit }}
+      sha256: ${{ steps.release.outputs.sha256 }}
+    steps:
+      - name: Check the inputs
+        id: inputs
+        env:
+          TAG: ${{ inputs.tag }}
+          TARGET: ${{ inputs.target }}
+          MODE: ${{ inputs.mode }}
+          METHOD: ${{ inputs.method }}
+          ARGUMENT: ${{ inputs.argument }}
+        run: |
+          set -euo pipefail
+          # The tag is written to $GITHUB_OUTPUT below, so it is constrained to
+          # one line of tag characters before anything else looks at it, as in
+          # deploy-candidate.yml's validate-ref (and not echoed until then).
+          if [[ ! "$TAG" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::The tag must be a single line of [A-Za-z0-9._/-] characters: an rc-X.Y.Z-N or vX.Y.Z tag."
+            exit 1
+          fi
+          tag="${TAG#refs/tags/}"
+          if [[ ! "$tag" =~ ^(rc-[0-9]+\.[0-9]+\.[0-9]+-[0-9]+|v[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error::'$TAG' is neither an rc-X.Y.Z-N nor a vX.Y.Z tag."
+            exit 1
+          fi
+          case "$TARGET" in
+            staging|prod) ;;
+            *) echo "::error::target must be staging or prod"; exit 1 ;;
+          esac
+          case "$MODE" in
+            deploy)
+              if [[ "$TARGET" == prod && "$tag" == rc-* ]]; then
+                echo "::warning::deploying a candidate ($tag) to prod; prod normally runs a promoted vX.Y.Z"
+              fi
+              ;;
+            admin)
+              case "$METHOD" in
+                admin_update_config|admin_set_key_check|admin_retire_kid|admin_purge_sessions) ;;
+                *) echo "::error::admin mode needs a method"; exit 1 ;;
+              esac
+              if [[ -z "${ARGUMENT//[[:space:]]/}" ]]; then
+                echo "::error::admin mode needs the Candid argument; admin_update_config with no change is (record {})"
+                exit 1
+              fi
+              ;;
+            *) echo "::error::mode must be deploy or admin"; exit 1 ;;
+          esac
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      # The release's own record of its module: the digest every rebuild and
+      # install below is held to, and the interface the calls are typed with.
+      - name: Read the release's module digest
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.inputs.outputs.tag }}
+        run: |
+          set -euo pipefail
+          assets="$RUNNER_TEMP/release"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$assets" \
+            --pattern imcp2-session-canister.wasm.gz.sha256 --pattern imcp2_session.did ||
+            { echo "::error::the $TAG release has no session canister files (imcp2-session-canister.wasm.gz.sha256, imcp2_session.did)"; exit 1; }
+          sha256="$(cut -d' ' -f1 "$assets/imcp2-session-canister.wasm.gz.sha256")"
+          [[ "$sha256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::$TAG publishes no usable digest"; exit 1; }
+          # The tag's commit, peeling an annotated tag.
+          read -r type sha < <(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '"\(.object.type) \(.object.sha)"')
+          if [ "$type" = tag ]; then
+            sha="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$sha" --jq .object.sha)"
+          fi
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::cannot resolve $TAG to a commit"; exit 1; }
+          echo "commit=$sha" >> "$GITHUB_OUTPUT"
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/handoff"
+          cp "$assets/imcp2-session-canister.wasm.gz.sha256" "$assets/imcp2_session.did" "$RUNNER_TEMP/handoff/"
+          echo "$TAG is commit $sha; its release publishes module $sha256"
+
+      - name: Checkout the tag
+        if: inputs.mode == 'deploy'
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: refs/tags/${{ steps.inputs.outputs.tag }}
+          persist-credentials: false
+
+      # With the tag's own copy of the build (its Dockerfile pins the toolchain
+      # the release was built with), so the digests are comparable.
+      - name: Rebuild the module and compare
+        if: inputs.mode == 'deploy'
+        env:
+          TAG: ${{ steps.inputs.outputs.tag }}
+          COMMIT: ${{ steps.release.outputs.commit }}
+          EXPECTED: ${{ steps.release.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          head="$(git rev-parse HEAD)"
+          if [ "$head" != "$COMMIT" ]; then
+            echo "::error::$TAG checked out as $head, but resolved to $COMMIT a moment ago; was the tag moved?"
+            exit 1
+          fi
+          out="$RUNNER_TEMP/rebuilt"
+          GIT_SHA="$COMMIT" scripts/build-session-canister-docker.sh "$out"
+          built="$(cut -d' ' -f1 "$out/imcp2-session-canister.wasm.gz.sha256")"
+          if [ "$built" != "$EXPECTED" ]; then
+            echo "::error::$TAG rebuilds to module $built, but its release publishes $EXPECTED; refusing to install either"
+            exit 1
+          fi
+          cmp "$out/imcp2_session.did" "$RUNNER_TEMP/handoff/imcp2_session.did" ||
+            { echo "::error::the release's imcp2_session.did is not the tag's"; exit 1; }
+          cp "$out/imcp2-session-canister.wasm.gz" "$out/build-info.txt" "$RUNNER_TEMP/handoff/"
+          {
+            echo "### Verified $TAG"
+            echo
+            echo "Rebuilt from commit \`$COMMIT\` to module \`$built\`, the digest the release publishes."
+            echo
+            echo '```'
+            cat "$out/build-info.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Hand over to the apply job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: session-canister
+          path: ${{ runner.temp }}/handoff/
+          retention-days: 7
+          if-no-files-found: error
+
+  # Holds the controller key, so it runs nothing from the release being
+  # deployed: only this file, the operations script from the same ref, and a
+  # verified dfx.
+  apply:
+    name: ${{ inputs.mode }} on ${{ inputs.target }}
+    needs: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # The gate: required reviewers and the main-only branch rule on this
+    # environment (see the header) decide whether this job runs at all.
+    environment: session-canister-${{ inputs.target }}
+    permissions:
+      contents: read
+      actions: read  # read this run's approvals for the record
+    env:
+      DFX_VERSION: 0.32.0
+      DFX_NETWORK: ic
+      # dfx 0.32 announces its own deprecation on every command, and warns
+      # about plaintext identities on mainnet; the identity here lives for one
+      # job on an ephemeral runner.
+      DFX_WARNING: -mainnet_plaintext_identity,-deprecation
+      DFX_TELEMETRY: 'off'
+      IDENTITY: session-canister-controller
+    steps:
+      # The dispatch ref, not the tag: the operations script must come from the
+      # same reviewed ref as this file (the environment's branch rule).
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      # Pinned and verified, like the PocketIC server in ci.yml: this binary
+      # signs as the controller. Digest of dfx-0.32.0-x86_64-linux.tar.gz from
+      # https://github.com/dfinity/sdk/releases/tag/0.32.0.
+      - name: Install dfx
+        env:
+          DFX_SHA256: 218dad11e0519e11c7a310b5c7cb1eadff109bb5db1ea3432f08c870432a80fc
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/dfx.tar.gz"
+          curl -fsSL -o "$archive" \
+            "https://github.com/dfinity/sdk/releases/download/${DFX_VERSION}/dfx-${DFX_VERSION}-x86_64-linux.tar.gz"
+          echo "$DFX_SHA256  $archive" | sha256sum --check --strict
+          mkdir -p "$RUNNER_TEMP/dfx-bin"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/dfx-bin" dfx
+          echo "$RUNNER_TEMP/dfx-bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/dfx-bin/dfx" --version
+
+      - name: Fetch the verified release files
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: session-canister
+          path: ${{ runner.temp }}/session-canister
+
+      - name: Record the request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ inputs.target }}
+          MODE: ${{ inputs.mode }}
+          # The environment's variable (see the header).
+          CANISTER_ID: ${{ vars.SESSION_CANISTER_ID }}
+          METHOD: ${{ inputs.method }}
+          TAG: ${{ needs.release.outputs.tag }}
+          COMMIT: ${{ needs.release.outputs.commit }}
+          SHA256: ${{ needs.release.outputs.sha256 }}
+          REQUESTER: ${{ github.triggering_actor }}
+        run: |
+          set -euo pipefail
+          approvals="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" \
+            --jq '[.[] | "\(.user.login) (\(.state))"] | join(", ")' 2>/dev/null || true)"
+          {
+            if [ "$MODE" = admin ]; then
+              echo "## Admin journal entry: \`$METHOD\` on $TARGET"
+            else
+              echo "## Deploy to $TARGET"
+            fi
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Target | \`$TARGET\` (environment \`session-canister-$TARGET\`, canister \`${CANISTER_ID:-unset}\`) |"
+            echo "| Release | \`$TAG\`, commit \`$COMMIT\`, module \`$SHA256\` |"
+            echo "| Requested by | \`$REQUESTER\` |"
+            echo "| Approved by | ${approvals:-(none recorded)} |"
+            echo "| Run | $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID (attempt $GITHUB_RUN_ATTEMPT), ref \`$GITHUB_REF_NAME\` |"
+            echo "| Started (UTC) | $(date -u +%Y-%m-%dT%H:%M:%SZ) |"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # The only step that sees the secret. dfx's first run also creates a
+      # throwaway default identity and prints its seed phrase, which has no
+      # business in a public log, so the import's output is kept back unless
+      # it fails (and then without that line).
+      - name: Load the controller identity
+        env:
+          CONTROLLER_PEM: ${{ secrets.SESSION_CANISTER_CONTROLLER_PEM }}
+          TARGET: ${{ inputs.target }}
+          # The environment's variable (see the header).
+          CANISTER_ID: ${{ vars.SESSION_CANISTER_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CANISTER_ID" ]; then
+            echo "::error::the session-canister-$TARGET environment defines no SESSION_CANISTER_ID variable"
+            exit 1
+          fi
+          if [ -z "$CONTROLLER_PEM" ]; then
+            echo "::error::the session-canister-$TARGET environment holds no SESSION_CANISTER_CONTROLLER_PEM secret"
+            exit 1
+          fi
+          pem="$RUNNER_TEMP/controller.pem"
+          ( umask 077 && printf '%s\n' "$CONTROLLER_PEM" > "$pem" )
+          imported=1
+          out="$(dfx identity import --storage-mode plaintext "$IDENTITY" "$pem" 2>&1)" || imported=""
+          # dfx keeps its own copy (mode 400, removed by the last step); this
+          # one is not needed any more.
+          rm -f "$pem"
+          if [ -z "$imported" ]; then
+            printf '%s\n' "$out" | grep -vi 'seed phrase' >&2
+            echo "::error::dfx could not import the controller PEM"
+            exit 1
+          fi
+          echo "acting as $(dfx identity get-principal --identity "$IDENTITY")"
+
+      - name: Deploy
+        if: inputs.mode == 'deploy'
+        env:
+          DFX_IDENTITY: ${{ env.IDENTITY }}
+          # The environment's variable (see the header).
+          CANISTER_ID: ${{ vars.SESSION_CANISTER_ID }}
+          SESSION_CANISTER_DID: ${{ runner.temp }}/session-canister/imcp2_session.did
+          SHA256: ${{ needs.release.outputs.sha256 }}
+          COMMIT: ${{ needs.release.outputs.commit }}
+        run: |
+          scripts/deploy-session-canister.sh deploy \
+            "$RUNNER_TEMP/session-canister/imcp2-session-canister.wasm.gz" "$SHA256" "$COMMIT"
+
+      - name: Admin call
+        if: inputs.mode == 'admin'
+        env:
+          DFX_IDENTITY: ${{ env.IDENTITY }}
+          # The environment's variable (see the header).
+          CANISTER_ID: ${{ vars.SESSION_CANISTER_ID }}
+          SESSION_CANISTER_DID: ${{ runner.temp }}/session-canister/imcp2_session.did
+          SHA256: ${{ needs.release.outputs.sha256 }}
+          METHOD: ${{ inputs.method }}
+          ARGUMENT: ${{ inputs.argument }}
+        run: scripts/deploy-session-canister.sh admin "$METHOD" "$ARGUMENT" "$SHA256"
+
+      - name: Remove the controller identity
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/controller.pem"
+          rm -rf "$HOME/.config/dfx/identity/$IDENTITY"
