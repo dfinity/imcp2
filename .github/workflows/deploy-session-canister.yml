@@ -47,7 +47,14 @@
 #               admin_update_config   (record {})   after a snapshot load
 #               admin_set_key_check   (record { kid = 2 : nat8; check = blob "\0a\0b..." }, false)
 #               admin_retire_kid      (1 : nat8)
-#               admin_purge_sessions  (record { kid = opt (1 : nat8) })
+#               admin_purge_sessions  (record { namespace = variant { Any };
+#                                       kid = variant { Is = 1 : nat8 };
+#                                       opened_by = variant { Any };
+#                                       created_from = variant { Any };
+#                                       created_to = variant { Any } })
+#             (every purge-filter field is required, so a misspelled one is
+#             refused instead of widening the purge; see the runbook's
+#             Appendix B.)
 #             (`imcp2 shared-key-check` prints the key-check record.)
 #
 # SETUP, once per target, in Settings -> Environments. The environments are

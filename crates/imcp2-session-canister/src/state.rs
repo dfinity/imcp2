@@ -678,7 +678,7 @@ impl<M: Memory + Clone> State<M> {
             return Err(CommonError::Unauthorized);
         }
         self.check_restore(env);
-        if let Some(ns) = &filter.namespace {
+        if let Some(ns) = filter.namespace.as_option() {
             if ns.len() != NAMESPACE_LEN {
                 return Err(CommonError::InvalidArgument(format!(
                     "namespace: expected {NAMESPACE_LEN} bytes, got {}",
@@ -686,7 +686,9 @@ impl<M: Memory + Clone> State<M> {
                 )));
             }
         }
-        if let (Some(from), Some(to)) = (filter.created_from, filter.created_to) {
+        if let (Some(&from), Some(&to)) =
+            (filter.created_from.as_option(), filter.created_to.as_option())
+        {
             if from > to {
                 return Err(CommonError::InvalidArgument(format!(
                     "created_from ({from}) is after created_to ({to})"
@@ -702,10 +704,11 @@ impl<M: Memory + Clone> State<M> {
                 ),
             }));
         }
-        let opened_by_index = filter.opened_by.as_ref().and_then(|p| match self.callers.get(p) {
-            Some(c) => Some(c.index),
-            None => (self.callers.len() >= MAX_CALLERS).then_some(UNRECORDED_CALLER),
-        });
+        let opened_by_index =
+            filter.opened_by.as_option().and_then(|p| match self.callers.get(p) {
+                Some(c) => Some(c.index),
+                None => (self.callers.len() >= MAX_CALLERS).then_some(UNRECORDED_CALLER),
+            });
         let job = PurgeJob { filter, started_at: env.now(), scanned: 0, purged: 0, done: false };
         self.purge_job.set(StoredPurgeJob(Some(PurgeState {
             job: job.clone(),
@@ -1184,7 +1187,12 @@ impl<M: Memory + Clone> State<M> {
         }
         // A namespace filter scans only that namespace's key range (the
         // namespace is the key's prefix); without one, the whole map.
-        let ns = state.job.filter.namespace.as_deref().map(<[u8; NAMESPACE_LEN]>::try_from);
+        let ns = state
+            .job
+            .filter
+            .namespace
+            .as_option()
+            .map(|ns| <[u8; NAMESPACE_LEN]>::try_from(ns.as_slice()));
         let (start, end) = match ns {
             Some(Ok(ns)) => {
                 let (mut lo, mut hi) = ([0; KEY_LEN], [0xFF; KEY_LEN]);
@@ -1267,19 +1275,20 @@ impl<M: Memory + Clone> State<M> {
     }
 }
 
-/// Whether a live record matches every set field of a purge job's filter.
+/// Whether a live record matches every condition of a purge job's filter
+/// (`Match::Any` matches everything).
 fn matches_filter(state: &PurgeState, key: &RecKey, live: &Live) -> bool {
     let f = &state.job.filter;
-    f.namespace.as_deref().is_none_or(|ns| key[..NAMESPACE_LEN] == *ns)
-        && f.kid.is_none_or(|kid| live.sealed.get(SEALED_KID_OFFSET) == Some(&kid))
-        && match (&f.opened_by, state.opened_by_index) {
+    f.namespace.as_option().is_none_or(|ns| key[..NAMESPACE_LEN] == ns[..])
+        && f.kid.as_option().is_none_or(|kid| live.sealed.get(SEALED_KID_OFFSET) == Some(kid))
+        && match (f.opened_by.as_option(), state.opened_by_index) {
             (None, _) => true,
             (Some(_), Some(index)) => live.opened_by == index,
             // The principal never stored anything.
             (Some(_), None) => false,
         }
-        && f.created_from.is_none_or(|from| live.created >= from)
-        && f.created_to.is_none_or(|to| live.created <= to)
+        && f.created_from.as_option().is_none_or(|&from| live.created >= from)
+        && f.created_to.as_option().is_none_or(|&to| live.created <= to)
 }
 
 /// `bytes` as an array of exactly `N` bytes, or the `InvalidArgument` message

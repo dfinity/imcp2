@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use ic_stable_structures::VectorMemory;
 use imcp2_session_api::{
-    touch_granularity, Counters, SessionRecord, Tombstone, DEFAULT_IDLE_TIMEOUT, IDLE_SLACK,
+    touch_granularity, Counters, Match, SessionRecord, Tombstone, DEFAULT_IDLE_TIMEOUT, IDLE_SLACK,
     MAX_GRANT, MIN_IDLE_TIMEOUT, MIN_PURGE_BATCH,
 };
 
@@ -456,7 +456,7 @@ fn every_method() -> Vec<(&'static str, Call)> {
         (
             method::ADMIN_PURGE_SESSIONS,
             Box::new(|s, e| {
-                let filter = PurgeFilter { kid: Some(200), ..PurgeFilter::default() };
+                let filter = PurgeFilter { kid: Match::Is(200), ..PurgeFilter::default() };
                 matches!(s.admin_purge_sessions(e, filter), Err(CommonError::Unauthorized))
             }),
         ),
@@ -939,7 +939,7 @@ fn touches_only_raise_activity_up_to_now() {
     fx.check_invariants();
 
     // Unknown: never stored, still unconsumed, and deleted.
-    fx.start_purge(PurgeFilter { kid: Some(2), ..PurgeFilter::default() }).unwrap();
+    fx.start_purge(PurgeFilter { kid: Match::Is(2), ..PurgeFilter::default() }).unwrap();
     fx.purge_all();
     let unknowns = vec![key(9, 9), key(1, 2), key(1, 3)];
     let batch = [unknowns.clone(), vec![k.clone()]].concat();
@@ -979,7 +979,7 @@ fn lookups_answer_in_request_order() {
     let gone = key(1, 3);
     fx.put_as(node(1), &gone, fx.now + MAX_GRANT, 2);
     fx.consume(&gone);
-    fx.start_purge(PurgeFilter { kid: Some(2), ..PurgeFilter::default() }).unwrap();
+    fx.start_purge(PurgeFilter { kid: Match::Is(2), ..PurgeFilter::default() }).unwrap();
     fx.purge_all();
 
     let env = fx.node_env();
@@ -1051,7 +1051,7 @@ fn compaction_moves_cursors_past_removed_positions_and_never_lowers_the_head() {
     let c_key = key(1, 3);
     fx.put_as(node(1), &c_key, T0 + 2 * DAY, 2);
     fx.consume(&c_key);
-    fx.start_purge(PurgeFilter { kid: Some(2), ..PurgeFilter::default() }).unwrap();
+    fx.start_purge(PurgeFilter { kid: Match::Is(2), ..PurgeFilter::default() }).unwrap();
     fx.purge_all();
     let head = fx.feed(0, None).head;
     assert!(matches!(fx.lookup(&c_key), Lookup::Deleted(t) if t.seq == head));
@@ -1205,7 +1205,7 @@ fn the_backlog_is_the_age_of_the_most_overdue_removal() {
     fx.purge();
     // A running admin purge counts from its start.
     fx.open(&key(1, 3));
-    fx.start_purge(PurgeFilter { kid: Some(42), ..PurgeFilter::default() }).unwrap();
+    fx.start_purge(PurgeFilter { kid: Match::Is(42), ..PurgeFilter::default() }).unwrap();
     fx.advance(7);
     assert_eq!(fx.status().purge_backlog_secs, 7);
     fx.purge();
@@ -1627,33 +1627,35 @@ fn an_admin_purge_matches_every_set_field() {
     let (purged, job) = purged_by(all);
     assert_eq!((purged, job.scanned), (set(&[1, 2, 3, 4, 5]), 5));
     let (purged, job) =
-        purged_by(PurgeFilter { namespace: Some(ns(0xA)), ..PurgeFilter::default() });
+        purged_by(PurgeFilter { namespace: Match::Is(ns(0xA)), ..PurgeFilter::default() });
     assert_eq!(purged, set(&[1, 2, 5]));
     assert_eq!(job.scanned, 3, "a namespace purge scans only its key range");
-    let (purged, _) = purged_by(PurgeFilter { kid: Some(2), ..PurgeFilter::default() });
+    let (purged, _) = purged_by(PurgeFilter { kid: Match::Is(2), ..PurgeFilter::default() });
     assert_eq!(purged, set(&[2, 4]));
-    let (purged, _) = purged_by(PurgeFilter { opened_by: Some(node(2)), ..PurgeFilter::default() });
+    let (purged, _) =
+        purged_by(PurgeFilter { opened_by: Match::Is(node(2)), ..PurgeFilter::default() });
     assert_eq!(purged, set(&[2, 3]));
-    let (purged, _) = purged_by(PurgeFilter { opened_by: Some(node(7)), ..PurgeFilter::default() });
+    let (purged, _) =
+        purged_by(PurgeFilter { opened_by: Match::Is(node(7)), ..PurgeFilter::default() });
     assert_eq!(purged, set(&[]), "a principal that stored nothing matches nothing");
     let range = PurgeFilter {
-        created_from: Some(T0 + 10),
-        created_to: Some(T0 + 30),
+        created_from: Match::Is(T0 + 10),
+        created_to: Match::Is(T0 + 30),
         ..PurgeFilter::default()
     };
     assert_eq!(purged_by(range).0, set(&[2, 3, 4]));
     assert_eq!(
-        purged_by(PurgeFilter { created_from: Some(T0 + 30), ..PurgeFilter::default() }).0,
+        purged_by(PurgeFilter { created_from: Match::Is(T0 + 30), ..PurgeFilter::default() }).0,
         set(&[4, 5])
     );
     assert_eq!(
-        purged_by(PurgeFilter { created_to: Some(T0 + 10), ..PurgeFilter::default() }).0,
+        purged_by(PurgeFilter { created_to: Match::Is(T0 + 10), ..PurgeFilter::default() }).0,
         set(&[1, 2])
     );
     let combined = PurgeFilter {
-        namespace: Some(ns(0xA)),
-        kid: Some(1),
-        opened_by: Some(node(1)),
+        namespace: Match::Is(ns(0xA)),
+        kid: Match::Is(1),
+        opened_by: Match::Is(node(1)),
         ..PurgeFilter::default()
     };
     assert_eq!(purged_by(combined).0, set(&[1, 5]));
@@ -1662,10 +1664,13 @@ fn an_admin_purge_matches_every_set_field() {
 #[test]
 fn an_admin_purge_validates_its_filter_and_runs_one_at_a_time() {
     let mut fx = Fx::new();
-    let bad_ns = PurgeFilter { namespace: Some(vec![1; 15]), ..PurgeFilter::default() };
+    let bad_ns = PurgeFilter { namespace: Match::Is(vec![1; 15]), ..PurgeFilter::default() };
     assert!(matches!(fx.start_purge(bad_ns), Err(CommonError::InvalidArgument(_))));
-    let backwards =
-        PurgeFilter { created_from: Some(2), created_to: Some(1), ..PurgeFilter::default() };
+    let backwards = PurgeFilter {
+        created_from: Match::Is(2),
+        created_to: Match::Is(1),
+        ..PurgeFilter::default()
+    };
     assert!(matches!(fx.start_purge(backwards), Err(CommonError::InvalidArgument(_))));
     assert_eq!(fx.status().purge_job, None);
 
@@ -1675,7 +1680,7 @@ fn an_admin_purge_validates_its_filter_and_runs_one_at_a_time() {
         other => panic!("{other:?}"),
     }
     fx.purge();
-    fx.start_purge(PurgeFilter { kid: Some(3), ..PurgeFilter::default() }).unwrap();
+    fx.start_purge(PurgeFilter { kid: Match::Is(3), ..PurgeFilter::default() }).unwrap();
 }
 
 #[test]
@@ -1721,7 +1726,7 @@ fn once_the_callers_table_is_full_a_purge_by_opener_errs_towards_purging() {
     assert_eq!(status.callers.len() as u64, MAX_CALLERS);
     assert!(status.callers.iter().all(|c| !c.authorized && c.opened == 1));
 
-    fx.start_purge(PurgeFilter { opened_by: Some(late), ..PurgeFilter::default() }).unwrap();
+    fx.start_purge(PurgeFilter { opened_by: Match::Is(late), ..PurgeFilter::default() }).unwrap();
     fx.purge_all();
     let lookup = fx.state.get_sessions(&fx.env_as(late, false), vec![k]).unwrap();
     assert!(matches!(lookup.items[0], Lookup::Deleted(_)));
@@ -1736,7 +1741,7 @@ fn the_status_reports_everything() {
     fx.open(&key(1, 1));
     fx.open(&key(1, 2));
     fx.put_as(node(2), &key(2, 1), fx.now + DAY, 1);
-    fx.start_purge(PurgeFilter { namespace: Some(ns(2)), ..PurgeFilter::default() }).unwrap();
+    fx.start_purge(PurgeFilter { namespace: Match::Is(ns(2)), ..PurgeFilter::default() }).unwrap();
     fx.purge_all();
     fx.advance(5);
     fx.touch(vec![]).unwrap();
@@ -1974,16 +1979,17 @@ fn run_model(seed: u64, ops: usize) -> Coverage {
             }
             76 => {
                 let filter = match rng.below(3) {
-                    0 => {
-                        PurgeFilter { kid: Some(1 + rng.below(2) as u8), ..PurgeFilter::default() }
-                    }
+                    0 => PurgeFilter {
+                        kid: Match::Is(1 + rng.below(2) as u8),
+                        ..PurgeFilter::default()
+                    },
                     1 => PurgeFilter {
-                        namespace: Some(ns(1 + rng.below(3) as u8)),
+                        namespace: Match::Is(ns(1 + rng.below(3) as u8)),
                         ..PurgeFilter::default()
                     },
                     _ => PurgeFilter {
-                        opened_by: Some(node(1 + rng.below(2) as u8)),
-                        created_from: Some(fx.now.saturating_sub(DAY)),
+                        opened_by: Match::Is(node(1 + rng.below(2) as u8)),
+                        created_from: Match::Is(fx.now.saturating_sub(DAY)),
                         ..PurgeFilter::default()
                     },
                 };

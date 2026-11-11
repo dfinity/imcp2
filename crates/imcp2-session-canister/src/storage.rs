@@ -684,11 +684,13 @@ impl StoredPurgeJob {
         let mut w = Writer::new(128);
         w.opt(self.0.as_ref(), |w, s| {
             let f = &s.job.filter;
-            w.opt(f.namespace.as_ref(), |w, ns| w.bytes(ns));
-            w.opt(f.kid.as_ref(), |w, kid| w.u8(*kid));
-            w.opt(f.opened_by.as_ref(), |w, p| w.bytes(p.as_slice()));
-            w.opt(f.created_from.as_ref(), |w, t| w.u64(*t));
-            w.opt(f.created_to.as_ref(), |w, t| w.u64(*t));
+            // `Any` is stored as absent and `Is` as present: the layout an
+            // optional filter had.
+            w.opt(f.namespace.as_option(), |w, ns| w.bytes(ns));
+            w.opt(f.kid.as_option(), |w, kid| w.u8(*kid));
+            w.opt(f.opened_by.as_option(), |w, p| w.bytes(p.as_slice()));
+            w.opt(f.created_from.as_option(), |w, t| w.u64(*t));
+            w.opt(f.created_to.as_option(), |w, t| w.u64(*t));
             w.u64(s.job.started_at);
             w.u64(s.job.scanned);
             w.u64(s.job.purged);
@@ -703,11 +705,11 @@ impl StoredPurgeJob {
         let mut r = Reader::versioned(bytes)?;
         let state = r.opt(|r| {
             let filter = PurgeFilter {
-                namespace: r.opt(|r| Ok(r.bytes()?.to_vec()))?,
-                kid: r.opt(|r| r.u8())?,
-                opened_by: r.opt(|r| r.principal())?,
-                created_from: r.opt(|r| r.u64())?,
-                created_to: r.opt(|r| r.u64())?,
+                namespace: r.opt(|r| Ok(r.bytes()?.to_vec()))?.into(),
+                kid: r.opt(|r| r.u8())?.into(),
+                opened_by: r.opt(|r| r.principal())?.into(),
+                created_from: r.opt(|r| r.u64())?.into(),
+                created_to: r.opt(|r| r.u64())?.into(),
             };
             Ok(PurgeState {
                 job: PurgeJob {
@@ -907,7 +909,7 @@ impl<'a> Reader<'a> {
 
 #[cfg(test)]
 mod tests {
-    use imcp2_session_api::{MAX_SEALED_LEN, REASON_ADMIN_PURGE};
+    use imcp2_session_api::{Match, MAX_SEALED_LEN, REASON_ADMIN_PURGE};
 
     use super::*;
 
@@ -986,11 +988,11 @@ mod tests {
         round_trip(StoredPurgeJob(Some(PurgeState {
             job: PurgeJob {
                 filter: PurgeFilter {
-                    namespace: Some(vec![0xA0; NAMESPACE_LEN]),
-                    kid: Some(3),
-                    opened_by: Some(Principal::from_slice(&[9; 10])),
-                    created_from: Some(100),
-                    created_to: Some(200),
+                    namespace: Match::Is(vec![0xA0; NAMESPACE_LEN]),
+                    kid: Match::Is(3),
+                    opened_by: Match::Is(Principal::from_slice(&[9; 10])),
+                    created_from: Match::Is(100),
+                    created_to: Match::Is(200),
                 },
                 started_at: 50,
                 scanned: 60,
