@@ -1099,8 +1099,8 @@ mod tests {
     use std::time::Duration;
 
     use imcp2_session_api::{
-        method, touch_granularity, Change, ConfigPatch, KeyCheck, Lookup, PurgeFilter, Tombstone,
-        CLOCK_SKEW, MIN_EVICT_IDLE,
+        method, touch_granularity, Change, ConfigPatch, KeyCheck, Lookup, Match, PurgeFilter,
+        Tombstone, CLOCK_SKEW, MIN_EVICT_IDLE,
     };
     use prometheus::Registry;
 
@@ -1194,8 +1194,10 @@ mod tests {
         // The step; then `purged` is purged, and `kept` leaves A's session
         // cache on its own (reaped, say), which housekeeping is to notice.
         back.store(u64::try_from(HOUR.as_nanos()).unwrap(), Ordering::SeqCst);
-        let newer =
-            PurgeFilter { created_from: Some(purged.record.created_at), ..PurgeFilter::default() };
+        let newer = PurgeFilter {
+            created_from: Match::Is(purged.record.created_at),
+            ..PurgeFilter::default()
+        };
         cluster.canister.admin_purge_sessions(newer).unwrap();
         cluster.canister.tick();
         a.ids.remove_session(&kept.sid).await;

@@ -19,7 +19,7 @@
 use std::time::Duration;
 
 use imcp2_core::identities::SessionOrigin;
-use imcp2_session_api::{method, ConfigPatch, Lookup, PurgeFilter, Tombstone};
+use imcp2_session_api::{method, ConfigPatch, Lookup, Match, PurgeFilter, Tombstone};
 
 use super::backend::CallError;
 use super::clock::Clock;
@@ -298,7 +298,7 @@ async fn lying_query_replica() {
         }
     });
     let older =
-        PurgeFilter { created_to: Some(purged.record.created_at), ..PurgeFilter::default() };
+        PurgeFilter { created_to: Match::Is(purged.record.created_at), ..PurgeFilter::default() };
     cluster.canister.admin_purge_sessions(older).unwrap();
     cluster.canister.tick();
     let mut removed_after = None;

@@ -57,7 +57,8 @@ use base64::Engine as _;
 use candid::Principal;
 use imcp2_core::identities::IiInstance;
 use imcp2_session_api::{
-    idle_deadline, method, touch_granularity, Change, ConfigPatch, Lookup, PurgeFilter, Tombstone,
+    idle_deadline, method, touch_granularity, Change, ConfigPatch, Lookup, Match, PurgeFilter,
+    Tombstone,
 };
 use serde_json::{json, Value};
 use tokio::task::JoinSet;
@@ -1883,7 +1884,8 @@ async fn two_instances_on_one_engine_keep_their_sessions_apart() {
     let other = access_token(d.token(C, &pending.client, &pending.code).await).await;
     d.assert_served_everywhere_on(&BETA, &other, "beta's second session").await;
 
-    let beta_only = PurgeFilter { namespace: Some(BETA.ns().to_vec()), ..PurgeFilter::default() };
+    let beta_only =
+        PurgeFilter { namespace: Match::Is(BETA.ns().to_vec()), ..PurgeFilter::default() };
     d.canister.admin_purge_sessions(beta_only).expect("a purge job");
     d.canister.tick();
     for node in &d.nodes {

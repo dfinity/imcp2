@@ -558,7 +558,7 @@ mod tests {
     use std::time::Duration;
 
     use imcp2_core::identities::SessionOrigin;
-    use imcp2_session_api::{method, Lookup, PurgeFilter, Tombstone};
+    use imcp2_session_api::{method, Lookup, Match, PurgeFilter, Tombstone};
     use prometheus::Registry;
 
     use super::super::backend::CallError;
@@ -831,8 +831,10 @@ mod tests {
         cluster.clock.advance(Duration::from_secs(10));
         let lost = grant(a, HOUR).await;
         // Purge `revived` only (created before `lost`).
-        let older =
-            PurgeFilter { created_to: Some(revived.record.created_at), ..PurgeFilter::default() };
+        let older = PurgeFilter {
+            created_to: Match::Is(revived.record.created_at),
+            ..PurgeFilter::default()
+        };
         cluster.canister.admin_purge_sessions(older).unwrap();
         cluster.canister.tick();
         // B's replicas send it to the replicated path at once.
