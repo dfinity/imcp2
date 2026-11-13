@@ -83,9 +83,10 @@ use ic_cdk::call::Call;
 use ic_cdk::{init, inspect_message, post_upgrade, query, trap, update};
 use ic_cdk_timers::{clear_timer, set_timer, set_timer_interval_serial, TimerId};
 use imcp2_session_api::{
-    ConfigPatch, ConfigResult, ConsumeCodeArg, ConsumeCodeResult, GetSessionsResult, InstallArg,
-    Key, KeyCheck, KeyChecksResult, ListChangesArg, ListChangesResult, PurgeFilter, PurgeJobResult,
-    PutSessionArg, PutSessionResult, StatusResult, Touch, TouchResult,
+    ConfigPatch, ConfigResult, ConsumeCodeArg, ConsumeCodeResult, GetKeyChecksArg, GetSessionsArg,
+    GetSessionsResult, GetStatusArg, InstallArg, KeyCheck, KeyChecksResult, ListChangesArg,
+    ListChangesResult, PurgeFilter, PurgeJobResult, PutSessionArg, PutSessionResult, RetireKidArg,
+    SetKeyCheckArg, StatusResult, TouchResult, TouchSessionsArg,
 };
 
 /// The memory types a [`State`] runs on: [`DefaultMemoryImpl`] is the
@@ -210,33 +211,50 @@ fn consume_code(arg: ConsumeCodeArg) -> ConsumeCodeResult {
 }
 
 #[update]
-fn touch_sessions(touches: Vec<Touch>) -> TouchResult {
+fn touch_sessions(arg: TouchSessionsArg) -> TouchResult {
     let env = env();
-    with_state_mut(|s| s.touch_sessions(&env, touches))
+    with_state_mut(|s| s.touch_sessions(&env, arg.touches))
 }
 
-#[query]
-fn get_sessions(keys: Vec<Key>) -> GetSessionsResult {
+/// Agreed by consensus: an answer a backend may act on, including to drop a
+/// session.
+#[update]
+fn get_sessions(arg: GetSessionsArg) -> GetSessionsResult {
     let env = env();
-    with_state(|s| s.get_sessions(&env, keys))
+    with_state(|s| s.get_sessions(&env, arg.keys))
 }
 
+/// The same answer from one replica: a hint (see the interface's docs).
 #[query]
+fn get_sessions_non_replicated(arg: GetSessionsArg) -> GetSessionsResult {
+    let env = env();
+    with_state(|s| s.get_sessions(&env, arg.keys))
+}
+
+/// Agreed by consensus: the feed a backend applies.
+#[update]
 fn list_changes(arg: ListChangesArg) -> ListChangesResult {
+    let env = env();
+    with_state(|s| s.list_changes(&env, arg))
+}
+
+/// The same page from one replica: a hint (see the interface's docs).
+#[query]
+fn list_changes_non_replicated(arg: ListChangesArg) -> ListChangesResult {
     let env = env();
     with_state(|s| s.list_changes(&env, arg))
 }
 
 // --- Authorized backends and controllers --------------------------------------------
 
-#[query]
-fn get_key_checks() -> KeyChecksResult {
+#[update]
+fn get_key_checks(_arg: GetKeyChecksArg) -> KeyChecksResult {
     let env = env();
     with_state(|s| s.get_key_checks(&env))
 }
 
-#[query]
-fn get_status() -> StatusResult {
+#[update]
+fn get_status(_arg: GetStatusArg) -> StatusResult {
     let env = env();
     with_state(|s| s.get_status(&env))
 }
@@ -258,15 +276,16 @@ fn admin_update_config(patch: ConfigPatch) -> ConfigResult {
 }
 
 #[update]
-fn admin_set_key_check(check: KeyCheck, replace: bool) -> KeyChecksResult {
+fn admin_set_key_check(arg: SetKeyCheckArg) -> KeyChecksResult {
     let env = env();
-    with_state_mut(|s| s.admin_set_key_check(&env, check, replace))
+    let check = KeyCheck { kid: arg.kid, check: arg.check };
+    with_state_mut(|s| s.admin_set_key_check(&env, check, arg.replace.unwrap_or(false)))
 }
 
 #[update]
-fn admin_retire_kid(kid: u8) -> KeyChecksResult {
+fn admin_retire_kid(arg: RetireKidArg) -> KeyChecksResult {
     let env = env();
-    with_state_mut(|s| s.admin_retire_kid(&env, kid))
+    with_state_mut(|s| s.admin_retire_kid(&env, arg.kid))
 }
 
 /// Also starts working on the job right away rather than at the next interval:

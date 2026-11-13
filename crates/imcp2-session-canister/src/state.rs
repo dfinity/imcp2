@@ -37,16 +37,16 @@ use candid::{Nat, Principal};
 use ic_stable_structures::memory_manager::{MemoryManager, VirtualMemory};
 use ic_stable_structures::{BTreeMap, Cell, Memory};
 use imcp2_session_api::{
-    evictable, idle_deadline, idle_purge_cutoff, idle_purge_enabled, method, CallerStats, Change,
-    ChangesPage, CommonError, Config, ConfigPatch, ConfigResult, ConsumeCodeArg, ConsumeCodeError,
-    ConsumeCodeResult, ErrorInfo, GetSessionsOk, GetSessionsResult, InstallArg, Key, KeyCheck,
-    KeyChecks, KeyChecksResult, ListChangesArg, ListChangesResult, Lookup, NamespaceCount,
-    PurgeFilter, PurgeJob, PurgeJobResult, PutSessionArg, PutSessionError, PutSessionResult,
-    Status, StatusResult, Touch, TouchOk, TouchResult, ABANDON_AFTER, CODE_LOCK_LEN,
-    CODE_PROOF_LEN, CONSUME_WINDOW, DEFAULT_PAGE_LIMIT, EVICTION_SCAN, ID_LEN, KEY_CHECK_LEN,
-    KEY_LEN, MAX_GET_KEYS, MAX_GRANT_ACCEPTED, MAX_NAMESPACES, MAX_PAGE_LIMIT, MAX_SEALED_LEN,
-    MAX_TOUCH_BATCH, MIN_SEALED_LEN, NAMESPACE_LEN, REASON_ADMIN_PURGE, REASON_EVICTED,
-    REASON_IDLE, SEALED_KID_OFFSET, TOMBSTONE_GRACE,
+    evictable, idle_deadline, idle_purge_cutoff, idle_purge_enabled, CallerStats, Change,
+    ChangesPage, CommonError, CommonErrorCase, Config, ConfigPatch, ConfigResult, ConsumeCodeArg,
+    ConsumeCodeError, ConsumeCodeErrorCase, ConsumeCodeResult, GetSessionsOk, GetSessionsResult,
+    InstallArg, Key, KeyCheck, KeyChecks, KeyChecksResult, ListChangesArg, ListChangesResult,
+    Lookup, NamespaceCount, PurgeFilter, PurgeJob, PurgeJobResult, PutSessionArg, PutSessionError,
+    PutSessionErrorCase, PutSessionResult, Status, StatusResult, Touch, TouchOk, TouchResult,
+    ABANDON_AFTER, CODE_LOCK_LEN, CODE_PROOF_LEN, CONSUME_WINDOW, DEFAULT_PAGE_LIMIT,
+    EVICTION_SCAN, ID_LEN, KEY_CHECK_LEN, KEY_LEN, MAX_GET_KEYS, MAX_GRANT_ACCEPTED,
+    MAX_NAMESPACES, MAX_PAGE_LIMIT, MAX_SEALED_LEN, MAX_TOUCH_BATCH, MIN_SEALED_LEN, NAMESPACE_LEN,
+    REASON_ADMIN_PURGE, REASON_EVICTED, REASON_IDLE, SEALED_KID_OFFSET, TOMBSTONE_GRACE,
 };
 use sha2::{Digest, Sha256};
 
@@ -150,16 +150,18 @@ impl Access {
     /// does not have.
     pub(crate) fn of(name: &str) -> Option<Access> {
         match name {
-            method::PUT_SESSION
-            | method::CONSUME_CODE
-            | method::TOUCH_SESSIONS
-            | method::GET_SESSIONS
-            | method::LIST_CHANGES => Some(Access::Authorized),
-            method::GET_KEY_CHECKS | method::GET_STATUS => Some(Access::AuthorizedOrController),
-            method::ADMIN_UPDATE_CONFIG
-            | method::ADMIN_SET_KEY_CHECK
-            | method::ADMIN_RETIRE_KID
-            | method::ADMIN_PURGE_SESSIONS => Some(Access::Controller),
+            "put_session"
+            | "consume_code"
+            | "touch_sessions"
+            | "get_sessions"
+            | "get_sessions_non_replicated"
+            | "list_changes"
+            | "list_changes_non_replicated" => Some(Access::Authorized),
+            "get_key_checks" | "get_status" => Some(Access::AuthorizedOrController),
+            "admin_update_config"
+            | "admin_set_key_check"
+            | "admin_retire_kid"
+            | "admin_purge_sessions" => Some(Access::Controller),
             _ => None,
         }
     }
@@ -178,11 +180,10 @@ impl Access {
 ///
 /// It is a cost filter only (each method checks access itself; inter-canister
 /// calls never pass through it): it refuses unknown methods and callers the
-/// method would refuse anyway, before the canister pays for the message. Query
-/// methods are in the table because backends call `get_sessions`,
-/// `list_changes`, `get_key_checks` and `get_status` as **update** calls for
-/// authoritative answers, and an ingress update call to a query method does
-/// pass through `inspect_message` (a query call does not).
+/// method would refuse anyway, before the canister pays for the message. The
+/// two query methods (`*_non_replicated`) are in the table too: a query call
+/// never passes through `inspect_message`, but an ingress update call to a
+/// query method does.
 pub(crate) fn ingress_allowed(name: &str, authorized: bool, controller: bool) -> bool {
     Access::of(name).is_some_and(|a| a.admits(authorized, controller))
 }
@@ -293,12 +294,12 @@ impl<M: Memory + Clone> State<M> {
     /// (see [`evictable`]).
     pub fn put_session(&mut self, env: &Env, arg: PutSessionArg) -> PutSessionResult {
         if !self.admits(Access::Authorized, env) {
-            return Err(PutSessionError::Unauthorized);
+            return Err(PutSessionError::of(PutSessionErrorCase::Unauthorized));
         }
         self.check_restore(env);
         self.note_caller(env, |_| {});
         let now = env.now();
-        let invalid = PutSessionError::InvalidArgument;
+        let invalid = |detail: String| PutSessionError::invalid_argument(detail);
         let key: RecKey = fixed("key", &arg.key).map_err(invalid)?;
         let op_id = fixed::<ID_LEN>("op_id", &arg.op_id).map_err(invalid)?;
         let code_lock = fixed::<CODE_LOCK_LEN>("code_lock", &arg.code_lock).map_err(invalid)?;
@@ -312,12 +313,14 @@ impl<M: Memory + Clone> State<M> {
         }
         match self.records.get(&key) {
             Some(Rec::Live(live)) if live.op_id == op_id => return Ok(live.to_record(&key)),
-            Some(Rec::Live(_)) => return Err(PutSessionError::AlreadyExists),
-            Some(Rec::Tomb(_)) => return Err(PutSessionError::Deleted),
+            Some(Rec::Live(_)) => {
+                return Err(PutSessionError::of(PutSessionErrorCase::AlreadyExists))
+            }
+            Some(Rec::Tomb(_)) => return Err(PutSessionError::of(PutSessionErrorCase::Deleted)),
             None => {}
         }
         if arg.grant_expires_at <= now {
-            return Err(PutSessionError::GrantExpired);
+            return Err(PutSessionError::of(PutSessionErrorCase::GrantExpired));
         }
         if arg.grant_expires_at > now.saturating_add(MAX_GRANT_ACCEPTED) {
             return Err(invalid(format!(
@@ -362,32 +365,32 @@ impl<M: Memory + Clone> State<M> {
     /// was used rather than that it expired.
     pub fn consume_code(&mut self, env: &Env, arg: ConsumeCodeArg) -> ConsumeCodeResult {
         if !self.admits(Access::Authorized, env) {
-            return Err(ConsumeCodeError::Unauthorized);
+            return Err(ConsumeCodeError::of(ConsumeCodeErrorCase::Unauthorized));
         }
         self.check_restore(env);
         self.note_caller(env, |_| {});
         let now = env.now();
-        let invalid = ConsumeCodeError::InvalidArgument;
+        let invalid = |detail: String| ConsumeCodeError::invalid_argument(detail);
         let key: RecKey = fixed("key", &arg.key).map_err(invalid)?;
         let exchange_id = fixed::<ID_LEN>("exchange_id", &arg.exchange_id).map_err(invalid)?;
         let proof = fixed::<CODE_PROOF_LEN>("code_proof", &arg.code_proof).map_err(invalid)?;
         let mut live = match self.records.get(&key) {
-            None => return Err(ConsumeCodeError::NotFound),
-            Some(Rec::Tomb(_)) => return Err(ConsumeCodeError::Deleted),
+            None => return Err(ConsumeCodeError::of(ConsumeCodeErrorCase::NotFound)),
+            Some(Rec::Tomb(_)) => return Err(ConsumeCodeError::of(ConsumeCodeErrorCase::Deleted)),
             Some(Rec::Live(live)) => live,
         };
         if !proof_matches(&proof, &live.code_lock) {
-            return Err(ConsumeCodeError::BadProof);
+            return Err(ConsumeCodeError::of(ConsumeCodeErrorCase::BadProof));
         }
         if let Some(consumed) = live.consumed {
             return if consumed.by == exchange_id {
                 Ok(live.to_record(&key))
             } else {
-                Err(ConsumeCodeError::AlreadyConsumed)
+                Err(ConsumeCodeError::of(ConsumeCodeErrorCase::AlreadyConsumed))
             };
         }
         if now > live.created.saturating_add(CONSUME_WINDOW) {
-            return Err(ConsumeCodeError::CodeExpired);
+            return Err(ConsumeCodeError::of(ConsumeCodeErrorCase::CodeExpired));
         }
 
         let seq = self.next_seq(env);
@@ -397,7 +400,8 @@ impl<M: Memory + Clone> State<M> {
         // The exchange is the session's first use, and the consumption time is
         // what every access token for it carries: a backend that has not
         // reported the session yet judges its age from that time
-        // (`report_promptly`), so the canister must not hold an older one.
+        // (`should_report_session_activity_promptly`), so the canister must
+        // not hold an older one.
         live.last_active = now;
         self.by_seq.insert(seq, key);
         self.by_last_active.insert(ActiveKey::new(&key, live.last_active), ());
@@ -415,12 +419,12 @@ impl<M: Memory + Clone> State<M> {
     /// in `unknown`; a touch never creates or resurrects anything.
     pub fn touch_sessions(&mut self, env: &Env, touches: Vec<Touch>) -> TouchResult {
         if !self.admits(Access::Authorized, env) {
-            return Err(CommonError::Unauthorized);
+            return Err(CommonError::of(CommonErrorCase::Unauthorized));
         }
         self.check_restore(env);
         self.note_caller(env, |_| {});
         if touches.len() > MAX_TOUCH_BATCH {
-            return Err(CommonError::InvalidArgument(format!(
+            return Err(CommonError::invalid_argument(format!(
                 "at most {MAX_TOUCH_BATCH} touches per call, got {}",
                 touches.len()
             )));
@@ -432,7 +436,7 @@ impl<M: Memory + Clone> State<M> {
             .enumerate()
             .map(|(i, t)| Ok((fixed_named::<KEY_LEN>(&t.key, || format!("touches[{i}].key"))?, t)))
             .collect::<Result<Vec<_>, String>>()
-            .map_err(CommonError::InvalidArgument)?;
+            .map_err(CommonError::invalid_argument)?;
         let now = env.now();
         let mut updated = 0;
         let mut unknown = Vec::new();
@@ -458,10 +462,10 @@ impl<M: Memory + Clone> State<M> {
     /// redeem replayed on another node recognizes its own put by `op_id`.
     pub fn get_sessions(&self, env: &Env, keys: Vec<Key>) -> GetSessionsResult {
         if !self.admits(Access::Authorized, env) {
-            return Err(CommonError::Unauthorized);
+            return Err(CommonError::of(CommonErrorCase::Unauthorized));
         }
         if keys.len() > MAX_GET_KEYS {
-            return Err(CommonError::InvalidArgument(format!(
+            return Err(CommonError::invalid_argument(format!(
                 "at most {MAX_GET_KEYS} keys per call, got {}",
                 keys.len()
             )));
@@ -478,7 +482,7 @@ impl<M: Memory + Clone> State<M> {
                 })
             })
             .collect::<Result<_, String>>()
-            .map_err(CommonError::InvalidArgument)?;
+            .map_err(CommonError::invalid_argument)?;
         Ok(GetSessionsOk { items, epoch: self.header.get().epoch, now_ns: env.now_ns })
     }
 
@@ -492,7 +496,7 @@ impl<M: Memory + Clone> State<M> {
     /// compaction removed.
     pub fn list_changes(&self, env: &Env, arg: ListChangesArg) -> ListChangesResult {
         if !self.admits(Access::Authorized, env) {
-            return Err(CommonError::Unauthorized);
+            return Err(CommonError::of(CommonErrorCase::Unauthorized));
         }
         let limit = arg.limit.unwrap_or(DEFAULT_PAGE_LIMIT).clamp(1, MAX_PAGE_LIMIT) as usize;
         let mut changes = Vec::new();
@@ -531,7 +535,7 @@ impl<M: Memory + Clone> State<M> {
     /// The published key checks and retired kids.
     pub fn get_key_checks(&self, env: &Env) -> KeyChecksResult {
         if !self.admits(Access::AuthorizedOrController, env) {
-            return Err(CommonError::Unauthorized);
+            return Err(CommonError::of(CommonErrorCase::Unauthorized));
         }
         Ok(self.key_checks_view(env))
     }
@@ -539,7 +543,7 @@ impl<M: Memory + Clone> State<M> {
     /// Everything an operator (or a backend's gauges) needs to see.
     pub fn get_status(&self, env: &Env) -> StatusResult {
         if !self.admits(Access::AuthorizedOrController, env) {
-            return Err(CommonError::Unauthorized);
+            return Err(CommonError::of(CommonErrorCase::Unauthorized));
         }
         let config = self.config().clone();
         let h = self.header.get();
@@ -600,10 +604,10 @@ impl<M: Memory + Clone> State<M> {
     /// check, which is what the runbook uses it for after a snapshot load.
     pub fn admin_update_config(&mut self, env: &Env, patch: ConfigPatch) -> ConfigResult {
         if !self.admits(Access::Controller, env) {
-            return Err(CommonError::Unauthorized);
+            return Err(CommonError::of(CommonErrorCase::Unauthorized));
         }
         self.check_restore(env);
-        self.apply_config(env, &patch).map_err(CommonError::InvalidArgument)
+        self.apply_config(env, &patch).map_err(CommonError::invalid_argument)
     }
 
     /// Publishes the key check of a kid. Kid 0 is not a keyring kid (they are
@@ -619,24 +623,24 @@ impl<M: Memory + Clone> State<M> {
         replace: bool,
     ) -> KeyChecksResult {
         if !self.admits(Access::Controller, env) {
-            return Err(CommonError::Unauthorized);
+            return Err(CommonError::of(CommonErrorCase::Unauthorized));
         }
         self.check_restore(env);
         let kid = check.kid;
         if kid == 0 {
-            return Err(CommonError::InvalidArgument("kid: 0 is not a key id (1..=255)".into()));
+            return Err(CommonError::invalid_argument("kid: 0 is not a key id (1..=255)"));
         }
         if self.retired_kids.contains_key(&kid) {
-            return Err(CommonError::InvalidArgument(format!(
+            return Err(CommonError::invalid_argument(format!(
                 "kid: {kid} is retired and cannot be published again"
             )));
         }
         let value =
-            fixed::<KEY_CHECK_LEN>("check", &check.check).map_err(CommonError::InvalidArgument)?;
+            fixed::<KEY_CHECK_LEN>("check", &check.check).map_err(CommonError::invalid_argument)?;
         match self.key_checks.get(&kid) {
             Some(existing) if existing == value => {}
             Some(_) if !replace => {
-                return Err(CommonError::InvalidArgument(format!(
+                return Err(CommonError::invalid_argument(format!(
                     "kid {kid} already has a different check; pass replace = true to replace it"
                 )));
             }
@@ -654,11 +658,11 @@ impl<M: Memory + Clone> State<M> {
     /// refuse a kid before anyone uses it.
     pub fn admin_retire_kid(&mut self, env: &Env, kid: u8) -> KeyChecksResult {
         if !self.admits(Access::Controller, env) {
-            return Err(CommonError::Unauthorized);
+            return Err(CommonError::of(CommonErrorCase::Unauthorized));
         }
         self.check_restore(env);
         if kid == 0 {
-            return Err(CommonError::InvalidArgument("kid: 0 is not a key id (1..=255)".into()));
+            return Err(CommonError::invalid_argument("kid: 0 is not a key id (1..=255)"));
         }
         if !self.retired_kids.contains_key(&kid) {
             self.key_checks.remove(&kid);
@@ -671,16 +675,16 @@ impl<M: Memory + Clone> State<M> {
     /// Starts an admin purge: the purge timer then turns every live record
     /// matching all set fields of `filter` into a tombstone (reason
     /// `admin_purge`), resuming across steps. One job runs at a time; starting
-    /// another while one runs is refused (`Other{code: "purge_in_progress"}`)
+    /// another while one runs is refused (`CommonErrorCase::PurgeInProgress`)
     /// rather than abandoning it half done.
     pub fn admin_purge_sessions(&mut self, env: &Env, filter: PurgeFilter) -> PurgeJobResult {
         if !self.admits(Access::Controller, env) {
-            return Err(CommonError::Unauthorized);
+            return Err(CommonError::of(CommonErrorCase::Unauthorized));
         }
         self.check_restore(env);
         if let Some(ns) = filter.namespace.as_option() {
             if ns.len() != NAMESPACE_LEN {
-                return Err(CommonError::InvalidArgument(format!(
+                return Err(CommonError::invalid_argument(format!(
                     "namespace: expected {NAMESPACE_LEN} bytes, got {}",
                     ns.len()
                 )));
@@ -690,19 +694,19 @@ impl<M: Memory + Clone> State<M> {
             (filter.created_from.as_option(), filter.created_to.as_option())
         {
             if from > to {
-                return Err(CommonError::InvalidArgument(format!(
+                return Err(CommonError::invalid_argument(format!(
                     "created_from ({from}) is after created_to ({to})"
                 )));
             }
         }
         if let Some(running) = self.purge_job.get().0.as_ref().filter(|s| !s.job.done) {
-            return Err(CommonError::Other(ErrorInfo {
-                code: "purge_in_progress".into(),
-                message: format!(
+            return Err(CommonError::new(
+                CommonErrorCase::PurgeInProgress,
+                format!(
                     "the purge started at {} has scanned {} records; wait for it to finish",
                     running.job.started_at, running.job.scanned
                 ),
-            }));
+            ));
         }
         let opened_by_index =
             filter.opened_by.as_option().and_then(|p| match self.callers.get(p) {
@@ -971,7 +975,7 @@ impl<M: Memory + Clone> State<M> {
         let in_ns = match self.ns_counts.get(ns) {
             Some(count) => count.sessions,
             None if self.ns_counts.len() >= MAX_NAMESPACES as u64 => {
-                return Err(PutSessionError::CapacityExceeded)
+                return Err(PutSessionError::of(PutSessionErrorCase::CapacityExceeded))
             }
             None => 0,
         };
@@ -982,10 +986,11 @@ impl<M: Memory + Clone> State<M> {
             (0, 0) => return Ok(()),
             (1, 0 | 1) => self.least_active_in(ns),
             (0, 1) => self.least_active_overall(),
-            _ => return Err(PutSessionError::CapacityExceeded),
+            _ => return Err(PutSessionError::of(PutSessionErrorCase::CapacityExceeded)),
         };
-        let (key, live) =
-            self.first_evictable(env, candidates).ok_or(PutSessionError::CapacityExceeded)?;
+        let (key, live) = self
+            .first_evictable(env, candidates)
+            .ok_or_else(|| PutSessionError::of(PutSessionErrorCase::CapacityExceeded))?;
         self.tombstone(env, key, live, REASON_EVICTED);
         self.update_header(|h| h.counters.evicted += 1);
         Ok(())

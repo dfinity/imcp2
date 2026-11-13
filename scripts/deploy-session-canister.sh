@@ -133,7 +133,7 @@ canister_status() {
 # certified rather than one replica's word. Sets `status_json`.
 smoke_test() {
   local expected_commit="$1" out commit
-  out="$("$DFX" canister call "$CANISTER_ID" get_status '()' --update --output json ${candid_args[@]+"${candid_args[@]}"} </dev/null)" ||
+  out="$("$DFX" canister call "$CANISTER_ID" get_status '(record {})' --update --output json ${candid_args[@]+"${candid_args[@]}"} </dev/null)" ||
     die "get_status failed"
   status_json="$(jq -ce 'if type == "object" and has("Ok") then .Ok | {version, git_commit, epoch, sessions, tombstones, head, cycle_balance, stable_memory_bytes} else error("not Ok") end' <<<"$out" 2>/dev/null)" || {
     print_verbatim "$out"

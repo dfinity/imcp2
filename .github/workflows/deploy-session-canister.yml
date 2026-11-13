@@ -45,8 +45,10 @@
 #   argument  admin only: the method's whole Candid argument, e.g.
 #               admin_update_config   (record { idle_timeout_secs = opt 604800 })
 #               admin_update_config   (record {})   after a snapshot load
-#               admin_set_key_check   (record { kid = 2 : nat8; check = blob "\0a\0b..." }, false)
-#               admin_retire_kid      (1 : nat8)
+#               admin_set_key_check   (record { kid = 2 : nat8; check = blob "\0a\0b..." })
+#                                     (exactly what `imcp2 shared-key-check` prints;
+#                                     add `; replace = opt true` to replace a check)
+#               admin_retire_kid      (record { kid = 1 : nat8 })
 #               admin_purge_sessions  (record { namespace = variant { Any };
 #                                       kid = variant { Is = 1 : nat8 };
 #                                       opened_by = variant { Any };
@@ -119,7 +121,7 @@ on:
       argument:
         description: >-
           admin mode only. The whole Candid argument, e.g.
-          (record { idle_timeout_secs = opt 604800 }) or (1 : nat8).
+          (record { idle_timeout_secs = opt 604800 }) or (record { kid = 1 : nat8 }).
         required: false
         type: string
         default: ''

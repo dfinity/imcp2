@@ -393,6 +393,20 @@ fn upgrades_refuse_memory_of_an_unknown_schema() {
 
 // --- Access ---------------------------------------------------------------------------
 
+/// The methods `imcp2_session.did` declares (sorted): what the tables below
+/// must cover.
+fn did_methods() -> std::collections::BTreeSet<&'static str> {
+    let (env, actor) = candid_parser::utils::CandidSource::Text(imcp2_session_api::CANDID)
+        .load()
+        .expect("the .did loads");
+    let actor = actor.expect("the .did declares a service");
+    env.as_service(&actor)
+        .expect("a service")
+        .iter()
+        .map(|(name, _)| &*String::leak(name.clone()))
+        .collect()
+}
+
 type Call = Box<dyn Fn(&mut State<VectorMemory>, &Env) -> bool>;
 
 /// Every method, called with a valid argument; `true` if it answered
@@ -400,64 +414,90 @@ type Call = Box<dyn Fn(&mut State<VectorMemory>, &Env) -> bool>;
 fn every_method() -> Vec<(&'static str, Call)> {
     vec![
         (
-            method::PUT_SESSION,
+            "put_session",
             Box::new(|s, e| {
                 let arg = put_arg(&key(1, 99), e.now_ns / NANOS_PER_SEC + DAY, 1);
-                matches!(s.put_session(e, arg), Err(PutSessionError::Unauthorized))
+                matches!(s.put_session(e, arg), Err(err) if err.is(PutSessionErrorCase::Unauthorized))
             }),
         ),
         (
-            method::CONSUME_CODE,
+            "consume_code",
             Box::new(|s, e| {
                 let arg = consume_arg(&key(1, 99), exchange(1));
-                matches!(s.consume_code(e, arg), Err(ConsumeCodeError::Unauthorized))
+                matches!(s.consume_code(e, arg), Err(err) if err.is(ConsumeCodeErrorCase::Unauthorized))
             }),
         ),
         (
-            method::TOUCH_SESSIONS,
-            Box::new(|s, e| matches!(s.touch_sessions(e, vec![]), Err(CommonError::Unauthorized))),
+            "touch_sessions",
+            Box::new(
+                |s, e| matches!(s.touch_sessions(e, vec![]), Err(err) if err.is(CommonErrorCase::Unauthorized)),
+            ),
         ),
         (
-            method::GET_SESSIONS,
-            Box::new(|s, e| matches!(s.get_sessions(e, vec![]), Err(CommonError::Unauthorized))),
+            "get_sessions",
+            Box::new(
+                |s, e| matches!(s.get_sessions(e, vec![]), Err(err) if err.is(CommonErrorCase::Unauthorized)),
+            ),
         ),
         (
-            method::LIST_CHANGES,
+            "get_sessions_non_replicated",
+            Box::new(
+                |s, e| matches!(s.get_sessions(e, vec![]), Err(err) if err.is(CommonErrorCase::Unauthorized)),
+            ),
+        ),
+        (
+            "list_changes",
             Box::new(|s, e| {
                 let arg = ListChangesArg { after: 0, limit: None };
-                matches!(s.list_changes(e, arg), Err(CommonError::Unauthorized))
+                matches!(s.list_changes(e, arg), Err(err) if err.is(CommonErrorCase::Unauthorized))
             }),
         ),
         (
-            method::GET_KEY_CHECKS,
-            Box::new(|s, e| matches!(s.get_key_checks(e), Err(CommonError::Unauthorized))),
-        ),
-        (
-            method::GET_STATUS,
-            Box::new(|s, e| matches!(s.get_status(e), Err(CommonError::Unauthorized))),
-        ),
-        (
-            method::ADMIN_UPDATE_CONFIG,
+            "list_changes_non_replicated",
             Box::new(|s, e| {
-                matches!(s.admin_update_config(e, patch()), Err(CommonError::Unauthorized))
+                let arg = ListChangesArg { after: 0, limit: None };
+                matches!(s.list_changes(e, arg), Err(err) if err.is(CommonErrorCase::Unauthorized))
             }),
         ),
         (
-            method::ADMIN_SET_KEY_CHECK,
+            "get_key_checks",
+            Box::new(
+                |s, e| matches!(s.get_key_checks(e), Err(err) if err.is(CommonErrorCase::Unauthorized)),
+            ),
+        ),
+        (
+            "get_status",
+            Box::new(
+                |s, e| matches!(s.get_status(e), Err(err) if err.is(CommonErrorCase::Unauthorized)),
+            ),
+        ),
+        (
+            "admin_update_config",
+            Box::new(|s, e| {
+                matches!(
+                    s.admin_update_config(e, patch()),
+                    Err(err) if err.is(CommonErrorCase::Unauthorized)
+                )
+            }),
+        ),
+        (
+            "admin_set_key_check",
             Box::new(|s, e| {
                 let check = KeyCheck { kid: 1, check: vec![1; KEY_CHECK_LEN] };
-                matches!(s.admin_set_key_check(e, check, false), Err(CommonError::Unauthorized))
+                matches!(s.admin_set_key_check(e, check, false), Err(err) if err.is(CommonErrorCase::Unauthorized))
             }),
         ),
         (
-            method::ADMIN_RETIRE_KID,
-            Box::new(|s, e| matches!(s.admin_retire_kid(e, 9), Err(CommonError::Unauthorized))),
+            "admin_retire_kid",
+            Box::new(
+                |s, e| matches!(s.admin_retire_kid(e, 9), Err(err) if err.is(CommonErrorCase::Unauthorized)),
+            ),
         ),
         (
-            method::ADMIN_PURGE_SESSIONS,
+            "admin_purge_sessions",
             Box::new(|s, e| {
                 let filter = PurgeFilter { kid: Match::Is(200), ..PurgeFilter::default() };
-                matches!(s.admin_purge_sessions(e, filter), Err(CommonError::Unauthorized))
+                matches!(s.admin_purge_sessions(e, filter), Err(err) if err.is(CommonErrorCase::Unauthorized))
             }),
         ),
     ]
@@ -478,8 +518,8 @@ fn caller_classes() -> [(&'static str, Principal, bool, bool, bool); 5] {
 fn every_method_checks_its_caller() {
     let methods = every_method();
     assert_eq!(
-        methods.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
-        method::ALL.to_vec(),
+        methods.iter().map(|(name, _)| *name).collect::<std::collections::BTreeSet<_>>(),
+        did_methods(),
         "every method of the interface is covered"
     );
     // One canister for all calls: an admitted call may change state, but only
@@ -513,19 +553,24 @@ fn refused_callers_change_nothing() {
 fn the_ingress_filter_follows_the_access_table() {
     // (method, backend accepted, controller accepted)
     let table = [
-        (method::PUT_SESSION, true, false),
-        (method::CONSUME_CODE, true, false),
-        (method::TOUCH_SESSIONS, true, false),
-        (method::GET_SESSIONS, true, false),
-        (method::LIST_CHANGES, true, false),
-        (method::GET_KEY_CHECKS, true, true),
-        (method::GET_STATUS, true, true),
-        (method::ADMIN_UPDATE_CONFIG, false, true),
-        (method::ADMIN_SET_KEY_CHECK, false, true),
-        (method::ADMIN_RETIRE_KID, false, true),
-        (method::ADMIN_PURGE_SESSIONS, false, true),
+        ("put_session", true, false),
+        ("consume_code", true, false),
+        ("touch_sessions", true, false),
+        ("get_sessions", true, false),
+        ("get_sessions_non_replicated", true, false),
+        ("list_changes", true, false),
+        ("list_changes_non_replicated", true, false),
+        ("get_key_checks", true, true),
+        ("get_status", true, true),
+        ("admin_update_config", false, true),
+        ("admin_set_key_check", false, true),
+        ("admin_retire_kid", false, true),
+        ("admin_purge_sessions", false, true),
     ];
-    assert_eq!(table.len(), method::ALL.len());
+    assert_eq!(
+        table.iter().map(|(name, _, _)| *name).collect::<std::collections::BTreeSet<_>>(),
+        did_methods()
+    );
     for (name, backend, controller) in table {
         assert!(!ingress_allowed(name, false, false), "{name}: nobody");
         assert_eq!(ingress_allowed(name, true, false), backend, "{name}: backend");
@@ -549,10 +594,10 @@ fn the_ingress_filter_follows_the_access_table() {
     // The state-level entry point consults the allow-list, never authorizing
     // the anonymous principal.
     let fx = Fx::new();
-    assert!(fx.state.accepts_ingress(method::PUT_SESSION, &node(1), false));
-    assert!(!fx.state.accepts_ingress(method::PUT_SESSION, &node(9), false));
-    assert!(!fx.state.accepts_ingress(method::PUT_SESSION, &Principal::anonymous(), false));
-    assert!(fx.state.accepts_ingress(method::ADMIN_RETIRE_KID, &admin(), true));
+    assert!(fx.state.accepts_ingress("put_session", &node(1), false));
+    assert!(!fx.state.accepts_ingress("put_session", &node(9), false));
+    assert!(!fx.state.accepts_ingress("put_session", &Principal::anonymous(), false));
+    assert!(fx.state.accepts_ingress("admin_retire_kid", &admin(), true));
 }
 
 // --- put_session --------------------------------------------------------------------------
@@ -597,7 +642,10 @@ fn put_is_idempotent_per_op_id_and_create_only() {
     assert_eq!(fx.try_put(retry), Ok(first.clone()));
     assert_eq!(fx.status().counters.opened, 1);
     let other = PutSessionArg { op_id: exchange(0xEE), ..put_arg(&k, fx.now + DAY, 1) };
-    assert_eq!(fx.try_put(other.clone()), Err(PutSessionError::AlreadyExists));
+    assert_eq!(
+        fx.try_put(other.clone()),
+        Err(PutSessionError::of(PutSessionErrorCase::AlreadyExists))
+    );
     // Still idempotent once consumed.
     let consumed = fx.consume(&k);
     assert_eq!(fx.try_put(put_arg(&k, fx.now + DAY, 1)), Ok(consumed));
@@ -605,8 +653,11 @@ fn put_is_idempotent_per_op_id_and_create_only() {
     fx.start_purge(PurgeFilter::default()).unwrap();
     fx.purge_all();
     assert!(matches!(fx.lookup(&k), Lookup::Deleted(_)));
-    assert_eq!(fx.try_put(put_arg(&k, fx.now + DAY, 1)), Err(PutSessionError::Deleted));
-    assert_eq!(fx.try_put(other), Err(PutSessionError::Deleted));
+    assert_eq!(
+        fx.try_put(put_arg(&k, fx.now + DAY, 1)),
+        Err(PutSessionError::of(PutSessionErrorCase::Deleted))
+    );
+    assert_eq!(fx.try_put(other), Err(PutSessionError::of(PutSessionErrorCase::Deleted)));
 }
 
 #[test]
@@ -617,7 +668,10 @@ fn put_validates_lengths_and_grant_bounds() {
     let invalid = |arg: PutSessionArg, field: &str| {
         let mut fx = Fx::new();
         match fx.try_put(arg) {
-            Err(PutSessionError::InvalidArgument(m)) => assert!(m.starts_with(field), "{m}"),
+            Err(e) if e.is(PutSessionErrorCase::InvalidArgument) => {
+                let detail = e.err_str.trim_start_matches("invalid argument: ");
+                assert!(detail.starts_with(field), "{detail}")
+            }
             other => panic!("{field}: {other:?}"),
         }
         assert_eq!(fx.status().sessions, 0);
@@ -634,11 +688,11 @@ fn put_validates_lengths_and_grant_bounds() {
 
     assert_eq!(
         fx.try_put(PutSessionArg { grant_expires_at: T0, ..ok.clone() }),
-        Err(PutSessionError::GrantExpired)
+        Err(PutSessionError::of(PutSessionErrorCase::GrantExpired))
     );
     assert_eq!(
         fx.try_put(PutSessionArg { grant_expires_at: T0 - 1, ..ok.clone() }),
-        Err(PutSessionError::GrantExpired)
+        Err(PutSessionError::of(PutSessionErrorCase::GrantExpired))
     );
     // The bounds themselves are accepted, and so are the shortest and the
     // largest blob.
@@ -658,8 +712,8 @@ fn put_validates_lengths_and_grant_bounds() {
 // The exchange is the session's first activity: a code consumed well after
 // its put leaves the record's `last_active_at` at the consumption time, which
 // is what the session's tokens carry and what a backend that has not reported
-// the session yet judges its age by (`report_promptly`). Eviction and the idle
-// deadline count from it too.
+// the session yet judges its age by (`should_report_session_activity_promptly`).
+// Eviction and the idle deadline count from it too.
 #[test]
 fn consuming_a_code_records_the_session_s_first_activity() {
     let mut fx = Fx::with(ConfigPatch {
@@ -679,7 +733,10 @@ fn consuming_a_code_records_the_session_s_first_activity() {
     fx.open(&other);
     fx.advance(imcp2_session_api::eviction_idle(WEEK) - 1);
     let third = put_arg(&key(1, 3), fx.now + DAY, 1);
-    assert_eq!(fx.try_put(third.clone()), Err(PutSessionError::CapacityExceeded));
+    assert_eq!(
+        fx.try_put(third.clone()),
+        Err(PutSessionError::of(PutSessionErrorCase::CapacityExceeded))
+    );
     fx.advance(1);
     fx.try_put(third).unwrap();
     assert!(matches!(fx.lookup(&k), Lookup::Deleted(_)), "evictable from the exchange on");
@@ -697,7 +754,7 @@ fn at_the_default_idle_timeout_a_full_store_evicts_nothing() {
     let before = fx.feed_all();
     assert_eq!(
         fx.try_put(put_arg(&key(1, 3), fx.now + DAY, 1)),
-        Err(PutSessionError::CapacityExceeded)
+        Err(PutSessionError::of(PutSessionErrorCase::CapacityExceeded))
     );
     assert_eq!(fx.feed_all(), before, "nothing was evicted");
     let status = fx.status();
@@ -750,7 +807,10 @@ fn unconsumed_records_count_towards_the_cap_and_are_never_evicted() {
     fx.put(&key(1, 1));
     fx.advance(ABANDON_AFTER - 1);
     let next = put_arg(&key(1, 2), fx.now + DAY, 1);
-    assert_eq!(fx.try_put(next.clone()), Err(PutSessionError::CapacityExceeded));
+    assert_eq!(
+        fx.try_put(next.clone()),
+        Err(PutSessionError::of(PutSessionErrorCase::CapacityExceeded))
+    );
     fx.advance(1);
     fx.purge();
     fx.try_put(next).unwrap();
@@ -788,7 +848,7 @@ fn a_put_never_evicts_more_than_one_record() {
     fx.advance(2 * DAY);
     fx.update_config(ConfigPatch { max_sessions_per_namespace: Some(1), ..patch() }).unwrap();
     let arg = put_arg(&key(1, 4), fx.now + DAY, 1);
-    assert_eq!(fx.try_put(arg), Err(PutSessionError::CapacityExceeded));
+    assert_eq!(fx.try_put(arg), Err(PutSessionError::of(PutSessionErrorCase::CapacityExceeded)));
     assert_eq!(fx.status().counters.evicted, 0);
     // Exactly one over: one eviction makes room.
     fx.update_config(ConfigPatch { max_sessions_per_namespace: Some(3), ..patch() }).unwrap();
@@ -803,7 +863,10 @@ fn the_namespace_count_is_bounded() {
         fx.put(&key(n, 1));
     }
     let extra = put_arg(&key(200, 1), fx.now + DAY, 1);
-    assert_eq!(fx.try_put(extra.clone()), Err(PutSessionError::CapacityExceeded));
+    assert_eq!(
+        fx.try_put(extra.clone()),
+        Err(PutSessionError::of(PutSessionErrorCase::CapacityExceeded))
+    );
     fx.put(&key(0, 2));
     // Once a namespace empties, it no longer counts.
     fx.advance(ABANDON_AFTER);
@@ -821,7 +884,7 @@ fn a_wrong_proof_leaves_the_record_unconsumed() {
     fx.put(&k);
     let wrong =
         ConsumeCodeArg { code_proof: vec![0; CODE_PROOF_LEN], ..consume_arg(&k, exchange(1)) };
-    assert_eq!(fx.try_consume(wrong), Err(ConsumeCodeError::BadProof));
+    assert_eq!(fx.try_consume(wrong), Err(ConsumeCodeError::of(ConsumeCodeErrorCase::BadProof)));
     let live = fx.live(&k);
     assert_eq!((live.seq, live.consumed), (0, None));
     assert!(fx.feed_all().is_empty());
@@ -831,7 +894,7 @@ fn a_wrong_proof_leaves_the_record_unconsumed() {
     // A wrong proof never learns whether the code was used.
     let wrong =
         ConsumeCodeArg { code_proof: vec![0; CODE_PROOF_LEN], ..consume_arg(&k, exchange(2)) };
-    assert_eq!(fx.try_consume(wrong), Err(ConsumeCodeError::BadProof));
+    assert_eq!(fx.try_consume(wrong), Err(ConsumeCodeError::of(ConsumeCodeErrorCase::BadProof)));
 }
 
 #[test]
@@ -846,7 +909,7 @@ fn a_code_is_consumed_once_and_retries_are_idempotent() {
     assert_eq!(fx.try_consume(consume_arg(&k, exchange(1))), Ok(first.clone()));
     assert_eq!(
         fx.try_consume(consume_arg(&k, exchange(2))),
-        Err(ConsumeCodeError::AlreadyConsumed)
+        Err(ConsumeCodeError::of(ConsumeCodeErrorCase::AlreadyConsumed))
     );
     // The outcome is fixed: a slow retry past the window still gets the record.
     fx.advance(CONSUME_WINDOW * 2);
@@ -865,7 +928,7 @@ fn a_code_is_consumable_only_within_its_window() {
     fx.advance(1);
     assert_eq!(
         fx.try_consume(consume_arg(&key(1, 2), exchange(1))),
-        Err(ConsumeCodeError::CodeExpired)
+        Err(ConsumeCodeError::of(ConsumeCodeErrorCase::CodeExpired))
     );
     assert_eq!(fx.live(&key(1, 2)).consumed, None);
 }
@@ -875,20 +938,26 @@ fn consume_reports_missing_deleted_and_malformed() {
     let mut fx = Fx::new();
     assert_eq!(
         fx.try_consume(consume_arg(&key(1, 1), exchange(1))),
-        Err(ConsumeCodeError::NotFound)
+        Err(ConsumeCodeError::of(ConsumeCodeErrorCase::NotFound))
     );
     let k = key(1, 2);
     fx.open(&k);
     fx.start_purge(PurgeFilter::default()).unwrap();
     fx.purge_all();
-    assert_eq!(fx.try_consume(consume_arg(&k, exchange(1))), Err(ConsumeCodeError::Deleted));
+    assert_eq!(
+        fx.try_consume(consume_arg(&k, exchange(1))),
+        Err(ConsumeCodeError::of(ConsumeCodeErrorCase::Deleted))
+    );
     for (arg, field) in [
         (ConsumeCodeArg { key: vec![1; 5], ..consume_arg(&k, exchange(1)) }, "key"),
         (consume_arg(&k, vec![1; 17]), "exchange_id"),
         (ConsumeCodeArg { code_proof: vec![], ..consume_arg(&k, exchange(1)) }, "code_proof"),
     ] {
         match fx.try_consume(arg) {
-            Err(ConsumeCodeError::InvalidArgument(m)) => assert!(m.starts_with(field), "{m}"),
+            Err(e) if e.is(ConsumeCodeErrorCase::InvalidArgument) => {
+                let detail = e.err_str.trim_start_matches("invalid argument: ");
+                assert!(detail.starts_with(field), "{detail}")
+            }
             other => panic!("{field}: {other:?}"),
         }
     }
@@ -960,12 +1029,15 @@ fn touch_batches_are_validated_before_any_write() {
     let good = Touch { key: k.clone(), last_active_at: fx.now };
     let bad = Touch { key: vec![1; 3], last_active_at: fx.now };
     match fx.touch(vec![good.clone(), bad]) {
-        Err(CommonError::InvalidArgument(m)) => assert!(m.starts_with("touches[1].key"), "{m}"),
+        Err(e) if e.is(CommonErrorCase::InvalidArgument) => {
+            let detail = e.err_str.trim_start_matches("invalid argument: ");
+            assert!(detail.starts_with("touches[1].key"), "{detail}")
+        }
         other => panic!("{other:?}"),
     }
     assert_eq!(fx.live(&k).last_active, T0);
     let too_many = vec![good; MAX_TOUCH_BATCH + 1];
-    assert!(matches!(fx.touch(too_many), Err(CommonError::InvalidArgument(_))));
+    assert!(matches!(fx.touch(too_many), Err(e) if e.is(CommonErrorCase::InvalidArgument)));
     assert!(fx.touch(vec![]).is_ok());
 }
 
@@ -993,9 +1065,14 @@ fn lookups_answer_in_request_order() {
     assert_eq!((ok.epoch, ok.now_ns), (0, fx.now * NANOS_PER_SEC));
 
     let too_many = vec![key(1, 1); MAX_GET_KEYS + 1];
-    assert!(matches!(fx.state.get_sessions(&env, too_many), Err(CommonError::InvalidArgument(_))));
+    assert!(
+        matches!(fx.state.get_sessions(&env, too_many), Err(e) if e.is(CommonErrorCase::InvalidArgument))
+    );
     match fx.state.get_sessions(&env, vec![key(1, 1), vec![0; 31]]) {
-        Err(CommonError::InvalidArgument(m)) => assert!(m.starts_with("keys[1]"), "{m}"),
+        Err(e) if e.is(CommonErrorCase::InvalidArgument) => {
+            let detail = e.err_str.trim_start_matches("invalid argument: ");
+            assert!(detail.starts_with("keys[1]"), "{detail}")
+        }
         other => panic!("{other:?}"),
     }
     fx.state.get_sessions(&env, vec![key(1, 1); MAX_GET_KEYS]).unwrap();
@@ -1085,7 +1162,10 @@ fn abandoned_sign_ins_vanish_silently() {
     assert_eq!(fx.purge(), PurgeStep { more: false, processed: 1 });
     assert_eq!(fx.lookup(&k), Lookup::Absent);
     assert!(fx.feed_all().is_empty());
-    assert_eq!(fx.try_consume(consume_arg(&k, exchange(1))), Err(ConsumeCodeError::NotFound));
+    assert_eq!(
+        fx.try_consume(consume_arg(&k, exchange(1))),
+        Err(ConsumeCodeError::of(ConsumeCodeErrorCase::NotFound))
+    );
     let status = fx.status();
     assert_eq!((status.counters.abandoned, status.sessions), (1, 0));
     assert!(status.per_namespace.is_empty());
@@ -1168,7 +1248,7 @@ fn only_lowering_the_idle_timeout_raises_the_floor() {
     // An invalid patch changes nothing.
     let bad = fx.update_config(ConfigPatch { idle_timeout_secs: Some(1), ..patch() });
     assert!(
-        matches!(bad, Err(CommonError::InvalidArgument(m)) if m.starts_with("idle_timeout_secs"))
+        matches!(bad, Err(e) if e.is(CommonErrorCase::InvalidArgument) && e.err_str.contains("idle_timeout_secs"))
     );
     assert_eq!(fx.status().config.idle_timeout_secs, DAY);
     assert_eq!(fx.state.purge_interval(), Duration::from_secs(60));
@@ -1541,7 +1621,8 @@ fn key_check_administration() {
     let mut fx = Fx::new();
     let env = fx.admin_env();
     let check = |kid, b: u8| KeyCheck { kid, check: vec![b; KEY_CHECK_LEN] };
-    let invalid = |r: KeyChecksResult| matches!(r, Err(CommonError::InvalidArgument(_)));
+    let invalid =
+        |r: KeyChecksResult| matches!(r, Err(e) if e.is(CommonErrorCase::InvalidArgument));
     let s = &mut fx.state;
 
     assert!(invalid(s.admin_set_key_check(&env, check(0, 1), false)));
@@ -1665,18 +1746,20 @@ fn an_admin_purge_matches_every_set_field() {
 fn an_admin_purge_validates_its_filter_and_runs_one_at_a_time() {
     let mut fx = Fx::new();
     let bad_ns = PurgeFilter { namespace: Match::Is(vec![1; 15]), ..PurgeFilter::default() };
-    assert!(matches!(fx.start_purge(bad_ns), Err(CommonError::InvalidArgument(_))));
+    assert!(matches!(fx.start_purge(bad_ns), Err(e) if e.is(CommonErrorCase::InvalidArgument)));
     let backwards = PurgeFilter {
         created_from: Match::Is(2),
         created_to: Match::Is(1),
         ..PurgeFilter::default()
     };
-    assert!(matches!(fx.start_purge(backwards), Err(CommonError::InvalidArgument(_))));
+    assert!(matches!(fx.start_purge(backwards), Err(e) if e.is(CommonErrorCase::InvalidArgument)));
     assert_eq!(fx.status().purge_job, None);
 
     fx.start_purge(PurgeFilter::default()).unwrap();
     match fx.start_purge(PurgeFilter::default()) {
-        Err(CommonError::Other(e)) => assert_eq!(e.code, "purge_in_progress"),
+        Err(e) if e.is(CommonErrorCase::PurgeInProgress) => {
+            assert_eq!(e.err_code, imcp2_session_api::error_code::PURGE_IN_PROGRESS)
+        }
         other => panic!("{other:?}"),
     }
     fx.purge();
