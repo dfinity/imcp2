@@ -1962,7 +1962,7 @@ mod tests {
         assert_eq!(resumed.record.last_active_at, resumed.token.consumed_at_s);
         cluster.clock.advance(SEC);
         let idle = grant(a, Duration::from_secs(20 * 86_400)).await;
-        let threshold = touch_granularity(7 * 86_400) + MIN_EVICT_IDLE - CLOCK_SKEW;
+        let threshold = touch_granularity(7 * 86_400) + MIN_EVICT_IDLE - 2 * CLOCK_SKEW;
         // The node's age for `resumed` reaches threshold - 1: no prompt report.
         cluster.clock.advance(Duration::from_secs(threshold - 2));
         a.shared.inner().round().await; // the periodic flush, nothing noted yet

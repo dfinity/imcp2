@@ -420,12 +420,13 @@ mod tests {
     }
 
     // A note asks for a prompt report exactly once the reported activity is
-    // `granularity + MIN_EVICT_IDLE - CLOCK_SKEW` old (`should_report_session_activity_promptly`),
-    // and stops asking once the report is marked.
+    // `granularity + MIN_EVICT_IDLE - 2 * CLOCK_SKEW` old
+    // (`should_report_session_activity_promptly`), and stops asking once the
+    // report is marked.
     #[test]
     fn a_note_asks_for_a_prompt_report_once_the_session_could_be_evicted_first() {
         use imcp2_session_api::MIN_EVICT_IDLE;
-        let threshold = GRAN + MIN_EVICT_IDLE - CLOCK_SKEW;
+        let threshold = GRAN + MIN_EVICT_IDLE - 2 * CLOCK_SKEW;
         let touches = TouchMap::new();
         assert!(!touches.note(&key(1), T0 + threshold - 1, GRANT, T0, IDLE));
         assert!(touches.note(&key(2), T0 + threshold, GRANT, T0, IDLE));
