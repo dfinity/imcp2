@@ -19,9 +19,9 @@
 use std::time::Duration;
 
 use imcp2_core::identities::SessionOrigin;
-use imcp2_session_api::{method, ConfigPatch, Lookup, Match, PurgeFilter, Tombstone};
+use imcp2_session_api::{ConfigPatch, Lookup, Match, PurgeFilter, Tombstone};
 
-use super::backend::CallError;
+use super::backend::{method, CallError};
 use super::clock::Clock;
 use super::codec::TokenPayload;
 use super::exchange::ExchangeUnavailable;

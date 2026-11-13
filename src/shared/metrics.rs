@@ -47,11 +47,12 @@ const CALL_BUCKETS: &[f64] = &[0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0, 1
 /// How a canister method was called: the `mode` label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CallMode {
-    /// A query: one replica's answer, a hint only.
+    /// A query (a `*_non_replicated` method): one replica's answer, a hint
+    /// only.
     Query,
-    /// A query method called as an update, for an authoritative answer.
+    /// A read sent as an update call, for an answer agreed by consensus.
     Replicated,
-    /// An update method.
+    /// A write.
     Update,
 }
 
@@ -151,9 +152,9 @@ impl SharedMetrics {
         }
     }
 
-    /// One canister call ended: `method` (an `imcp2_session_api::method`
-    /// name), how it was called, its `outcome` (`"ok"`, or a short failure
-    /// class), and how long it took.
+    /// One canister call ended: `method` (a
+    /// [`backend::method`](super::backend::method) name), how it was called,
+    /// its `outcome` (`"ok"`, or a short failure class), and how long it took.
     pub(crate) fn call_finished(
         &self,
         method: &'static str,
@@ -493,7 +494,9 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use candid::Nat;
-    use imcp2_session_api::{method, Config, Counters, KeyChecks, NamespaceCount};
+    use imcp2_session_api::{Config, Counters, KeyChecks, NamespaceCount};
+
+    use crate::shared::backend::method;
     use prometheus::{Encoder, TextEncoder};
 
     use super::super::test_vectors;
@@ -566,7 +569,12 @@ mod tests {
     fn touch_every_series(m: &SharedMetrics) {
         m.set_up(true);
         m.set_ready(true);
-        m.call_finished(method::LIST_CHANGES, CallMode::Query, "ok", Duration::from_millis(120));
+        m.call_finished(
+            method::LIST_CHANGES_NON_REPLICATED,
+            CallMode::Query,
+            "ok",
+            Duration::from_millis(120),
+        );
         m.set_feed(10, 12, 2);
         m.set_mirror(5, 3);
         m.resolve("ready");
@@ -639,10 +647,10 @@ mod tests {
         let out = encode(&registry);
         for line in [
             r#"imcp2_shared_up 1"#,
-            r#"imcp2_shared_canister_calls_total{method="list_changes",mode="query",outcome="ok"} 1"#,
+            r#"imcp2_shared_canister_calls_total{method="list_changes_non_replicated",mode="query",outcome="ok"} 1"#,
             r#"imcp2_shared_canister_calls_total{method="consume_code",mode="update",outcome="rejected"} 1"#,
             r#"imcp2_shared_canister_calls_total{method="get_sessions",mode="replicated",outcome="ok"} 1"#,
-            r#"imcp2_shared_canister_call_duration_seconds_count{method="list_changes",mode="query"} 1"#,
+            r#"imcp2_shared_canister_call_duration_seconds_count{method="list_changes_non_replicated",mode="query"} 1"#,
             r#"imcp2_shared_cursor 10"#,
             r#"imcp2_shared_head 12"#,
             r#"imcp2_shared_mirrored_records 5"#,

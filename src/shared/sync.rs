@@ -76,8 +76,8 @@ use std::sync::Weak;
 use std::time::Duration;
 
 use imcp2_session_api::{
-    Change, ChangesPage, CommonError, GetSessionsOk, ListChangesArg, Lookup, SessionRecord,
-    Tombstone, MAX_PAGE_LIMIT,
+    Change, ChangesPage, CommonError, CommonErrorCase, GetSessionsOk, ListChangesArg, Lookup,
+    SessionRecord, Tombstone, MAX_PAGE_LIMIT,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -305,7 +305,7 @@ impl Heard {
 }
 
 fn is_unauthorized(err: &CommonError) -> bool {
-    matches!(err, CommonError::Unauthorized)
+    err.is(CommonErrorCase::Unauthorized)
 }
 
 /// Why a step of the loop failed.
@@ -323,9 +323,10 @@ pub(super) enum StepError {
 
 impl StepError {
     fn from_common(err: CommonError) -> Self {
-        match err {
-            CommonError::Unauthorized => Self::Unauthorized,
-            other => Self::Canister(other.to_string()),
+        if is_unauthorized(&err) {
+            Self::Unauthorized
+        } else {
+            Self::Canister(err.to_string())
         }
     }
 }
@@ -473,11 +474,12 @@ impl Inner {
             if flush_due {
                 // The period counts from the start of a flush, however long it
                 // takes (up to MAX_FLUSH_BATCHES calls), so that a report noted
-                // now is sent within one interval, as `report_promptly`
-                // assumes. The flag is cleared before the flush, so a request
-                // noted while it runs asks again. A failed flush is retried by
-                // the next one, periodic or prompt; the batches go stalest
-                // first, so a resumed session leads.
+                // now is sent within one interval, as
+                // `should_report_session_activity_promptly` assumes. The flag
+                // is cleared before the flush, so a request noted while it
+                // runs asks again. A failed flush is retried by the next one,
+                // periodic or prompt; the batches go stalest first, so a
+                // resumed session leads.
                 lock(&self.sync).last_flush_ns = Some(self.pacer_ns());
                 self.prompt_flush.store(false, Ordering::Release);
                 if let Err(err) = self.flush_touches().await {
@@ -529,12 +531,13 @@ impl Inner {
 
     /// Read the key checks (a replicated read) and recompute the kid states.
     ///
-    /// On a reject, a free query of the same method tells whether the
-    /// canister refuses this node's identity (an update from an unlisted node
-    /// is rejected by `inspect_message`, which reads like any other reject),
-    /// so the status can say so from the first attempt.
+    /// On a reject, a free query (an empty `get_sessions_non_replicated`
+    /// lookup) tells whether the canister refuses this node's identity (an
+    /// update from an unlisted node is rejected by `inspect_message`, which
+    /// reads like any other reject), so the status can say so from the first
+    /// attempt.
     pub(super) async fn fetch_key_checks(&self) -> Result<(), StepError> {
-        let result = self.backend.get_key_checks(&self.metrics, ReadMode::Replicated).await;
+        let result = self.backend.get_key_checks(&self.metrics).await;
         self.heard(CallMode::Replicated, Heard::of(&result, is_unauthorized));
         match result {
             Ok(Ok(checks)) => {
@@ -545,7 +548,8 @@ impl Inner {
             Ok(Err(err)) => Err(StepError::from_common(err)),
             Err(err) => {
                 if matches!(err, CallError::Reject(_)) {
-                    let probe = self.backend.get_key_checks(&self.metrics, ReadMode::Query).await;
+                    let probe =
+                        self.backend.get_sessions(&self.metrics, Vec::new(), ReadMode::Query).await;
                     self.heard(CallMode::Query, Heard::of(&probe, is_unauthorized));
                 }
                 Err(StepError::Call(err))
@@ -878,7 +882,7 @@ impl Inner {
     /// Read the canister's status (a replicated read) into the canister
     /// gauges, the session counts under the attached instances' labels.
     pub(super) async fn fetch_status(&self) -> Result<(), StepError> {
-        let result = self.backend.get_status(&self.metrics, ReadMode::Replicated).await;
+        let result = self.backend.get_status(&self.metrics).await;
         self.heard(CallMode::Replicated, Heard::of(&result, is_unauthorized));
         let status = match result {
             Ok(Ok(status)) => status,
@@ -1067,7 +1071,7 @@ impl Inner {
                 (Some(lookup), true) => Ok((lookup, epoch)),
                 _ => Err("malformed_reply"),
             },
-            Ok(Err(CommonError::Unauthorized)) => Err("unauthorized"),
+            Ok(Err(err)) if is_unauthorized(&err) => Err("unauthorized"),
             Ok(Err(_)) => Err("canister_error"),
             Err(err) => Err(err.label()),
         }
@@ -1099,12 +1103,12 @@ mod tests {
     use std::time::Duration;
 
     use imcp2_session_api::{
-        method, touch_granularity, Change, ConfigPatch, KeyCheck, Lookup, Match, PurgeFilter,
-        Tombstone, CLOCK_SKEW, MIN_EVICT_IDLE,
+        touch_granularity, Change, ConfigPatch, KeyCheck, Lookup, Match, PurgeFilter, Tombstone,
+        CLOCK_SKEW, MIN_EVICT_IDLE,
     };
     use prometheus::Registry;
 
-    use super::super::backend::Backend;
+    use super::super::backend::{method, Backend};
     use super::super::clock::{Clock, MockClock};
     use super::super::codec::TokenPayload;
     use super::super::exchange::{ExchangeOutcome, CACHE_TTL};
@@ -1125,6 +1129,10 @@ mod tests {
 
     async fn resolve(node: &TestNode, token: &TokenPayload) -> Resolution {
         node.shared.resolve(&node.ns, token, &node.ids).await
+    }
+
+    fn unauthorized() -> CommonError {
+        CommonError::of(CommonErrorCase::Unauthorized)
     }
 
     /// The cluster's clock minus a step the test sets: the system clock of a
@@ -1258,7 +1266,7 @@ mod tests {
         for _ in 0..3 {
             inner.round().await;
         }
-        let polls = || cluster.canister.calls(method::LIST_CHANGES, CallMode::Query);
+        let polls = || cluster.canister.calls(method::LIST_CHANGES_NON_REPLICATED, CallMode::Query);
         cluster.canister.set_down(true);
         inner.round().await;
         for pause in [1, 2, 4, 8, 16, 32] {
@@ -1321,12 +1329,9 @@ mod tests {
         // The key checks, so the node may seal; its feed reads all fail, so
         // the initial sync never completes.
         inner.fetch_key_checks().await.expect("the key checks");
-        cluster.canister.fail_next(
-            imcp2_session_api::method::LIST_CHANGES,
-            None,
-            u32::MAX,
-            CallError::Reject("stopped".into()),
-        );
+        for name in [method::LIST_CHANGES, method::LIST_CHANGES_NON_REPLICATED] {
+            cluster.canister.fail_next(name, None, u32::MAX, CallError::Reject("stopped".into()));
+        }
         inner.round().await;
         assert!(!a.shared.status().synced, "the feed is unreadable");
         let pending = put(a, HOUR).await;
@@ -1447,7 +1452,7 @@ mod tests {
 
         inner.round().await;
         assert!(a.shared.status().up, "a poll answered");
-        assert_eq!(cluster.canister.calls(method::LIST_CHANGES, CallMode::Query), 1);
+        assert_eq!(cluster.canister.calls(method::LIST_CHANGES_NON_REPLICATED, CallMode::Query), 1);
     }
 
     // A query is a hint: it may add a record, never remove one, whatever it
@@ -1788,7 +1793,7 @@ mod tests {
         assert!(before.up && before.ready);
 
         cluster.canister.set_down(true);
-        let polls = || cluster.canister.calls(method::LIST_CHANGES, CallMode::Query);
+        let polls = || cluster.canister.calls(method::LIST_CHANGES_NON_REPLICATED, CallMode::Query);
         inner.round().await;
         assert_eq!(polls(), 2, "the first failure");
         for pause in [1, 2, 4, 8, 16, 32, 60, 60] {
@@ -1888,8 +1893,9 @@ mod tests {
 
     // A session whose reported activity is old enough to be evicted before
     // the next periodic flush lands is reported on the loop's next round
-    // (`report_promptly`), not up to a minute later; prompt flushes stay
-    // PROMPT_FLUSH_SPACING apart, and a recent session asks for none.
+    // (`should_report_session_activity_promptly`), not up to a minute later;
+    // prompt flushes stay PROMPT_FLUSH_SPACING apart, and a recent session
+    // asks for none.
     #[tokio::test]
     async fn a_session_back_after_a_long_idle_is_reported_on_the_next_round() {
         let cluster = touching_cluster(1, 1_000).await;
@@ -2086,7 +2092,8 @@ mod tests {
         stranger.shared.inner().round().await;
         let status = stranger.shared.status();
         assert!(status.identity_refused && !status.ready && status.sealing_kid.is_none());
-        assert_eq!(cluster.canister.calls(method::GET_KEY_CHECKS, CallMode::Query), 1);
+        let probes = cluster.canister.calls(method::GET_SESSIONS_NON_REPLICATED, CallMode::Query);
+        assert_eq!(probes, 1);
 
         let a = cluster.node(0);
         let inner = a.shared.inner();
@@ -2127,9 +2134,8 @@ mod tests {
                 return;
             }
             match reply {
-                QueryReply::ListChanges { reply, .. } => *reply = Err(CommonError::Unauthorized),
-                QueryReply::GetSessions { reply, .. } => *reply = Err(CommonError::Unauthorized),
-                _ => {}
+                QueryReply::ListChanges { reply, .. } => *reply = Err(unauthorized()),
+                QueryReply::GetSessions { reply, .. } => *reply = Err(unauthorized()),
             }
         });
         let inner = b.shared.inner();

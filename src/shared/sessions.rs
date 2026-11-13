@@ -36,8 +36,8 @@ use std::time::Duration;
 use candid::Principal;
 use imcp2_core::identities::{GrantedSession, Identities, SessionOrigin};
 use imcp2_session_api::{
-    touches_effective, ConsumeCodeArg, ConsumeCodeError, ConsumeCodeResult, Lookup, PutSessionArg,
-    PutSessionError, SessionRecord, DEFAULT_IDLE_TIMEOUT, ID_LEN,
+    touches_effective, ConsumeCodeArg, ConsumeCodeErrorCase, ConsumeCodeResult, Lookup,
+    PutSessionArg, PutSessionErrorCase, SessionRecord, DEFAULT_IDLE_TIMEOUT, ID_LEN,
 };
 use serde::Serialize;
 use tokio::task::JoinHandle;
@@ -704,7 +704,7 @@ impl SharedSessions {
         let result = self.0.backend.consume_code(&self.0.metrics, arg).await;
         self.0.heard(
             CallMode::Update,
-            Heard::of(&result, |err| matches!(err, ConsumeCodeError::Unauthorized)),
+            Heard::of(&result, |err| err.is(ConsumeCodeErrorCase::Unauthorized)),
         );
         result
     }
@@ -789,8 +789,8 @@ impl SharedSessions {
     /// the idle timeout is lowered well below the 30-day default). A session
     /// coming back after a long idle period is reported on the sync loop's
     /// next round instead of at its next periodic flush, so that a put at a
-    /// capacity cap is unlikely to evict it in between
-    /// ([`report_promptly`](imcp2_session_api::report_promptly)).
+    /// capacity cap is unlikely to evict it in between (see
+    /// [`imcp2_session_api::should_report_session_activity_promptly`]).
     pub(crate) fn note_activity(&self, ns: &[u8; 16], token: &TokenPayload) {
         let key = record_key(ns, &token.sid_uuid);
         let grant_expires_at = token.grant_exp_ns / 1_000_000_000;
@@ -924,7 +924,8 @@ pub(crate) enum PutFailure {
     CapacityExceeded,
     /// The canister refused this node's identity.
     Unauthorized,
-    /// The argument breaks a documented bound (a bug on this side).
+    /// The argument breaks a documented bound (a bug on this side); the
+    /// canister's description.
     InvalidArgument(String),
     /// No definite answer within [`PUT_RETRY_WINDOW`]; the reason of the last
     /// attempt, as a metric label.
@@ -1235,6 +1236,8 @@ impl Inner {
 
     /// `put_session`, retried. See [`SharedSessions::put_session`].
     async fn put_session_retrying(&self, arg: PutSessionArg) -> Result<SessionRecord, PutFailure> {
+        use PutSessionErrorCase as Case;
+
         let deadline = self.pacer.elapsed().saturating_add(PUT_RETRY_WINDOW);
         let mut pause = PUT_RETRY_FIRST_PAUSE;
         loop {
@@ -1249,25 +1252,30 @@ impl Inner {
             .unwrap_or(Err(CallError::Timeout));
             self.heard(
                 CallMode::Update,
-                Heard::of(&result, |err| matches!(err, PutSessionError::Unauthorized)),
+                Heard::of(&result, |err| err.is(PutSessionErrorCase::Unauthorized)),
             );
             let reason = match result {
                 Ok(Ok(record)) => return Ok(record),
-                Ok(Err(PutSessionError::AlreadyExists)) => return Err(PutFailure::AlreadyExists),
-                Ok(Err(PutSessionError::Deleted)) => return Err(PutFailure::Deleted),
-                Ok(Err(PutSessionError::GrantExpired)) => return Err(PutFailure::GrantExpired),
-                Ok(Err(PutSessionError::CapacityExceeded)) => {
-                    return Err(PutFailure::CapacityExceeded)
-                }
-                Ok(Err(PutSessionError::Unauthorized)) => return Err(PutFailure::Unauthorized),
-                Ok(Err(PutSessionError::InvalidArgument(detail))) => {
-                    return Err(PutFailure::InvalidArgument(detail))
-                }
-                // A condition this release does not know: no definite answer.
-                Ok(Err(PutSessionError::Other(info))) => {
-                    tracing::warn!(code = %info.code, "put_session: unexpected canister error");
-                    "canister_error"
-                }
+                Ok(Err(err)) => match err.err_case {
+                    Some(Case::AlreadyExists) => return Err(PutFailure::AlreadyExists),
+                    Some(Case::Deleted) => return Err(PutFailure::Deleted),
+                    Some(Case::GrantExpired) => return Err(PutFailure::GrantExpired),
+                    Some(Case::CapacityExceeded) => return Err(PutFailure::CapacityExceeded),
+                    Some(Case::Unauthorized) => return Err(PutFailure::Unauthorized),
+                    Some(Case::InvalidArgument) => {
+                        return Err(PutFailure::InvalidArgument(err.err_str))
+                    }
+                    // A case a newer canister added, which this release does
+                    // not know: no definite answer.
+                    None => {
+                        tracing::warn!(
+                            code = err.err_code,
+                            error = %err.err_str,
+                            "put_session: unexpected canister error"
+                        );
+                        "canister_error"
+                    }
+                },
                 Err(err) => {
                     tracing::debug!(error = %err, "put_session failed; retrying the same op_id");
                     err.label()
@@ -1397,11 +1405,10 @@ impl Inner {
 mod tests {
     use std::time::Duration;
 
-    use imcp2_session_api::method;
     use prometheus::Registry;
     use zeroize::Zeroizing;
 
-    use super::super::backend::CallError;
+    use super::super::backend::{method, CallError};
     use super::super::codec::RecordPayload;
     use super::super::keys::{code_lock, code_proof, put_op, record_key, s_seed};
     use super::super::memory_canister::QueryReply;

@@ -821,12 +821,13 @@ pub(crate) fn key_check_lines(keys: &SealingKeys) -> Vec<String> {
         .collect()
 }
 
-/// One kid's key check as Candid text, a valid `KeyCheck` (the first argument
-/// of `admin_set_key_check`) with its fingerprint in a comment, so the whole
-/// line can be pasted:
+/// One kid's key check as Candid text: the whole argument of
+/// `admin_set_key_check` (a `SetKeyCheckArg` without `replace`, so an existing
+/// different check is not replaced) with its fingerprint in a comment, so the
+/// line can be pasted as is:
 ///
 /// ```text
-/// record { kid = 2 : nat8; check = blob "\79\fb…\77" } /* fingerprint 79fb9575ed18e1c5 */
+/// (record { kid = 2 : nat8; check = blob "\79\fb…\77" }) /* fingerprint 79fb9575ed18e1c5 */
 /// ```
 ///
 /// Every byte of the blob is escaped, so the line's shape never depends on the
@@ -834,7 +835,7 @@ pub(crate) fn key_check_lines(keys: &SealingKeys) -> Vec<String> {
 pub(crate) fn key_check_line(kid: u8, check: &[u8; 16], fingerprint: &str) -> String {
     let blob: String = check.iter().map(|b| format!("\\{b:02x}")).collect();
     format!(
-        "record {{ kid = {kid} : nat8; check = blob \"{blob}\" }} /* fingerprint {fingerprint} */"
+        "(record {{ kid = {kid} : nat8; check = blob \"{blob}\" }}) /* fingerprint {fingerprint} */"
     )
 }
 
@@ -1298,8 +1299,8 @@ mod tests {
     /// this crate (HKDF-SHA256 in Python's standard library; the same checks
     /// as the library's golden vectors and the runbook's example).
     const GOLDEN: &str = "\
-record { kid = 2 : nat8; check = blob \"\\79\\fb\\95\\75\\ed\\18\\e1\\c5\\09\\c1\\bc\\27\\e1\\a7\\e2\\77\" } /* fingerprint 79fb9575ed18e1c5 */
-record { kid = 1 : nat8; check = blob \"\\ea\\f4\\8e\\9d\\d7\\cc\\75\\4f\\02\\7f\\54\\93\\06\\d8\\6a\\2f\" } /* fingerprint eaf48e9dd7cc754f */
+(record { kid = 2 : nat8; check = blob \"\\79\\fb\\95\\75\\ed\\18\\e1\\c5\\09\\c1\\bc\\27\\e1\\a7\\e2\\77\" }) /* fingerprint 79fb9575ed18e1c5 */
+(record { kid = 1 : nat8; check = blob \"\\ea\\f4\\8e\\9d\\d7\\cc\\75\\4f\\02\\7f\\54\\93\\06\\d8\\6a\\2f\" }) /* fingerprint eaf48e9dd7cc754f */
 ";
 
     fn key_check_output(vars: &[(&str, &str)]) -> anyhow::Result<String> {
@@ -1347,37 +1348,43 @@ record { kid = 1 : nat8; check = blob \"\\ea\\f4\\8e\\9d\\d7\\cc\\75\\4f\\02\\7f
         assert!(key_check_output(&[(KEYS, &format!("1:{K1}")), (CANISTER_ID, "")]).is_ok());
     }
 
-    /// Each printed line, pasted into `admin_set_key_check '(<line>, false)'`,
-    /// is the Candid dfx sends: parsed as dfx parses it, typed against the
-    /// canister's interface, and decoded into the API crate's `KeyCheck`, it is
-    /// exactly that kid's check.
+    /// Each printed line, pasted into `admin_set_key_check '<line>'`, is the
+    /// Candid dfx sends: parsed as dfx parses it, annotated with the
+    /// canister's interface (which fills the missing `replace` with `null`),
+    /// and decoded into the API crate's `SetKeyCheckArg`, it is exactly that
+    /// kid's check, not replacing another. With `; replace = opt true` added
+    /// inside the record, it replaces.
     #[test]
-    fn each_line_is_the_first_argument_of_admin_set_key_check() {
-        use imcp2_session_api::KeyCheck;
+    fn each_line_is_the_argument_of_admin_set_key_check() {
+        use imcp2_session_api::SetKeyCheckArg;
 
         let did = include_str!("../crates/imcp2-session-api/imcp2_session.did");
         let (env, actor) =
             candid_parser::utils::CandidSource::Text(did).load().expect("the .did loads");
         let actor = actor.expect("a service");
-        let method =
-            env.get_method(&actor, imcp2_session_api::method::ADMIN_SET_KEY_CHECK).expect("method");
+        let method = env.get_method(&actor, "admin_set_key_check").expect("method");
+        let as_dfx_sends = |text: &str| -> SetKeyCheckArg {
+            let args =
+                candid_parser::parse_idl_args(text).unwrap_or_else(|e| panic!("{text}: {e}"));
+            let args = args.annotate_types(true, &env, &method.args).expect("annotates");
+            let bytes =
+                args.to_bytes_with_types(&env, &method.args).expect("typed as the .did says");
+            candid::decode_one(&bytes).expect("decodes")
+        };
 
         let keys = SealingKeys::parse(&format!("2:{K2},1:{K1},255:{K1}")).unwrap();
         let lines = key_check_lines(&keys);
         assert_eq!(lines.len(), 3);
         for (line, kid) in lines.iter().zip([2u8, 1, 255]) {
-            let args = candid_parser::parse_idl_args(&format!("({line}, false)"))
-                .unwrap_or_else(|e| panic!("{line}: {e}"));
-            let bytes =
-                args.to_bytes_with_types(&env, &method.args).expect("typed as the .did says");
-            let (decoded, replace): (KeyCheck, bool) =
-                candid::decode_args(&bytes).expect("decodes");
-            assert_eq!(decoded.kid, kid);
-            assert_eq!(decoded.check, keys.key_check(kid).unwrap().to_vec());
-            assert!(!replace);
+            let arg = as_dfx_sends(line);
+            assert_eq!(arg.kid, kid);
+            assert_eq!(arg.check, keys.key_check(kid).unwrap().to_vec());
+            assert_eq!(arg.replace, None);
             assert!(
                 line.ends_with(&format!("/* fingerprint {} */", keys.fingerprint(kid).unwrap()))
             );
+            let replacing = as_dfx_sends(&line.replacen(" })", "; replace = opt true })", 1));
+            assert_eq!((replacing.kid, replacing.replace), (kid, Some(true)));
         }
     }
 

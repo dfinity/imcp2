@@ -47,7 +47,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use imcp2_session_api::{ConsumeCodeError, CLOCK_SKEW, CODE_TTL};
+use imcp2_session_api::{ConsumeCodeError, ConsumeCodeErrorCase, CLOCK_SKEW, CODE_TTL};
 
 use super::clock::Clock;
 use super::mirror::{lock, SingleFlight};
@@ -148,17 +148,15 @@ pub(crate) enum Refusal {
 impl Refusal {
     /// The refusal a `consume_code` error stands for, or `None` for an error
     /// that says nothing definite about the code (unauthorized, invalid
-    /// argument, other), which is answered 503 and may be retried.
+    /// argument, or a case this release does not know), which is answered 503
+    /// and may be retried.
     pub(crate) fn from_consume_error(err: &ConsumeCodeError) -> Option<Self> {
-        match err {
-            ConsumeCodeError::AlreadyConsumed
-            | ConsumeCodeError::NotFound
-            | ConsumeCodeError::BadProof => Some(Self::UnknownOrUsed),
-            ConsumeCodeError::CodeExpired => Some(Self::CodeExpired),
-            ConsumeCodeError::Deleted => Some(Self::SessionEnded),
-            ConsumeCodeError::Unauthorized
-            | ConsumeCodeError::InvalidArgument(_)
-            | ConsumeCodeError::Other(_) => None,
+        use ConsumeCodeErrorCase as Case;
+        match err.err_case? {
+            Case::AlreadyConsumed | Case::NotFound | Case::BadProof => Some(Self::UnknownOrUsed),
+            Case::CodeExpired => Some(Self::CodeExpired),
+            Case::Deleted => Some(Self::SessionEnded),
+            Case::Unauthorized | Case::InvalidArgument => None,
         }
     }
 
@@ -611,7 +609,6 @@ impl Pacer for ManualPacer {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use imcp2_session_api::ErrorInfo;
     use tokio::sync::Notify;
     use tokio::task::JoinHandle;
 
@@ -1117,16 +1114,19 @@ mod tests {
 
     #[test]
     fn consume_errors_map_to_refusals_or_to_nothing_definite() {
-        use ConsumeCodeError as E;
-        for err in [E::AlreadyConsumed, E::NotFound, E::BadProof] {
-            assert_eq!(Refusal::from_consume_error(&err), Some(Refusal::UnknownOrUsed));
+        use ConsumeCodeErrorCase as C;
+        let refusal = |case| Refusal::from_consume_error(&ConsumeCodeError::of(case));
+        for case in [C::AlreadyConsumed, C::NotFound, C::BadProof] {
+            assert_eq!(refusal(case), Some(Refusal::UnknownOrUsed));
         }
-        assert_eq!(Refusal::from_consume_error(&E::CodeExpired), Some(Refusal::CodeExpired));
-        assert_eq!(Refusal::from_consume_error(&E::Deleted), Some(Refusal::SessionEnded));
-        let other = E::Other(ErrorInfo { code: "x".into(), message: "y".into() });
-        for err in [E::Unauthorized, E::InvalidArgument("key".into()), other] {
-            assert_eq!(Refusal::from_consume_error(&err), None, "{err:?}");
+        assert_eq!(refusal(C::CodeExpired), Some(Refusal::CodeExpired));
+        assert_eq!(refusal(C::Deleted), Some(Refusal::SessionEnded));
+        for case in [C::Unauthorized, C::InvalidArgument] {
+            assert_eq!(refusal(case), None, "{case:?}");
         }
+        // A case a newer canister added, which this release decodes as `None`.
+        let unknown = ConsumeCodeError { err_code: 99, err_case: None, err_str: "new".into() };
+        assert_eq!(Refusal::from_consume_error(&unknown), None);
         assert_eq!(Refusal::UnknownOrUsed.description(), "unknown or used code");
         assert_eq!(Refusal::CodeExpired.description(), "code expired");
         assert_eq!(Refusal::SessionEnded.description(), "session ended");

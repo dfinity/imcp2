@@ -7,8 +7,8 @@
 //!   timeout. At the 30-day default it does not (grant expiry always comes
 //!   first), so by default this node makes no touch calls.
 //! - **Not for a session that cannot go idle before its grant expires:** an
-//!   entry is kept only while [`reporting_matters`] (`reported + idle +
-//!   granularity + IDLE_SLACK < grant_expires_at + CLOCK_SKEW`), where
+//!   entry is kept only while [`should_report_session_activity`] (`reported +
+//!   idle + granularity + IDLE_SLACK < grant_expires_at + CLOCK_SKEW`), where
 //!   `reported` is the last activity this node reported. Past that, even the
 //!   earliest idle deadline the canister may hold (it caps reports at its own
 //!   time, up to `CLOCK_SKEW` behind this node's) lies beyond the expiry.
@@ -19,9 +19,10 @@
 //! - **Promptly when a session comes back after a long idle period:** once its
 //!   reported activity is old enough that the canister could evict it (its
 //!   namespace or the whole store being at its cap) before the next periodic
-//!   flush lands ([`report_promptly`]), [`TouchMap::note`] says so, and the
-//!   sync loop flushes on its next round instead (but no sooner than
-//!   `PROMPT_FLUSH_SPACING` after the previous flush).
+//!   flush lands ([`should_report_session_activity_promptly`]),
+//!   [`TouchMap::note`] says so, and the sync loop flushes on its next round
+//!   instead (but no sooner than `PROMPT_FLUSH_SPACING` after the previous
+//!   flush).
 //!   Such a session's report is among the stalest, so it goes in the first
 //!   batch.
 //!
@@ -44,8 +45,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 
 use imcp2_session_api::{
-    report_promptly, reporting_matters, touch_granularity, touches_effective, Key, Touch,
-    CLOCK_SKEW, MAX_TOUCH_BATCH,
+    should_report_session_activity, should_report_session_activity_promptly, touch_granularity,
+    touches_effective, Key, Touch, CLOCK_SKEW, MAX_TOUCH_BATCH,
 };
 
 use super::mirror::lock;
@@ -105,10 +106,10 @@ impl TouchMap {
     /// time); a tracked session judges by its own reported value.
     ///
     /// Returns whether the activity should be reported at once rather than at
-    /// the next periodic flush ([`report_promptly`]): the session's reported
-    /// activity is old enough that the canister could evict it at a full
-    /// namespace before that flush lands. The caller then asks the sync loop
-    /// for a prompt flush. A session seen here for the first time is judged by
+    /// the next periodic flush ([`should_report_session_activity_promptly`]):
+    /// the session's reported activity is old enough that the canister could
+    /// evict it at a full namespace before that flush lands. The caller then
+    /// asks the sync loop for a prompt flush. A session seen here for the first time is judged by
     /// `seed_reported_s`, which may be older than what another node reported
     /// since; its report is then only sent sooner, not added.
     pub(crate) fn note(
@@ -125,10 +126,10 @@ impl TouchMap {
         let mut state = lock(&self.state);
         let held = state.entries.get(key).map(|held| held.rebased(now_s));
         let reported_s = held.map_or(seed_reported_s, |held| held.reported_s);
-        if !reporting_matters(reported_s, grant_expires_at, idle_timeout_secs) {
+        if !should_report_session_activity(reported_s, grant_expires_at, idle_timeout_secs) {
             return false;
         }
-        let prompt = report_promptly(now_s, reported_s, idle_timeout_secs);
+        let prompt = should_report_session_activity_promptly(now_s, reported_s, idle_timeout_secs);
         if let Some(held) = held {
             if held.grant_expires_at != grant_expires_at {
                 state.by_expiry.remove(&(held.grant_expires_at, *key));
@@ -297,7 +298,11 @@ impl TouchState {
     /// before the grant expires.
     fn due(&self, idle_timeout_secs: u64) -> bool {
         self.last_seen_s >= self.reported_s.saturating_add(touch_granularity(idle_timeout_secs))
-            && reporting_matters(self.reported_s, self.grant_expires_at, idle_timeout_secs)
+            && should_report_session_activity(
+                self.reported_s,
+                self.grant_expires_at,
+                idle_timeout_secs,
+            )
     }
 }
 
@@ -389,7 +394,7 @@ mod tests {
     }
 
     // Noted only while `reported + idle + gran + slack < grant_expires_at +
-    // CLOCK_SKEW` (`reporting_matters`).
+    // CLOCK_SKEW` (`should_report_session_activity`).
     #[test]
     fn a_session_is_noted_only_while_a_report_can_move_its_deadline() {
         let touches = TouchMap::new();
@@ -415,7 +420,7 @@ mod tests {
     }
 
     // A note asks for a prompt report exactly once the reported activity is
-    // `granularity + MIN_EVICT_IDLE - CLOCK_SKEW` old (`report_promptly`),
+    // `granularity + MIN_EVICT_IDLE - CLOCK_SKEW` old (`should_report_session_activity_promptly`),
     // and stops asking once the report is marked.
     #[test]
     fn a_note_asks_for_a_prompt_report_once_the_session_could_be_evicted_first() {

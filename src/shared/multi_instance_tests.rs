@@ -57,14 +57,13 @@ use base64::Engine as _;
 use candid::Principal;
 use imcp2_core::identities::IiInstance;
 use imcp2_session_api::{
-    idle_deadline, method, touch_granularity, Change, ConfigPatch, Lookup, Match, PurgeFilter,
-    Tombstone,
+    idle_deadline, touch_granularity, Change, ConfigPatch, Lookup, Match, PurgeFilter, Tombstone,
 };
 use serde_json::{json, Value};
 use tokio::task::JoinSet;
 use tower::ServiceExt;
 
-use super::backend::{Backend, ReadMode};
+use super::backend::{method, Backend, ReadMode};
 use super::clock::{Clock, MockClock};
 use super::codec::{CodePayload, TokenPayload};
 use super::exchange::{ManualPacer, Pacer};
@@ -962,7 +961,7 @@ async fn a_sign_in_hops_across_the_nodes_and_every_node_serves_it() {
     // D has not seen the session: one free query reads it through.
     d.canister.reset_counters();
     assert_served(d.mcp(D, &token).await, "on D, read through").await;
-    assert_eq!(d.canister.calls(method::GET_SESSIONS, CallMode::Query), 1);
+    assert_eq!(d.canister.calls(method::GET_SESSIONS_NON_REPLICATED, CallMode::Query), 1);
     assert_eq!(d.canister.paid_calls(), 0);
 
     // After one poll, A and B hold it in their mirrors too (C has since the
@@ -1093,7 +1092,7 @@ async fn a_replayed_redeem_skips_ii_and_the_put_and_a_forged_chain_costs_nothing
     assert_ne!(other, code, "a new code for the same session");
     assert_eq!(d.ii.register_calls(), 1, "II is not asked again");
     assert_eq!(d.canister.calls(method::PUT_SESSION, CallMode::Update), 0, "nor is the put");
-    assert_eq!(d.canister.calls(method::GET_SESSIONS, CallMode::Query), 1);
+    assert_eq!(d.canister.calls(method::GET_SESSIONS_NON_REPLICATED, CallMode::Query), 1);
     assert_eq!(d.canister.paid_calls(), 0);
 
     let token = access_token(d.token(D, &client, &other).await).await;

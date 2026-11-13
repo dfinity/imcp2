@@ -53,8 +53,8 @@ use imcp2_core::identities::{
 };
 use imcp2_core::iiconnect::{self, RedeemBody};
 use imcp2_session_api::{
-    ConsumeCodeArg, ConsumeCodeError, PutSessionArg, SessionRecord, CLOCK_SKEW,
-    CODE_TTL as SHARED_CODE_TTL_S,
+    ConsumeCodeArg, ConsumeCodeError, ConsumeCodeErrorCase, PutSessionArg, SessionRecord,
+    CLOCK_SKEW, CODE_TTL as SHARED_CODE_TTL_S,
 };
 
 use super::{
@@ -806,9 +806,9 @@ async fn exchange_attempt(
 /// The metric label of a `consume_code` error that says nothing definite about
 /// the code.
 fn consume_error_label(err: &ConsumeCodeError) -> &'static str {
-    match err {
-        ConsumeCodeError::Unauthorized => "unauthorized",
-        ConsumeCodeError::InvalidArgument(_) => "invalid_argument",
+    match err.err_case {
+        Some(ConsumeCodeErrorCase::Unauthorized) => "unauthorized",
+        Some(ConsumeCodeErrorCase::InvalidArgument) => "invalid_argument",
         _ => "canister_error",
     }
 }
@@ -896,13 +896,14 @@ mod tests {
     use axum::response::Response;
     use axum::routing::post;
     use axum::{middleware, Extension, Form, Json, Router};
-    use imcp2_session_api::{method, PurgeFilter};
+    use imcp2_session_api::PurgeFilter;
     use tower::ServiceExt;
 
     use super::super::{
         self as auth, AuthStore, AuthedSession, AuthorizeQuery, RegisterRequest, TokenForm,
     };
     use super::*;
+    use crate::shared::backend::method;
     use crate::shared::clock::Clock;
     use crate::shared::codec::TokenPayload;
     use crate::shared::metrics::CallMode;

@@ -123,15 +123,15 @@ use std::time::Duration;
 
 use candid::{CandidType, Principal};
 use imcp2_session_api::{
-    method, ConfigPatch, ConfigResult, GetSessionsResult, InstallArg, Key, KeyCheck,
-    KeyChecksResult, ListChangesArg, ListChangesResult, PurgeFilter, PurgeJobResult, Status,
-    StatusResult,
+    ConfigPatch, ConfigResult, GetKeyChecksArg, GetSessionsArg, GetSessionsResult, GetStatusArg,
+    InstallArg, Key, KeyCheck, KeyChecksResult, ListChangesArg, ListChangesResult, PurgeFilter,
+    PurgeJobResult, Status, TouchSessionsArg,
 };
 use imcp2_session_canister::{Env, State, VectorMemory};
 use serde::de::DeserializeOwned;
 use tokio::sync::oneshot;
 
-use super::backend::CallError;
+use super::backend::{method, CallError};
 use super::clock::{Clock, MockClock};
 use super::keys::SealingKeys;
 use super::metrics::CallMode;
@@ -160,12 +160,11 @@ pub(crate) fn test_principal(n: u8) -> Principal {
 
 /// A query's reply, decoded, as [`MemoryCanister::set_query_hook`] may rewrite
 /// it before it is encoded and sent: forge tombstones or absences, drop or
-/// invent changes, move the epoch or the head, hide key checks.
+/// invent changes, move the epoch or the head. The two queries are the hint
+/// twins, `get_sessions_non_replicated` and `list_changes_non_replicated`.
 pub(crate) enum QueryReply<'a> {
     GetSessions { keys: &'a [Key], reply: &'a mut GetSessionsResult },
     ListChanges { arg: &'a ListChangesArg, reply: &'a mut ListChangesResult },
-    KeyChecks(&'a mut KeyChecksResult),
-    Status(&'a mut StatusResult),
 }
 
 /// A lying-query hook: called with the caller and the reply of each query.
@@ -750,8 +749,9 @@ impl Actor {
         self.env(self.controller, &self.live.memory)
     }
 
-    /// One call, Candid in and out. Updates and replicated reads run on the
-    /// live state, behind `inspect_message`; queries go to [`Actor::query`].
+    /// One call, Candid in and out. Update calls run on the live state, behind
+    /// `inspect_message`; queries go to [`Actor::query`]. As on the IC, a query
+    /// method may also be called as an update (which nodes never do).
     fn execute(
         &mut self,
         caller: Principal,
@@ -769,26 +769,34 @@ impl Actor {
         match name {
             method::PUT_SESSION => reply(&state.put_session(&env, argument(arg)?)),
             method::CONSUME_CODE => reply(&state.consume_code(&env, argument(arg)?)),
-            method::TOUCH_SESSIONS => reply(&state.touch_sessions(&env, argument(arg)?)),
-            method::GET_SESSIONS => reply(&state.get_sessions(&env, argument(arg)?)),
-            method::LIST_CHANGES => reply(&state.list_changes(&env, argument(arg)?)),
+            method::TOUCH_SESSIONS => {
+                let arg: TouchSessionsArg = argument(arg)?;
+                reply(&state.touch_sessions(&env, arg.touches))
+            }
+            method::GET_SESSIONS | method::GET_SESSIONS_NON_REPLICATED => {
+                let arg: GetSessionsArg = argument(arg)?;
+                reply(&state.get_sessions(&env, arg.keys))
+            }
+            method::LIST_CHANGES | method::LIST_CHANGES_NON_REPLICATED => {
+                reply(&state.list_changes(&env, argument(arg)?))
+            }
             method::GET_KEY_CHECKS => {
-                no_argument(arg)?;
+                let GetKeyChecksArg {} = argument(arg)?;
                 reply(&state.get_key_checks(&env))
             }
             method::GET_STATUS => {
-                no_argument(arg)?;
+                let GetStatusArg {} = argument(arg)?;
                 reply(&state.get_status(&env))
             }
             _ => Err(no_such_method(name)),
         }
     }
 
-    /// The canister's `inspect_message` in front of an ingress update call (a
-    /// replicated read is one): a caller the method would refuse is rejected
-    /// before the method runs. Decided by the state's own access checks (an
-    /// empty lookup, a key-check read: free and without effect), so the rule
-    /// cannot drift from the canister's.
+    /// The canister's `inspect_message` in front of an ingress update call:
+    /// a caller the method would refuse is rejected before the method runs.
+    /// Decided by the state's own access checks (an empty lookup, a key-check
+    /// read: free and without effect), so the rule cannot drift from the
+    /// canister's.
     fn inspect_message(&self, caller: Principal, name: &str) -> Result<(), CallError> {
         let env = self.env(caller, &self.live.memory);
         let state = &self.live.state;
@@ -797,7 +805,9 @@ impl Actor {
             | method::CONSUME_CODE
             | method::TOUCH_SESSIONS
             | method::GET_SESSIONS
-            | method::LIST_CHANGES => state.get_sessions(&env, Vec::new()).is_ok(),
+            | method::GET_SESSIONS_NON_REPLICATED
+            | method::LIST_CHANGES
+            | method::LIST_CHANGES_NON_REPLICATED => state.get_sessions(&env, Vec::new()).is_ok(),
             method::GET_KEY_CHECKS | method::GET_STATUS => state.get_key_checks(&env).is_ok(),
             _ => return Err(no_such_method(name)),
         };
@@ -823,31 +833,25 @@ impl Actor {
         let env = self.env(caller, &replica.memory);
         let state = &replica.state;
         match name {
-            method::GET_SESSIONS => {
-                let keys: Vec<Key> = argument(arg)?;
+            method::GET_SESSIONS_NON_REPLICATED => {
+                let GetSessionsArg { keys } = argument(arg)?;
                 let mut result = state.get_sessions(&env, keys.clone());
                 lie(hook, &caller, QueryReply::GetSessions { keys: &keys, reply: &mut result })?;
                 reply(&result)
             }
-            method::LIST_CHANGES => {
+            method::LIST_CHANGES_NON_REPLICATED => {
                 let page: ListChangesArg = argument(arg)?;
                 let mut result = state.list_changes(&env, page.clone());
                 lie(hook, &caller, QueryReply::ListChanges { arg: &page, reply: &mut result })?;
                 reply(&result)
             }
-            method::GET_KEY_CHECKS => {
-                no_argument(arg)?;
-                let mut result = state.get_key_checks(&env);
-                lie(hook, &caller, QueryReply::KeyChecks(&mut result))?;
-                reply(&result)
-            }
-            method::GET_STATUS => {
-                no_argument(arg)?;
-                let mut result = state.get_status(&env);
-                lie(hook, &caller, QueryReply::Status(&mut result))?;
-                reply(&result)
-            }
-            method::PUT_SESSION | method::CONSUME_CODE | method::TOUCH_SESSIONS => {
+            method::PUT_SESSION
+            | method::CONSUME_CODE
+            | method::TOUCH_SESSIONS
+            | method::GET_SESSIONS
+            | method::LIST_CHANGES
+            | method::GET_KEY_CHECKS
+            | method::GET_STATUS => {
                 Err(CallError::Reject(format!("CanisterMethodNotFound: {name} is not a query")))
             }
             _ => Err(no_such_method(name)),
@@ -925,11 +929,6 @@ fn lie(
 /// (without candid's message, which may embed the bytes).
 fn argument<T: CandidType + DeserializeOwned>(bytes: &[u8]) -> Result<T, CallError> {
     candid::decode_one(bytes)
-        .map_err(|_| CallError::Reject("CanisterError: the argument does not decode".into()))
-}
-
-fn no_argument(bytes: &[u8]) -> Result<(), CallError> {
-    candid::decode_args::<()>(bytes)
         .map_err(|_| CallError::Reject("CanisterError: the argument does not decode".into()))
 }
 
@@ -1032,7 +1031,7 @@ mod tests {
         // Rules match by method and mode, count down, and queue up.
         canister.fail_next(method::PUT_SESSION, CallMode::Update, 2, CallError::Decode);
         canister.fail_next(None, CallMode::Query, 1, CallError::Timeout);
-        canister.fail_next(method::LIST_CHANGES, None, 0, CallError::Timeout);
+        canister.fail_next(method::LIST_CHANGES_NON_REPLICATED, None, 0, CallError::Timeout);
         assert_eq!(lookup(&a, 1, ReadMode::Query).await, Err(CallError::Timeout));
         assert_eq!(lookup(&a, 1, ReadMode::Query).await, Ok(Lookup::Absent));
         assert_eq!(put(&a, &clock, 1).await.unwrap_err(), CallError::Decode);
@@ -1091,10 +1090,11 @@ mod tests {
         assert!(matches!(waiting.await.unwrap(), Ok(Lookup::Live(_))), "read before the purge");
 
         // Dropping the handle releases the reply too.
-        let held = canister.hold_next_response(method::GET_STATUS, CallMode::Query);
-        let status = tokio::spawn(async move {
-            b.get_status(&SharedMetrics::new(), ReadMode::Query).await.map(|s| s.is_ok())
-        });
+        let held = canister.hold_next_response(method::GET_STATUS, CallMode::Replicated);
+        let status =
+            tokio::spawn(
+                async move { b.get_status(&SharedMetrics::new()).await.map(|s| s.is_ok()) },
+            );
         held.executed().await;
         drop(held);
         assert_eq!(status.await.unwrap(), Ok(true));
@@ -1136,8 +1136,7 @@ mod tests {
         };
         let tombstone = forged.clone();
         // Lie to node 1 only: key 1 is deleted and everything else absent;
-        // the feed from 0 is empty, under another epoch and a higher head;
-        // nothing is published; the store is enormous.
+        // the feed from 0 is empty, under another epoch and a higher head.
         canister.set_query_hook(move |caller, reply| {
             if *caller != liar {
                 return;
@@ -1157,8 +1156,6 @@ mod tests {
                     page.epoch += 1;
                     page.head += 5;
                 }
-                QueryReply::KeyChecks(Ok(checks)) => checks.checks.clear(),
-                QueryReply::Status(Ok(status)) => status.sessions = 999,
                 _ => {}
             }
         });
@@ -1172,18 +1169,13 @@ mod tests {
         let later =
             a.list_changes(&m, ListChangesArg { after: one.seq, limit: None }, ReadMode::Query);
         assert_eq!(later.await.unwrap().unwrap().changes, vec![Change::Live(two.clone())]);
-        assert!(a.get_key_checks(&m, ReadMode::Query).await.unwrap().unwrap().checks.is_empty());
-        assert_eq!(a.get_status(&m, ReadMode::Query).await.unwrap().unwrap().sessions, 999);
 
         // Another node, replicated reads and updates see the truth.
         assert_eq!(lookup(&b, 1, ReadMode::Query).await, Ok(Lookup::Live(one.clone())));
         assert_eq!(lookup(&a, 1, ReadMode::Replicated).await, Ok(Lookup::Live(one.clone())));
         assert_eq!(feed(&a, ReadMode::Replicated).await.unwrap().len(), 2);
-        assert_eq!(
-            a.get_key_checks(&m, ReadMode::Replicated).await.unwrap().unwrap().checks.len(),
-            2
-        );
-        assert_eq!(a.get_status(&m, ReadMode::Replicated).await.unwrap().unwrap().sessions, 2);
+        assert_eq!(a.get_key_checks(&m).await.unwrap().unwrap().checks.len(), 2);
+        assert_eq!(a.get_status(&m).await.unwrap().unwrap().sessions, 2);
         clock.advance(SECOND);
         let touches = vec![
             Touch { key: key(1), last_active_at: clock.now_s() },
@@ -1197,11 +1189,11 @@ mod tests {
 
         // A hook that panics (a failed assertion in it) fails that query only.
         canister.set_query_hook(|_, reply| {
-            if let QueryReply::Status(_) = reply {
+            if let QueryReply::ListChanges { .. } = reply {
                 panic!("an assertion in a query hook failed");
             }
         });
-        let failed = a.get_status(&m, ReadMode::Query).await;
+        let failed = feed(&a, ReadMode::Query).await;
         assert!(matches!(failed, Err(CallError::Reject(d)) if d.contains("hook panicked")));
         assert!(matches!(lookup(&a, 1, ReadMode::Query).await, Ok(Lookup::Live(_))));
     }
@@ -1325,7 +1317,7 @@ mod tests {
         lookup(&a, 1, ReadMode::Query).await.unwrap();
         lookup(&b, 1, ReadMode::Replicated).await.unwrap();
         other.fail_next(method::GET_STATUS, None, 1, CallError::Timeout);
-        assert!(b.get_status(&m, ReadMode::Query).await.is_err());
+        assert!(b.get_status(&m).await.is_err());
         // An update method as a query is refused, and still counted.
         let as_query =
             canister.call(test_principal(1), method::PUT_SESSION, CallMode::Query, vec![]);
@@ -1336,15 +1328,15 @@ mod tests {
 
         assert_eq!(canister.calls(method::PUT_SESSION, CallMode::Update), 1);
         assert_eq!(canister.calls(method::PUT_SESSION, CallMode::Query), 1);
-        assert_eq!(canister.calls(method::GET_SESSIONS, CallMode::Query), 1);
+        assert_eq!(canister.calls(method::GET_SESSIONS_NON_REPLICATED, CallMode::Query), 1);
         assert_eq!(other.calls(method::GET_SESSIONS, CallMode::Replicated), 1);
-        assert_eq!(canister.calls(method::GET_STATUS, CallMode::Query), 1);
-        assert_eq!(canister.calls(method::LIST_CHANGES, CallMode::Query), 0);
+        assert_eq!(canister.calls(method::GET_STATUS, CallMode::Replicated), 1);
+        assert_eq!(canister.calls(method::LIST_CHANGES_NON_REPLICATED, CallMode::Query), 0);
         assert_eq!(canister.calls_by(test_principal(1)), 4);
         assert_eq!(canister.calls_by(test_principal(2)), 2);
         assert_eq!(canister.calls_by(test_principal(3)), 0);
         assert_eq!(canister.total_calls(), 6);
-        assert_eq!(canister.paid_calls(), 3);
+        assert_eq!(canister.paid_calls(), 4);
 
         other.reset_counters();
         assert_eq!((canister.total_calls(), canister.paid_calls()), (0, 0));

@@ -100,10 +100,11 @@ the variable, never a key). With sharing off it says so and exits 0. Run it afte
 the configuration or its files, and before restarting onto them.
 
 shared-key-check reads only the keyring (IMCP2_SHARED_KEYS_FILE or IMCP2_SHARED_KEYS), makes
-no network call, and prints one line per kid, in keyring order, that is Candid for
-admin_set_key_check's first argument:
-  record { kid = 2 : nat8; check = blob \"\\79\\fb...\" } /* fingerprint 79fb9575ed18e1c5 */
-Publish it with: dfx canister call <canister> admin_set_key_check '(<line>, false)'
+no network call, and prints one line per kid, in keyring order, that is admin_set_key_check's
+whole Candid argument:
+  (record { kid = 2 : nat8; check = blob \"\\79\\fb...\" }) /* fingerprint 79fb9575ed18e1c5 */
+Publish it with: dfx canister call <canister> admin_set_key_check '<line>'
+To replace a kid's different check, add `; replace = opt true` inside the record.
 "
 );
 

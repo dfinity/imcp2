@@ -558,10 +558,10 @@ mod tests {
     use std::time::Duration;
 
     use imcp2_core::identities::SessionOrigin;
-    use imcp2_session_api::{method, Lookup, Match, PurgeFilter, Tombstone};
+    use imcp2_session_api::{Lookup, Match, PurgeFilter, Tombstone};
     use prometheus::Registry;
 
-    use super::super::backend::CallError;
+    use super::super::backend::{method, CallError};
     use super::super::clock::Clock;
     use super::super::codec::TokenPayload;
     use super::super::keys::{put_op, SealingKeys};
@@ -581,7 +581,7 @@ mod tests {
     }
 
     fn query_reads(cluster: &TestCluster) -> u64 {
-        cluster.canister.calls(method::GET_SESSIONS, CallMode::Query)
+        cluster.canister.calls(method::GET_SESSIONS_NON_REPLICATED, CallMode::Query)
     }
 
     fn replicated_reads(cluster: &TestCluster) -> u64 {
@@ -785,7 +785,7 @@ mod tests {
         // these count answers, recorded before the resolve parks again).
         let series = concat!(
             "imcp2_shared_canister_calls_total",
-            "{method=\"get_sessions\",mode=\"query\",outcome=\"ok\"}"
+            "{method=\"get_sessions_non_replicated\",mode=\"query\",outcome=\"ok\"}"
         );
         let answered = || metric_value(&gather(&registry), series).unwrap_or(0.0);
         let until = |target: f64| async move {

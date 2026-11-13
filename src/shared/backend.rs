@@ -1,6 +1,6 @@
-//! The canister client: the seven methods a node calls on the session
-//! canister, each with a call timeout, Candid on the wire, and one metric
-//! sample per call.
+//! The canister client: the seven calls a node makes to the session canister
+//! (nine methods, counting the query twins of the two hinted reads), each with
+//! a call timeout, Candid on the wire, and one metric sample per call.
 //!
 //! [`Backend::Canister`] talks to the real canister through an `ic_agent`
 //! [`Agent`] the embedder builds with the node's identity (one identity per
@@ -11,16 +11,20 @@
 //!
 //! # Read modes
 //!
-//! The four read methods are queries in the `.did` and can be sent two ways
-//! ([`ReadMode`]):
+//! `get_sessions` and `list_changes` can be read two ways ([`ReadMode`]):
 //!
-//! - **Query**: one replica answers, in a few hundred milliseconds and for
-//!   free. Not agreed by consensus, so the answer is a **hint** (design record D4): a
-//!   sealed record it returns is still checked under AEAD, but a tombstone, an
-//!   absence or a feed position from it is never acted on.
-//! - **Replicated**: the same method sent as an update call. Slower (about
-//!   2 s) and paid in cycles, but the answer went through consensus: the only
-//!   kind that may move the cursor, make a tombstone final or justify a 401.
+//! - **Query**: the method's query twin (`get_sessions_non_replicated`,
+//!   `list_changes_non_replicated`). One replica answers, in a few hundred
+//!   milliseconds and for free. Not agreed by consensus, so the answer is a
+//!   **hint** (design record D4): a sealed record it returns is still checked
+//!   under AEAD, but a tombstone, an absence or a feed position from it is
+//!   never acted on.
+//! - **Replicated**: the update method itself. Slower (about 2 s) and paid in
+//!   cycles, but the answer went through consensus: the only kind that may
+//!   move the cursor, make a tombstone final or justify a 401.
+//!
+//! `get_key_checks` and `get_status` are updates only: a node acts on both
+//! answers, so it never asks for a hint.
 //!
 //! Query signature verification is on by default in ic-agent 0.49
 //! (`AgentConfig::default` sets `verify_query_signatures: true`, and
@@ -32,14 +36,17 @@
 //! # Errors
 //!
 //! A method returns the canister's own result type (`PutSessionResult`,
-//! `ListChangesResult`, ...) inside `Ok`: a typed refusal such as
-//! `PutSessionError::AlreadyExists` is an answer, decided by the canister. A
+//! `ListChangesResult`, ...) inside `Ok`: a typed refusal such as a
+//! `PutSessionError` of case `AlreadyExists` is an answer, decided by the
+//! canister. A refusal whose case this node does not know (`err_case` is
+//! `None`: a newer canister added it) is still an answer, handled like any
+//! other refusal the caller has no special handling for. A
 //! [`CallError`] means there was no answer: a timeout, a transport failure, a
 //! reject by the system, or a reply this node cannot decode.
 //!
 //! **Unauthorized callers.** The canister answers a caller missing from its
 //! allow-list with a typed `Unauthorized`, but only queries reach the method
-//! itself: an update call (and a replicated read, which is one) first passes
+//! itself: an update call (every call but the two query twins) first passes
 //! the canister's `inspect_message`, which refuses such a caller before the
 //! method runs. ic-agent 0.49 (which sends updates to the synchronous `v4`
 //! call endpoint) reports that refusal as a non-replicated reject, so a node
@@ -55,13 +62,15 @@
 //! # Metrics
 //!
 //! Every call records exactly one `SharedMetrics::call_finished(method, mode,
-//! outcome, duration)`. The [`SharedMetrics`] is passed to each call rather
-//! than held: `SharedSessions` owns the one instance of the process, and a
-//! backend handed to it (as tests do with `Backend::Memory`) then needs no
-//! wiring of its own. The `outcome` label is one of `ok`, `unauthorized` (the
-//! canister's typed refusal of the caller), `canister_error` (any other typed
-//! error) or the [`CallError::label`] of the failure (`timeout`, `transport`,
-//! `reject`, `decode`).
+//! outcome, duration)`, under the name of the method actually called (so a
+//! hint is counted under `*_non_replicated`, mode `query`). The
+//! [`SharedMetrics`] is passed to each call rather than held: `SharedSessions`
+//! owns the one instance of the process, and a backend handed to it (as tests
+//! do with `Backend::Memory`) then needs no wiring of its own. The `outcome`
+//! label is one of `ok`, `unauthorized` (the canister's typed refusal of the
+//! caller), `canister_error` (any other typed error) or the
+//! [`CallError::label`] of the failure (`timeout`, `transport`, `reject`,
+//! `decode`).
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -70,9 +79,10 @@ use candid::utils::ArgumentEncoder;
 use candid::{CandidType, DecoderConfig, Principal};
 use ic_agent::{Agent, AgentError};
 use imcp2_session_api::{
-    method, CommonError, ConsumeCodeArg, ConsumeCodeError, ConsumeCodeResult, GetSessionsResult,
-    Key, KeyChecks, KeyChecksResult, ListChangesArg, ListChangesResult, PutSessionArg,
-    PutSessionError, PutSessionResult, StatusResult, Touch, TouchResult, KEY_CHECK_LEN,
+    CommonError, CommonErrorCase, ConsumeCodeArg, ConsumeCodeErrorCase, ConsumeCodeResult,
+    GetKeyChecksArg, GetSessionsArg, GetSessionsResult, GetStatusArg, Key, KeyChecks,
+    KeyChecksResult, ListChangesArg, ListChangesResult, PutSessionArg, PutSessionErrorCase,
+    PutSessionResult, StatusResult, Touch, TouchResult, TouchSessionsArg, KEY_CHECK_LEN,
 };
 use serde::de::DeserializeOwned;
 
@@ -80,6 +90,41 @@ use super::keys::KeyCheckList;
 #[cfg(test)]
 use super::memory_canister::MemoryCanister;
 use super::metrics::{CallMode, SharedMetrics};
+
+/// The canister's method names. Only this crate needs them as strings; a test
+/// below checks each against the `.did`'s service, its query-ness included.
+pub(crate) mod method {
+    /// Update: store a new, unconsumed record.
+    pub(crate) const PUT_SESSION: &str = "put_session";
+    /// Update: exchange an authorization code for its record, once.
+    pub(crate) const CONSUME_CODE: &str = "consume_code";
+    /// Update: activity reports.
+    pub(crate) const TOUCH_SESSIONS: &str = "touch_sessions";
+    /// Update: a lookup agreed by consensus.
+    pub(crate) const GET_SESSIONS: &str = "get_sessions";
+    /// Query: a lookup from one replica, a hint.
+    pub(crate) const GET_SESSIONS_NON_REPLICATED: &str = "get_sessions_non_replicated";
+    /// Update: a page of the feed agreed by consensus.
+    pub(crate) const LIST_CHANGES: &str = "list_changes";
+    /// Query: a page of the feed from one replica, a hint.
+    pub(crate) const LIST_CHANGES_NON_REPLICATED: &str = "list_changes_non_replicated";
+    /// Update: the published key checks and retired kids.
+    pub(crate) const GET_KEY_CHECKS: &str = "get_key_checks";
+    /// Update: the canister's state.
+    pub(crate) const GET_STATUS: &str = "get_status";
+    /// Update, controllers only; called by tests and the e2e suite.
+    #[cfg(test)]
+    pub(crate) const ADMIN_UPDATE_CONFIG: &str = "admin_update_config";
+    /// Update, controllers only; called by tests and the e2e suite.
+    #[cfg(test)]
+    pub(crate) const ADMIN_SET_KEY_CHECK: &str = "admin_set_key_check";
+    /// Update, controllers only; called by tests and the e2e suite.
+    #[cfg(test)]
+    pub(crate) const ADMIN_RETIRE_KID: &str = "admin_retire_kid";
+    /// Update, controllers only; called by tests and the e2e suite.
+    #[cfg(test)]
+    pub(crate) const ADMIN_PURGE_SESSIONS: &str = "admin_purge_sessions";
+}
 
 /// How long a call may take before it counts as failed ([`CallError::Timeout`]):
 /// the plan's `call_timeout`. An update answers in about 2 s, so this leaves
@@ -111,13 +156,24 @@ const SKIPPING_QUOTA: usize = 1_000_000;
 /// reject message or an HTTP status line, short enough for a log line.
 const MAX_DETAIL: usize = 300;
 
-/// How a read method is sent. See the [module docs](self).
+/// How `get_sessions` or `list_changes` is read. See the [module docs](self).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReadMode {
-    /// A query: one replica's answer, a hint.
+    /// The query twin: one replica's answer, a hint.
     Query,
-    /// The query method sent as an update call: an answer agreed by consensus.
+    /// The update method: an answer agreed by consensus.
     Replicated,
+}
+
+impl ReadMode {
+    /// The method to call in this mode: `replicated` (the update method) or
+    /// `query` (its query twin).
+    fn pick(self, replicated: &'static str, query: &'static str) -> &'static str {
+        match self {
+            Self::Query => query,
+            Self::Replicated => replicated,
+        }
+    }
 }
 
 impl From<ReadMode> for CallMode {
@@ -309,53 +365,56 @@ impl Backend {
         self.call(metrics, method::CONSUME_CODE, CallMode::Update, encode((arg,))).await
     }
 
-    /// `touch_sessions` (update): report activity.
+    /// `touch_sessions` (update): activity reports.
     pub(crate) async fn touch_sessions(
         &self,
         metrics: &SharedMetrics,
         touches: Vec<Touch>,
     ) -> Result<TouchResult, CallError> {
-        self.call(metrics, method::TOUCH_SESSIONS, CallMode::Update, encode((touches,))).await
+        let arg = TouchSessionsArg { touches };
+        self.call(metrics, method::TOUCH_SESSIONS, CallMode::Update, encode((arg,))).await
     }
 
-    /// `get_sessions`: look keys up, as a query or a replicated read.
+    /// Look keys up: `get_sessions` (replicated) or its query twin.
     pub(crate) async fn get_sessions(
         &self,
         metrics: &SharedMetrics,
         keys: Vec<Key>,
         mode: ReadMode,
     ) -> Result<GetSessionsResult, CallError> {
-        self.call(metrics, method::GET_SESSIONS, mode.into(), encode((keys,))).await
+        let name = mode.pick(method::GET_SESSIONS, method::GET_SESSIONS_NON_REPLICATED);
+        self.call(metrics, name, mode.into(), encode((GetSessionsArg { keys },))).await
     }
 
-    /// `list_changes`: a page of the change feed, as a query or a replicated
-    /// read.
+    /// A page of the change feed: `list_changes` (replicated) or its query
+    /// twin.
     pub(crate) async fn list_changes(
         &self,
         metrics: &SharedMetrics,
         arg: ListChangesArg,
         mode: ReadMode,
     ) -> Result<ListChangesResult, CallError> {
-        self.call(metrics, method::LIST_CHANGES, mode.into(), encode((arg,))).await
+        let name = mode.pick(method::LIST_CHANGES, method::LIST_CHANGES_NON_REPLICATED);
+        self.call(metrics, name, mode.into(), encode((arg,))).await
     }
 
-    /// `get_key_checks`: the published key checks and retired kids (convert
-    /// them with [`key_check_list`]).
+    /// `get_key_checks` (update): the published key checks and retired kids
+    /// (convert them with [`key_check_list`]).
     pub(crate) async fn get_key_checks(
         &self,
         metrics: &SharedMetrics,
-        mode: ReadMode,
     ) -> Result<KeyChecksResult, CallError> {
-        self.call(metrics, method::GET_KEY_CHECKS, mode.into(), encode(())).await
+        let arg = encode((GetKeyChecksArg {},));
+        self.call(metrics, method::GET_KEY_CHECKS, CallMode::Replicated, arg).await
     }
 
-    /// `get_status`: the canister's state, for the canister gauges.
+    /// `get_status` (update): the canister's state, for the canister gauges.
     pub(crate) async fn get_status(
         &self,
         metrics: &SharedMetrics,
-        mode: ReadMode,
     ) -> Result<StatusResult, CallError> {
-        self.call(metrics, method::GET_STATUS, mode.into(), encode(())).await
+        let arg = encode((GetStatusArg {},));
+        self.call(metrics, method::GET_STATUS, CallMode::Replicated, arg).await
     }
 
     /// One call: send `arg` (already encoded), bounded by the call timeout,
@@ -421,7 +480,7 @@ impl Reply for PutSessionResult {
     fn outcome(&self) -> &'static str {
         match self {
             Ok(_) => OUTCOME_OK,
-            Err(PutSessionError::Unauthorized) => OUTCOME_UNAUTHORIZED,
+            Err(err) if err.is(PutSessionErrorCase::Unauthorized) => OUTCOME_UNAUTHORIZED,
             Err(_) => OUTCOME_CANISTER_ERROR,
         }
     }
@@ -431,7 +490,7 @@ impl Reply for ConsumeCodeResult {
     fn outcome(&self) -> &'static str {
         match self {
             Ok(_) => OUTCOME_OK,
-            Err(ConsumeCodeError::Unauthorized) => OUTCOME_UNAUTHORIZED,
+            Err(err) if err.is(ConsumeCodeErrorCase::Unauthorized) => OUTCOME_UNAUTHORIZED,
             Err(_) => OUTCOME_CANISTER_ERROR,
         }
     }
@@ -442,7 +501,7 @@ impl<T: CandidType + DeserializeOwned> Reply for Result<T, CommonError> {
     fn outcome(&self) -> &'static str {
         match self {
             Ok(_) => OUTCOME_OK,
-            Err(CommonError::Unauthorized) => OUTCOME_UNAUTHORIZED,
+            Err(err) if err.is(CommonErrorCase::Unauthorized) => OUTCOME_UNAUTHORIZED,
             Err(_) => OUTCOME_CANISTER_ERROR,
         }
     }
@@ -504,8 +563,8 @@ mod tests {
 
     use ic_agent::agent::{RejectCode, RejectResponse};
     use imcp2_session_api::{
-        Change, ChangesPage, KeyCheck, Lookup, SessionRecord, TouchOk, MAX_GRANT, MAX_PAGE_LIMIT,
-        MAX_SEALED_LEN,
+        Change, ChangesPage, ConsumeCodeError, KeyCheck, Lookup, PutSessionError, SessionRecord,
+        TouchOk, MAX_GRANT, MAX_PAGE_LIMIT, MAX_SEALED_LEN,
     };
     use prometheus::{Registry, TextEncoder};
 
@@ -572,6 +631,67 @@ mod tests {
         assert_eq!(calls(registry), expected);
     }
 
+    /// The method table names exactly the `.did`'s methods, and a method is
+    /// called as a query exactly when the `.did` declares it one: a typo or a
+    /// method a canister upgrade added, renamed or turned into a query fails
+    /// here rather than as a reject in production.
+    #[test]
+    fn the_method_table_is_the_did_service() {
+        use candid::types::{FuncMode, TypeInner};
+
+        let table = [
+            (method::PUT_SESSION, false),
+            (method::CONSUME_CODE, false),
+            (method::TOUCH_SESSIONS, false),
+            (method::GET_SESSIONS, false),
+            (method::GET_SESSIONS_NON_REPLICATED, true),
+            (method::LIST_CHANGES, false),
+            (method::LIST_CHANGES_NON_REPLICATED, true),
+            (method::GET_KEY_CHECKS, false),
+            (method::GET_STATUS, false),
+            (method::ADMIN_UPDATE_CONFIG, false),
+            (method::ADMIN_SET_KEY_CHECK, false),
+            (method::ADMIN_RETIRE_KID, false),
+            (method::ADMIN_PURGE_SESSIONS, false),
+        ];
+        let table: BTreeMap<String, bool> =
+            table.iter().map(|(name, query)| (name.to_string(), *query)).collect();
+        assert_eq!(table.len(), 13, "a name is listed twice");
+
+        let (env, actor) = candid_parser::utils::CandidSource::Text(imcp2_session_api::CANDID)
+            .load()
+            .expect("the .did loads");
+        let actor = actor.expect("the .did declares a service");
+        let did: BTreeMap<String, bool> = env
+            .as_service(&actor)
+            .expect("a service")
+            .iter()
+            .map(|(name, func)| {
+                let TypeInner::Func(func) = func.as_ref() else { panic!("{name} is a method") };
+                (name.clone(), func.modes.contains(&FuncMode::Query))
+            })
+            .collect();
+        assert_eq!(table, did);
+
+        // How each mode reaches the wire: a hint is the query twin, a
+        // replicated read the update method.
+        let names = |mode: ReadMode| {
+            (
+                mode.pick(method::GET_SESSIONS, method::GET_SESSIONS_NON_REPLICATED),
+                mode.pick(method::LIST_CHANGES, method::LIST_CHANGES_NON_REPLICATED),
+                CallMode::from(mode),
+            )
+        };
+        assert_eq!(
+            names(ReadMode::Query),
+            ("get_sessions_non_replicated", "list_changes_non_replicated", CallMode::Query)
+        );
+        assert_eq!(
+            names(ReadMode::Replicated),
+            ("get_sessions", "list_changes", CallMode::Replicated)
+        );
+    }
+
     #[tokio::test]
     async fn every_method_round_trips_through_candid() {
         let clock = MockClock::new();
@@ -591,14 +711,15 @@ mod tests {
         assert_eq!(backend.put_session(&m, put_arg(1, now)).await.unwrap(), Ok(put.clone()));
         let other = PutSessionArg { op_id: vec![9; 16], ..put_arg(1, now) };
         let refused = backend.put_session(&m, other).await.unwrap();
-        assert_eq!(refused, Err(PutSessionError::AlreadyExists));
+        assert_eq!(refused, Err(PutSessionError::of(PutSessionErrorCase::AlreadyExists)));
 
         clock.advance(Duration::from_secs(5));
         let consumed = backend.consume_code(&m, consume_arg(1)).await.unwrap().unwrap();
         assert!(consumed.seq > 0);
         assert_eq!(consumed.consumed_at, Some(now + 5));
         let bad = ConsumeCodeArg { code_proof: vec![0; 16], ..consume_arg(1) };
-        assert_eq!(backend.consume_code(&m, bad).await.unwrap(), Err(ConsumeCodeError::BadProof));
+        let refused = backend.consume_code(&m, bad).await.unwrap();
+        assert_eq!(refused, Err(ConsumeCodeError::of(ConsumeCodeErrorCase::BadProof)));
 
         clock.advance(Duration::from_secs(5));
         let touches = vec![
@@ -619,18 +740,18 @@ mod tests {
             assert_eq!(page.changes, vec![Change::Live(live.clone())]);
             assert!(page.complete);
             assert_eq!((page.next_after, page.head), (consumed.seq, consumed.seq));
-
-            let checks = backend.get_key_checks(&m, mode).await.unwrap().unwrap();
-            assert_eq!(checks.checks.len(), 2, "both test kids are published");
-
-            let status = backend.get_status(&m, mode).await.unwrap().unwrap();
-            assert_eq!((status.sessions, status.head, status.epoch), (1, consumed.seq, 0));
-            assert_eq!(status.config.authorized, vec![node]);
         }
+        let checks = backend.get_key_checks(&m).await.unwrap().unwrap();
+        assert_eq!(checks.checks.len(), 2, "both test kids are published");
+
+        let status = backend.get_status(&m).await.unwrap().unwrap();
+        assert_eq!((status.sessions, status.head, status.epoch), (1, consumed.seq, 0));
+        assert_eq!(status.config.authorized, vec![node]);
+
         // An invalid argument is the canister's typed answer too.
         let too_many = vec![key(1); 101];
         let invalid = backend.get_sessions(&m, too_many, ReadMode::Query).await.unwrap();
-        assert!(matches!(invalid, Err(CommonError::InvalidArgument(_))));
+        assert!(matches!(invalid, Err(err) if err.is(CommonErrorCase::InvalidArgument)));
 
         expect_calls(
             &registry,
@@ -640,21 +761,19 @@ mod tests {
                 ("consume_code/update/ok", 1),
                 ("consume_code/update/canister_error", 1),
                 ("touch_sessions/update/ok", 1),
-                ("get_sessions/query/ok", 1),
-                ("get_sessions/query/canister_error", 1),
+                ("get_sessions_non_replicated/query/ok", 1),
+                ("get_sessions_non_replicated/query/canister_error", 1),
                 ("get_sessions/replicated/ok", 1),
-                ("list_changes/query/ok", 1),
+                ("list_changes_non_replicated/query/ok", 1),
                 ("list_changes/replicated/ok", 1),
-                ("get_key_checks/query/ok", 1),
                 ("get_key_checks/replicated/ok", 1),
-                ("get_status/query/ok", 1),
                 ("get_status/replicated/ok", 1),
             ],
         );
     }
 
-    /// Queries reach the method, which answers the typed `Unauthorized`;
-    /// updates and replicated reads are refused before it, by the canister's
+    /// Queries (the two hint twins) reach the method, which answers the typed
+    /// `Unauthorized`; update calls are refused before it, by the canister's
     /// `inspect_message`, which reaches the node as a reject.
     #[tokio::test]
     async fn an_unauthorized_caller_is_refused() {
@@ -665,22 +784,24 @@ mod tests {
         let (m, registry) = metrics();
         let now = clock.now_s();
 
+        let unauthorized = CommonError::of(CommonErrorCase::Unauthorized);
         let got = stranger.get_sessions(&m, vec![key(1)], ReadMode::Query).await.unwrap();
-        assert_eq!(got, Err(CommonError::Unauthorized));
+        assert_eq!(got, Err(unauthorized.clone()));
         let page =
             stranger.list_changes(&m, ListChangesArg { after: 0, limit: None }, ReadMode::Query);
-        assert_eq!(page.await.unwrap(), Err(CommonError::Unauthorized));
-        assert_eq!(
-            stranger.get_status(&m, ReadMode::Query).await.unwrap(),
-            Err(CommonError::Unauthorized)
-        );
+        assert_eq!(page.await.unwrap(), Err(unauthorized.clone()));
 
         for result in [
             stranger.put_session(&m, put_arg(1, now)).await.map(|_| ()),
             stranger.consume_code(&m, consume_arg(1)).await.map(|_| ()),
             stranger.touch_sessions(&m, vec![]).await.map(|_| ()),
             stranger.get_sessions(&m, vec![], ReadMode::Replicated).await.map(|_| ()),
-            stranger.get_key_checks(&m, ReadMode::Replicated).await.map(|_| ()),
+            stranger
+                .list_changes(&m, ListChangesArg { after: 0, limit: None }, ReadMode::Replicated)
+                .await
+                .map(|_| ()),
+            stranger.get_key_checks(&m).await.map(|_| ()),
+            stranger.get_status(&m).await.map(|_| ()),
         ] {
             assert!(matches!(&result, Err(CallError::Reject(d)) if d.contains("inspect_message")));
         }
@@ -688,24 +809,25 @@ mod tests {
 
         // The controller may read the status and the key checks, not sessions.
         let operator = Backend::memory(&canister, canister.controller());
-        assert!(operator.get_status(&m, ReadMode::Replicated).await.unwrap().is_ok());
-        assert!(operator.get_key_checks(&m, ReadMode::Query).await.unwrap().is_ok());
+        assert!(operator.get_status(&m).await.unwrap().is_ok());
+        assert!(operator.get_key_checks(&m).await.unwrap().is_ok());
         let got = operator.get_sessions(&m, vec![], ReadMode::Query).await.unwrap();
-        assert_eq!(got, Err(CommonError::Unauthorized));
+        assert_eq!(got, Err(unauthorized));
 
         expect_calls(
             &registry,
             &[
-                ("get_sessions/query/unauthorized", 2),
-                ("list_changes/query/unauthorized", 1),
-                ("get_status/query/unauthorized", 1),
+                ("get_sessions_non_replicated/query/unauthorized", 2),
+                ("list_changes_non_replicated/query/unauthorized", 1),
                 ("put_session/update/reject", 1),
                 ("consume_code/update/reject", 1),
                 ("touch_sessions/update/reject", 1),
                 ("get_sessions/replicated/reject", 1),
+                ("list_changes/replicated/reject", 1),
                 ("get_key_checks/replicated/reject", 1),
+                ("get_status/replicated/reject", 1),
                 ("get_status/replicated/ok", 1),
-                ("get_key_checks/query/ok", 1),
+                ("get_key_checks/replicated/ok", 1),
             ],
         );
     }
@@ -719,7 +841,7 @@ mod tests {
 
         canister.set_delay(Duration::from_millis(20));
         let patient = Backend::memory(&canister, node).with_call_timeout(Duration::from_secs(5));
-        assert!(patient.get_status(&m, ReadMode::Query).await.unwrap().is_ok());
+        assert!(patient.get_status(&m).await.unwrap().is_ok());
 
         canister.set_delay(Duration::from_secs(5));
         let hasty = Backend::memory(&canister, node).with_call_timeout(Duration::from_millis(20));
@@ -736,7 +858,7 @@ mod tests {
         expect_calls(
             &registry,
             &[
-                ("get_status/query/ok", 1),
+                ("get_status/replicated/ok", 1),
                 ("put_session/update/timeout", 1),
                 ("get_sessions/replicated/ok", 1),
             ],
@@ -752,10 +874,11 @@ mod tests {
         let (m, registry) = metrics();
         let arg = || ListChangesArg { after: 0, limit: None };
 
-        canister.fail_next(method::LIST_CHANGES, None, 1, CallError::Decode);
-        canister.fail_next(method::LIST_CHANGES, None, 1, CallError::Timeout);
-        canister.fail_next(method::LIST_CHANGES, None, 1, CallError::Transport("cut".into()));
-        canister.fail_next(method::LIST_CHANGES, None, 1, CallError::Reject("stopped".into()));
+        let twin = method::LIST_CHANGES_NON_REPLICATED;
+        canister.fail_next(twin, None, 1, CallError::Decode);
+        canister.fail_next(twin, None, 1, CallError::Timeout);
+        canister.fail_next(twin, None, 1, CallError::Transport("cut".into()));
+        canister.fail_next(twin, None, 1, CallError::Reject("stopped".into()));
         for expected in [
             CallError::Decode,
             CallError::Timeout,
@@ -769,11 +892,11 @@ mod tests {
         expect_calls(
             &registry,
             &[
-                ("list_changes/query/decode", 1),
-                ("list_changes/query/timeout", 1),
-                ("list_changes/query/transport", 1),
-                ("list_changes/query/reject", 1),
-                ("list_changes/query/ok", 1),
+                ("list_changes_non_replicated/query/decode", 1),
+                ("list_changes_non_replicated/query/timeout", 1),
+                ("list_changes_non_replicated/query/transport", 1),
+                ("list_changes_non_replicated/query/reject", 1),
+                ("list_changes_non_replicated/query/ok", 1),
             ],
         );
     }
@@ -791,14 +914,17 @@ mod tests {
         let (m, registry) = metrics();
 
         let started = Instant::now();
-        let query = backend.get_status(&m, ReadMode::Query).await;
+        let query = backend.get_sessions(&m, vec![], ReadMode::Query).await;
         assert!(matches!(query, Err(CallError::Transport(_))), "{query:?}");
         let update = backend.touch_sessions(&m, vec![]).await;
         assert!(matches!(update, Err(CallError::Transport(_))), "{update:?}");
         assert!(started.elapsed() < Duration::from_secs(5), "refused, not timed out");
         expect_calls(
             &registry,
-            &[("get_status/query/transport", 1), ("touch_sessions/update/transport", 1)],
+            &[
+                ("get_sessions_non_replicated/query/transport", 1),
+                ("touch_sessions/update/transport", 1),
+            ],
         );
     }
 

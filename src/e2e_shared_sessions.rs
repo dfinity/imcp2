@@ -77,10 +77,11 @@ use ic_agent::identity::BasicIdentity;
 use ic_agent::Identity as _;
 use imcp2_core::identities::IiInstance;
 use imcp2_session_api::{
-    idle_deadline, method, Config, ConfigPatch, ConfigResult, ConsumeCodeArg, ConsumeCodeResult,
-    GetSessionsResult, InstallArg, Key, KeyCheck, KeyChecks, KeyChecksResult, ListChangesArg,
-    ListChangesResult, Lookup, PutSessionArg, PutSessionResult, SessionRecord, Status,
-    StatusResult, ABANDON_AFTER, MIN_IDLE_TIMEOUT, REASON_IDLE,
+    idle_deadline, CommonError, CommonErrorCase, Config, ConfigPatch, ConfigResult, ConsumeCodeArg,
+    ConsumeCodeResult, GetKeyChecksArg, GetSessionsArg, GetSessionsResult, GetStatusArg,
+    InstallArg, Key, KeyChecks, KeyChecksResult, ListChangesArg, ListChangesResult, Lookup,
+    PutSessionArg, PutSessionResult, SessionRecord, SetKeyCheckArg, Status, StatusResult,
+    ABANDON_AFTER, MIN_IDLE_TIMEOUT, REASON_IDLE,
 };
 use pocket_ic::nonblocking::{query_candid_as, update_candid_as, PocketIc};
 use pocket_ic::{ErrorCode, PocketIcBuilder, RejectResponse};
@@ -89,6 +90,7 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 use zeroize::Zeroizing;
 
+use crate::shared::backend::method;
 use crate::shared::codec::{RecordPayload, TokenPayload};
 use crate::shared::keys::{self, at_bind, code_lock, code_proof, put_op, record_key, s_seed};
 use crate::shared::resolve::Resolution;
@@ -226,17 +228,21 @@ impl SessionCanister {
         self.status_as(pic, self.controller).await.expect("get_status as the controller")
     }
 
-    /// `get_status` as `caller`.
+    /// `get_status` (an update) as `caller`, whom `inspect_message` admits.
     async fn status_as(&self, pic: &PocketIc, caller: Principal) -> StatusResult {
         let (result,): (StatusResult,) =
-            query_candid_as(pic, self.id, caller, method::GET_STATUS, ()).await.expect("query");
+            update_candid_as(pic, self.id, caller, method::GET_STATUS, (GetStatusArg {},))
+                .await
+                .expect("get_status call");
         result
     }
 
-    /// `get_key_checks` as `caller`.
+    /// `get_key_checks` (an update) as `caller`, whom `inspect_message` admits.
     async fn key_checks_as(&self, pic: &PocketIc, caller: Principal) -> KeyChecksResult {
         let (result,): (KeyChecksResult,) =
-            query_candid_as(pic, self.id, caller, method::GET_KEY_CHECKS, ()).await.expect("query");
+            update_candid_as(pic, self.id, caller, method::GET_KEY_CHECKS, (GetKeyChecksArg {},))
+                .await
+                .expect("get_key_checks call");
         result
     }
 
@@ -252,16 +258,12 @@ impl SessionCanister {
     /// Publish the key check of `kid` of `keys`, as an operator does with
     /// `imcp2 shared-key-check` and `admin_set_key_check`.
     async fn publish_key_check(&self, pic: &PocketIc, keys: &SealingKeys, kid: u8) -> KeyChecks {
-        let check = KeyCheck { kid, check: keys.key_check(kid).expect("a keyring kid").to_vec() };
-        let (result,): (KeyChecksResult,) = update_candid_as(
-            pic,
-            self.id,
-            self.controller,
-            method::ADMIN_SET_KEY_CHECK,
-            (check, false),
-        )
-        .await
-        .expect("admin_set_key_check call");
+        let check = keys.key_check(kid).expect("a keyring kid").to_vec();
+        let arg = SetKeyCheckArg { kid, check, replace: None };
+        let (result,): (KeyChecksResult,) =
+            update_candid_as(pic, self.id, self.controller, method::ADMIN_SET_KEY_CHECK, (arg,))
+                .await
+                .expect("admin_set_key_check call");
         result.expect("admin_set_key_check accepted")
     }
 
@@ -288,13 +290,19 @@ impl SessionCanister {
         result.expect("consume_code accepted")
     }
 
-    /// `get_sessions(keys)` (a query) as the authorized `caller`.
+    /// `get_sessions(keys)` (the update, agreed by consensus) as the
+    /// authorized `caller`.
     async fn lookup(&self, pic: &PocketIc, caller: Principal, keys: &[&[u8]]) -> Vec<Lookup> {
         let keys: Vec<Key> = keys.iter().map(|key| key.to_vec()).collect();
-        let (result,): (GetSessionsResult,) =
-            query_candid_as(pic, self.id, caller, method::GET_SESSIONS, (keys,))
-                .await
-                .expect("get_sessions query");
+        let (result,): (GetSessionsResult,) = update_candid_as(
+            pic,
+            self.id,
+            caller,
+            method::GET_SESSIONS,
+            (GetSessionsArg { keys },),
+        )
+        .await
+        .expect("get_sessions call");
         result.expect("get_sessions as an authorized node").items
     }
 
@@ -547,10 +555,10 @@ fn assert_refused_at_ingress(reject: &RejectResponse, what: &str) {
 }
 
 /// The module enforces the plan's access rules: data methods for the
-/// authorized nodes only (queries included, with a typed `Unauthorized`),
-/// status and key checks also for controllers, admin methods for controllers
-/// only, and anonymous never; `inspect_message` turns away the ingress a
-/// method would refuse before the canister pays for it.
+/// authorized nodes only (the query twins included, with a typed
+/// `Unauthorized`), status and key checks also for controllers, admin methods
+/// for controllers only, and anonymous never; `inspect_message` turns away the
+/// ingress a method would refuse before the canister pays for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_canister_admits_only_its_nodes_and_controllers() {
     let Some(artifacts) =
@@ -589,25 +597,44 @@ async fn the_canister_admits_only_its_nodes_and_controllers() {
     assert!(consumed.seq > 0 && consumed.consumed_at.is_some(), "{consumed:?}");
     assert!(canister.status_as(&pic, a).await.is_ok());
     assert!(canister.key_checks_as(&pic, b).await.is_ok());
-    let (page,): (ListChangesResult,) = query_candid_as(
+    let first_page = ListChangesArg { after: 0, limit: None };
+    let (page,): (ListChangesResult,) =
+        update_candid_as(&pic, canister.id, a, method::LIST_CHANGES, (first_page.clone(),))
+            .await
+            .expect("list_changes call");
+    assert_eq!(page.expect("the feed").changes.len(), 1);
+    // The query twins give the same answers (one replica here).
+    let (hint,): (ListChangesResult,) =
+        query_candid_as(&pic, canister.id, a, method::LIST_CHANGES_NON_REPLICATED, (first_page,))
+            .await
+            .expect("list_changes_non_replicated query");
+    assert_eq!(hint.expect("the feed").changes.len(), 1);
+    let keys: Vec<Key> = vec![session.put.key.clone()];
+    let (hint,): (GetSessionsResult,) = query_candid_as(
         &pic,
         canister.id,
-        a,
-        method::LIST_CHANGES,
-        (ListChangesArg { after: 0, limit: None },),
+        b,
+        method::GET_SESSIONS_NON_REPLICATED,
+        (GetSessionsArg { keys: keys.clone() },),
     )
     .await
-    .expect("list_changes query");
-    assert_eq!(page.expect("the feed").changes.len(), 1);
+    .expect("get_sessions_non_replicated query");
+    assert_eq!(hint.expect("a lookup").items, canister.lookup(&pic, b, &[&keys[0]]).await);
 
-    // Everyone else's ingress to a data or admin method is turned away by
-    // inspect_message, and their queries are answered `Unauthorized`.
+    // Everyone else's ingress to a data, status or admin method is turned
+    // away by inspect_message, and their queries are answered `Unauthorized`.
     let put = Encode!(&OpaqueSession::new(ns, now + 3_600).put).expect("encode");
     let empty_patch = Encode!(&ConfigPatch::default()).expect("encode");
+    let no_status = Encode!(&GetStatusArg {}).expect("encode");
+    let no_checks = Encode!(&GetKeyChecksArg {}).expect("encode");
     let refusals = [
         (stranger(), method::PUT_SESSION, &put, "a stranger's put"),
         (Principal::anonymous(), method::PUT_SESSION, &put, "an anonymous put"),
         (controller(), method::PUT_SESSION, &put, "a controller's put (controllers hold no data)"),
+        (stranger(), method::GET_STATUS, &no_status, "a stranger's status read"),
+        (Principal::anonymous(), method::GET_STATUS, &no_status, "an anonymous status read"),
+        (stranger(), method::GET_KEY_CHECKS, &no_checks, "a stranger's key-check read"),
+        (Principal::anonymous(), method::GET_KEY_CHECKS, &no_checks, "an anonymous key-check read"),
         (stranger(), method::ADMIN_UPDATE_CONFIG, &empty_patch, "a stranger's admin call"),
         (a, method::ADMIN_UPDATE_CONFIG, &empty_patch, "a node's admin call"),
         (
@@ -624,33 +651,32 @@ async fn the_canister_admits_only_its_nodes_and_controllers() {
             .expect_err(&format!("{what} must be refused"));
         assert_refused_at_ingress(&reject, what);
     }
-    let keys: Vec<Key> = vec![session.put.key.clone()];
+    let unauthorized = CommonError::of(CommonErrorCase::Unauthorized);
     for (caller, what) in [
         (stranger(), "a stranger"),
         (Principal::anonymous(), "anonymous"),
         (controller(), "the controller"),
     ] {
-        let (lookup,): (GetSessionsResult,) =
-            query_candid_as(&pic, canister.id, caller, method::GET_SESSIONS, (keys.clone(),))
-                .await
-                .expect("get_sessions query");
-        assert_eq!(
-            lookup,
-            Err(imcp2_session_api::CommonError::Unauthorized),
-            "{what} reads no session"
-        );
-    }
-    for (caller, what) in [(stranger(), "a stranger"), (Principal::anonymous(), "anonymous")] {
-        assert_eq!(
-            canister.status_as(&pic, caller).await,
-            Err(imcp2_session_api::CommonError::Unauthorized),
-            "{what} reads no status"
-        );
-        assert_eq!(
-            canister.key_checks_as(&pic, caller).await,
-            Err(imcp2_session_api::CommonError::Unauthorized),
-            "{what} reads no key checks"
-        );
+        let (lookup,): (GetSessionsResult,) = query_candid_as(
+            &pic,
+            canister.id,
+            caller,
+            method::GET_SESSIONS_NON_REPLICATED,
+            (GetSessionsArg { keys: keys.clone() },),
+        )
+        .await
+        .expect("get_sessions_non_replicated query");
+        assert_eq!(lookup, Err(unauthorized.clone()), "{what} reads no session");
+        let (page,): (ListChangesResult,) = query_candid_as(
+            &pic,
+            canister.id,
+            caller,
+            method::LIST_CHANGES_NON_REPLICATED,
+            (ListChangesArg { after: 0, limit: None },),
+        )
+        .await
+        .expect("list_changes_non_replicated query");
+        assert_eq!(page, Err(unauthorized.clone()), "{what} reads no feed");
     }
 
     // Anonymous can never be authorized, and a refused patch changes nothing.
@@ -666,10 +692,10 @@ async fn the_canister_admits_only_its_nodes_and_controllers() {
     )
     .await
     .expect("admin_update_config call");
-    assert!(
-        matches!(refused, Err(imcp2_session_api::CommonError::InvalidArgument(ref m)) if m.contains("anonymous")),
-        "{refused:?}"
-    );
+    let invalid = |err: &CommonError| {
+        err.is(CommonErrorCase::InvalidArgument) && err.err_str.contains("anonymous")
+    };
+    assert!(matches!(refused, Err(ref err) if invalid(err)), "{refused:?}");
     assert_eq!(canister.status(&pic).await.config.authorized, vec![a, b]);
 
     // A node taken off the allow-list is refused from then on.
@@ -681,10 +707,11 @@ async fn the_canister_admits_only_its_nodes_and_controllers() {
         .await
         .expect_err("a node removed from the allow-list");
     assert_refused_at_ingress(&reject, "a node removed from the allow-list");
-    assert_eq!(
-        canister.status_as(&pic, b).await,
-        Err(imcp2_session_api::CommonError::Unauthorized)
-    );
+    let reject = pic
+        .update_call(canister.id, b, method::GET_STATUS, no_status.clone())
+        .await
+        .expect_err("a status read by a node removed from the allow-list");
+    assert_refused_at_ingress(&reject, "a status read by a node removed from the allow-list");
     pic.drop().await;
 }
 
