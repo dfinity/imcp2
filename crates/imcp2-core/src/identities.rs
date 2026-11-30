@@ -319,7 +319,8 @@ struct Session {
     /// call is the authoritative "session over" signal.
     grant_expiration_ns: Option<u64>,
     /// Set when II answered an update call signed with the session key
-    /// (`mcp_prepare_delegation`) with `Unauthorized` while the recorded grant
+    /// (`mcp_prepare_delegation` for an app's default account, see
+    /// [`Identities::prepare_reply`]) with `Unauthorized` while the recorded grant
     /// was still live ([`Identities::end_grant`]): the grant is gone before
     /// `grant_expiration_ns`. II holds at most one grant per identity, so a
     /// newer connection replaces this one; revoking MCP access at id.ai deletes
@@ -739,6 +740,25 @@ impl Identities {
                 reason = "grant gone at Internet Identity",
                 "session closed"
             );
+        }
+    }
+
+    /// II's answer to `mcp_prepare_delegation` for `account_number`, as
+    /// [`Self::ii_reply`] makes of it where an `Unauthorized` can mean nothing
+    /// but a grant gone: for the default account (`None`), which II always
+    /// resolves. For a named account (`Some(n)`), II also answers
+    /// `Unauthorized` when that account does not exist (any more) — a stale
+    /// number, such as one a long deploy pinned before the user removed the
+    /// account — so its refusal is reported without ending the session.
+    async fn prepare_reply(
+        &self,
+        session_id: &str,
+        account_number: Option<u64>,
+        reply: PrepareReply,
+    ) -> Result<PreparedDelegation, String> {
+        match account_number {
+            None => self.ii_reply(session_id, reply).await,
+            Some(_) => reply.map_err(map_delegation_error),
         }
     }
 
@@ -1330,7 +1350,7 @@ impl Identities {
             .map_err(|e| format!("mcp_prepare_delegation failed: {e}"))?;
         let prepared = Decode!(&prepared, PrepareReply)
             .map_err(|e| format!("could not decode prepare reply: {e}"))?;
-        let prepared = self.ii_reply(session_id, prepared).await?;
+        let prepared = self.prepare_reply(session_id, account_number, prepared).await?;
 
         // mcp_get_delegation(target_origin, opt account_number, session_key, expiration)
         //   -> variant { Ok: SignedDelegation; Err: AccountDelegationError } query
@@ -2421,6 +2441,32 @@ mod tests {
         ids.set_grant_expiration("replaced", future).await;
         assert_eq!(ids.live_session_count().await, 2);
         assert!(ids.session_signer("replaced").await.is_ok());
+    }
+
+    // II also refuses a named account that no longer exists with `Unauthorized`
+    // (a stale number, e.g. one a long deploy pinned before the user removed
+    // the account). That says nothing about the grant, so only a refused
+    // prepare for the default account — which II always resolves — closes the
+    // session; a named account's refusal is reported and the session kept.
+    #[tokio::test]
+    async fn only_a_default_account_refusal_ends_the_session() {
+        let ids = test_ids();
+        let future = now_ns() + 3_600_000_000_000;
+        ids.set_grant_expiration("sess", future).await;
+        let unauthorized = || {
+            Err::<PreparedDelegation, _>(AccountDelegationError::Unauthorized(
+                Principal::anonymous(),
+            ))
+        };
+
+        let err = ids.prepare_reply("sess", Some(3), unauthorized()).await.err();
+        assert_eq!(err.as_deref(), Some(RECONNECT_MSG), "reported as before");
+        assert_eq!(ids.live_session_count().await, 1, "but the session stays open");
+        assert!(ids.session_signer("sess").await.is_ok());
+
+        let err = ids.prepare_reply("sess", None, unauthorized()).await.err();
+        assert_eq!(err.as_deref(), Some(RECONNECT_MSG));
+        assert_eq!(ids.live_session_count().await, 0, "the default account's ends it");
     }
 
     // A derivation holds no lock across its II round trips, so one that began

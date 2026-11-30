@@ -1119,8 +1119,10 @@ newer connection from the same identity (another client, or a reconnect)
 replaces it, and revoking MCP access at id.ai deletes it. II tells the server
 neither, so such a session keeps counting until II answers `Unauthorized` to the
 update call (`mcp_prepare_delegation`) the server makes, signed with the session
-key, whenever it needs a fresh per-app identity for the user (acting as their
-app account, `get_app_principal`) — the first point the server can know. That
+key, whenever it needs a fresh per-app identity for the user's default account
+at an app (acting as it, `get_app_principal`) — the first point the server can
+know. A named account's refusal does not count, since II gives the same answer
+when that account no longer exists. That
 closes the session: it leaves `live_sessions` at once, and further calls needing
 the user's identity get the reconnect message without asking II again. Queries
 (`mcp_get_accounts`, `mcp_get_delegation`) do not close it: a single replica
