@@ -78,8 +78,9 @@
 
 use std::{
     cell::Cell,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, HashSet},
     fmt,
+    hash::BuildHasher,
     io::Read,
     sync::{Arc, Mutex, PoisonError},
 };
@@ -145,6 +146,15 @@ pub const MAX_BUNDLE_ENTRIES: usize = 250_000;
 /// past which no path can be created anyway. Counting the directories a path
 /// implies costs a lookup per component, so the path is held to a length first.
 pub const MAX_ENTRY_PATH_BYTES: usize = 4096;
+
+/// The most of the decompressed stream that may be read between one entry's
+/// contents and the next's: the padding, the header, and the members a long
+/// name, a link or extended attributes put before it (GNU long name and long
+/// link, PAX). `tar` reads such a member whole into memory before it yields
+/// the entry, so this, not the stream's own bound, is what it may hold of
+/// one; a name is no longer than [`MAX_ENTRY_PATH_BYTES`], and this covers it
+/// with room for the rest.
+const MAX_ENTRY_FRAMING_BYTES: u64 = 16 * MAX_ENTRY_PATH_BYTES as u64;
 
 /// What loading the project may read in all: the manifests, and the argument
 /// and variable files the loader reads into each canister. Each read is
@@ -1222,6 +1232,10 @@ fn confined(into: &Utf8Path) -> Result<BundleFs, ExtractError> {
 struct Meter {
     archive: Cell<u64>,
     tripped: Cell<Option<ExtractError>>,
+    /// While `tar` reads up to the next entry, what of the decompressed
+    /// stream it may still read ([`MAX_ENTRY_FRAMING_BYTES`]); `None` while
+    /// an entry's own contents are read.
+    framing: Cell<Option<u64>>,
 }
 
 impl Meter {
@@ -1304,26 +1318,36 @@ fn extract_stream<R: Read>(
         ))
     };
     // The directories that exist so far, written as entries or implied by
-    // the paths of earlier ones, relative to the root.
-    let mut dirs: BTreeSet<Utf8PathBuf> = BTreeSet::new();
-    for entry in archive.entries().map_err(unreadable)? {
+    // the paths of earlier ones, relative to the root. Each is kept as a
+    // hash of its path under this process's random key, not as the path: a
+    // directory is charged `ENTRY_BYTES`, and its path may be four times that.
+    let keyed = std::collections::hash_map::RandomState::new();
+    let mut dirs: HashSet<u64> = HashSet::new();
+    let mut entries = archive.entries().map_err(unreadable)?;
+    loop {
+        // What `tar` reads to reach the next entry, long names and extended
+        // headers included, is held to its own small bound.
+        meter.framing.set(Some(MAX_ENTRY_FRAMING_BYTES));
+        let entry = entries.next();
+        meter.framing.set(None);
+        let Some(entry) = entry else { break };
         let mut entry = entry.map_err(unreadable)?;
         objects += 1;
         if objects > max_entries {
             return Err(too_many());
         }
         let kind = entry.header().entry_type();
+        let len = entry.path_bytes().len();
+        if len > MAX_ENTRY_PATH_BYTES {
+            return Err(ExtractError::NotABundle(format!(
+                "an archive entry's path is {len} bytes long, more than the \
+                 {MAX_ENTRY_PATH_BYTES} a path can be"
+            )));
+        }
         let path = entry.path().map_err(unreadable)?.into_owned();
         let path = Utf8PathBuf::from_path_buf(path).map_err(|p| {
             ExtractError::NotABundle(format!("the archive entry '{}' is not UTF-8", p.display()))
         })?;
-        if path.as_str().len() > MAX_ENTRY_PATH_BYTES {
-            return Err(ExtractError::NotABundle(format!(
-                "an archive entry's path is {} bytes long, more than the {MAX_ENTRY_PATH_BYTES} \
-                 a path can be",
-                path.as_str().len()
-            )));
-        }
         if !(kind.is_file() || kind.is_dir()) {
             return Err(ExtractError::NotABundle(format!(
                 "the archive entry '{path}' is not a regular file or directory ({kind:?}), which \
@@ -1360,12 +1384,12 @@ fn extract_stream<R: Read>(
         // The parents this entry implies that nothing before it did. A known
         // directory's own parents are known too, so the walk up stops at the
         // first one.
-        let implied: Vec<Utf8PathBuf> = rel
+        let implied: Vec<u64> = rel
             .ancestors()
             .skip(1)
             .filter(|dir| !dir.as_str().is_empty())
-            .take_while(|dir| !dirs.contains(*dir))
-            .map(Utf8Path::to_path_buf)
+            .map(|dir| keyed.hash_one(dir))
+            .take_while(|dir| !dirs.contains(dir))
             .collect();
         objects = objects.saturating_add(implied.len());
         if objects > max_entries {
@@ -1391,9 +1415,12 @@ fn extract_stream<R: Read>(
             })?;
             dirs.extend(implied);
             if kind.is_dir() {
-                dirs.insert(rel);
+                dirs.insert(keyed.hash_one(rel.as_path()));
             }
         }
+        // Whatever of the entry was not written (a directory's) is read
+        // here, where it was counted, not skipped on the way to the next.
+        std::io::copy(&mut entry, &mut std::io::sink()).map_err(unreadable)?;
     }
     // The rest of the stream is read through, both limits still holding: an
     // archive ends in padding, and may be followed by more, and a sender
@@ -1476,6 +1503,18 @@ impl<R: Read> Read for Limited<'_, R> {
                 Some((meter, limit)) => meter.trip(ExtractError::ExtractsTooLarge(limit)),
                 None => std::io::Error::other("more than the limit"),
             });
+        }
+        if let Some((meter, _)) = self.tripped {
+            if let Some(left) = meter.framing.get() {
+                if n as u64 > left {
+                    return Err(meter.trip(ExtractError::NotABundle(format!(
+                        "an archive entry's header, with its long name or extended attributes, \
+                         comes to more than {MAX_ENTRY_FRAMING_BYTES} bytes, more than a bundle \
+                         ever has"
+                    ))));
+                }
+                meter.framing.set(Some(left - n as u64));
+            }
         }
         self.left -= n as u64;
         Ok(n)
@@ -2056,6 +2095,39 @@ mod tests {
         let err = extract_bundle(&bytes, &into).unwrap_err();
         assert!(err.contains("bytes long"), "{err}");
         assert!(!into.join("a").exists());
+    }
+
+    // A long name, long link or PAX header `tar` would read whole into memory
+    // before the entry it describes is refused once it passes the framing
+    // bound, however much of the stream's own budget is left.
+    #[test]
+    fn an_oversized_long_name_or_extended_header_is_refused() {
+        for kind in
+            [tar::EntryType::GNULongName, tar::EntryType::GNULongLink, tar::EntryType::XHeader]
+        {
+            let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(
+                Vec::new(),
+                flate2::Compression::fast(),
+            ));
+            let payload = vec![b'a'; 1024 * 1024];
+            let mut header = tar::Header::new_gnu();
+            header.set_path("././@LongLink").unwrap();
+            header.set_entry_type(kind);
+            header.set_size(payload.len() as u64);
+            header.set_cksum();
+            archive.append(&header, &payload[..]).unwrap();
+            let mut header = tar::Header::new_gnu();
+            header.set_path(PROJECT_MANIFEST).unwrap();
+            header.set_size(0);
+            header.set_mode(0o644);
+            header.set_cksum();
+            archive.append(&header, &b""[..]).unwrap();
+            let bytes = archive.into_inner().unwrap().finish().unwrap();
+            let (_dir, into) = scratch();
+            let err = extract_bundle(&bytes, &into).unwrap_err();
+            assert!(err.contains("long name or extended attributes"), "{kind:?}: {err}");
+            assert!(!into.join(PROJECT_MANIFEST).exists());
+        }
     }
 
     /// A gzipped tar of empty regular files at the given paths.
