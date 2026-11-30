@@ -711,8 +711,9 @@ impl Identities {
     /// id.ai; see [`Session::grant_gone`]). From here the session is off the
     /// live gauge, signing refuses with [`RECONNECT_MSG`] without asking II
     /// again, and its cached per-app delegations are dropped — and kept out:
-    /// a derivation still in flight cannot cache its result afterwards
-    /// ([`Self::store`]), and none is served ([`Self::cached_fresh`]).
+    /// a derivation still in flight neither caches nor returns its result
+    /// afterwards ([`Self::accept_derived`]), and none is served
+    /// ([`Self::cached_fresh`]).
     ///
     /// Only a session holding a live grant is changed, and it logs its "session
     /// closed" here, once: the reaper later removes the entry silently. One
@@ -875,9 +876,13 @@ impl Identities {
         let now = now_ns();
         // Scope the write lock to the mutation only: release it BEFORE logging so
         // a slow log sink can't block other readers/writers of the session map.
-        let (closed, abandoned) = {
+        let (closed, abandoned, removed) = {
             let mut sessions = self.sessions.write().await;
-            prune_stale(&mut sessions, now)
+            let before = sessions.len();
+            let (closed, abandoned) = prune_stale(&mut sessions, now);
+            // Counted off the map itself: a session closed early (`end_grant`)
+            // is removed here without being listed as closed.
+            (closed, abandoned, before - sessions.len())
         };
         for sid in &closed {
             tracing::info!(instance = self.instance.name, session_id = %sid, "session closed");
@@ -892,7 +897,7 @@ impl Identities {
                 "abandoned connects reaped"
             );
         }
-        closed.len() + abandoned.len()
+        removed
     }
 
     /// This session's known access level: `Some(true)` = read-only, `Some(false)`
@@ -1205,9 +1210,23 @@ impl Identities {
 
         // Otherwise derive a fresh one on demand against the II canister.
         let app = self.derive_app_delegation(session_id, domain, account_number).await?;
+        self.accept_derived(session_id, domain, account_number, app).await
+    }
+
+    /// Cache a freshly derived delegation and hand back the identity it signs
+    /// as, with the account it resolved to — unless the session was closed
+    /// while it was being derived ([`Self::store`]): then the caller gets
+    /// [`RECONNECT_MSG`], not a signer for a grant II has already ended.
+    async fn accept_derived(
+        &self,
+        session_id: &str,
+        domain: &str,
+        account_number: Option<u64>,
+        app: AppDelegation,
+    ) -> Result<(DelegatedIdentity, Option<u64>), String> {
         let identity = build_identity(&app)?;
         let resolved = app.account_number;
-        self.store(session_id, domain, account_number, app).await;
+        self.store(session_id, domain, account_number, app).await?;
         Ok((identity, resolved))
     }
 
@@ -1236,17 +1255,24 @@ impl Identities {
         })
     }
 
+    /// Cache a derived delegation for `(domain, account_number)`. Refused with
+    /// [`RECONNECT_MSG`], caching nothing, when the session was closed
+    /// ([`Self::end_grant`]) while the delegation was being derived: the
+    /// derivation began before II reported the grant gone and finished after,
+    /// and its result must not be used — the caller returns the error instead.
+    /// A session no longer in the map is no error, as before.
     async fn store(
         &self,
         session_id: &str,
         domain: &str,
         account_number: Option<u64>,
         app: AppDelegation,
-    ) {
+    ) -> Result<(), String> {
         let mut sessions = self.sessions.write().await;
-        // A derivation that began before II reported the grant gone may finish
-        // after `end_grant` emptied the cache: its result is not cached.
-        if let Some(s) = sessions.get_mut(session_id).filter(|s| !s.grant_gone) {
+        if let Some(s) = sessions.get_mut(session_id) {
+            if s.grant_gone {
+                return Err(RECONNECT_MSG.to_string());
+            }
             let key = (domain.to_string(), account_number);
             // Bound the per-session cache before growing it. Only a NEW key can
             // grow the map — refreshing an existing origin/account just replaces
@@ -1256,6 +1282,7 @@ impl Identities {
             }
             s.app_delegations.insert(key, app);
         }
+        Ok(())
     }
 
     /// Derive a fresh per-app account delegation by calling II's
@@ -1394,7 +1421,7 @@ impl Identities {
         self.ensure_session(session_id).await?;
         self.set_grant_expiration(session_id, expiration).await;
         // Keyed the way every reader keys it: the canonical origin.
-        self.store(session_id, &target_origin(domain), None, app).await;
+        self.store(session_id, &target_origin(domain), None, app).await?;
         Ok(principal)
     }
 }
@@ -2273,14 +2300,17 @@ mod tests {
                 None,
                 app_delegation(base + i * 1_000_000_000),
             )
-            .await;
+            .await
+            .expect("a live session caches");
         }
         assert_eq!(
             ids.sessions.read().await.get("sess").expect("session").app_delegations.len(),
             MAX_APP_DELEGATIONS
         );
 
-        ids.store("sess", "one-more.example", None, app_delegation(base + 9_999_000_000_000)).await;
+        ids.store("sess", "one-more.example", None, app_delegation(base + 9_999_000_000_000))
+            .await
+            .expect("a live session caches");
 
         {
             let sessions = ids.sessions.read().await;
@@ -2297,7 +2327,9 @@ mod tests {
         }
 
         // Refreshing an EXISTING origin/account replaces its entry, evicting nothing.
-        ids.store("sess", "app1.example", None, app_delegation(base + 9_999_000_000_000)).await;
+        ids.store("sess", "app1.example", None, app_delegation(base + 9_999_000_000_000))
+            .await
+            .expect("a live session caches");
         assert_eq!(
             ids.sessions.read().await.get("sess").expect("session").app_delegations.len(),
             MAX_APP_DELEGATIONS
@@ -2393,33 +2425,49 @@ mod tests {
 
     // A derivation holds no lock across its II round trips, so one that began
     // before II reported the grant gone can finish after `end_grant` emptied
-    // the cache. Its late `store` must not put a delegation back, and a closed
-    // session must not serve one from its cache in any case — or identity
-    // tools would keep signing as the user for the delegation's remaining
-    // minutes on a grant they no longer hold.
+    // the cache. Its late result must be neither cached nor handed to the
+    // caller — the tool gets the reconnect message, not a signer for a grant
+    // II has ended — and a closed session must not serve a cached delegation
+    // in any case.
     #[tokio::test]
-    async fn a_closed_session_caches_and_serves_no_delegation() {
+    async fn a_closed_session_neither_accepts_nor_serves_a_delegation() {
+        // A delegation that builds into a signer: an empty chain from the
+        // per-app key to itself, so the check is not hidden behind a build error.
+        let derived = |exp| {
+            let (app_key_seed, user_key) = fresh_ed25519();
+            AppDelegation {
+                account_number: None,
+                user_key,
+                chain: vec![],
+                expiration_ns: exp,
+                app_key_seed,
+            }
+        };
         let ids = test_ids();
         let future = now_ns() + 3_600_000_000_000;
         let fresh = now_ns() + REDERIVE_MARGIN_NS + 60_000_000_000;
+        let app = "https://app.example";
         ids.set_grant_expiration("sess", future).await;
+        ids.set_grant_expiration("live", future).await;
         let unauthorized =
             Err::<(), _>(AccountDelegationError::Unauthorized(Principal::anonymous()));
         ids.ii_reply("sess", unauthorized).await.expect_err("II said no");
 
-        // The in-flight derivation lands now.
-        ids.store("sess", "https://app.example", None, app_delegation(fresh)).await;
+        // The in-flight derivation lands now: refused, and nothing cached.
+        let late = ids.accept_derived("sess", app, None, derived(fresh)).await;
+        assert_eq!(late.err().as_deref(), Some(RECONNECT_MSG));
         assert!(ids.sessions.read().await["sess"].app_delegations.is_empty(), "not cached");
-        assert!(ids.cached_fresh("sess", "https://app.example", None).await.is_none());
+        assert!(ids.cached_fresh("sess", app, None).await.is_none());
 
         // Even a fresh entry already in the cache is not served.
-        seed_app(&ids, "sess", "https://app.example", None, fresh).await;
-        assert!(ids.cached_fresh("sess", "https://app.example", None).await.is_none());
+        seed_app(&ids, "sess", app, None, fresh).await;
+        assert!(ids.cached_fresh("sess", app, None).await.is_none());
 
-        // A live session caches and serves as before.
-        ids.set_grant_expiration("live", future).await;
-        ids.store("live", "https://app.example", None, app_delegation(fresh)).await;
-        assert!(ids.cached_fresh("live", "https://app.example", None).await.is_some());
+        // A live session accepts, caches and serves as before.
+        let (_, resolved) =
+            ids.accept_derived("live", app, None, derived(fresh)).await.expect("accepted");
+        assert_eq!(resolved, None);
+        assert!(ids.cached_fresh("live", app, None).await.is_some());
     }
 
     // "session opened" and "session closed" pair one to one, and a session
@@ -2449,6 +2497,15 @@ mod tests {
         assert_eq!(closed, ["expired", "expired-then-refused"]);
         assert!(abandoned.is_empty());
         assert!(sessions.is_empty(), "all three are dropped");
+        drop(sessions);
+
+        // The reaper's count is of the sessions it removed, the silent one too.
+        ids.set_grant_expiration("ended-too", future).await;
+        ids.ii_reply("ended-too", unauthorized()).await.expect_err("II said no");
+        ids.sessions.write().await.get_mut("ended-too").expect("kept").grant_expiration_ns =
+            Some(past);
+        assert_eq!(ids.reap_expired_sessions().await, 1);
+        assert!(ids.sessions.read().await.is_empty());
     }
 
     // The active gauge is a SUBSET of the live gauge: it counts sessions with a
