@@ -318,14 +318,15 @@ struct Session {
     /// a missing value is not treated as expired — an `Unauthorized` from a signed
     /// call is the authoritative "session over" signal.
     grant_expiration_ns: Option<u64>,
-    /// Set when II answered a signed `mcp_*` call with `Unauthorized` while the
-    /// recorded grant was still live ([`Identities::end_grant`]): the grant is
-    /// gone before `grant_expiration_ns`. II holds at most one grant per
-    /// identity, so a newer connection replaces this one; revoking MCP access at
-    /// id.ai deletes it. Neither tells the server, so the first signed call
-    /// after it is the earliest this can be learned. A session marked so is
-    /// closed: it leaves the live gauge, its "session closed" line is logged
-    /// then, and signing refuses at once with [`RECONNECT_MSG`].
+    /// Set when II answered an update call signed with the session key
+    /// (`mcp_prepare_delegation`) with `Unauthorized` while the recorded grant
+    /// was still live ([`Identities::end_grant`]): the grant is gone before
+    /// `grant_expiration_ns`. II holds at most one grant per identity, so a
+    /// newer connection replaces this one; revoking MCP access at id.ai deletes
+    /// it. Neither tells the server, so such a call after it is the earliest
+    /// this can be learned. A session marked so is closed: it leaves the live
+    /// gauge, its "session closed" line is logged then, signing refuses at once
+    /// with [`RECONNECT_MSG`], and its per-app delegation cache stays empty.
     ///
     /// The entry itself stays in the map until `grant_expiration_ns`, when the
     /// reaper drops it without a second "closed" line. The client's access
@@ -704,13 +705,14 @@ impl Identities {
         self.sessions.read().await.get(session_id).and_then(|s| s.grant_expiration_ns)
     }
 
-    /// Close `session_id` because II answered a signed `mcp_*` call with
-    /// `Unauthorized` — its grant is gone before its recorded expiration
+    /// Close `session_id` because II answered an update call signed with its
+    /// key with `Unauthorized` — its grant is gone before its recorded expiration
     /// (replaced by a newer connection from the same identity, or revoked at
     /// id.ai; see [`Session::grant_gone`]). From here the session is off the
     /// live gauge, signing refuses with [`RECONNECT_MSG`] without asking II
-    /// again, and its cached per-app delegations are dropped, so nothing more is
-    /// signed as the user on a grant they no longer hold.
+    /// again, and its cached per-app delegations are dropped — and kept out:
+    /// a derivation still in flight cannot cache its result afterwards
+    /// ([`Self::store`]), and none is served ([`Self::cached_fresh`]).
     ///
     /// Only a session holding a live grant is changed, and it logs its "session
     /// closed" here, once: the reaper later removes the entry silently. One
@@ -739,11 +741,19 @@ impl Identities {
         }
     }
 
-    /// Turn II's answer to a call signed as `session_id`'s key into an
+    /// Turn II's answer to an UPDATE call signed as `session_id`'s key into an
     /// actionable result: an error becomes its message
     /// ([`map_delegation_error`]), and an `Unauthorized` also ends the session
     /// ([`Self::end_grant`]) — per the II MCP spec it means the grant is gone,
     /// and the reply is the only way the server learns that.
+    ///
+    /// Updates only: an update's answer comes from the certified state the
+    /// subnet agreed on. A query (`mcp_get_accounts`, `mcp_get_delegation`) is
+    /// answered by a single replica that may be a block or two behind it (see
+    /// [`GET_DELEGATION_BACKOFF`]), so right after a connect it can answer
+    /// `Unauthorized` for a grant registered a moment ago. Ending the session on
+    /// that would close a valid one for good; a query's error is reported
+    /// ([`map_delegation_error`]) and the session left as it is.
     async fn ii_reply<T>(
         &self,
         session_id: &str,
@@ -787,9 +797,9 @@ impl Identities {
     ///   statelessly here, so a client that disconnects for good produces no
     ///   server-side event and keeps counting until its grant expires. A grant
     ///   that ends early at II — replaced by a newer connection from the same
-    ///   identity, or revoked at id.ai — stops counting once a signed call learns
-    ///   of it (`end_grant`); until then it counts too, as nothing else
-    ///   tells the server. Sessions mid-connect, and v1 sessions whose completion
+    ///   identity, or revoked at id.ai — stops counting once a signed update
+    ///   call learns of it (`end_grant`); until then it counts too, as nothing
+    ///   else tells the server. Sessions mid-connect, and v1 sessions whose completion
     ///   POST never delivered an expiry (`None`), are not counted.
     ///   Brackets the "session opened"/"session closed" lifecycle logs modulo the
     ///   reaper's cadence: the count drops the instant a grant expires, whereas
@@ -960,9 +970,11 @@ impl Identities {
             .call()
             .await
             .map_err(|e| format!("mcp_get_accounts failed: {e}"))?;
+        // A query: its `Unauthorized` may come from a replica not yet caught up
+        // with the registration, so it does not end the session (see `ii_reply`).
         let accounts = Decode!(&reply, McpGetAccountsReply)
-            .map_err(|e| format!("could not decode mcp_get_accounts reply: {e}"))?;
-        let accounts = self.ii_reply(session_id, accounts).await?;
+            .map_err(|e| format!("could not decode mcp_get_accounts reply: {e}"))?
+            .map_err(map_delegation_error)?;
 
         Ok(accounts
             .into_iter()
@@ -1206,8 +1218,12 @@ impl Identities {
         account_number: Option<u64>,
     ) -> Option<AppDelegation> {
         let sessions = self.sessions.read().await;
-        let app =
-            sessions.get(session_id)?.app_delegations.get(&(domain.to_string(), account_number))?;
+        let s = sessions.get(session_id)?;
+        // A closed session serves nothing it may still hold (`end_grant`).
+        if s.grant_gone {
+            return None;
+        }
+        let app = s.app_delegations.get(&(domain.to_string(), account_number))?;
         if !app.fresh() {
             return None;
         }
@@ -1228,7 +1244,9 @@ impl Identities {
         app: AppDelegation,
     ) {
         let mut sessions = self.sessions.write().await;
-        if let Some(s) = sessions.get_mut(session_id) {
+        // A derivation that began before II reported the grant gone may finish
+        // after `end_grant` emptied the cache: its result is not cached.
+        if let Some(s) = sessions.get_mut(session_id).filter(|s| !s.grant_gone) {
             let key = (domain.to_string(), account_number);
             // Bound the per-session cache before growing it. Only a NEW key can
             // grow the map — refreshing an existing origin/account just replaces
@@ -1311,7 +1329,6 @@ impl Identities {
             }
         })
         .await?;
-        let signed = self.ii_reply(session_id, signed).await?;
 
         let chain = vec![signed.into_agent(&app_key_der)?];
         Ok(AppDelegation {
@@ -1564,14 +1581,12 @@ fn registration_identity(
 /// per-app key and the prepared account/expiration are kept across attempts —
 /// and yields the raw reply bytes; this decodes them and decides. Anything but
 /// `NoSuchDelegation` ends the loop at once: a transport or decode failure is
-/// the outer `Err`, and every other II error (above all `Unauthorized`, which
-/// means the grant is gone) is returned unretried as the inner `Err` — II's
-/// answer, which the caller hands to [`Identities::ii_reply`] — as is a
-/// `NoSuchDelegation` that outlasted the whole schedule.
+/// returned as is, and every other II error (above all `Unauthorized`, which
+/// means the grant is gone) goes through [`map_delegation_error`] unretried.
 async fn get_delegation_with_retry<F, Fut>(
     session_id: &str,
     mut query: F,
-) -> Result<GetReply, String>
+) -> Result<IiSignedDelegation, String>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<Vec<u8>, String>>,
@@ -1582,6 +1597,7 @@ where
         let decoded =
             Decode!(&reply, GetReply).map_err(|e| format!("could not decode get reply: {e}"))?;
         match decoded {
+            Ok(signed) => return Ok(signed),
             Err(AccountDelegationError::NoSuchDelegation) => match waits.next() {
                 Some(wait) => {
                     tracing::info!(
@@ -1598,10 +1614,10 @@ where
                         attempts = GET_DELEGATION_BACKOFF.len() + 1,
                         "mcp_get_delegation: the prepared delegation never became visible"
                     );
-                    return Ok(Err(AccountDelegationError::NoSuchDelegation));
+                    return Err(map_delegation_error(AccountDelegationError::NoSuchDelegation));
                 }
             },
-            answer => return Ok(answer),
+            Err(e) => return Err(map_delegation_error(e)),
         }
     }
 }
@@ -2375,6 +2391,37 @@ mod tests {
         assert!(ids.session_signer("replaced").await.is_ok());
     }
 
+    // A derivation holds no lock across its II round trips, so one that began
+    // before II reported the grant gone can finish after `end_grant` emptied
+    // the cache. Its late `store` must not put a delegation back, and a closed
+    // session must not serve one from its cache in any case — or identity
+    // tools would keep signing as the user for the delegation's remaining
+    // minutes on a grant they no longer hold.
+    #[tokio::test]
+    async fn a_closed_session_caches_and_serves_no_delegation() {
+        let ids = test_ids();
+        let future = now_ns() + 3_600_000_000_000;
+        let fresh = now_ns() + REDERIVE_MARGIN_NS + 60_000_000_000;
+        ids.set_grant_expiration("sess", future).await;
+        let unauthorized =
+            Err::<(), _>(AccountDelegationError::Unauthorized(Principal::anonymous()));
+        ids.ii_reply("sess", unauthorized).await.expect_err("II said no");
+
+        // The in-flight derivation lands now.
+        ids.store("sess", "https://app.example", None, app_delegation(fresh)).await;
+        assert!(ids.sessions.read().await["sess"].app_delegations.is_empty(), "not cached");
+        assert!(ids.cached_fresh("sess", "https://app.example", None).await.is_none());
+
+        // Even a fresh entry already in the cache is not served.
+        seed_app(&ids, "sess", "https://app.example", None, fresh).await;
+        assert!(ids.cached_fresh("sess", "https://app.example", None).await.is_none());
+
+        // A live session caches and serves as before.
+        ids.set_grant_expiration("live", future).await;
+        ids.store("live", "https://app.example", None, app_delegation(fresh)).await;
+        assert!(ids.cached_fresh("live", "https://app.example", None).await.is_some());
+    }
+
     // "session opened" and "session closed" pair one to one, and a session
     // ended early logs its close when it ends. So once its recorded expiry
     // passes, the sweep drops it WITHOUT listing it as closed (no second line),
@@ -2690,14 +2737,6 @@ mod tests {
         (query, attempts)
     }
 
-    // The loop's outcome as the tool caller sees it: II's own answer rendered
-    // by `map_delegation_error`, a transport failure as is. (What an
-    // `Unauthorized` does to the session is `Identities::ii_reply`'s, tested
-    // on its own.)
-    fn rendered(r: Result<GetReply, String>) -> Result<IiSignedDelegation, String> {
-        r.and_then(|answer| answer.map_err(map_delegation_error))
-    }
-
     fn no_such_delegation() -> Vec<u8> {
         Encode!(&WireGetReply::Err(AccountDelegationError::NoSuchDelegation)).expect("encode")
     }
@@ -2730,7 +2769,8 @@ mod tests {
             Ok(delegation_reply(&app_key)),
         ]);
         let start = Instant::now();
-        let signed = rendered(get_delegation_with_retry("sess", query).await)
+        let signed = get_delegation_with_retry("sess", query)
+            .await
             .expect("the third reply carries the delegation");
         assert_eq!(signed.delegation.pubkey, app_key);
 
@@ -2752,7 +2792,8 @@ mod tests {
         let tries = GET_DELEGATION_BACKOFF.len() + 1;
         let (query, attempts) = scripted_get(vec![Ok(no_such_delegation()); tries]);
         let start = Instant::now();
-        let err = rendered(get_delegation_with_retry("sess", query).await)
+        let err = get_delegation_with_retry("sess", query)
+            .await
             .expect_err("a delegation that never appears is an error");
         assert_eq!(
             attempts.lock().expect("attempt log").len(),
@@ -2778,8 +2819,7 @@ mod tests {
         .expect("encode");
         let (query, attempts) = scripted_get(vec![Ok(unauthorized), Ok(delegation_reply(&[1]))]);
         let start = Instant::now();
-        let err = rendered(get_delegation_with_retry("sess", query).await)
-            .expect_err("grant gone => error");
+        let err = get_delegation_with_retry("sess", query).await.expect_err("grant gone => error");
         assert_eq!(err, RECONNECT_MSG);
         assert_eq!(attempts.lock().expect("attempt log").len(), 1, "no retry after Unauthorized");
         assert_eq!(start.elapsed(), Duration::ZERO, "and no wait either");
@@ -2788,8 +2828,7 @@ mod tests {
             Err("mcp_get_delegation failed: connection reset".into()),
             Ok(delegation_reply(&[1])),
         ]);
-        let err = rendered(get_delegation_with_retry("sess", query).await)
-            .expect_err("transport => error");
+        let err = get_delegation_with_retry("sess", query).await.expect_err("transport => error");
         assert!(err.contains("connection reset"), "got: {err}");
         assert_eq!(
             attempts.lock().expect("attempt log").len(),
@@ -2802,8 +2841,7 @@ mod tests {
         )))
         .expect("encode");
         let (query, attempts) = scripted_get(vec![Ok(internal), Ok(delegation_reply(&[1]))]);
-        let err = rendered(get_delegation_with_retry("sess", query).await)
-            .expect_err("internal => error");
+        let err = get_delegation_with_retry("sess", query).await.expect_err("internal => error");
         assert!(err.contains("boom"), "got: {err}");
         assert_eq!(
             attempts.lock().expect("attempt log").len(),
