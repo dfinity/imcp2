@@ -102,9 +102,13 @@ needs a principal that both holds a role at the operator origin *and* controls t
 reachable only by enrolling the operator-origin principal *and* listing it in the bundle's
 `settings.controllers`. Present it as the opt-in path, not the default.
 
-**D5 — Engine Operator reads go through OQL, never Candid queries.** Do not document the
+**D5 — Engine Operator reads go through OQL where OQL covers them.** Do not document the
 `canister_update_call` workaround; it works but is semantically wrong and costs a round of
-consensus.
+consensus. For the reads OQL does *not* model — `myRole`, `getRole`, `canisterLogs`,
+`canisterMetrics` — the supported route is a Candid query with `not_in_oql: true`, added to
+`canister_query` by the code change in this PR (§2.7). Written before that change, earlier
+revisions of this document said Candid queries to the operator were refused outright; they
+are not, once this PR lands.
 
 **D6 — Landing order: imcp2 → OpenCloud canisters → skill registry.** Each PR must be correct
 on its own, since the three ship on different cadences. Do not write sentences that describe
@@ -268,6 +272,32 @@ This file is owned here (it is not part of the upstream mirror), so it can be ed
   repo (the library does the check internally). Either wire it into a preflight for the
   warning above, or drop it.
 
+### 2.7 `not_in_oql` on `canister_query` — **done, in this PR**
+
+Unlike everything else in this document, this one is implemented here rather than proposed.
+
+`canister_query` refused every Candid `method` query to a canister declaring an OQL surface
+(a `schema` + `execute` pair). That treats the surface as a total view of the canister's
+reads, and it is not: a surface models a canister's **data**, so reads that are not records —
+the caller's own role, a canister's logs or metrics — routinely have no entity. Those methods
+were unreachable through this server, with no way back, because the refusal said "use OQL"
+and OQL had nothing to offer. The Engine Operator is the live example: its API doc tells
+agents to call `myRole`, `getRole`, `list_canisters`, `canisterStatus`, `canisterMetrics`,
+`canisterLogs`, `listDomains`, `getCanisterRegistry` and `getApps` as queries, every one of
+which this server refused, while its OQL schema exposes none of the role, log or metric reads.
+
+`not_in_oql: true` is the caller's assertion that the surface does not cover this method, and
+runs the Candid query. The default is unchanged, so the steer still lands on every caller that
+has not read the schema, and the refusal now names the flag and the precondition. Nothing
+verifies the assertion; the steer is a preference, not an authorization boundary — the
+canister authorizes every read by the caller's principal whichever path it arrives on — so the
+worst case is a caller taking a less expressive path than it could have.
+
+Changed with it, since all three stated the refusal as absolute: `canister_query`'s tool
+description, the server instructions, `README.md` (the tool table, the read step, the OQL
+design section) and `static/oql-primer.md` — the last of which matters most, because the new
+refusal's step (1) sends the caller there to read it.
+
 ---
 
 ## 3. PR for OpenCloud — engine registry canister (`q6cfj-fyaaa-aaaar-qb77q-cai`, `getApiDoc`)
@@ -347,11 +377,13 @@ Then adjust the surrounding text:
 
 The doc says "Call them as queries" for `list_canisters`, `canisterStatus`, `canisterMetrics`,
 `canisterLogs`, `myRole`, `getRole`, `listDomains`, `getCanisterRegistry`, `getApps`. **ICP MCP
-refuses every Candid `query` to this canister** because it declares an OQL surface. Agents
-following this doc hit a hard refusal.
+refuses a plain Candid `query` to this canister** because it declares an OQL surface. Agents
+following this doc hit a refusal.
 
 Change those instructions to direct agents to the OQL surface (`schema` then `execute`, or ICP
-MCP's `get_canister_oql_schema` + `canister_query` with `oql`). Also note that a caller with no
+MCP's `get_canister_oql_schema` + `canister_query` with `oql`) for the reads OQL models — and,
+for the ones it does not (`myRole`, `getRole`, `canisterLogs`, `canisterMetrics`), to a Candid
+query with `not_in_oql: true` (§2.7). Also note that a caller with no
 role sees only the three public entities, which looks like an empty engine rather than an
 authorization error — this doc is the right place to say so, since the "empty vs denied" gotcha
 is already there.
@@ -430,13 +462,16 @@ No changes needed — it is about writing engine *code* and is accurate. Optiona
 
 ## 6. Known gaps worth fixing in product, not docs
 
-1. **An agent cannot check its own enrollment.** `myRole`/`getRole` are Candid queries →
-   refused by ICP MCP; the OQL `member` entity is members-only, so a non-member cannot read
-   their own role. The agent must deploy and read the failure. Fix on either side: expose a
-   public OQL entity for the caller's own role, or let ICP MCP pass through Candid queries that
-   have no OQL equivalent.
-2. **No OQL equivalent** for `canisterLogs`, `canisterMetrics`, `myRole`, `getRole` — these are
-   simply unreachable through ICP MCP today.
+1. **An agent cannot check its own enrollment.** Partly addressed: `myRole`/`getRole` are now
+   reachable via `not_in_oql: true` (§2.7), so the read is no longer blocked by this server.
+   What remains is on the OpenCloud side — the role a `cli.id.ai` principal holds still cannot
+   be read *as* that principal, because no canister tool can sign as it (gap 3), so an agent
+   still cannot confirm its own deploy enrollment before trying. A public OQL entity for the
+   caller's own role would not close that either; only reaching the deploy identity would.
+2. ~~**No OQL equivalent** for `canisterLogs`, `canisterMetrics`, `myRole`, `getRole`.~~
+   **Fixed in this PR** (§2.7): `not_in_oql: true` runs a Candid query for the reads an OQL
+   surface does not model, so these are reachable through ICP MCP. Kept here as the record of
+   what the gap was.
 3. **`cli.id.ai` is unreachable from the other MCP tools** (test 8), so an agent cannot read
    back, verify or manage what it just deployed as the principal that deployed it, nor delete
    it. Accepted as-is for now; `settings.controllers` is the workaround for making deployed

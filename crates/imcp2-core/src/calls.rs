@@ -306,7 +306,8 @@ pub struct CanisterQueryArgs {
     /// Target canister principal.
     pub canister_id: String,
     /// A `query` method from the canister's Candid interface. Pass either this or `oql`,
-    /// never both. A Candid `method` query to an OQL canister is refused here.
+    /// never both. A Candid `method` query to an OQL canister is refused here, unless the
+    /// OQL surface does not cover that method — see `not_in_oql`.
     #[serde(default)]
     pub method: Option<String>,
     /// Arguments for `method` in textual Candid, e.g. `()` or `(record { owner = principal
