@@ -606,8 +606,8 @@ async fn main() -> anyhow::Result<()> {
                     // - live_sessions: authenticated sessions whose II grant has
                     //   not yet expired. Tracks the grant lifecycle — an idle
                     //   session still counts; only expiry removes it, or II
-                    //   answering a signed call with Unauthorized (the grant was
-                    //   replaced by a newer connection, or revoked).
+                    //   reporting the grant gone (replaced by a newer
+                    //   connection, or revoked), checked every 10 minutes.
                     // - active_sessions: the subset also seen requesting within the
                     //   activity window (~15 min) — a ballpark of who is working
                     //   right now, for timing a low-disruption redeploy.
@@ -632,7 +632,7 @@ async fn main() -> anyhow::Result<()> {
                         // Per-instance count of live sessions: authenticated
                         // sessions with a non-expired II grant. A session counts
                         // from grant redemption until its grant expires, idle or
-                        // not, or until II reports the grant gone on a signed call.
+                        // not, or until II reports the grant gone.
                         "live_sessions": { "prod": prod.live, "beta": beta_live },
                         // Per-instance count of active sessions: the subset of live
                         // sessions that also made a request within the ~15-min

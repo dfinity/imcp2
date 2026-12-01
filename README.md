@@ -1117,21 +1117,32 @@ days).
 A grant can also end early at II: II holds at most one grant per identity, so a
 newer connection from the same identity (another client, or a reconnect)
 replaces it, and revoking MCP access at id.ai deletes it. II tells the server
-neither, so such a session keeps counting until II answers `Unauthorized` to the
-update call (`mcp_prepare_delegation`) the server makes, signed with the session
-key, whenever it needs a fresh per-app identity for the user's default account
-at an app (acting as it, `get_app_principal`) — the first point the server can
-know. A named account's refusal does not count, since II gives the same answer
-when that account no longer exists. That
-closes the session: it leaves `live_sessions` at once, and further calls needing
-the user's identity get the reconnect message without asking II again. Queries
-(`mcp_get_accounts`, `mcp_get_delegation`) do not close it: a single replica
-answers them and may lag the registration by a block or two, so right after a
-connect it can answer `Unauthorized` for a grant that is in fact live. A session
-whose client makes no such update call after the grant ended (only public reads,
-only account listings, or no calls at all) still counts until its recorded
-expiry, so `live_sessions` remains an upper bound on the grants II actually
-holds.
+neither, so the server asks. Every 10 minutes, `spawn_session_reaper`'s sweep
+sends II's public `mcp_filter_live_sessions` the principals of this instance's
+live sessions (anonymously, in batches of 1000) and closes the ones II no longer
+holds. A query is answered by a single replica, which may lag a registration
+made a moment ago or misreport, so the sessions it leaves out are confirmed with
+the same call made as an update call before any is closed, and a failed call
+closes nothing. An ended session therefore leaves `live_sessions` within about
+10 minutes, whatever its client does.
+
+Between sweeps the server also learns of an ended grant as soon as II answers
+`Unauthorized` to the update call (`mcp_prepare_delegation`) it makes, signed
+with the session key, whenever it needs a fresh per-app identity for the user's
+default account at an app (acting as it, `get_app_principal`). A named
+account's refusal does not count, since II gives the same answer when that
+account no longer exists; nor do the queries (`mcp_get_accounts`,
+`mcp_get_delegation`), for the replica lag above.
+
+Closing a session takes it off `live_sessions` at once, and further calls
+needing the user's identity get the reconnect message without asking II again.
+Its access token stays valid until the grant's recorded expiry, so public tools
+keep working on it.
+
+`mcp_filter_live_sessions` arrived with
+[dfinity/internet-identity#4535](https://github.com/dfinity/internet-identity/pull/4535).
+Against an II that does not serve it yet, each sweep logs a warning and closes
+nothing.
 
 **`active_sessions`** is the subset of live sessions seen active within the last
 ~15 minutes — a ballpark of who is actually using the server right now. "Active"

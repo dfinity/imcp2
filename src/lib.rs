@@ -499,7 +499,14 @@ impl McpServer {
     /// `identities::make_room` / `auth::make_room`) are what cap these maps
     /// between sweeps, since the connect endpoints are unauthenticated. Running
     /// this is therefore expected, not optional, for a long-lived deployment.
-    /// Tied to [`Self::shutdown`] so the task stops cleanly on drain. Must be
+    ///
+    /// A second task asks Internet Identity every
+    /// [`identities::LIVE_SESSION_SWEEP_INTERVAL`] which sessions it no longer
+    /// holds (replaced by a newer connection, or revoked) and closes them
+    /// ([`identities::Identities::sweep_ended_sessions`]). It runs apart from
+    /// the reaper, so a slow II call never delays a sweep of the maps.
+    ///
+    /// Tied to [`Self::shutdown`] so the tasks stop cleanly on drain. Must be
     /// called from within a tokio runtime.
     pub fn spawn_session_reaper(&self) {
         // The deploy tools' own periodic work rides the same call, so that
@@ -521,6 +528,29 @@ impl McpServer {
                         ids.reap_expired_sessions().await;
                         store.reap_expired().await;
                     }
+                }
+            }
+        });
+
+        let ids = self.identities.clone();
+        let sweep_ct = self.ct.child_token();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(identities::LIVE_SESSION_SWEEP_INTERVAL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = sweep_ct.cancelled() => break,
+                    _ = tick.tick() => match ids.sweep_ended_sessions().await {
+                        Ok(closed) => tracing::debug!(
+                            instance = ids.instance().name,
+                            closed,
+                            "swept sessions Internet Identity has ended"
+                        ),
+                        Err(e) => tracing::warn!(
+                            instance = ids.instance().name,
+                            "could not ask Internet Identity which sessions have ended: {e}"
+                        ),
+                    },
                 }
             }
         });

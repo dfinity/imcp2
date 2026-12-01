@@ -1538,10 +1538,14 @@ mod tests {
         let tasks = || tokio::runtime::Handle::current().metrics().num_alive_tasks();
         let before = tasks();
         prod.spawn_session_reaper();
-        assert_eq!(tasks() - before, 2, "the session reaper, and the sweeper with it");
-        // A second instance on the same state starts no second sweeper.
+        assert_eq!(
+            tasks() - before,
+            3,
+            "the session reaper and the live-session sweep, and the deploy sweeper with them"
+        );
+        // A second instance on the same state starts no second deploy sweeper.
         beta.spawn_session_reaper();
-        assert_eq!(tasks() - before, 3, "its session reaper alone");
+        assert_eq!(tasks() - before, 5, "its session reaper and live-session sweep alone");
         assert!(!deploys.stopping.is_cancelled());
         prod.shutdown();
         assert!(deploys.stopping.is_cancelled(), "a shutdown stops the deploys");
