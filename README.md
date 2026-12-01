@@ -1114,6 +1114,25 @@ event, and its session keeps counting until the grant expires (the session
 duration is what the user picked on II's consent screen, 10 minutes up to 30
 days).
 
+A grant can also end early at II: II holds at most one grant per identity, so a
+newer connection from the same identity (another client, or a reconnect)
+replaces it, and revoking MCP access at id.ai deletes it. II tells the server
+neither, so such a session keeps counting until II answers `Unauthorized` to the
+update call (`mcp_prepare_delegation`) the server makes, signed with the session
+key, whenever it needs a fresh per-app identity for the user's default account
+at an app (acting as it, `get_app_principal`) — the first point the server can
+know. A named account's refusal does not count, since II gives the same answer
+when that account no longer exists. That
+closes the session: it leaves `live_sessions` at once, and further calls needing
+the user's identity get the reconnect message without asking II again. Queries
+(`mcp_get_accounts`, `mcp_get_delegation`) do not close it: a single replica
+answers them and may lag the registration by a block or two, so right after a
+connect it can answer `Unauthorized` for a grant that is in fact live. A session
+whose client makes no such update call after the grant ended (only public reads,
+only account listings, or no calls at all) still counts until its recorded
+expiry, so `live_sessions` remains an upper bound on the grants II actually
+holds.
+
 **`active_sessions`** is the subset of live sessions seen active within the last
 ~15 minutes — a ballpark of who is actually using the server right now. "Active"
 means an authenticated request in that window, and also the connect that redeems
@@ -1139,9 +1158,12 @@ cadence) evicts it. These bracket what `live_sessions` counts, modulo the
 reaper's cadence: the gauge drops the instant a grant expires, while the paired
 `closed` log lands on the reaper's next sweep (up to 60s later), so `opened`
 minus `closed` can momentarily exceed the gauge by the sessions expired since
-that sweep. The same sweep logs `abandoned connects reaped` (with a `count`) for
-sign-ins that were started but never completed — those never opened a session, so
-they get no paired `closed` line. See
+that sweep. A session closed because II reported its grant gone logs its
+`session closed` (with `reason = "grant gone at Internet Identity"`) right
+then, and the reaper later drops it without a second line. The reaper's sweep
+also logs `abandoned connects reaped` (with a `count`) for sign-ins that were
+started but never completed — those never opened a session, so they get no
+paired `closed` line. See
 [Bounded state](#bounded-state-memory--disk) for everything the sweep covers.
 
 **Callback allow-list (`/.well-known/ii-auth-callbacks`).** II is moving to

@@ -137,7 +137,9 @@ impl Metrics {
             Opts::new(
                 metric!("live_sessions"),
                 "Authenticated sessions holding a currently-valid Internet Identity grant, \
-                 per instance. A session counts from grant redemption until expiry, idle or not.",
+                 per instance. A session counts from grant redemption until expiry, idle or not, \
+                 or until Internet Identity answers a signed call saying the grant is gone \
+                 (replaced by a newer connection, or revoked).",
             ),
             &[SESSION_LABEL],
         )?;
