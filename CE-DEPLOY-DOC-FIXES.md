@@ -107,11 +107,11 @@ another surface's current contents.
 rule every surface must agree on, and it is *not* "use `icp_deploy` unless it is missing":
 
 > `icp_deploy` needs the bundle uploaded first, and `icp_deploy_upload` returns a `curl PUT`
-> that must run **in the environment that built the bundle**. If that environment has no
-> outbound network access, `icp_deploy` cannot be used at all — the bundle can never reach
-> the server. Deploy through the Engine Operator's `proxy` instead: its `create_canister` and
-> `install_code` calls travel as MCP tool calls, which the host makes, so they need nothing
-> from the build sandbox.
+> that must run **in the environment that built the bundle**. If that environment has
+> outbound network access, use `icp_deploy`. If it does not, deploy through the Engine
+> Operator's `proxy` instead: its `create_canister` and `install_code` calls travel as MCP
+> tool calls, which the host makes, so they need nothing from the build sandbox. Both paths
+> reach the same engine and produce the same result.
 
 Today the one product in scope that falls on the `proxy` side is **ChatGPT Chat**, whose code
 sandbox has no outbound upload. ChatGPT Work, Codex and the Anthropic clients can all upload,
@@ -162,6 +162,11 @@ Append one sentence after the `ic`-network clause: a cloud engine **is** on the 
 NOT ENOUGH CYCLES sentence — that error cannot occur on an engine deploy, so seeing it means
 `subnet` was missing or wrong and the deploy is about to create billed public canisters.
 
+Also mirror the upload prerequisite from §2.4b in one clause, since step 1 of the procedure
+this description states is the upload: if the environment that builds the bundle has no
+outbound HTTPS, this tool is not the path — use the Engine Operator `proxy`. An agent that
+reads only this description should still route correctly.
+
 ### 2.4 `deploy/server.rs:91` — the "DEPLOYING." blurb
 
 "creating new canisters from the user's cycles balance" is now conditional. Make it
@@ -169,17 +174,32 @@ NOT ENOUGH CYCLES sentence — that error cannot occur on an engine deploy, so s
 
 ### 2.4b `deploy/mod.rs` — `icp_deploy_upload` description
 
-Make the hard prerequisite explicit, because it decides which deploy path a client can use at
-all (D7). The returned `curl` has to run in the environment that built the bundle; if that
-environment has no outbound network, `icp_deploy` is unusable and the agent should not keep
-retrying the upload. Append something like:
+This is the **single highest-value string change in the set**, and it belongs at the *front*
+of the description, not appended to it.
 
-> The `curl` runs where the bundle was built and needs outbound HTTPS from there. If that
-> environment has no network access, the bundle cannot reach this server and `icp_deploy`
-> cannot be used — deploy through the engine's Engine Operator `proxy` instead, whose calls
-> travel as MCP tool calls. Do not retry the upload in that case.
+The ordering matters. An agent reads `icp_deploy`'s description, learns it needs an upload,
+calls `icp_deploy_upload`, and only then discovers its sandbox cannot run the returned `curl`.
+For a client class that can *never* run it, that failed `curl` is a wasted turn on every
+single deploy, and an agent that reads the failure as transient will retry it. The routing
+hint has to be the first thing in the description, so the agent can rule the path out before
+spending the call.
 
-Same sentence belongs in `deploy-with-mcp.md` (§2.5) so the skill and the tool agree.
+Proposed opening sentence, before the existing text:
+
+> **Before calling this: the `curl` it returns must run in the environment that built the
+> bundle, with outbound HTTPS from there.** If your sandbox has no outbound network, this
+> tool and `icp_deploy` are not your path — deploy to a cloud engine through the engine's
+> Engine Operator `proxy` (`create_canister`, then `install_code`), which travels as MCP tool
+> calls and needs nothing from your sandbox. Chunk wasms over ~2 MB yourself there with
+> `upload_chunk` / `install_chunked_code`.
+
+Then the existing description (ticket, limits, `upload_id`, expiry) follows unchanged. Add to
+its error guidance that a `curl` which cannot reach the network at all is **not** the
+too-large case the description already covers, and is not retryable — switch paths instead.
+
+Worth mirroring the first sentence in `icp_deploy`'s own description (§2.3) so an agent that
+reads only that one still routes correctly, and in `deploy-with-mcp.md` (§2.5) so the skill
+and the tools agree.
 
 ### 2.5 `static/skills/deploy-with-mcp.md` — the main work
 
@@ -301,8 +321,8 @@ reading and use the one-call path:
 > that `icp_deploy_upload` hands you, from wherever you built the bundle? If it can, use ICP
 > MCP's `icp_deploy` with the engine's subnet id — it creates the canisters through this
 > operator for you, chunks large wasms itself, and needs none of the steps below. If your
-> sandbox has no outbound network, the bundle can never reach the deploy server; create and
-> install through `proxy` as described here.
+> sandbox has no outbound network, this is your path: create and install through `proxy` as
+> described here, entirely through MCP tool calls.
 
 Then adjust the surrounding text:
 
@@ -371,9 +391,9 @@ Add a router at the very top, above everything else:
 > **If you have the ICP MCP `icp_deploy` tool and your environment can upload the bundle,
 > stop here and use `skill://deploy-with-mcp`.** One call deploys a bundle to a cloud engine:
 > `environment: "ic"` plus the engine's subnet id as `subnet`. If you have the tool but your
-> sandbox has no outbound network, the bundle cannot be uploaded — deploy through the Engine
-> Operator's `proxy` instead (its API doc has the steps). The rest of this skill is the `icp`
-> CLI path, for when neither applies.
+> sandbox has no outbound network to upload with, deploy through the Engine Operator's
+> `proxy` instead — its API doc has the steps, and it needs nothing from your sandbox. The
+> rest of this skill is the `icp` CLI path, for when neither applies.
 
 Then: replace "There is no default; never guess it … ask the user" with "read it from the
 registry (`listMyEngines` → `getEngineViews`) or ask the user"; gate the Step 1 identity
