@@ -16,9 +16,15 @@ the engine's operator via `getEngineOperatorBySubnet`, and creates the canisters
 Engine Operator** — free, 0 cycles — instead of buying them from the cycles ledger.
 Everything after the create (settings, env vars, Candid check, install, chunking, asset
 sync) is identical to mainnet. No `proxy` calls, no CLI, no identity linking. **Not one
-document says so.** The low-level `proxy` → `create_canister` → `install_code` mechanism
-is still presented as *the* way on the OpenCloud side, and the ICP MCP side doesn't mention
-Cloud Engines at all.
+document says so.** The ICP MCP side does not mention Cloud Engines at all, and the OpenCloud
+side still presents the low-level `proxy` → `create_canister` → `install_code` mechanism as
+*the* way to deploy.
+
+The fix is **not** to replace one with the other. Both paths are supported and the choice is
+forced by the client: `icp_deploy` needs the bundle uploaded by a `curl` running in the build
+environment, so a client whose sandbox has no outbound network (today, ChatGPT Chat) can only
+deploy through `proxy`. What is missing on both sides is the router between them, and the
+fact that the two paths act as *different* principals. See D7.
 
 ### Verified behaviour
 
@@ -97,6 +103,34 @@ consensus.
 on its own, since the three ship on different cadences. Do not write sentences that describe
 another surface's current contents.
 
+**D7 — Two supported deploy paths, chosen by one testable condition.** This is the routing
+rule every surface must agree on, and it is *not* "use `icp_deploy` unless it is missing":
+
+> `icp_deploy` needs the bundle uploaded first, and `icp_deploy_upload` returns a `curl PUT`
+> that must run **in the environment that built the bundle**. If that environment has no
+> outbound network access, `icp_deploy` cannot be used at all — the bundle can never reach
+> the server. Deploy through the Engine Operator's `proxy` instead: its `create_canister` and
+> `install_code` calls travel as MCP tool calls, which the host makes, so they need nothing
+> from the build sandbox.
+
+Today the one product in scope that falls on the `proxy` side is **ChatGPT Chat**, whose code
+sandbox has no outbound upload. ChatGPT Work, Codex and the Anthropic clients can all upload,
+so they take `icp_deploy`.
+
+Consequences that must be reflected everywhere:
+
+- The `proxy` path is **not legacy and must not be demoted to a footnote**. It is the required
+  and only path for a supported client, and its documentation has to stay complete and
+  correct, including chunked install.
+- The two paths need **different enrollments**: `icp_deploy` acts as the `https://cli.id.ai`
+  principal, the `proxy` path acts as the operator-origin principal
+  (`get_app_principal` at `https://<engine_operator_id>.icp.net`). Neither enrollment helps
+  the other path.
+- Chunking cuts both ways: `icp_deploy` chunks automatically above 2 MiB, so a large wasm is
+  no reason to *choose* the `proxy` path — but **on** the `proxy` path the agent hand-drives
+  installation, so it must chunk itself with `upload_chunk` / `install_chunked_code` above the
+  ~2 MB message limit.
+
 ---
 
 ## 2. PR for `dfinity/imcp2` (this repo)
@@ -133,9 +167,28 @@ NOT ENOUGH CYCLES sentence — that error cannot occur on an engine deploy, so s
 "creating new canisters from the user's cycles balance" is now conditional. Make it
 *"from the user's cycles balance, or free on a cloud engine's subnet (`subnet`)."*
 
+### 2.4b `deploy/mod.rs` — `icp_deploy_upload` description
+
+Make the hard prerequisite explicit, because it decides which deploy path a client can use at
+all (D7). The returned `curl` has to run in the environment that built the bundle; if that
+environment has no outbound network, `icp_deploy` is unusable and the agent should not keep
+retrying the upload. Append something like:
+
+> The `curl` runs where the bundle was built and needs outbound HTTPS from there. If that
+> environment has no network access, the bundle cannot reach this server and `icp_deploy`
+> cannot be used — deploy through the engine's Engine Operator `proxy` instead, whose calls
+> travel as MCP tool calls. Do not retry the upload in that case.
+
+Same sentence belongs in `deploy-with-mcp.md` (§2.5) so the skill and the tool agree.
+
 ### 2.5 `static/skills/deploy-with-mcp.md` — the main work
 
 This file is owned here (it is not part of the upstream mirror), so it can be edited freely.
+
+- **Up front, before the three steps: the D7 router.** State the upload prerequisite and the
+  two paths, so an agent whose sandbox cannot upload stops immediately and goes to the Engine
+  Operator `proxy` path instead of burning turns on a `curl` that cannot work. This skill
+  should name the condition, not the client.
 
 - **Frontmatter `description`:** add cloud engine / OpenCloud / engine subnet trigger words,
   so the skill is routed to when the user says "deploy to my engine".
@@ -200,19 +253,24 @@ with `environment: "ic"` and `subnet` = the engine's `subnet_id`; write the retu
 `canister_ids` back. Keep the existing advice to read `cloud-engine-canisters` and to do the
 app work while the engine provisions.
 
-### 3.2 "Developer access" — fix the wrong principal
+### 3.2 "Developer access" — complete it for the second path
 
-This is the most damaging single line in the set. It currently says to enroll "your own
-principal on the engine's operator (ICP MCP `get_app_principal`)". For deployment, the
-principal that matters is the one at `https://cli.id.ai`. Rewrite as a two-row table:
+The current line says to enroll "your own principal on the engine's operator (ICP MCP
+`get_app_principal`)". That is **correct for the `proxy` path** and incomplete rather than
+wrong: an agent deploying through the Engine Operator does act as the operator-origin
+principal. What is missing is that `icp_deploy` acts as a *different* principal, so an agent
+on that path enrolls the wrong one by following this text. Rewrite as a two-row table keyed
+by path (D7):
 
-| Principal | How to get it | What it unlocks |
+| Deploy path | Principal to enroll | How to get it |
 |---|---|---|
-| `get_app_principal` at `https://cli.id.ai` | — | **`icp_deploy`** — required to deploy to the engine |
-| `get_app_principal` at `https://<engine_operator_id>.icp.net` | — | calling the Engine Operator directly (OQL reads, `setApp`, domains) |
+| `icp_deploy` (bundle upload possible) | the `cli.id.ai` principal | `get_app_principal` with `derivation_origin: "https://cli.id.ai"` |
+| Engine Operator `proxy` (no outbound upload, e.g. ChatGPT Chat) | the operator-origin principal | `get_app_principal` at `https://<engine_operator_id>.icp.net` |
 
 Both are enrolled the same way (`enrollEngineDeveloper`, owner-only, idempotent, or the
-console invite link). Most agents only need the first.
+console invite link). The operator-origin principal is additionally what any agent needs for
+operator reads, `setApp` and domains, whichever path it deployed by — so an agent that
+deploys with `icp_deploy` and then wants to manage the app in the console needs both.
 
 ### 3.3 Say that the subnet id is readable here
 
@@ -229,20 +287,34 @@ an *existing* engine never read step 5.
 
 ## 4. PR for OpenCloud — Engine Operator canister (`getApiDoc`)
 
-### 4.1 Demote "Creating a canister and installing a wasm"
+### 4.1 "Creating a canister and installing a wasm" — add the router, keep the content
 
-Lead with: *the normal way to get an app onto this engine is ICP MCP's `icp_deploy` with the
-engine's subnet id; it creates the canisters through this operator for you.* Keep the `proxy`
-path below as the explicit fallback, and state precisely when it is still needed:
+**Do not delete or demote this section.** Per D7 it is the required path for ChatGPT Chat,
+whose sandbox cannot upload a bundle, so it must stay complete and accurate — including the
+chunked-install instructions, which are load-bearing there precisely because the agent
+hand-drives installation and a single ingress message caps at ~2 MB.
 
-- no bundle — a bare wasm already in hand
-- management operations `icp_deploy` does not perform: `start_canister`, `stop_canister`,
-  snapshots, ad-hoc `update_settings`
-- `icp_deploy` not available to the caller
+What it needs is a **router at the top of the section**, so agents that *can* upload stop
+reading and use the one-call path:
 
-**Remove "a wasm too large for one message" from the fallback reasons** — `icp_deploy` chunks
-automatically above 2 MiB. Also soften "ICP MCP may not call the IC management canister
-directly": true, but it now reads as "so you must use `proxy`", which is no longer the case.
+> Which path applies to you depends on one thing: can your environment run the `curl` upload
+> that `icp_deploy_upload` hands you, from wherever you built the bundle? If it can, use ICP
+> MCP's `icp_deploy` with the engine's subnet id — it creates the canisters through this
+> operator for you, chunks large wasms itself, and needs none of the steps below. If your
+> sandbox has no outbound network, the bundle can never reach the deploy server; create and
+> install through `proxy` as described here.
+
+Then adjust the surrounding text:
+
+- Rephrase the opening "ICP MCP may not call the IC management canister (`aaaaa-aa`) directly.
+  `proxy` calls it for you." It is true, but as written it reads as "therefore `proxy` is how
+  you deploy", which is only so for the no-upload case. Make the *reason* the upload
+  constraint, not the management-canister restriction.
+- Keep `upload_chunk` / `install_chunked_code`, and state the threshold explicitly so an agent
+  on this path knows when it must chunk.
+- Also list the cases where `proxy` is needed **in addition** to `icp_deploy`, by any client:
+  management operations `icp_deploy` does not perform — `start_canister`, `stop_canister`,
+  snapshots, ad-hoc `update_settings` — and installing a bare wasm with no bundle.
 
 ### 4.2 Fix the query advice — this doc currently breaks agents
 
@@ -296,10 +368,12 @@ belong upstream. These land in the registry, then get re-bundled.
 
 Add a router at the very top, above everything else:
 
-> **If you have the ICP MCP `icp_deploy` tool, stop here and use `skill://deploy-with-mcp`.**
-> One call deploys a bundle to a cloud engine: `environment: "ic"` plus the engine's subnet id
-> as `subnet`. The rest of this skill is the `icp` CLI path, for when that tool is not
-> available.
+> **If you have the ICP MCP `icp_deploy` tool and your environment can upload the bundle,
+> stop here and use `skill://deploy-with-mcp`.** One call deploys a bundle to a cloud engine:
+> `environment: "ic"` plus the engine's subnet id as `subnet`. If you have the tool but your
+> sandbox has no outbound network, the bundle cannot be uploaded — deploy through the Engine
+> Operator's `proxy` instead (its API doc has the steps). The rest of this skill is the `icp`
+> CLI path, for when neither applies.
 
 Then: replace "There is no default; never guess it … ask the user" with "read it from the
 registry (`listMyEngines` → `getEngineViews`) or ask the user"; gate the Step 1 identity
