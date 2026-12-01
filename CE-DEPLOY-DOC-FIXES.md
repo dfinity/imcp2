@@ -455,13 +455,3 @@ No changes needed — it is about writing engine *code* and is accurate. Optiona
 6. **Engine canisters are invisible to mainnet tooling.** `ic-api.internetcomputer.org` returns
    404 for both the operator and engine canisters. Expected, but it means the usual
    "check it on the dashboard" advice does not apply.
-7. **Two ICP connectors share one Internet Identity grant, and connecting either kills the
-   other.** With both "ICP (preview)" and "Internet Computer" installed, authorizing one
-   leaves the other reporting `connected: true` while every signed call fails with
-   *"your Internet Identity session is over … replaced by a newer connection"*. The connector
-   looks healthy; only the grant is gone. This cost two interruptions in one session. Worth
-   either surfacing the superseded state in the connector listing, or not shipping two
-   connectors against the same identity. Not a cloud-engine issue as such, but it lands on
-   exactly the flows this document covers, since deploying is the part that needs a live
-   grant.
-
