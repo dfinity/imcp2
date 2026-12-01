@@ -65,6 +65,13 @@ The registry doc currently tells agents to enroll the *third*. `icp_deploy` need
 *second*. Nothing documents that, or how to obtain it
 (`get_app_principal` with `derivation_origin: "https://cli.id.ai"`).
 
+**The `cli.id.ai` principal is stable** — it survives reconnecting the connector and starting
+a new session. Enrollment is therefore **one-time per engine**, not per session. Say so
+wherever enrollment is described: an agent that hits an authorization failure should not
+assume its principal rotated and re-ask the owner to enroll, and a user should not expect to
+repeat the step. Corollary worth stating in the same breath: the principal is per *user*, so
+a second person deploying to the same engine needs their own enrollment.
+
 ---
 
 ## 1. Decisions taken (settle these before writing)
@@ -448,4 +455,13 @@ No changes needed — it is about writing engine *code* and is accurate. Optiona
 6. **Engine canisters are invisible to mainnet tooling.** `ic-api.internetcomputer.org` returns
    404 for both the operator and engine canisters. Expected, but it means the usual
    "check it on the dashboard" advice does not apply.
+7. **Two ICP connectors share one Internet Identity grant, and connecting either kills the
+   other.** With both "ICP (preview)" and "Internet Computer" installed, authorizing one
+   leaves the other reporting `connected: true` while every signed call fails with
+   *"your Internet Identity session is over … replaced by a newer connection"*. The connector
+   looks healthy; only the grant is gone. This cost two interruptions in one session. Worth
+   either surfacing the superseded state in the connector listing, or not shipping two
+   connectors against the same identity. Not a cloud-engine issue as such, but it lands on
+   exactly the flows this document covers, since deploying is the part that needs a live
+   grant.
 
