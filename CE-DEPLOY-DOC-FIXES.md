@@ -482,11 +482,17 @@ No changes needed — it is about writing engine *code* and is accurate. Optiona
    platform domain is not authorized against the derivation origin it declares. The registry
    doc tells agents to hand this domain to the user — worth checking whether this is a
    provisioning lag or a persistent gap. Observed on one engine only.
-5. **Derivation-origin normalisation.** ICP MCP reports the operator's derivation origin as
-   `https://<id>.ic0.app`, while the operator's own
-   `/.well-known/ii-derivation-origin` serves `https://<id>.icp.net`. If those derive different
-   principals, a principal enrolled from the console would not match the agent's. Unresolved —
-   worth one test.
+5. ~~**Derivation-origin normalisation.**~~ **Tested, and benign.** ICP MCP reports the
+   operator's derivation origin as `https://<id>.ic0.app` while the operator's own
+   `/.well-known/ii-derivation-origin` serves `https://<id>.icp.net`, which looked like it
+   might derive two different principals. It does not: asking `get_app_principal` for the
+   same canister at `.icp.net`, `.ic0.app` and `.icp0.io` returns `derived_for_origin:
+   <id>.ic0.app` and the **same principal** in all three cases. So this is a general
+   canonicalisation of canister origins on the official gateways to one form, not a rewrite of
+   `.icp.net` in particular, and it matches what the operator's own doc promises — that the
+   principal is built from the canister id and survives renaming the engine or moving its
+   domain. Strictly unverified: that a browser sign-in at `.icp.net` lands on the same
+   principal. Low risk given the above, and cheap to confirm if anyone signs in there.
 6. **Engine canisters are invisible to mainnet tooling.** `ic-api.internetcomputer.org` returns
    404 for both the operator and engine canisters. Expected, but it means the usual
    "check it on the dashboard" advice does not apply.
