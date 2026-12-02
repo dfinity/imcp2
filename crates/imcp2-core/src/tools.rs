@@ -798,7 +798,7 @@ impl IcCanisterTools {
         // an OQL query, so reject a raw Candid `method` query here. Fail fast, before
         // encoding args. `not_in_oql` is the caller's assertion that the surface does
         // not cover this method (a partial OQL surface is normal), which lets it past.
-        if let Some(msg) = calls::oql_query_redirect(did.as_deref(), not_in_oql) {
+        if let Some(msg) = calls::oql_query_redirect(did.as_deref(), &method, not_in_oql) {
             return Ok(err(msg));
         }
         // Read/write split: a query call to an UPDATE method is rejected by the
@@ -2038,7 +2038,9 @@ fn data_access_note(
         "Data access: the canister(s) flagged [oql] are read through the OQL tools rather than a \
          Candid `method` query, and that path REQUIRES the origin — an anonymous OQL read is rejected \
          for now. The flag reports the interface's `schema`/`execute` declaration, not what the \
-         canister stores. {how}"
+         canister stores: the surface is often partial, and a method whose data it does not model \
+         (the caller's own role, logs, metrics) is read as a Candid query with canister_query's \
+         `not_in_oql: true`. {how}"
     ))
 }
 
@@ -2194,6 +2196,13 @@ fn candid_reply(
              rejects an anonymous OQL read (for now), rather than returning \
              silently empty — a connector rule, not a claim about how the \
              canister gates its data; pass the derivation_origin from open_app. \
+             An OQL surface models a canister's DATA and is often partial, so a \
+             method whose data it does not model at all — the caller's own role, \
+             logs, metrics — is still read as a Candid query: call canister_query \
+             with that `method` and `not_in_oql: true`, once the schema (or, \
+             reading anonymously, this canister's API doc or Candid interface) \
+             shows nothing that answers the question. `schema` and `execute` are \
+             the surface itself and stay on the OQL tools regardless. \
              See icp_oql_guide (or the `{OQL_USAGE_URI}` resource) for the dialect. \
              canister_update_call then handles UPDATE calls only."
         ));

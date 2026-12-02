@@ -92,7 +92,11 @@ pub struct GetCandidOutput {
     pub best_effort: bool,
     /// True when the canister declares an OQL query surface. Reads then go through
     /// get_canister_oql_schema and canister_query's `oql` argument, and this server refuses
-    /// a Candid `method` query on the canister. Update calls are unaffected.
+    /// a Candid `method` query on the canister — unless the surface does not model that
+    /// method's data, which is common for reads that are not records (the caller's own
+    /// role, logs, metrics): those run as a Candid query with canister_query's
+    /// `not_in_oql: true`. `schema` and `execute` are always read through the OQL tools.
+    /// Update calls are unaffected.
     pub oql: bool,
     /// True when the canister declares the method get_canister_api_doc reads. It reports the
     /// declaration, so that call can still come back without a doc.
@@ -345,9 +349,13 @@ pub struct CanisterQueryArgs {
     /// because the OQL surface does not cover it. An OQL surface is often PARTIAL: it
     /// models a canister's data, while methods that report the caller's own access
     /// (`myRole`), or a canister's logs or metrics, frequently have no entity at all.
-    /// Set this only after reading `get_canister_oql_schema` and finding no entity that
-    /// answers the question — for anything the schema does cover, use `oql`, which is
-    /// more expressive and returns rows. Ignored for an OQL query.
+    /// Set this only once you have established that nothing in the surface answers the
+    /// question — from `get_canister_oql_schema` where you can read it, else from the
+    /// canister's own API documentation (`get_canister_api_doc`) or its Candid interface,
+    /// since the schema needs an origin and a caller reading anonymously cannot get it.
+    /// For anything the surface does cover, use `oql`, which is more expressive and
+    /// returns rows. It cannot reach `schema` or `execute`: those ARE the OQL surface, so
+    /// they stay on the OQL tools whatever this is set to. Ignored for an OQL query.
     #[serde(default)]
     pub not_in_oql: bool,
 }
@@ -1599,26 +1607,54 @@ pub fn is_query_method(did: &str, method: &str) -> Option<bool> {
 /// a caller occasionally taking the Candid path where OQL would have served. The
 /// default is unchanged, so the steer still lands on every caller that has not
 /// looked at the schema; the refusal below names the flag and what to check first.
-pub fn oql_query_redirect(did: Option<&str>, not_in_oql: bool) -> Option<String> {
-    if !not_in_oql && did.is_some_and(has_oql) {
-        Some(
-            "this canister exposes an OQL query surface, so its data is READ with an OQL query, \
-             NOT a raw Candid `method` query call. Do this instead, in order: (1) `icp_oql_guide` \
-             for the JSON dialect (once), (2) `get_canister_oql_schema` for the entity and field \
-             names, (3) call `canister_query` again with the `oql` argument (a JSON query object) \
-             instead of `method`. This canister gates data by the caller's principal, so pass the \
-             app's `derivation_origin` (from open_app) — an anonymous read is rejected. \
-             UPDATE calls (state changes) go through `canister_update_call`. If the schema from \
-             step (2) has NO entity that answers this question — reads such as the caller's own \
-             role, or a canister's logs or metrics, often have none — then this method is outside \
-             the OQL surface: call `canister_query` again with the same `method` plus \
-             `not_in_oql: true`, which runs it as a Candid query."
-                .to_string(),
-        )
-    } else {
-        None
+///
+/// [`OQL_SURFACE_METHODS`] are the exception the flag cannot open: they *are* the
+/// OQL surface, so the assertion is false for them by construction, and taking
+/// them down the Candid path would walk around the OQL tools themselves — the
+/// origin they require (an anonymous OQL read is refused) and, for `execute`, the
+/// decode that turns a reply into rows. They stay redirected whatever the flag
+/// says.
+pub fn oql_query_redirect(did: Option<&str>, method: &str, not_in_oql: bool) -> Option<String> {
+    if !did.is_some_and(has_oql) {
+        return None;
     }
+    if OQL_SURFACE_METHODS.contains(&method) {
+        return Some(format!(
+            "`{method}` IS this canister's OQL surface, so it is read through the OQL tools and \
+             not as a Candid `method` query — `not_in_oql` does not apply to it and does not \
+             change this. Use `get_canister_oql_schema` for the entity and field names, then \
+             `canister_query` with the `oql` argument, which wraps `execute` and does the Candid \
+             escaping and the row decoding for you. That path REQUIRES the app's \
+             `derivation_origin` (from open_app); an anonymous OQL read is refused. Set \
+             `not_in_oql` only for a method whose data the OQL surface does not model at all."
+        ));
+    }
+    if not_in_oql {
+        return None;
+    }
+    Some(
+        "this canister exposes an OQL query surface, so its data is READ with an OQL query, \
+         NOT a raw Candid `method` query call. Do this instead, in order: (1) `icp_oql_guide` \
+         for the JSON dialect (once), (2) `get_canister_oql_schema` for the entity and field \
+         names, (3) call `canister_query` again with the `oql` argument (a JSON query object) \
+         instead of `method`. This canister gates data by the caller's principal, so pass the \
+         app's `derivation_origin` (from open_app) — an anonymous read is rejected. \
+         UPDATE calls (state changes) go through `canister_update_call`. If NO entity answers \
+         this question — reads such as the caller's own role, or a canister's logs or metrics, \
+         often have none — then this method is outside the OQL surface: call `canister_query` \
+         again with the same `method` plus `not_in_oql: true`, which runs it as a Candid query. \
+         Establish that from the schema in step (2) where you can read it; a caller reading \
+         anonymously cannot (the schema needs an origin), so go by the canister's own API \
+         documentation (`get_canister_api_doc`) or its Candid interface instead."
+            .to_string(),
+    )
 }
+
+/// The two methods that constitute an OQL surface. They are what
+/// [`oql_declared`] detects, what `get_canister_oql_schema` and `canister_query`'s
+/// `oql` argument wrap, and the one thing `not_in_oql` may not reach: asserting
+/// that the OQL surface does not cover `schema` or `execute` is a contradiction.
+pub(crate) const OQL_SURFACE_METHODS: [&str; 2] = ["schema", "execute"];
 
 // ===========================================================================
 // Empty-read auth signal (#1) + OQL `start` validation (#7) + per-entity
@@ -2918,8 +2954,8 @@ mod tests {
 
         // Candid `method` query on an OQL canister → redirected, and the message
         // names the full guide→schema→query path (#5) plus the auth hint.
-        let msg =
-            oql_query_redirect(Some(oql), false).expect("query on OQL canister must be redirected");
+        let msg = oql_query_redirect(Some(oql), "stats", false)
+            .expect("query on OQL canister must be redirected");
         assert!(msg.contains("icp_oql_guide"), "message must point to the OQL guide: {msg}");
         assert!(
             msg.contains("get_canister_oql_schema"),
@@ -2937,12 +2973,15 @@ mod tests {
 
         // Query on a non-OQL canister proceeds.
         assert!(
-            oql_query_redirect(Some(plain), false).is_none(),
+            oql_query_redirect(Some(plain), "stats", false).is_none(),
             "non-OQL query must pass through"
         );
 
         // Unknown / unreadable interface can't be classified → fail open (no block).
-        assert!(oql_query_redirect(None, false).is_none(), "unreadable interface must not block");
+        assert!(
+            oql_query_redirect(None, "stats", false).is_none(),
+            "unreadable interface must not block"
+        );
 
         // The refusal must advertise the escape, or a caller facing a method the OQL
         // surface does not model has no way back and the read is unreachable here.
@@ -2954,12 +2993,51 @@ mod tests {
         // `not_in_oql` lets the Candid query through on an OQL canister: an OQL
         // surface is a view of a canister's data and need not be total.
         assert!(
-            oql_query_redirect(Some(oql), true).is_none(),
+            oql_query_redirect(Some(oql), "stats", true).is_none(),
             "not_in_oql must let a Candid query past the OQL steer"
         );
         // ...and is inert where there was nothing to redirect anyway (checked below).
-        assert!(oql_query_redirect(Some(plain), true).is_none(), "non-OQL stays unblocked");
-        assert!(oql_query_redirect(None, true).is_none(), "unreadable stays unblocked");
+        assert!(
+            oql_query_redirect(Some(plain), "stats", true).is_none(),
+            "non-OQL stays unblocked"
+        );
+        assert!(oql_query_redirect(None, "stats", true).is_none(), "unreadable stays unblocked");
+    }
+
+    // `not_in_oql` must not reach `schema`/`execute`. They ARE the OQL surface, so
+    // the assertion is false for them by construction, and letting them down the
+    // Candid path would walk around the OQL tools themselves: the origin they
+    // require (an anonymous OQL read is refused) and, for `execute`, the decode
+    // that turns a reply into rows.
+    #[test]
+    fn not_in_oql_cannot_reach_the_oql_surface_methods() {
+        use super::{oql_query_redirect, OQL_SURFACE_METHODS};
+        let oql = "service : { schema : () -> (text) query; execute : (text) -> (text) query; }";
+        let plain = "service : { schema : () -> (text) query; }";
+
+        for method in OQL_SURFACE_METHODS {
+            let msg = oql_query_redirect(Some(oql), method, true)
+                .unwrap_or_else(|| panic!("`{method}` must stay redirected even with not_in_oql"));
+            assert!(msg.contains(method), "the refusal must name the method: {msg}");
+            assert!(
+                msg.contains("not_in_oql"),
+                "the refusal must say why the flag did not apply: {msg}"
+            );
+            assert!(
+                msg.contains("derivation_origin"),
+                "the refusal must carry the origin requirement it is protecting: {msg}"
+            );
+            // Redirected with the flag unset too, by the ordinary rule.
+            assert!(oql_query_redirect(Some(oql), method, false).is_some(), "{method} default");
+        }
+
+        // The carve-out is scoped to canisters that actually declare a surface: a
+        // method merely NAMED `schema` on a non-OQL canister is an ordinary read.
+        assert!(
+            oql_query_redirect(Some(plain), "schema", false).is_none(),
+            "no OQL surface declared -> nothing to redirect"
+        );
+        assert!(oql_query_redirect(None, "execute", true).is_none(), "unreadable stays unblocked");
     }
 
     // The escape is only usable if a client can SEE it: `not_in_oql` must reach the

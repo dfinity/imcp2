@@ -21,10 +21,11 @@ side still presents the low-level `proxy` → `create_canister` → `install_cod
 *the* way to deploy.
 
 The fix is **not** to replace one with the other. Both paths are supported and the choice is
-forced by the client: `icp_deploy` needs the bundle uploaded by a `curl` running in the build
-environment, so a client whose sandbox has no outbound network (today, ChatGPT Chat) can only
-deploy through `proxy`. What is missing on both sides is the router between them, and the
-fact that the two paths act as *different* principals. See D7.
+forced by the deployment setup: where `icp_deploy` takes an uploaded bundle and the sandbox
+that built it has no outbound network (today, ChatGPT Chat), the only route is `proxy`. A
+server that reads the bundle by path needs no upload and is unaffected. What is missing on
+both sides is the router between them, and the fact that the two paths act as *different*
+principals. See D7.
 
 ### Verified behaviour
 
@@ -117,12 +118,24 @@ another surface's current contents.
 **D7 — Two supported deploy paths, chosen by one testable condition.** This is the routing
 rule every surface must agree on, and it is *not* "use `icp_deploy` unless it is missing":
 
-> `icp_deploy` needs the bundle uploaded first, and `icp_deploy_upload` returns a `curl PUT`
-> that must run **in the environment that built the bundle**. If that environment has
-> outbound network access, use `icp_deploy`. If it does not, deploy through the Engine
-> Operator's `proxy` instead: its `create_canister` and `install_code` calls travel as MCP
-> tool calls, which the host makes, so they need nothing from the build sandbox. Both paths
-> reach the same engine and produce the same result.
+> **Look at the `icp_deploy` tool you were given, then at your sandbox.**
+>
+> - It takes **`bundle_path`** (and there is no `icp_deploy_upload` tool): the server reads
+>   the bundle off the filesystem. Nothing is uploaded, so outbound network does not come
+>   into it. Use `icp_deploy`.
+> - It takes **`bundle_upload`**: the bundle must be `PUT` to the server first, by a `curl`
+>   that runs **in the environment that built it**. With outbound HTTPS from there, use
+>   `icp_deploy`. Without it, deploy through the Engine Operator's `proxy` instead: its
+>   `create_canister` and `install_code` calls travel as MCP tool calls, which the host
+>   makes, so they need nothing from the build sandbox.
+>
+> Both paths reach the same engine and produce the same result.
+
+The server decides which of the two it offers and advertises exactly one: `IcDeployTools::tools()`
+(`deploy/mod.rs:648–667`) strips the argument it does not take from `icp_deploy`'s input schema,
+drops the upload tool entirely when it reads by path, and rewrites the bundle sentence in the
+description. So the branch above is readable straight off the tool list — do not infer it from
+the client's name.
 
 Today the one product in scope that falls on the `proxy` side is **ChatGPT Chat**, whose code
 sandbox has no outbound upload. ChatGPT Work, Codex and the Anthropic clients can all upload,
@@ -137,10 +150,17 @@ Consequences that must be reflected everywhere:
   principal, the `proxy` path acts as the operator-origin principal
   (`get_app_principal` at `https://<engine_operator_id>.icp.net`). Neither enrollment helps
   the other path.
-- Chunking cuts both ways: `icp_deploy` chunks automatically above 2 MiB, so a large wasm is
-  no reason to *choose* the `proxy` path — but **on** the `proxy` path the agent hand-drives
-  installation, so it must chunk itself with `upload_chunk` / `install_chunked_code` above the
-  ~2 MB message limit.
+- Chunking cuts both ways, and the two paths have **different limits**: `icp_deploy` chunks
+  automatically above 2 MiB of wasm (`operations/install.rs:176`), so a large wasm is no
+  reason to *choose* the `proxy` path. **On** the `proxy` path the agent hand-drives
+  installation through `canister_update_call`, and the binding limit there is not the wasm
+  and not the ingress message — it is `MAX_CANDID_TEXT_BYTES`, 1 MiB, applied to the complete
+  **textual Candid `args`** before parsing (`calls.rs:517`, enforced in `encode_args` at
+  `calls.rs:825–829`). The wasm travels inside that text as a blob literal, where escaped
+  bytes cost three characters each, and the `proxy` wrapper record is counted too. So the
+  practical ceiling is roughly **300 KB of wasm**, not 2 MB, and chunk sizes must be computed
+  from the encoded `args` rather than from the module. Size the chunks against the text, with
+  headroom for the wrapper.
 
 ---
 
@@ -173,10 +193,12 @@ Append one sentence after the `ic`-network clause: a cloud engine **is** on the 
 NOT ENOUGH CYCLES sentence — that error cannot occur on an engine deploy, so seeing it means
 `subnet` was missing or wrong and the deploy is about to create billed public canisters.
 
-Also mirror the upload prerequisite from §2.4b in one clause, since step 1 of the procedure
-this description states is the upload: if the environment that builds the bundle has no
-outbound HTTPS, this tool is not the path — use the Engine Operator `proxy`. An agent that
-reads only this description should still route correctly.
+Also mirror the upload prerequisite from §2.4b, but **only in the `UPLOAD_STEP` text**, which
+`tools()` replaces with `PATH_STEP` on a server that reads the bundle by path — otherwise a
+path-based server serves an upload caveat that does not apply to it. Inside that step: if the
+environment that builds the bundle has no outbound HTTPS, this tool is not the path — use the
+Engine Operator `proxy`. An agent that reads only this description should still route
+correctly.
 
 ### 2.4 `deploy/server.rs:91` — the "DEPLOYING." blurb
 
@@ -201,8 +223,9 @@ Proposed opening sentence, before the existing text:
 > bundle, with outbound HTTPS from there.** If your sandbox has no outbound network, this
 > tool and `icp_deploy` are not your path — deploy to a cloud engine through the engine's
 > Engine Operator `proxy` (`create_canister`, then `install_code`), which travels as MCP tool
-> calls and needs nothing from your sandbox. Chunk wasms over ~2 MB yourself there with
-> `upload_chunk` / `install_chunked_code`.
+> calls and needs nothing from your sandbox. Chunk there with `upload_chunk` /
+> `install_chunked_code`, sizing chunks against the textual Candid `args` (1 MiB limit,
+> escaped bytes cost three characters each), not against the wasm.
 
 Then the existing description (ticket, limits, `upload_id`, expiry) follows unchanged. Add to
 its error guidance that a `curl` which cannot reach the network at all is **not** the
@@ -216,10 +239,11 @@ and the tools agree.
 
 This file is owned here (it is not part of the upstream mirror), so it can be edited freely.
 
-- **Up front, before the three steps: the D7 router.** State the upload prerequisite and the
-  two paths, so an agent whose sandbox cannot upload stops immediately and goes to the Engine
-  Operator `proxy` path instead of burning turns on a `curl` that cannot work. This skill
-  should name the condition, not the client.
+- **Up front, before the three steps: the D7 router.** State the branch — `bundle_path` means
+  no upload is involved; `bundle_upload` means outbound HTTPS from the build environment is
+  required — so an agent that cannot upload stops immediately and goes to the Engine Operator
+  `proxy` path instead of burning turns on a `curl` that cannot work. This skill should name
+  the condition, not the client.
 
 - **Frontmatter `description`:** add cloud engine / OpenCloud / engine subnet trigger words,
   so the skill is routed to when the user says "deploy to my engine".
@@ -268,9 +292,14 @@ This file is owned here (it is not part of the upstream mirror), so it can be ed
   the single cheapest guard against the cost bug and is a code change, not a doc change.
 - Consider warning (or requiring confirmation) when `canister_ids` is empty **and** `subnet`
   is absent — that exact combination is the money-losing case.
-- `subnet_uses_engine_operator` in `deploy/calls.rs` is defined but never called from this
-  repo (the library does the check internally). Either wire it into a preflight for the
-  warning above, or drop it.
+- `subnet_uses_engine_operator` (`deploy/calls.rs:265`) is a **live trait hook, not dead
+  code** — an earlier revision of this document had that wrong and recommended dropping it.
+  `deploy/run.rs` hands `AgentCalls` to the library as `dyn CanisterCalls`, `UntilStopped`
+  forwards the method (`deploy/calls.rs:368–370`), and the library's own creation path calls
+  it to detect an engine subnet. Grepping this repo for call sites finds none precisely
+  because the only caller is upstream, through the trait. The warning above would be an
+  *additional* use of the existing hook, called directly as a preflight before the deploy
+  starts — nothing to remove.
 
 ### 2.7 `not_in_oql` on `canister_query` — **done, in this PR**
 
@@ -322,7 +351,7 @@ by path (D7):
 | Deploy path | Principal to enroll | How to get it |
 |---|---|---|
 | `icp_deploy` (bundle upload possible) | the `cli.id.ai` principal | `get_app_principal` with `derivation_origin: "https://cli.id.ai"` |
-| Engine Operator `proxy` (no outbound upload, e.g. ChatGPT Chat) | the operator-origin principal | `get_app_principal` at `https://<engine_operator_id>.icp.net` |
+| Engine Operator `proxy` (bundle upload required but impossible, e.g. ChatGPT Chat) | the operator-origin principal | `get_app_principal` at `https://<engine_operator_id>.icp.net` |
 
 Both are enrolled the same way (`enrollEngineDeveloper`, owner-only, idempotent, or the
 console invite link). The operator-origin principal is additionally what any agent needs for
@@ -349,17 +378,19 @@ an *existing* engine never read step 5.
 **Do not delete or demote this section.** Per D7 it is the required path for ChatGPT Chat,
 whose sandbox cannot upload a bundle, so it must stay complete and accurate — including the
 chunked-install instructions, which are load-bearing there precisely because the agent
-hand-drives installation and a single ingress message caps at ~2 MB.
+hand-drives installation and the textual Candid `args` cap at 1 MiB (roughly 300 KB of wasm
+once blob escaping is counted), well below any wasm-size intuition.
 
 What it needs is a **router at the top of the section**, so agents that *can* upload stop
 reading and use the one-call path:
 
-> Which path applies to you depends on one thing: can your environment run the `curl` upload
-> that `icp_deploy_upload` hands you, from wherever you built the bundle? If it can, use ICP
-> MCP's `icp_deploy` with the engine's subnet id — it creates the canisters through this
-> operator for you, chunks large wasms itself, and needs none of the steps below. If your
-> sandbox has no outbound network, this is your path: create and install through `proxy` as
-> described here, entirely through MCP tool calls.
+> Which path applies to you depends on the `icp_deploy` tool you were given. If it takes
+> `bundle_path`, it reads the bundle off the filesystem and nothing is uploaded — use it. If
+> it takes `bundle_upload`, the bundle must be `PUT` from the environment that built it:
+> with outbound HTTPS there, use `icp_deploy` (it creates the canisters through this operator
+> for you, chunks large wasms itself, and needs none of the steps below). Only when that
+> upload cannot be made is this your path: create and install through `proxy` as described
+> here, entirely through MCP tool calls.
 
 Then adjust the surrounding text:
 
