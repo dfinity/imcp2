@@ -1003,7 +1003,7 @@ async fn reads_reach_a_declared_canister_end_to_end() {
             .await;
         let msg = refusal(&result);
         assert!(
-            msg.contains(method),
+            msg.contains(&format!("`{method}` IS this canister's OQL surface")),
             "`{method}` must stay on the OQL tools even with not_in_oql: {msg}"
         );
     }
