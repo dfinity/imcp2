@@ -733,13 +733,23 @@ impl Identities {
     /// whose grant already expired is left to the reaper, which logs its close
     /// as for any expiry; one that never opened has nothing to close.
     ///
+    /// With `seen_expiration_ns`, only the grant that expires then is ended: a
+    /// caller acting on an earlier II answer passes the expiration it saw, so
+    /// a grant recorded since (II bound the key again, as a retried connect
+    /// redemption does) is left alone. II stamps every registration with a
+    /// fresh expiration, so a different value means a different grant.
+    ///
     /// Returns whether it closed the session.
-    async fn end_grant(&self, session_id: &str) -> bool {
+    async fn end_grant(&self, session_id: &str, seen_expiration_ns: Option<u64>) -> bool {
         let now = now_ns();
         let closed = {
             let mut sessions = self.sessions.write().await;
             match sessions.get_mut(session_id) {
-                Some(s) if s.holds_live_grant(now) => {
+                Some(s)
+                    if s.holds_live_grant(now)
+                        && seen_expiration_ns
+                            .is_none_or(|seen| s.grant_expiration_ns == Some(seen)) =>
+                {
                     s.grant_gone = true;
                     s.app_delegations.clear();
                     true
@@ -771,7 +781,8 @@ impl Identities {
     /// replica, which may lag behind a registration made a moment ago or
     /// misreport, so the sessions it leaves out are asked about once more in an
     /// update call, answered from the state the subnet agreed on. Only those
-    /// left out again are closed (`end_grant`). Any failed call closes
+    /// left out again are closed (`end_grant`), and only if the session still
+    /// holds the grant it held when the sweep began. Any failed call closes
     /// nothing and is returned as the error; the next sweep retries. That
     /// includes an II that does not serve the method yet.
     pub async fn sweep_ended_sessions(&self) -> Result<usize, String> {
@@ -796,15 +807,23 @@ impl Identities {
         Fut: Future<Output = Result<Vec<Principal>, String>>,
     {
         let now = now_ns();
-        let session_ids: HashMap<Principal, String> = {
+        // Each session with the grant expiration seen now: II's answers below
+        // are about that grant, and only that grant may be ended on them.
+        let seen_grants: HashMap<Principal, (String, u64)> = {
             let sessions = self.sessions.read().await;
             sessions
                 .iter()
                 .filter(|(_, s)| s.holds_live_grant(now))
-                .map(|(sid, s)| (Principal::self_authenticating(&s.pubkey_der), sid.clone()))
+                .filter_map(|(sid, s)| {
+                    let expiration_ns = s.grant_expiration_ns?;
+                    Some((
+                        Principal::self_authenticating(&s.pubkey_der),
+                        (sid.clone(), expiration_ns),
+                    ))
+                })
                 .collect()
         };
-        let candidates: Vec<Principal> = session_ids.keys().copied().collect();
+        let candidates: Vec<Principal> = seen_grants.keys().copied().collect();
 
         let mut left_out: Vec<Principal> = Vec::new();
         for batch in candidates.chunks(FILTER_LIVE_SESSIONS_MAX_PRINCIPALS) {
@@ -822,10 +841,11 @@ impl Identities {
 
         let mut closed = 0;
         for principal in &ended {
-            if let Some(session_id) = session_ids.get(principal) {
-                if self.end_grant(session_id).await {
-                    closed += 1;
-                }
+            let Some((session_id, expiration_ns)) = seen_grants.get(principal) else {
+                continue;
+            };
+            if self.end_grant(session_id, Some(*expiration_ns)).await {
+                closed += 1;
             }
         }
         Ok(closed)
@@ -872,7 +892,7 @@ impl Identities {
             Ok(v) => Ok(v),
             Err(e) => {
                 if matches!(e, AccountDelegationError::Unauthorized(_)) {
-                    self.end_grant(session_id).await;
+                    self.end_grant(session_id, None).await;
                 }
                 Err(map_delegation_error(e))
             }
@@ -2743,6 +2763,36 @@ mod tests {
         assert_eq!(ids.session_signer("replaced").await.err().as_deref(), Some(RECONNECT_MSG));
         assert!(ids.session_signer("lagging").await.is_ok());
         assert!(ids.session_signer("live").await.is_ok());
+    }
+
+    // A connect whose redemption was cut off after II registered its key may
+    // retry, registering the same key again. If that lands after II's answers
+    // but before the sweep acts on them, the session holds a new grant those
+    // answers say nothing about: the sweep leaves it open, and still closes a
+    // session whose grant is the one it asked about.
+    #[tokio::test]
+    async fn sweep_leaves_a_grant_registered_after_ii_answered() {
+        let ids = test_ids();
+        let future = now_ns() + 3_600_000_000_000;
+        ids.set_grant_expiration("retried", future).await;
+        ids.set_grant_expiration("ended", future).await;
+        let redeeming = ids.clone();
+        // II holds neither grant when it answers; the retried redemption of
+        // "retried" lands right after its update-call answer.
+        let filter = move |_: Vec<Principal>, call_mode: IiCallMode| {
+            let redeeming = redeeming.clone();
+            async move {
+                if call_mode == IiCallMode::Update {
+                    redeeming.set_grant_expiration("retried", future + 1).await;
+                }
+                Ok::<Vec<Principal>, String>(vec![])
+            }
+        };
+
+        assert_eq!(ids.sweep_ended_sessions_with(filter).await, Ok(1));
+        assert!(ids.session_signer("retried").await.is_ok(), "its new grant stays open");
+        assert_eq!(ids.session_signer("ended").await.err().as_deref(), Some(RECONNECT_MSG));
+        assert_eq!(ids.live_session_count().await, 1);
     }
 
     // A failed call - II unreachable, or an II that does not serve the method

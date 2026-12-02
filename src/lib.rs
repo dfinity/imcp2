@@ -532,28 +532,10 @@ impl McpServer {
             }
         });
 
-        let ids = self.identities.clone();
-        let sweep_ct = self.ct.child_token();
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(identities::LIVE_SESSION_SWEEP_INTERVAL);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    _ = sweep_ct.cancelled() => break,
-                    _ = tick.tick() => match ids.sweep_ended_sessions().await {
-                        Ok(closed) => tracing::debug!(
-                            instance = ids.instance().name,
-                            closed,
-                            "swept sessions Internet Identity has ended"
-                        ),
-                        Err(e) => tracing::warn!(
-                            instance = ids.instance().name,
-                            "could not ask Internet Identity which sessions have ended: {e}"
-                        ),
-                    },
-                }
-            }
-        });
+        tokio::spawn(sweep_live_sessions_until_cancelled(
+            self.identities.clone(),
+            self.ct.child_token(),
+        ));
     }
 
     /// This instance's live/active session gauges ([`SessionGauges`]) — for a
@@ -739,11 +721,45 @@ fn normalize_public_url(raw: &str) -> String {
     raw.trim_end_matches('/').to_string()
 }
 
+/// Sweep `ids` for sessions Internet Identity has ended
+/// ([`identities::Identities::sweep_ended_sessions`]) every
+/// [`identities::LIVE_SESSION_SWEEP_INTERVAL`], until `sweep_ct` is cancelled.
+/// A sweep waits on II, so it races the cancellation too: cancelled during a
+/// slow call, it stops there rather than after its remaining calls.
+async fn sweep_live_sessions_until_cancelled(
+    ids: identities::Identities,
+    sweep_ct: CancellationToken,
+) {
+    let mut tick = tokio::time::interval(identities::LIVE_SESSION_SWEEP_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = sweep_ct.cancelled() => break,
+            _ = tick.tick() => {}
+        }
+        let swept = tokio::select! {
+            _ = sweep_ct.cancelled() => break,
+            swept = ids.sweep_ended_sessions() => swept,
+        };
+        match swept {
+            Ok(closed) => tracing::debug!(
+                instance = ids.instance().name,
+                closed,
+                "swept sessions Internet Identity has ended"
+            ),
+            Err(e) => tracing::warn!(
+                instance = ids.instance().name,
+                "could not ask Internet Identity which sessions have ended: {e}"
+            ),
+        }
+    }
+}
+
 #[cfg(test)]
 mod lib_tests {
     use super::{
-        allowed_hosts_for, normalize_mount_path, normalize_public_url, Agent, IiInstance,
-        McpConfig, McpServer, IC_URL,
+        allowed_hosts_for, identities, normalize_mount_path, normalize_public_url, Agent,
+        IiInstance, McpConfig, McpServer, IC_URL,
     };
     use axum::{
         body::Body,
@@ -772,6 +788,32 @@ mod lib_tests {
         let prod = IiInstance::prod().expect("prod instance");
         let server = McpServer::new(config(dir.path().to_path_buf(), prod, "/mcp")).unwrap();
         (dir, server)
+    }
+
+    /// A shutdown stops a live-session sweep that is waiting on Internet
+    /// Identity, not only one between sweeps. Here II is a socket that accepts
+    /// the sweep's first call and never answers it.
+    #[tokio::test]
+    async fn a_cancelled_sweep_stops_while_waiting_on_internet_identity() {
+        let silent_ii = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ii_url = format!("http://{}", silent_ii.local_addr().unwrap());
+        let agent = Agent::builder().with_url(&ii_url).build().expect("agent");
+        let ids = identities::Identities::new(IiInstance::prod().expect("prod instance"), agent);
+        ids.set_grant_expiration("sess", u64::MAX).await;
+        let sweep_ct = tokio_util::sync::CancellationToken::new();
+        let sweep = tokio::spawn(super::sweep_live_sessions_until_cancelled(ids, sweep_ct.clone()));
+
+        // The sweep's first call has reached II, which leaves it waiting.
+        let (_unanswered, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), silent_ii.accept())
+                .await
+                .expect("the sweep calls II")
+                .unwrap();
+        sweep_ct.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(5), sweep)
+            .await
+            .expect("the cancelled sweep stops while still waiting on II")
+            .unwrap();
     }
 
     /// `state_dir()` reports the directory the server was configured with.
