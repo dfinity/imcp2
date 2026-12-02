@@ -1,0 +1,31 @@
+# The per-repository caller. This is the whole of it: every repository that
+# joins the rollout copies this file unchanged apart from the `uses:` line.
+#
+# Both event types are deliberate. `ready_for_review` catches a draft being
+# promoted; `opened` catches a pull request opened straight as ready, which
+# never fires `ready_for_review` at all. The called workflow drops drafts, so
+# `opened` on a draft announces nothing and the promotion announces it later.
+name: Announce ready for review
+
+on:
+  pull_request:
+    types: [ready_for_review, opened]
+
+# The called job cannot hold more than the caller grants it, so grant exactly
+# the two read scopes it needs, whatever this repository's default happens
+# to be.
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  announce:
+    # Pilot: the reusable workflow lives in this repository. For the rollout,
+    # point this at the central copy and nothing else changes, e.g.
+    #   uses: dfinity/<central-repo>/.github/workflows/openmessaging-pr-announce.yml@v1
+    uses: ./.github/workflows/openmessaging-pr-announce.yml
+    # Passes the organization secret OPENMESSAGING_WEBHOOK_URL through. Spell
+    # it out instead of `inherit` so this workflow can only ever see the one
+    # secret it needs.
+    secrets:
+      OPENMESSAGING_WEBHOOK_URL: ${{ secrets.OPENMESSAGING_WEBHOOK_URL }}

@@ -1,0 +1,205 @@
+# Announces a pull request in Open Messaging the moment it becomes
+# human-reviewable, so the code owners hear about it without anyone having to
+# hand-post a link. This does NOT enforce review — CODEOWNERS approval is
+# already required by repository settings; this only drives the work forward.
+#
+# Reusable on purpose: one copy here, a short caller in each repository (see
+# .github/workflows/announce-ready-for-review.yml), and the webhook address
+# held once as an organization secret. One source of truth, no drift, and it
+# fires whoever or whatever opened the pull request.
+#
+# WHY IT TRIGGERS ON TWO EVENT TYPES (the caller's concern, recorded here
+# because it is the easy thing to get wrong). `ready_for_review` fires only on
+# the draft -> ready transition: GitHub documents it as "A draft pull request
+# was marked as ready for review." A pull request opened STRAIGHT as ready
+# never fires it. Verified against this repository rather than assumed —
+# dfinity/imcp2#283 was opened non-draft, was reviewed and merged, and the
+# word `ready_for_review` appears nowhere in its timeline, while its code
+# owners were requested one second after it was created. A workflow listening
+# on `ready_for_review` alone would have announced nothing for it. So callers
+# trigger on `opened` as well, and the job guard below drops the drafts.
+#
+# NO THIRD-PARTY ACTIONS. Everything here is `gh`, `jq` and `curl`, all
+# pre-installed on the runner. Nothing to pin to a SHA, and nothing outside
+# this repository ever sees the webhook address.
+name: Announce a ready pull request in Open Messaging
+
+on:
+  workflow_call:
+    secrets:
+      OPENMESSAGING_WEBHOOK_URL:
+        description: >-
+          The full Open Messaging incoming-webhook address, token included:
+          https://<gateway-canister-id>.icp0.io/webhooks/omw_<64 hex>
+          A workspace owner mints it in Open Messaging (Settings -> Governance)
+          bound to ONE open standard channel, and pastes it straight into the
+          organization secret — it is shown exactly once and only its sha256 is
+          kept, so it must never pass through a chat, an issue or a log.
+          Setup: docs/openmessaging-pr-announce.md
+        # Declared optional on purpose. A pull request from a fork is handed no
+        # secrets, so the caller passes this through empty — and `required:
+        # true` would turn that into a platform error nobody can act on. The
+        # first step below checks it and skips with a plain notice instead.
+        required: false
+
+jobs:
+  announce:
+    # Only a pull request a human can actually review. On `ready_for_review`
+    # the draft flag is already false; on `opened` this is what separates a
+    # pull request opened ready from one opened as a draft. The null check
+    # keeps the job from running if a repository ever calls this workflow from
+    # some other event.
+    if: ${{ github.event.pull_request != null && !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read       # read CODEOWNERS off the base branch (fallback only)
+      pull-requests: read  # read who review is being requested from
+    steps:
+      # Secrets other than GITHUB_TOKEN are not passed to a run triggered from
+      # a forked repository, so on a fork pull request the address arrives
+      # empty. Say so once and stop, rather than failing a check that the
+      # contributor cannot possibly fix. See the fork note in the setup doc.
+      - name: Check the webhook address reached this run
+        id: gate
+        env:
+          WEBHOOK_URL: ${{ secrets.OPENMESSAGING_WEBHOOK_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${WEBHOOK_URL}" ]; then
+            echo 'ready=false' >> "$GITHUB_OUTPUT"
+            echo '::notice::No Open Messaging webhook address in this run. A pull request from a fork gets no secrets, so this announcement is skipped.'
+          else
+            echo 'ready=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      # Who is actually being asked. GitHub applies CODEOWNERS a moment after a
+      # pull request becomes reviewable (one second, in this repository's
+      # history), and a runner takes far longer than that to start, so the
+      # requested-reviewers list is normally already correct. The retry covers
+      # the unlucky run; the CODEOWNERS fallback covers the case where nobody
+      # is pending because a code owner reviewed before the pull request went
+      # back to draft.
+      - name: Resolve who review is being asked from
+        id: reviewers
+        if: steps.gate.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+          teams=''
+          users=''
+          for attempt in 1 2 3; do
+            gh api "repos/${REPO}/pulls/${PR_NUMBER}/requested_reviewers" > reviewers.json
+            # The API returns a bare slug ("sdk"); CODEOWNERS and everyone
+            # reading the post say "dfinity/sdk". GitHub only accepts teams
+            # from the repository's own organization as reviewers, so the
+            # repository owner is the right qualifier, and it keeps this path
+            # and the CODEOWNERS fallback below in the same shape.
+            teams=$(jq -r --arg owner "${OWNER}" '[.teams[] | $owner + "/" + .slug] | join(",")' reviewers.json)
+            users=$(jq -r '[.users[].login] | join(",")' reviewers.json)
+            if [ -n "${teams}" ]; then break; fi
+            echo "No team requested yet (attempt ${attempt}); CODEOWNERS may still be landing."
+            sleep 5
+          done
+
+          fallback=false
+          if [ -z "${teams}" ]; then
+            fallback=true
+            for path in .github/CODEOWNERS CODEOWNERS docs/CODEOWNERS; do
+              if gh api "repos/${REPO}/contents/${path}?ref=${BASE_REF}" \
+                   -H 'Accept: application/vnd.github.raw' > codeowners.txt 2>/dev/null; then
+                # Prefer the catch-all rule; fall back to every team named.
+                body=$(grep -vE '^[[:space:]]*#' codeowners.txt || true)
+                teams=$(printf '%s\n' "${body}" | grep -E '^[[:space:]]*\*[[:space:]]' \
+                        | grep -oE '@[A-Za-z0-9-]+/[A-Za-z0-9._-]+' | sed 's|^@||' \
+                        | sort -u | paste -sd, - || true)
+                if [ -z "${teams}" ]; then
+                  teams=$(printf '%s\n' "${body}" \
+                          | grep -oE '@[A-Za-z0-9-]+/[A-Za-z0-9._-]+' | sed 's|^@||' \
+                          | sort -u | paste -sd, - || true)
+                fi
+                break
+              fi
+            done
+          fi
+
+          echo "teams=${teams}" >> "$GITHUB_OUTPUT"
+          echo "users=${users}" >> "$GITHUB_OUTPUT"
+          echo "fallback=${fallback}" >> "$GITHUB_OUTPUT"
+          echo "Teams: ${teams:-(none)} | Users: ${users:-(none)} | From CODEOWNERS file: ${fallback}"
+
+      # Every value a pull request author controls — the title above all —
+      # reaches this step as an environment variable and is encoded by `jq
+      # --arg`. Nothing author-controlled is interpolated into the script text,
+      # which is what stops a crafted title from running as shell, and `jq`
+      # produces the JSON so a title with quotes or newlines cannot break the
+      # body either.
+      - name: Compose the post
+        if: steps.gate.outputs.ready == 'true'
+        env:
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          TEAMS: ${{ steps.reviewers.outputs.teams }}
+          USERS: ${{ steps.reviewers.outputs.users }}
+          FROM_FILE: ${{ steps.reviewers.outputs.fallback }}
+        run: |
+          set -euo pipefail
+          jq -n \
+            --arg repo "${REPO}" \
+            --arg number "${PR_NUMBER}" \
+            --arg title "${PR_TITLE}" \
+            --arg url "${PR_URL}" \
+            --arg author "${PR_AUTHOR}" \
+            --arg teams "${TEAMS}" \
+            --arg users "${USERS}" \
+            --arg fromFile "${FROM_FILE}" \
+            '
+            def asked($csv): if ($csv | length) == 0 then [] else ($csv | split(",")) end;
+            (asked($teams) | map("@" + .)) as $t
+            | (asked($users) | map("@" + .)) as $u
+            # When the teams came from the CODEOWNERS file rather than from
+            # the pending-review list, say so — and keep any explicitly added
+            # individual in its own clause, because that person IS pending and
+            # calling them a code owner would be a lie.
+            | ( if $fromFile == "true"
+                then [ (if ($t | length) > 0 then "code owners: " + ($t | join(", ")) else empty end),
+                       (if ($u | length) > 0 then "asking " + ($u | join(", ")) else empty end) ]
+                else [ (if (($t + $u) | length) > 0 then "asking " + (($t + $u) | join(", ")) else empty end) ]
+                end ) as $parts
+            | [ "*" + $repo + "* · pull request #" + $number + " is ready for review",
+                $title,
+                "by @" + $author
+                  + (if ($parts | length) == 0 then "" else " — " + ($parts | join(" · ")) end),
+                $url
+              ] | join("\n") | { text: . }
+            ' > payload.json
+          echo '--- payload (no secret in it) ---'
+          cat payload.json
+
+      # `--data-binary @file` keeps the body off the command line, and there is
+      # no `-v`, so the address — which is the credential — never reaches the
+      # log. GitHub masks the secret anyway; this is the second lock.
+      - name: Post it to Open Messaging
+        if: steps.gate.outputs.ready == 'true'
+        env:
+          WEBHOOK_URL: ${{ secrets.OPENMESSAGING_WEBHOOK_URL }}
+        run: |
+          set -euo pipefail
+          code=$(curl -sS --max-time 30 --retry 3 --retry-connrefused \
+                   -o response.txt -w '%{http_code}' \
+                   -X POST -H 'Content-Type: application/json' \
+                   --data-binary @payload.json \
+                   "${WEBHOOK_URL}")
+          echo "Gateway answered HTTP ${code}: $(cat response.txt)"
+          case "${code}" in
+            2??) echo 'Announced.' ;;
+            404) echo '::error::The gateway does not know this token — it may have been revoked, or the address is wrong. Mint a new webhook and update the organization secret.'; exit 1 ;;
+            *)   echo "::error::Open Messaging refused the post (HTTP ${code})."; exit 1 ;;
+          esac
