@@ -279,6 +279,13 @@ pub const LIVE_SESSION_SWEEP_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// II's own limit, past which it refuses the whole call.
 const FILTER_LIVE_SESSIONS_MAX_PRINCIPALS: usize = 1_000;
 
+/// How long a sweep waits for one `mcp_filter_live_sessions` call before
+/// giving the round up as failed. An update call is answered within seconds;
+/// this bounds the wait even when the injected agent's HTTP client sets no
+/// timeout of its own, which would otherwise leave a sweep parked on a silent
+/// connection forever and every later round with it.
+const FILTER_LIVE_SESSIONS_CALL_DEADLINE: Duration = Duration::from_secs(120);
+
 /// The two `/version` session gauges, returned together by
 /// [`McpServer::session_gauges`](crate::McpServer::session_gauges) so a scrape
 /// locks and iterates the session map once and reports a consistent
@@ -782,7 +789,8 @@ impl Identities {
     /// misreport, so the sessions it leaves out are asked about once more in an
     /// update call, answered from the state the subnet agreed on. Only those
     /// left out again are closed (`end_grant`), and only if the session still
-    /// holds the grant it held when the sweep began. Any failed call closes
+    /// holds the grant it held when the sweep began. Any failed call, including
+    /// one unanswered after 2 minutes (`FILTER_LIVE_SESSIONS_CALL_DEADLINE`), closes
     /// nothing and is returned as the error; the next sweep retries. That
     /// includes an II that does not serve the method yet.
     pub async fn sweep_ended_sessions(&self) -> Result<usize, String> {
@@ -828,14 +836,20 @@ impl Identities {
         let mut left_out: Vec<Principal> = Vec::new();
         for batch in candidates.chunks(FILTER_LIVE_SESSIONS_MAX_PRINCIPALS) {
             let live: HashSet<Principal> =
-                filter_live(batch.to_vec(), IiCallMode::Query).await?.into_iter().collect();
+                within_call_deadline(filter_live(batch.to_vec(), IiCallMode::Query))
+                    .await?
+                    .into_iter()
+                    .collect();
             left_out.extend(batch.iter().filter(|p| !live.contains(p)));
         }
 
         let mut ended: Vec<Principal> = Vec::new();
         for batch in left_out.chunks(FILTER_LIVE_SESSIONS_MAX_PRINCIPALS) {
             let live: HashSet<Principal> =
-                filter_live(batch.to_vec(), IiCallMode::Update).await?.into_iter().collect();
+                within_call_deadline(filter_live(batch.to_vec(), IiCallMode::Update))
+                    .await?
+                    .into_iter()
+                    .collect();
             ended.extend(batch.iter().filter(|p| !live.contains(p)));
         }
 
@@ -1933,6 +1947,19 @@ enum FilterLiveSessionsError {
 type FilterLiveSessionsReply =
     std::result::Result<FilterLiveSessionsResponse, FilterLiveSessionsError>;
 
+/// `call`'s result, or an error once it has taken longer than
+/// [`FILTER_LIVE_SESSIONS_CALL_DEADLINE`].
+async fn within_call_deadline<T>(
+    call: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::time::timeout(FILTER_LIVE_SESSIONS_CALL_DEADLINE, call).await.unwrap_or_else(|_| {
+        Err(format!(
+            "mcp_filter_live_sessions did not answer within {} s",
+            FILTER_LIVE_SESSIONS_CALL_DEADLINE.as_secs()
+        ))
+    })
+}
+
 /// One II `mcp_filter_live_sessions` call to `canister` through `agent`, for
 /// `session_principals` (at most [`FILTER_LIVE_SESSIONS_MAX_PRINCIPALS`]), sent
 /// per `call_mode`. Yields the principals II reports live.
@@ -2819,6 +2846,28 @@ mod tests {
         );
         assert_eq!(calls.lock().expect("call log").len(), 2, "the update call was the one to fail");
         assert_eq!(ids.live_session_count().await, 2);
+    }
+
+    // A call II never answers - a silent connection through an HTTP client
+    // with no timeout of its own - fails the round after the call deadline,
+    // closing nothing, rather than leaving the sweep (and every later round)
+    // parked on it. Paused time: the deadline passes without being waited out.
+    #[tokio::test(start_paused = true)]
+    async fn sweep_gives_up_on_a_call_ii_never_answers() {
+        let ids = test_ids();
+        ids.set_grant_expiration("sess", now_ns() + 3_600_000_000_000).await;
+        let never_answers = |_: Vec<Principal>, _: IiCallMode| {
+            std::future::pending::<Result<Vec<Principal>, String>>()
+        };
+
+        let swept = tokio::time::timeout(
+            Duration::from_secs(60 * 60),
+            ids.sweep_ended_sessions_with(never_answers),
+        )
+        .await
+        .expect("the sweep gives up long before an hour");
+        assert_eq!(swept, Err("mcp_filter_live_sessions did not answer within 120 s".to_string()));
+        assert_eq!(ids.live_session_count().await, 1);
     }
 
     // II looks up at most 1000 principals per call, so 1001 live sessions are
