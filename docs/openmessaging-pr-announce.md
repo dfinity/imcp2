@@ -111,8 +111,8 @@ between repositories.
 
 ### 5. Check it
 
-Open a pull request as a draft and promote it to ready. The `announce` job
-should run and post. If it did not fire at all, check that the repository's
+Open a pull request as a draft and promote it to ready. The
+`openmessaging / announce` check should run and post. If it did not fire at all, check that the repository's
 CODEOWNERS actually names teams, and that the organization secret is shared
 with the repository.
 

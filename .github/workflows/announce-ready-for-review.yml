@@ -46,7 +46,11 @@ permissions:
   pull-requests: read
 
 jobs:
-  announce:
+  # Named for the destination, not the verb: cargo-dist's release workflow
+  # already contributes a check called `announce`, and two unrelated checks
+  # with that name in one list is a trap for whoever is reading them. This one
+  # shows up as `openmessaging / announce`.
+  openmessaging:
     # Pilot: the reusable workflow lives in this repository. For the rollout,
     # point this at the central copy and nothing else changes, e.g.
     #   uses: dfinity/<central-repo>/.github/workflows/openmessaging-pr-announce.yml@v1
