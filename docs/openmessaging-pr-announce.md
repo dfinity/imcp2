@@ -120,9 +120,13 @@ with the repository.
 
 ```yaml
 on:
-  pull_request:
+  pull_request_target:
     types: [ready_for_review, opened]
 ```
+
+Two choices there: the pair of activity types, explained here, and
+`pull_request_target` rather than `pull_request`, explained under
+[The trigger, and what it has to survive](#the-trigger-and-what-it-has-to-survive).
 
 `ready_for_review` fires only on the draft → ready transition — GitHub
 documents it as *"A draft pull request was marked as ready for review."* A pull
@@ -163,6 +167,23 @@ the `CODEOWNERS` file on the base branch and labels the line `code owners:`
 instead of `asking`, so the post never claims a review is pending when it is
 not.
 
+That fallback is deliberately narrow. CODEOWNERS precedence is the **last
+matching rule, per changed file**, so a catch-all is not necessarily the owner
+of a given diff: with `* @acme/platform` followed by `/payments/
+@acme/payments`, a payments-only pull request is owned by `@acme/payments`.
+Resolving that properly means globbing every path in the diff against every
+rule in order, which is a lot of machinery for a branch that only runs when
+nothing is pending. So the fallback takes the catch-all **only when it is the
+only rule in the file**; if there are path-scoped rules it names nobody and
+says so in the log. Naming the wrong team is worse than naming none. Inline
+comments are stripped before team names are read, so `* @dfinity/identity #
+formerly @dfinity/sdk` names one team, not two.
+
+Also checked immediately before sending: the pull request's live `state` and
+`draft`. The job guard reads the event snapshot, and a pull request can be
+closed or sent back to draft while the run is queued — announcing it as ready
+then would be wrong.
+
 A pull request that is sent back to draft and promoted again is announced
 again — it became reviewable twice, and
 [dfinity/imcp2#284](https://github.com/dfinity/imcp2/pull/284) did exactly that
@@ -177,18 +198,64 @@ by @aterga — asking @dfinity/sdk, @dfinity/identity
 https://github.com/dfinity/imcp2/pull/285
 ```
 
-## Pull requests from forks
+## The trigger, and what it has to survive
 
-Apart from `GITHUB_TOKEN`, **secrets are not passed to a run triggered from a
-forked repository**. On a fork pull request the address arrives empty, and the
-workflow says so in a notice and stops, rather than failing a check the
-contributor cannot fix.
+The caller uses `pull_request_target`, not `pull_request`. Under
+`pull_request` two ordinary situations cost a real announcement:
 
-For repositories that take fork contributions and want them announced too,
-switch the caller to `pull_request_target`, which runs in the base
-repository's context and does receive secrets. That is only safe because this
-workflow **never checks out the pull request's code** — it reads metadata and
-posts. Do not add a checkout step to it under `pull_request_target`.
+- **A conflicted pull request is never announced at all.** GitHub: *"Workflows
+  will not run on `pull_request` activity if the pull request has a merge
+  conflict."* Resolving the conflict then emits `synchronize`, which is not one
+  of our activity types, so the announcement is lost for good rather than
+  merely delayed. The same note adds: *"workflows with the
+  `pull_request_target` event will run even if the pull request has a merge
+  conflict."*
+- **A fork pull request gets no secrets.** Apart from `GITHUB_TOKEN`, secrets
+  are not passed to a run triggered from a forked repository, so the address
+  arrives empty. `pull_request_target` runs in the base repository's context
+  and does receive them.
+
+`pull_request_target` is dangerous in exactly one way: it hands secrets to a
+job that can be made to run the pull request's own code. **This workflow never
+checks out the pull request.** It reads metadata through the API and sends one
+HTTP request. Do not add a checkout step, and do not run anything from the head
+branch in it.
+
+The same property is a security gain: because the workflow that runs is the
+base branch's copy, a pull request cannot edit the announcer to make it leak
+the webhook address — which it could under `pull_request` from a branch in the
+same repository.
+
+One consequence to expect: a base-branch event does nothing until it is merged
+into the default branch, so this workflow is not live on the pull request that
+introduces it.
+
+## Two cases that still will not announce
+
+Neither is fixable from inside the workflow, so both are listed here rather
+than papered over.
+
+**A pull request opened or promoted by another workflow using `GITHUB_TOKEN`.**
+GitHub: *"When you use the repository's `GITHUB_TOKEN` to perform tasks, events
+triggered by the `GITHUB_TOKEN` will not create a new workflow run."* There is
+a narrow exception for `pull_request` events with the `opened`, `synchronize`
+or `reopened` activity types, and even those *"create workflow runs in an
+approval-required state"*; other activity types — `ready_for_review` among them
+— do not create runs. So an automation that opens a draft and later promotes it
+will not reach this announcer on its own. If you have such an automation, give
+it a GitHub App installation token or a personal access token instead of
+`GITHUB_TOKEN`, which GitHub says *"lets `pull_request` workflows run
+automatically"*.
+
+**Dependabot pull requests.** A Dependabot-triggered run reads Dependabot
+secrets, not Actions secrets — GitHub's troubleshooting checklist puts it as
+*"Your secrets are available in Dependabot secrets rather than as GitHub
+Actions secrets."* Following step 3 alone therefore leaves Dependabot's
+announcements skipped at the secret gate. To cover them, add an organization
+**Dependabot** secret of the same name, `OPENMESSAGING_WEBHOOK_URL`, with the
+same repository access — and remember that the two copies hold the same token,
+so **rotating one means rotating both**. This repository does get Dependabot
+pull requests, so it is worth doing rather than deferring.
 
 ## Safety notes for anyone editing the workflow
 

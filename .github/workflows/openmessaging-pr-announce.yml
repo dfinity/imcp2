@@ -36,10 +36,14 @@ on:
           organization secret — it is shown exactly once and only its sha256 is
           kept, so it must never pass through a chat, an issue or a log.
           Setup: docs/openmessaging-pr-announce.md
-        # Declared optional on purpose. A pull request from a fork is handed no
-        # secrets, so the caller passes this through empty — and `required:
-        # true` would turn that into a platform error nobody can act on. The
-        # first step below checks it and skips with a plain notice instead.
+        # Declared optional on purpose. Several ordinary situations hand the
+        # caller an empty value — the organization secret not yet shared with
+        # the repository, a Dependabot-triggered run (which reads Dependabot
+        # secrets, not Actions secrets), or a caller still on plain
+        # `pull_request` for a fork pull request. `required: true` would turn
+        # each of those into a platform error nobody can act on from the pull
+        # request. The first step below checks it and skips with a plain
+        # notice instead.
         required: false
 
 jobs:
@@ -55,10 +59,12 @@ jobs:
       contents: read       # read CODEOWNERS off the base branch (fallback only)
       pull-requests: read  # read who review is being requested from
     steps:
-      # Secrets other than GITHUB_TOKEN are not passed to a run triggered from
-      # a forked repository, so on a fork pull request the address arrives
-      # empty. Say so once and stop, rather than failing a check that the
-      # contributor cannot possibly fix. See the fork note in the setup doc.
+      # The address can legitimately arrive empty: the organization secret may
+      # not be shared with this repository yet, a Dependabot-triggered run
+      # reads Dependabot secrets rather than Actions secrets, and a caller
+      # still on plain `pull_request` gets no secrets at all for a fork pull
+      # request. Say so once and stop, rather than failing a check that
+      # whoever opened the pull request cannot fix. See the setup doc.
       - name: Check the webhook address reached this run
         id: gate
         env:
@@ -108,19 +114,36 @@ jobs:
 
           fallback=false
           if [ -z "${teams}" ]; then
-            fallback=true
             for path in .github/CODEOWNERS CODEOWNERS docs/CODEOWNERS; do
-              if gh api "repos/${REPO}/contents/${path}?ref=${BASE_REF}" \
+              # `--method GET -f` puts the ref in the query string properly
+              # encoded. A plain "?ref=${BASE_REF}" mangles a legal branch
+              # name like `release+hotfix`, where the `+` decodes back to a
+              # space and the lookup silently 404s.
+              if gh api "repos/${REPO}/contents/${path}" --method GET \
+                   -f ref="${BASE_REF}" \
                    -H 'Accept: application/vnd.github.raw' > codeowners.txt 2>/dev/null; then
-                # Prefer the catch-all rule; fall back to every team named.
-                body=$(grep -vE '^[[:space:]]*#' codeowners.txt || true)
-                teams=$(printf '%s\n' "${body}" | grep -E '^[[:space:]]*\*[[:space:]]' \
-                        | grep -oE '@[A-Za-z0-9-]+/[A-Za-z0-9._-]+' | sed 's|^@||' \
-                        | sort -u | paste -sd, - || true)
-                if [ -z "${teams}" ]; then
-                  teams=$(printf '%s\n' "${body}" \
+                # Strip comments from within the line, not just whole-line
+                # ones: in `* @dfinity/identity # was @dfinity/sdk`, the team
+                # named in the comment must not end up in the post.
+                rules=$(sed 's/#.*//' codeowners.txt | grep -vE '^[[:space:]]*$' || true)
+                # CODEOWNERS precedence is the LAST MATCHING rule, per changed
+                # file — so a catch-all is not necessarily this diff's owner.
+                # Resolving it properly means globbing every path in the diff
+                # against every rule in order, which is a lot of machinery for
+                # a branch that only runs when nothing is pending. Take the
+                # catch-all only when it is the ONLY rule in the file. If
+                # there are path-scoped rules, say nothing: naming the wrong
+                # team is worse than naming none.
+                others=$(printf '%s\n' "${rules}" | grep -vE '^[[:space:]]*\*[[:space:]]' || true)
+                if [ -n "${rules}" ] && [ -z "${others}" ]; then
+                  teams=$(printf '%s\n' "${rules}" \
                           | grep -oE '@[A-Za-z0-9-]+/[A-Za-z0-9._-]+' | sed 's|^@||' \
                           | sort -u | paste -sd, - || true)
+                  if [ -n "${teams}" ]; then fallback=true; fi
+                elif [ -n "${others}" ]; then
+                  echo "${path} has path-scoped rules; not guessing an owner for this diff."
+                else
+                  echo "${path} names no owners."
                 fi
                 break
               fi
@@ -189,9 +212,22 @@ jobs:
       - name: Post it to Open Messaging
         if: steps.gate.outputs.ready == 'true'
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           WEBHOOK_URL: ${{ secrets.OPENMESSAGING_WEBHOOK_URL }}
         run: |
           set -euo pipefail
+          # The job guard read the event snapshot. Minutes can pass before
+          # this step runs — the runner has to start, and the steps above make
+          # API calls — and in that window the pull request can be closed or
+          # sent back to draft. Announcing it as ready then would be wrong, so
+          # re-read the live state immediately before sending.
+          now=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '"\(.state)/\(.draft)"')
+          if [ "${now}" != "open/false" ]; then
+            echo "::notice::Pull request is now ${now} (state/draft) rather than open/false — it is no longer ready, so nothing is announced."
+            exit 0
+          fi
           code=$(curl -sS --max-time 30 --retry 3 --retry-connrefused \
                    -o response.txt -w '%{http_code}' \
                    -X POST -H 'Content-Type: application/json' \
