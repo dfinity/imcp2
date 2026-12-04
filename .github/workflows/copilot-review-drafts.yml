@@ -71,6 +71,15 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
         run: |
+          # `set +e` explicitly, and not merely by omitting `-e`: Actions
+          # starts a `run:` step with `bash -e` already in force, and
+          # `set -uo pipefail` does not clear errexit. Without this, a
+          # requester that exits non-zero (quota, licensing, rate limit)
+          # kills the step right here — before the status is captured, before
+          # the summary is written, and before the `exit 0` below. The job
+          # this header promises can never fail the build would then fail it,
+          # turning a Copilot outage into a blocked CI gate.
+          set +e
           set -uo pipefail
           out="$(bash .github/scripts/pr-request-copilot-review.sh "$PR" 2>&1)"
           status=$?

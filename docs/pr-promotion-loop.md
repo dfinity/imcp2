@@ -45,6 +45,7 @@ Two deliberate choices in there:
 | `.github/workflows/copilot-review-drafts.yml` | Requests that review automatically on drafts | no |
 | `.claude/skills/pr-drive/SKILL.md` | The agent loop: triage threads, answer them, decide whether to promote | **yes** |
 | `.claude/hooks/pr-ready-guard.sh` | Refuses an agent's promotion command when the gates do not pass | no |
+| `.github/scripts/pr-ready-guard.test.sh` | Tests the guard offline, against a stub checker; runs in CI | no |
 
 The split is deliberate: everything mechanical is a script, so it is checked
 identically every time; the only part left to an agent is reading prose and
@@ -225,15 +226,51 @@ step, or believing it had checked something it had not — not access control.
 What actually binds a merge is the repository ruleset: code-owner review and
 thread resolution.
 
-One detail the implementation earned the hard way: the guard strips heredoc
-bodies before deciding what a command does. The first thing it ever blocked
-was the command writing its own documentation, because the doc text contained
-the promotion endpoint. A guard that cannot tell writing *about* an action
-from performing it blocks ordinary work, which is how guards get switched off.
+### Telling writing about an action from performing it
 
-A gate checker that cannot run is also not a pass: if `pr-gates.sh` is missing
-or exits `2`, the promotion is denied with that reason rather than waved
-through.
+The guard strips heredoc bodies before deciding what a command does. The first
+thing it ever blocked was the command writing its own documentation, because
+the doc text contained the promotion endpoint. A guard that cannot tell
+writing *about* an action from performing it blocks ordinary work, which is
+how guards get switched off.
+
+But stripping every heredoc is itself a bypass, because a heredoc fed to a
+*shell* is executable input: `bash <<'EOF' … EOF` runs what is inside it. So
+bodies are stripped only when they feed an ordinary command, and kept when
+they feed `bash`, `sh`, `eval`, `source` and friends.
+
+Here-strings are neutralised before that match. `cat <<<"abc"` otherwise reads
+as a heredoc opening on delimiter `abc` — which no here-string ever supplies —
+so everything after it is swallowed as "body", and a promotion on the next
+line becomes invisible to the guard. That one was found by Copilot.
+
+### Fail closed, everywhere
+
+Every uncertainty in the guard resolves to deny: a missing `jq`, a missing or
+erroring `pr-gates.sh`, a command whose target cannot be determined. An
+unverifiable state is never a passing state.
+
+That last one is why `gh pr ready` is refused outright rather than parsed.
+`-R`, `--repo`, `--repo=` and the `GH_REPO` environment variable all redirect
+it, and the hook sees only the command string — so `gh pr ready 123 -R
+other/repo` would have the checker clear the *local* PR #123 while `gh`
+promoted a different repository's. (`gh pr` porcelain is refused in these
+sessions anyway.) `--undo` is always allowed: demoting is the correct response
+to a gate that has re-opened, and blocking it would trap a PR in exactly the
+state the guard exists to prevent.
+
+For the same reason the guard collects *every* promotion in a command rather
+than the first: otherwise a passing pull request could escort a second,
+unchecked one through on the same line.
+
+### Its own tests
+
+`.github/scripts/pr-ready-guard.test.sh` runs the real hook against a stub
+gate checker with a chosen verdict, so it needs no network and no
+credentials, and asserts the guard's logic rather than the live state of some
+pull request. It runs in CI beside the repository's other "guard the guard"
+job, because a hook that waves a promotion through looks exactly like one
+that checked and approved it. Every bypass case in it was real once.
 
 ## API notes for this repository
 
@@ -268,3 +305,8 @@ Traps worth knowing:
 - **Don't poll.** `subscribe_pr_activity` delivers comments, reviews and CI
   results into a session as turns, so the loop waits by being woken rather
   than by sleeping.
+- **A `run:` step in GitHub Actions already has `errexit` set.** Actions
+  invokes it as `bash -e`, and `set -uo pipefail` does not clear that. A job
+  that means to handle a non-zero exit itself must `set +e` explicitly, or it
+  dies at the failing assignment — before the error handling it was written
+  to perform.

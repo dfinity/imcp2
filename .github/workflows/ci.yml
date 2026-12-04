@@ -152,3 +152,18 @@ jobs:
         run: |
           bash .github/scripts/scan-internal-identifiers.sh \
             "${{ github.event.pull_request.base.sha }}...HEAD"
+
+  # Guard the other guard. The promotion hook decides whether a pull request
+  # may leave draft, and its failure mode is silent: a hook that waves a
+  # promotion through looks exactly like one that checked and approved it.
+  # Its tests are offline — they run the real hook against a stub gate
+  # checker — so they need no credentials and no network.
+  promotion-guard:
+    name: Promotion guard
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      - name: Test the promotion guard
+        run: bash .github/scripts/pr-ready-guard.test.sh

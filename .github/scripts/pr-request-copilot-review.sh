@@ -53,7 +53,12 @@ EFFORT="max"
 JSON_ONLY=0
 PR=""
 
-# Tried in order, starting from --effort. Most thorough first.
+# The fallback order, most thorough first. This is a preference order, not a
+# strict ranking of depth — what it fixes is the direction of travel: the
+# ladder only ever steps DOWN from the level asked for. Walking the whole
+# list from the requested level would mean `--effort lite` falling back to
+# `max`, spending more review budget than the caller asked for, which is the
+# opposite of a fallback.
 ALL_EFFORTS="max balanced adaptive lite"
 
 die() { printf '%s\n' "$*" >&2; exit 2; }
@@ -79,11 +84,14 @@ if [ -z "$REPO" ]; then
 fi
 [ -n "$REPO" ] || die "pr-request-copilot-review.sh: pass --repo OWNER/REPO"
 
-# Build the ladder: the requested level first, then the rest in order.
-ladder="$EFFORT"
+# Build the ladder: the requested level, then only the levels below it.
+ladder=""
 for e in $ALL_EFFORTS; do
-  [ "$e" = "$EFFORT" ] || ladder="$ladder $e"
+  if [ "$e" = "$EFFORT" ] || [ -n "$ladder" ]; then
+    ladder="${ladder}${ladder:+ }$e"
+  fi
 done
+[ -n "$ladder" ] || die "pr-request-copilot-review.sh: '$EFFORT' is not a known effort level (expected one of: $ALL_EFFORTS)"
 
 body="$(mktemp)"; out="$(mktemp)"
 trap 'rm -f "$body" "$out"' EXIT

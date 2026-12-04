@@ -179,11 +179,25 @@ n_failed="$(jq 'length' <<<"$ci_failed")"
 n_running="$(jq 'length' <<<"$ci_running")"
 
 # Legacy commit statuses (not check runs) still gate some repositories.
-status_json="$(gh api "repos/${REPO}/commits/${HEAD_SHA}/status")" || status_json='{"state":"pending","statuses":[]}'
-status_state="$(jq -r '.state' <<<"$status_json")"
-status_count="$(jq '.statuses | length' <<<"$status_json")"
+#
+# A failed read is NOT an empty list. Defaulting to `{"statuses":[]}` on error
+# would make an unreachable API look like "this repo has no commit statuses",
+# and with the check runs green that silently passes the CI gate on evidence
+# nobody could read.
+status_read_failed=0
+if status_json="$(gh api "repos/${REPO}/commits/${HEAD_SHA}/status")"; then
+  status_state="$(jq -r '.state' <<<"$status_json")"
+  status_count="$(jq '.statuses | length' <<<"$status_json")"
+else
+  status_read_failed=1
+  status_state="unknown"
+  status_count=0
+fi
 
-if [ "$n_failed" -gt 0 ]; then
+if [ "$status_read_failed" -eq 1 ]; then
+  g3_pass=false; g3_state=unknown
+  g3_detail="the commit-status API could not be read for ${HEAD_SHA:0:7}; CI cannot be confirmed green"
+elif [ "$n_failed" -gt 0 ]; then
   g3_pass=false; g3_state=failing
   g3_detail="$(jq -r 'map("\(.name) → \(.conclusion)") | join(", ")' <<<"$ci_failed")"
 elif [ "$n_running" -gt 0 ]; then
@@ -254,6 +268,27 @@ blocking="$(jq -cn \
 
 all_pass=false
 [ "$(jq 'length' <<<"$blocking")" -eq 0 ] && all_pass=true
+
+# Re-read the head before reporting a pass. Everything above was read over
+# several API calls — and the mergeable retries alone can span ten seconds —
+# so a push mid-run leaves the Copilot and CI gates describing a commit that
+# is no longer the head. Without this, the script can hand back a clean
+# verdict for code that was never reviewed or tested. It can only ever turn a
+# pass into a block, never the reverse.
+if [ "$all_pass" = true ]; then
+  head_now="$(gh api "repos/${REPO}/pulls/${PR}" --jq '.head.sha')" || head_now=""
+  if [ -z "$head_now" ]; then
+    all_pass=false
+    blocking='["head_unchanged"]'
+    g1_pass=false; g1_state=unknown
+    g1_detail="could not re-read the head to confirm it had not moved during the check"
+  elif [ "$head_now" != "$HEAD_SHA" ]; then
+    all_pass=false
+    blocking='["head_unchanged"]'
+    g1_pass=false; g1_state=stale
+    g1_detail="the head moved from ${HEAD_SHA:0:7} to ${head_now:0:7} while the gates were being checked; re-run against the new commit"
+  fi
+fi
 
 verdict="$(jq -n \
   --arg repo "$REPO" --argjson pr "$PR" --arg sha "$HEAD_SHA" --arg base "$BASE_REF" \
