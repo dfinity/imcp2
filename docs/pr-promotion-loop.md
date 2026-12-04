@@ -503,6 +503,44 @@ behind `cd x && …` — commands the guard can judge perfectly well once it see
 them. The offline tests cannot catch that, because they invoke the script
 directly rather than through the config.
 
+### What the guard does not do
+
+The guard reads the command string. It cannot read what the command will
+read. So a promotion that is not *in* the command is not visible to it, and
+every one of these is allowed even with a checker that blocks the pull
+request:
+
+```
+bash promote.sh          . promote.sh          cat promote.sh | bash
+bash < promote.sh        bash <(cat promote.sh)
+```
+
+That is not a hole to be patched. It follows from what a `PreToolUse` hook
+is: the command string is all it gets. Closing it would mean resolving and
+scanning whatever a command might execute — unbounded (a script that sources
+another, a path in a variable, a file written by an earlier step) and racy,
+since the file can change between the hook's read and the shell's. A guard
+that half-reads files would mostly offer false assurance.
+
+The first step of that two-step is allowed on purpose, and must be: writing
+a file that quotes the promotion endpoint is how this document gets written.
+The guard's own first refusal was a command writing its own documentation.
+A rule that denied it would make the repository unmaintainable, and a guard
+that blocks ordinary work is a guard that gets switched off.
+
+So be exact about what this is. The hook is a **guardrail against promoting
+by accident** — a direct promotion, a promotion riding along on another
+command, one aimed at a pull request whose gates were never read. It is not
+a sandbox, and it does not try to be one. Reaching the two-step path takes
+deliberately writing a promotion to a file and then running that file, which
+is not something done by mistake.
+
+What actually governs a merge is elsewhere, and unaffected: the repository
+ruleset requires code-owner approval, and the `Promotion guard` CI job
+re-runs both suites on every head. The gate checker is the thing that
+decides whether a pull request is *ready*; the hook only keeps this agent
+from stepping around it inattentively.
+
 ## Testing the machinery
 
 Both halves of the mechanical path are tested offline, in the CI job
