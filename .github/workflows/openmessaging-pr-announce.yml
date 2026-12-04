@@ -36,35 +36,57 @@ on:
           organization secret — it is shown exactly once and only its sha256 is
           kept, so it must never pass through a chat, an issue or a log.
           Setup: docs/openmessaging-pr-announce.md
-        # Declared optional on purpose. Several ordinary situations hand the
-        # caller an empty value — the organization secret not yet shared with
-        # the repository, a Dependabot-triggered run (which reads Dependabot
-        # secrets, not Actions secrets), or a caller still on plain
-        # `pull_request` for a fork pull request. `required: true` would turn
-        # each of those into a platform error nobody can act on from the pull
-        # request. The first step below checks it and skips with a plain
-        # notice instead.
+        # Declared optional on purpose. Ordinary situations hand the caller an
+        # empty value: the organization secret not yet shared with the
+        # repository, a caller still on plain `pull_request` for a fork pull
+        # request, or a Dependabot pull request whose base ref Dependabot
+        # itself created, which GitHub documents as receiving no secrets at
+        # all. `required: true` would turn each of those into a platform error
+        # nobody can act on from the pull request. The first step below checks
+        # it and skips with a plain notice instead.
         required: false
 
 jobs:
   announce:
-    # Only a pull request a human can actually review. On `ready_for_review`
-    # the draft flag is already false; on `opened` this is what separates a
-    # pull request opened ready from one opened as a draft. The null check
-    # keeps the job from running if a repository ever calls this workflow from
-    # some other event.
-    if: ${{ github.event.pull_request != null && !github.event.pull_request.draft }}
+    # Three conditions, each earning its place:
+    #
+    #  - `pull_request != null` keeps the job from running if a repository
+    #    ever calls this workflow from some other event.
+    #  - `!draft` is the point of the whole thing. On `ready_for_review` the
+    #    flag is already false; on `opened` and `reopened` this is what
+    #    separates a pull request that is ready from one that is not.
+    #  - the head must live in THIS repository. Under `pull_request_target`
+    #    a fork pull request would otherwise reach the webhook, and anyone
+    #    can open one on a public repository: closing and reopening it would
+    #    post again each time, spending a rate limit that is shared per token
+    #    across every repository pointing at the same channel. DFINITY
+    #    repositories are closed to external code contributions anyway
+    #    (CONTRIBUTING.md), so nothing legitimate is lost. A repository that
+    #    does take fork contributions should think this through before
+    #    relaxing it, not just delete the line.
+    if: >-
+      ${{ github.event.pull_request != null
+          && !github.event.pull_request.draft
+          && github.event.pull_request.head.repo.full_name == github.repository }}
+    # One announcement per pull request, even when two events land close
+    # together: a pull request closed and reopened while its first run is
+    # queued would otherwise be posted twice, once by each run. The newest
+    # run wins, which is also the one that sees the current state.
+    concurrency:
+      group: openmessaging-announce-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     runs-on: ubuntu-24.04
     permissions:
       contents: read       # read CODEOWNERS off the base branch (fallback only)
       pull-requests: read  # read who review is being requested from
     steps:
       # The address can legitimately arrive empty: the organization secret may
-      # not be shared with this repository yet, a Dependabot-triggered run
-      # reads Dependabot secrets rather than Actions secrets, and a caller
-      # still on plain `pull_request` gets no secrets at all for a fork pull
-      # request. Say so once and stop, rather than failing a check that
-      # whoever opened the pull request cannot fix. See the setup doc.
+      # not be shared with this repository yet, a caller still on plain
+      # `pull_request` gets no secrets for a fork pull request, and GitHub
+      # documents that a `pull_request_target` run gets no secrets at all when
+      # the pull request's base ref was itself created by Dependabot. Say so
+      # once and stop, rather than failing a check that whoever opened the
+      # pull request cannot fix. See the setup doc.
       - name: Check the webhook address reached this run
         id: gate
         env:
@@ -114,6 +136,15 @@ jobs:
 
           fallback=false
           if [ -z "${teams}" ]; then
+            # Read the base branch as it is NOW, not as the event recorded it.
+            # A pull request can be retargeted while the run is queued, and
+            # the owners that matter are the ones on the branch it will
+            # actually merge into. Only costs a call on the fallback path.
+            live_base=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '.base.ref')
+            if [ -n "${live_base}" ] && [ "${live_base}" != "${BASE_REF}" ]; then
+              echo "Base branch changed since the event (${BASE_REF} -> ${live_base}); using the current one."
+              BASE_REF="${live_base}"
+            fi
             # GitHub honours exactly ONE of these locations, in this order, so
             # the search must only ever move on because a file is genuinely
             # absent. Treating any error as "absent" would let a transient 500
@@ -219,8 +250,18 @@ jobs:
                 $url
               ] | join("\n") | { text: . }
             ' > payload.json
+          # Printing the payload is worth keeping — it is how anyone debugs a
+          # wrong-looking post — but it puts an author-controlled title into
+          # the log, and the runner reads workflow commands out of any line it
+          # prints. A title of `::error::...` would otherwise become a real
+          # annotation. `stop-commands` is the documented guard; the token has
+          # to be random and unique per run, or a title could simply spell out
+          # the token and turn command processing back on.
+          marker="$(uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid)"
+          echo "::stop-commands::${marker}"
           echo '--- payload (no secret in it) ---'
           cat payload.json
+          echo "::${marker}::"
 
       # `--data-binary @file` keeps the body off the command line, and there is
       # no `-v`, so the address — which is the credential — never reaches the

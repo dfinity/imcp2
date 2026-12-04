@@ -230,7 +230,9 @@ The caller uses `pull_request_target`, not `pull_request`. Under
 - **A fork pull request gets no secrets.** Apart from `GITHUB_TOKEN`, secrets
   are not passed to a run triggered from a forked repository, so the address
   arrives empty. `pull_request_target` runs in the base repository's context
-  and does receive them.
+  and does receive them. In the end the workflow does **not** use this —
+  see the trust gate below — so the merge-conflict case above is what
+  carries the choice on its own.
 
 `pull_request_target` is dangerous in exactly one way: it hands secrets to a
 job that can be made to run the pull request's own code. **This workflow never
@@ -242,6 +244,23 @@ The same property is a security gain: because the workflow that runs is the
 base branch's copy, a pull request cannot edit the announcer to make it leak
 the webhook address — which it could under `pull_request` from a branch in the
 same repository.
+
+**The trust gate.** Because `pull_request_target` would hand a fork pull
+request the webhook address, and anyone can open one on a public repository,
+the job runs only when the pull request's head is in the same repository.
+Without that, an outsider could post into the channel at will by closing and
+reopening a pull request, spending a rate limit that is shared per token
+across every repository pointing at the same channel. DFINITY repositories are
+closed to external code contributions (`CONTRIBUTING.md`), so nothing
+legitimate is lost. Dependabot's branches live in the repository itself, so
+its pull requests pass the gate. A repository that genuinely takes fork
+contributions should think about what it wants announced before relaxing this,
+rather than just deleting the condition.
+
+**One announcement per pull request.** The job takes a concurrency group keyed
+on the repository and pull request number, cancelling a superseded run. Two
+events landing close together — closed and reopened while the first run is
+still queued — would otherwise each post the same announcement.
 
 One consequence to expect: a base-branch event does nothing until it is merged
 into the default branch, so this workflow is not live on the pull request that
@@ -264,15 +283,25 @@ it a GitHub App installation token or a personal access token instead of
 `GITHUB_TOKEN`, which GitHub says *"lets `pull_request` workflows run
 automatically"*.
 
-**Dependabot pull requests.** A Dependabot-triggered run reads Dependabot
-secrets, not Actions secrets — GitHub's troubleshooting checklist puts it as
-*"Your secrets are available in Dependabot secrets rather than as GitHub
-Actions secrets."* Following step 3 alone therefore leaves Dependabot's
-announcements skipped at the secret gate. To cover them, add an organization
-**Dependabot** secret of the same name, `OPENMESSAGING_WEBHOOK_URL`, with the
-same repository access — and remember that the two copies hold the same token,
-so **rotating one means rotating both**. This repository does get Dependabot
-pull requests, so it is worth doing rather than deferring.
+**Dependabot pull requests whose base branch Dependabot created.** GitHub:
+*"For workflows initiated by Dependabot ... using the `pull_request_target`
+event, if the base ref of the pull request was created by Dependabot, the
+`GITHUB_TOKEN` will be read-only and secrets are not available."* Nothing can
+be stored anywhere to change that, so such a pull request skips at the secret
+gate with a notice in the log.
+
+Ordinary Dependabot pull requests are a different matter, and the earlier
+advice here was wrong. The rule that Dependabot runs read **Dependabot**
+secrets rather than Actions secrets is scoped by GitHub to a named list of
+events — `pull_request`, `pull_request_review`, `pull_request_review_comment`,
+`push`, `create`, `deployment` and `deployment_status` — and
+`pull_request_target`, which this caller uses, **is not on that list**. So a
+duplicate organization Dependabot secret is not called for here. The
+documentation does not positively state which store a `pull_request_target`
+run reads either, so rather than guess: do not pre-create the duplicate, and
+if Dependabot pull requests turn out not to be announced, the gate step says
+so plainly in the log — add an organization **Dependabot** secret of the same
+name then, and rotate the two together from that point on.
 
 ## Safety notes for anyone editing the workflow
 
@@ -282,6 +311,12 @@ pull requests, so it is worth doing rather than deferring.
   any other author-controlled value, into a `run:` body — that is how a crafted
   title becomes shell. The composition step is tested against a title carrying
   quotes, newlines, backticks and `$(…)`.
+- The same title must not reach the **log** unguarded either. The runner reads
+  workflow commands out of any line a step prints, so a title of `::error::…`
+  would become a real annotation — `jq` escaping protects the JSON, not the
+  log. The step that prints the payload wraps it in `::stop-commands::` with a
+  per-run `uuidgen` token, which is the documented guard. The token has to be
+  random, or a title could spell it out and switch command processing back on.
 - The address is the credential. `curl` is given the body as
   `--data-binary @payload.json` so it never reaches the command line, and never
   `-v`.
