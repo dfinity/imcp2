@@ -310,6 +310,37 @@ ordinary scripts — including the one writing this document. The check now
 applies only to the line that *opens* the heredoc, which is the line whose
 inertness is in question.
 
+#### Two more, and one that was not a bug
+
+A later round raised two further heredoc cases in the same breath. They are
+worth recording together, because only one of them was real.
+
+**`cat /dev/null # <<'EOF'` was a real bypass.** The operator sits inside a
+comment, so bash opens no heredoc and runs the following line — while the
+scanner dropped that line as a body. A word-boundary `#` ahead of the
+operator is now `exit 3`.
+
+**An unterminated heredoc was not.** The claim was that a body with no
+terminator lets the scanner swallow a promotion. It does swallow it — and so
+does bash, which is the point. Running it settles the question:
+
+```
+$ printf 'cat > out <<%sEOF%s\ndocumentation text\necho RAN\n' "'" "'" > t.sh
+$ bash t.sh
+t.sh: line 3: warning: here-document at line 1 delimited by end-of-file (wanted `EOF')
+$ cat out
+documentation text
+echo RAN
+```
+
+`echo RAN` never executed; it was written to the file. The scanner's
+behaviour matches the shell's exactly, so allowing it is correct, and a test
+now pins that so a later "fix" does not break it.
+
+The general lesson is worth more than either case: **a reviewer's claim about
+shell behaviour is a hypothesis until it is run.** Both of these arrived with
+equal confidence in the same comment.
+
 ### Writing about an action is not performing it
 
 The guard still drops heredoc bodies, because the first thing it ever blocked

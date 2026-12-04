@@ -296,5 +296,20 @@ check deny  "$SB_PASS"  "a backtick substitution in an argument" \
   "$PROMO -H \"X-Preflight: \`git push\`\""
 
 echo
+echo "round-six: an operator that opens no heredoc at all:"
+# Verified against bash, not assumed: `cat /dev/null # <<EOF` runs the next
+# line, while the scanner was dropping it as a body.
+check deny  "$SB_PASS"  "a commented heredoc opener" \
+  "$(printf 'cat /dev/null # <<%sEOF%s\n%s\n' "'" "'" "$PROMO")"
+
+# The companion claim — that an UNTERMINATED heredoc is a bypass — is not
+# true, and this pins the behaviour so a later "fix" does not break it. Bash
+# warns and treats everything to end-of-file as the body, so the promotion
+# never runs; it is written to the file. Checked by running it: the command
+# landed in the output file rather than executing. Allowing it is correct.
+check allow "$SB_BLOCK" "an unterminated heredoc body" \
+  "$(printf 'cat > f <<%sEOF%s\ndocumentation text\n%s\n' "'" "'" "$PROMO")"
+
+echo
 printf '%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

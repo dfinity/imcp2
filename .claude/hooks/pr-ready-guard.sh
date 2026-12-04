@@ -152,6 +152,12 @@ scan="$(printf '%s' "$cmd" | awk '
       nsq = gsub(/'"'"'/, "&", head)
       if (nq % 2 == 1 || nsq % 2 == 1) { exit 3 }
 
+      # ...and an operator inside a COMMENT opens no heredoc either. Checked
+      # against bash: `cat /dev/null # <<EOF` followed by a command runs that
+      # command, while the scanner was dropping it as a body. A word-boundary
+      # hash is enough, and erring here only costs an unsimplified judgement.
+      if (head ~ /(^|[[:space:]])#/) { exit 3 }
+
       gsub(/^['"'"'"]|['"'"'"]$/, "", d)   # quotes off, the rest VERBATIM
       # A delimiter with whitespace in it (a trailing space inside the
       # quotes) is matched verbatim by bash, but this scanner trims body
@@ -201,7 +207,7 @@ grep -Eq "$INDICATOR" <<<"$scan" || exit 0
 # prevent. But ONLY as the whole command: `--undo` sitting somewhere in a
 # compound line does not license a promotion elsewhere in it.
 if grep -Eq '(^|[[:space:]|;&(])gh[[:space:]]+pr[[:space:]]+ready([[:space:]]|$)' <<<"$scan"; then
-  lines="$(printf '%s\n' "$scan" | grep -c '[^[:space:]]' || true)"
+  lines="$(grep -c '[^[:space:]]' <<<"$scan" || true)"
   if [ "$lines" -eq 1 ] \
      && grep -Eq '^[[:space:]]*gh[[:space:]]+pr[[:space:]]+ready[[:space:]]+[^;&|]*--undo[[:space:]]*$' <<<"$scan" \
      && ! grep -q 'ready_for_review' <<<"$scan" \
@@ -243,10 +249,9 @@ noninert="$(tr '\n;|&`()' '\n\n\n\n\n\n\n' <<<"$scan" \
 # the gates cannot be checked for it, and an unverifiable promotion is not a
 # permitted one. Counting rather than matching is what makes this hold even
 # when a resolvable target sits beside an unresolvable one.
-occurrences="$(printf '%s' "$scan" | grep -oE 'ccr/ready_for_review' | grep -c . || true)"
-resolved="$(printf '%s' "$scan" \
-  | grep -oE 'repos/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/pulls/[0-9]+/ccr/ready_for_review' \
-  | grep -c . || true)"
+occurrences="$(grep -oE 'ccr/ready_for_review' <<<"$scan" | grep -c . || true)"
+resolved="$(grep -oE 'repos/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/pulls/[0-9]+/ccr/ready_for_review' \
+  <<<"$scan" | grep -c . || true)"
 
 if [ "$occurrences" -ne "$resolved" ] || [ "$resolved" -eq 0 ]; then
   deny "Promotion blocked: this command promotes a pull request this hook cannot identify. $((occurrences - resolved)) of ${occurrences} promotion(s) do not resolve to a literal owner, repository and number — a variable, a {placeholder} or a redirected target. Spell it out so the gates can be checked: gh api repos/OWNER/REPO/pulls/N/ccr/ready_for_review -X POST"
