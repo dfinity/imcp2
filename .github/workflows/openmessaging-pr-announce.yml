@@ -36,14 +36,14 @@ on:
           organization secret — it is shown exactly once and only its sha256 is
           kept, so it must never pass through a chat, an issue or a log.
           Setup: docs/openmessaging-pr-announce.md
-        # Declared optional on purpose. Ordinary situations hand the caller an
-        # empty value: the organization secret not yet shared with the
-        # repository, a caller still on plain `pull_request` for a fork pull
-        # request, or a Dependabot pull request whose base ref Dependabot
-        # itself created, which GitHub documents as receiving no secrets at
-        # all. `required: true` would turn each of those into a platform error
-        # nobody can act on from the pull request. The first step below checks
-        # it and skips with a plain notice instead.
+        # Declared optional on purpose. Two ordinary situations hand the
+        # caller an empty value: the organization secret does not exist yet or
+        # is not shared with this repository, or the pull request is one of
+        # Dependabot's whose base ref Dependabot itself created, which GitHub
+        # documents as receiving no secrets at all. `required: true` would
+        # turn both into a platform error nobody can act on from the pull
+        # request. The first step below checks it and skips with a notice that
+        # names the fixable cause instead.
         required: false
 
 jobs:
@@ -80,13 +80,14 @@ jobs:
       contents: read       # read CODEOWNERS off the base branch (fallback only)
       pull-requests: read  # read who review is being requested from
     steps:
-      # The address can legitimately arrive empty: the organization secret may
-      # not be shared with this repository yet, a caller still on plain
-      # `pull_request` gets no secrets for a fork pull request, and GitHub
-      # documents that a `pull_request_target` run gets no secrets at all when
-      # the pull request's base ref was itself created by Dependabot. Say so
-      # once and stop, rather than failing a check that whoever opened the
-      # pull request cannot fix. See the setup doc.
+      # The address can legitimately arrive empty, and the notice has to name
+      # the cause someone can actually act on. Two reach here: the
+      # organization secret does not exist or is not shared with this
+      # repository — by far the likelier, and fixable in settings — or this is
+      # a Dependabot pull request whose base ref Dependabot created, which
+      # GitHub documents as receiving no secrets at all and which nothing
+      # stored anywhere will fix. Fork pull requests are NOT a cause: the job
+      # guard above excludes them, so they never reach this step.
       - name: Check the webhook address reached this run
         id: gate
         env:
@@ -95,7 +96,7 @@ jobs:
           set -euo pipefail
           if [ -z "${WEBHOOK_URL}" ]; then
             echo 'ready=false' >> "$GITHUB_OUTPUT"
-            echo '::notice::No Open Messaging webhook address in this run. A pull request from a fork gets no secrets, so this announcement is skipped.'
+            echo '::notice::Nothing announced: this run received no Open Messaging webhook address. Check that the organization secret OPENMESSAGING_WEBHOOK_URL exists and that its repository access includes this repository. One case cannot be fixed that way — a Dependabot pull request whose base ref Dependabot created receives no secrets at all. See docs/openmessaging-pr-announce.md.'
           else
             echo 'ready=true' >> "$GITHUB_OUTPUT"
           fi
