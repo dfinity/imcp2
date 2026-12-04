@@ -1,0 +1,70 @@
+# The per-repository caller. This is the whole of it: every repository that
+# joins the rollout copies this file unchanged apart from the `uses:` line.
+#
+# All three activity types are deliberate. `ready_for_review` catches a draft
+# being promoted; `opened` catches a pull request opened straight as ready,
+# which never fires `ready_for_review` at all; `reopened` catches a pull
+# request that was closed and brought back. The called workflow drops drafts,
+# so `opened` on a draft announces nothing and the promotion announces it
+# later.
+#
+# `reopened` matters because of the live-state check in the called workflow.
+# That check skips the post when the pull request is no longer open and ready
+# — which is right, but on its own it means a pull request closed while the
+# run was queued would never be announced at all, since reopening it is the
+# only event left and it was not listed here.
+#
+# WHY `pull_request_target` AND NOT `pull_request`. Two reasons, both of which
+# cost a real announcement under `pull_request`:
+#
+#   1. A conflicted pull request is never announced at all. GitHub: "Workflows
+#      will not run on `pull_request` activity if the pull request has a merge
+#      conflict." Resolving the conflict then emits `synchronize`, which is not
+#      one of our activity types, so the announcement is lost for good rather
+#      than merely delayed. The same note says "workflows with the
+#      `pull_request_target` event will run even if the pull request has a
+#      merge conflict."
+#   2. A pull request from a fork gets no secrets under `pull_request`, so the
+#      webhook address arrives empty and the announcement is skipped.
+#      `pull_request_target` runs in the base repository's context and does
+#      receive them.
+#
+# `pull_request_target` is dangerous in exactly one way: it hands secrets to a
+# job that can be made to execute the pull request's own code. THIS WORKFLOW
+# NEVER CHECKS OUT THE PULL REQUEST. It reads metadata through the API and
+# sends one HTTP request. Do not add a checkout step, and do not run anything
+# from the head branch in it. As a bonus of the same property, the workflow
+# that runs is the base branch's copy, so a pull request cannot edit the
+# announcer to make it leak the webhook address.
+#
+# Being a base-branch event, this file does nothing until it is merged into
+# the default branch. That is expected: it is not live on the pull request
+# that introduces it.
+name: Announce ready for review
+
+on:
+  pull_request_target:
+    types: [ready_for_review, opened, reopened]
+
+# The called job cannot hold more than the caller grants it. `pull_request_target`
+# would otherwise default to a write-capable token, so pin it to the two read
+# scopes the job actually needs.
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  # Named for the destination, not the verb: cargo-dist's release workflow
+  # already contributes a check called `announce`, and two unrelated checks
+  # with that name in one list is a trap for whoever is reading them. This one
+  # shows up as `openmessaging / announce`.
+  openmessaging:
+    # Pilot: the reusable workflow lives in this repository. For the rollout,
+    # point this at the central copy and nothing else changes, e.g.
+    #   uses: dfinity/<central-repo>/.github/workflows/openmessaging-pr-announce.yml@v1
+    uses: ./.github/workflows/openmessaging-pr-announce.yml
+    # Passes the organization secret OPENMESSAGING_WEBHOOK_URL through. Spell
+    # it out instead of `inherit` so this workflow can only ever see the one
+    # secret it needs.
+    secrets:
+      OPENMESSAGING_WEBHOOK_URL: ${{ secrets.OPENMESSAGING_WEBHOOK_URL }}
