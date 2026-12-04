@@ -46,15 +46,20 @@ permissions:
   contents: read
   pull-requests: write
 
-# One request per branch. A rapid series of pushes should queue one review of
-# the final commit, not one per push.
-concurrency:
-  group: copilot-draft-review-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
-
 jobs:
   request:
     name: Request a Copilot review
+    # One request per branch: a rapid series of pushes should queue one
+    # review of the final commit, not one per push.
+    #
+    # On the JOB and not the workflow. At workflow level the group covers
+    # every run, including the ones the condition below skips — so a human
+    # review submitted on the current head starts a run that cancels a
+    # requester still in flight for the same pull request, and the skipped
+    # replacement then does nothing. No review is ever requested.
+    concurrency:
+      group: copilot-draft-review-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     # Drafts only — a non-draft PR is already covered by the org ruleset, and
     # asking twice would just queue a duplicate. Fork PRs are skipped: their
     # GITHUB_TOKEN is read-only, so the call could only ever fail.

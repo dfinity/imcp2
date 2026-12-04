@@ -209,10 +209,13 @@ check deny  "$SB_ERROR"   "gate checker errored"         "$PROMO"
 # PATH cannot find it either.
 BASH_ABS="$(command -v bash)"
 jq -n --arg c "$PROMO" '{tool_name:"Bash",tool_input:{command:$c}}' > "$tmp/payload.json"
-for tool in jq awk; do
+# tr and head are as load-bearing as jq: the standalone-command check is a
+# pipeline through both, and an empty result from a missing binary reads as
+# "nothing left over", which is the ALLOW answer.
+for tool in jq awk tr head; do
   bin="$tmp/bin-$tool"; mkdir -p "$bin"
   # Everything the hook needs EXCEPT the one under test.
-  for t in jq awk grep sed sort cat dirname mktemp; do
+  for t in jq awk grep sed sort tr head cat dirname mktemp; do
     [ "$t" = "$tool" ] && continue
     p="$(command -v "$t" 2>/dev/null)" && ln -sf "$p" "$bin/$t"
   done
@@ -281,6 +284,16 @@ check deny  "$SB_PASS"  "an HTTP client that is not gh" \
 check allow "$SB_BLOCK" "an absolute path to grep"        "/usr/bin/grep -r ${ENDPOINT} ."
 check allow "$SB_BLOCK" "awk over a file mentioning it"   "awk '/${ENDPOINT}/ {print}' notes.md"
 check allow "$SB_BLOCK" "sed over a file mentioning it"   "sed -n '/${ENDPOINT}/p' notes.md"
+
+echo
+echo "round-five bypasses (gates all pass):"
+# One segment of exactly the permitted shape, nothing left over — and the
+# substitution still runs before the promotion it sits inside, replacing the
+# head the gates were read against.
+check deny  "$SB_PASS"  "a substitution inside an argument" \
+  "$PROMO -H \"X-Preflight: \$(git push)\""
+check deny  "$SB_PASS"  "a backtick substitution in an argument" \
+  "$PROMO -H \"X-Preflight: \`git push\`\""
 
 echo
 printf '%d passed, %d failed\n' "$pass" "$fail"

@@ -71,7 +71,7 @@ INDICATOR='ready_for_review|pr[[:space:]]+ready|[Rr]eadyForReview'
 # The glob below is deliberately broader than INDICATOR: in a broken
 # environment, over-denying is the correct error.
 missing=""
-for _t in jq awk grep sed sort; do
+for _t in jq awk grep sed sort tr head; do
   command -v "$_t" >/dev/null 2>&1 || missing="${missing}${missing:+ }${_t}"
 done
 if [ -n "$missing" ]; then
@@ -264,8 +264,31 @@ fi
 # cannot run between two halves of one command. What it CAN do is refuse
 # commands where the window exists. Promotions alongside other promotions
 # are fine: promoting one pull request cannot change another's head.
+# ...and it may not carry a command or process substitution either. The
+# check below splits on separators, so
+#
+#     gh api .../ccr/ready_for_review -X POST -H "X-Preflight: $(git push)"
+#
+# is ONE segment of exactly the permitted shape, with nothing left over — yet
+# the substitution runs first and replaces the head the gates were read
+# against. The same window as `git push && promote`, hidden in an argument.
+#
+# Deliberately redundant: the segmentation below now splits on `(`, `)` and a
+# backtick too, so it would catch this on its own, and so would this test on
+# its own. Removing BOTH re-opens the hole, which is what the regression test
+# pins. This one stays because it can say what is wrong, where the other can
+# only report `git push` as something left over.
+if grep -Eq '\$\(|`|>\(|<\(' <<<"$scan"; then
+  deny "Promotion blocked: a promotion may not contain a command or process substitution.
+
+The four gates are read before this command starts, and a substitution runs
+before the promotion it sits inside — so \`-H \"X-Preflight: \$(git push)\"\`
+promotes a head the gates never saw. Run the substitution as its own command
+first, then promote on a line that contains nothing else."
+fi
+
 leftovers="$(printf '%s' "$scan" \
-  | tr '\n;|&' '\n\n\n\n' \
+  | tr '\n;|&`()' '\n\n\n\n\n\n\n' \
   | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' \
   | grep -v '^$' \
   | grep -vE '^gh[[:space:]]+api[[:space:]]+.*repos/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/pulls/[0-9]+/ccr/ready_for_review' \

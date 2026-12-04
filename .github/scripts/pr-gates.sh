@@ -57,6 +57,16 @@ PR=""
 # excluded here and judged by gate 1 instead.
 CI_EXCLUDE="${PR_GATES_CI_EXCLUDE:-^copilot-pull-request-reviewer$}"
 
+# Checks that are no evidence about the code, for gate 3 only. Copilot's own
+# review check run belongs to gate 1 (CI_EXCLUDE above). The job that
+# REQUESTS that review compiles nothing and tests nothing, yet reports
+# success within seconds of a push — early enough to be the only green check
+# on a commit whose build has not registered. Keeping it out of CI_EXCLUDE
+# matters: gate 1 identifies Copilot's check run with that pattern, and
+# folding the requester in would make the requester look like the review.
+CI_IGNORE="${PR_GATES_CI_IGNORE:-^Request a Copilot review$}"
+CI_SKIP="(${CI_EXCLUDE})|(${CI_IGNORE})"
+
 COPILOT_LOGIN="copilot-pull-request-reviewer[bot]"
 
 # Checks that must have reported, named explicitly. Empty by default: most
@@ -214,12 +224,12 @@ fi
 # path filter, a release-only job) is not a failure. Anything unfinished is
 # `pending`, which blocks — promoting on a half-finished run is the same
 # mistake as promoting on a null mergeable.
-ci_total="$(jq --arg re "$CI_EXCLUDE" '[.[] | select(.name | test($re) | not)] | length' <<<"$checks")"
-ci_failed="$(jq -c --arg re "$CI_EXCLUDE" \
+ci_total="$(jq --arg re "$CI_SKIP" '[.[] | select(.name | test($re) | not)] | length' <<<"$checks")"
+ci_failed="$(jq -c --arg re "$CI_SKIP" \
   '[.[] | select(.name | test($re) | not)
         | select(.status == "completed" and (.conclusion | IN("success","neutral","skipped") | not))
         | {name, conclusion, url: .html_url}]' <<<"$checks")"
-ci_running="$(jq -c --arg re "$CI_EXCLUDE" \
+ci_running="$(jq -c --arg re "$CI_SKIP" \
   '[.[] | select(.name | test($re) | not) | select(.status != "completed") | {name, status}]' <<<"$checks")"
 n_failed="$(jq 'length' <<<"$ci_failed")"
 n_running="$(jq 'length' <<<"$ci_running")"
@@ -230,7 +240,7 @@ n_running="$(jq 'length' <<<"$ci_running")"
 # for a whole test suite that has not started. That is a real race: the
 # draft-review workflow can finish and report `skipped` seconds before the CI
 # workflow registers its first check run.
-ci_ran="$(jq --arg re "$CI_EXCLUDE" \
+ci_ran="$(jq --arg re "$CI_SKIP" \
   '[.[] | select(.name | test($re) | not)
         | select(.status == "completed" and .conclusion != "skipped")] | length' <<<"$checks")"
 

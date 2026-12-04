@@ -588,6 +588,18 @@ else
   # nothing runnable here can exercise it. Asserting the trigger and the skip
   # condition exist at least stops them being dropped silently. Without them,
   # a 409 on a push leaves gate 1 stale with no event ever coming back.
+  # Concurrency must be scoped to the JOB. At workflow level the group
+  # covers runs the job condition skips, so a human review on the current
+  # head cancels a requester still in flight and the skipped replacement
+  # does nothing — no review is ever requested.
+  if grep -qE '^concurrency:' "$WORKFLOW"; then
+    fail=$((fail + 1)); printf '  FAIL  concurrency is workflow-level; it cancels skipped runs\n'
+  elif grep -qE '^[[:space:]]+concurrency:' "$WORKFLOW"; then
+    pass=$((pass + 1)); printf '  ok    present    concurrency is scoped to the job\n'
+  else
+    fail=$((fail + 1)); printf '  FAIL  workflow lost its concurrency group\n'
+  fi
+
   for want in 'pull_request_review:' 'github.event.review.commit_id'; do
     if grep -qF "$want" "$WORKFLOW"; then
       pass=$((pass + 1)); printf '  ok    present    workflow keeps %s\n' "$want"
@@ -634,6 +646,17 @@ fx "$(sha_key "$SHA")_check-runs" "$(jq -nc --arg names "$conf_checks" \
       | map({name: ., status:"completed", conclusion:"success", html_url:"u"}))}')"
 check_gate 1 ci_green missing_checks "a required job that never registered blocks"
 export PR_GATES_REQUIRED_CHECKS=""
+
+echo
+echo "checks that are not evidence about the code:"
+# The job that REQUESTS a Copilot review compiles nothing and tests nothing,
+# yet reports success within seconds of a push. Counted as CI, it is the one
+# green check on a commit whose build has not registered.
+scenario
+fx "$(sha_key "$SHA")_check-runs" "$(jq -nc \
+  '{total_count:1, check_runs:[
+     {name:"Request a Copilot review", status:"completed", conclusion:"success", html_url:"u"}]}')"
+check_gate 1 ci_green none "the review requester alone is not green CI"
 
 echo
 printf '%d passed, %d failed\n' "$pass" "$fail"
