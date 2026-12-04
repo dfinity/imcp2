@@ -61,7 +61,7 @@
 //! (one per `(origin, account)` it asks for), so that map is caller-driven too.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -74,7 +74,8 @@ use base64::Engine;
 use candid::{CandidType, Decode, Encode, Principal};
 use ic_agent::{
     identity::{
-        BasicIdentity, DelegatedIdentity, Delegation, DelegationPermissions, SignedDelegation,
+        AnonymousIdentity, BasicIdentity, DelegatedIdentity, Delegation, DelegationPermissions,
+        SignedDelegation,
     },
     Agent, Identity,
 };
@@ -266,6 +267,24 @@ fn now_ns() -> u64 {
 /// before it would matter for deploy timing. In stateless mode a disconnect is
 /// unobservable, so activity is the only available proxy for "still here".
 const ACTIVE_SESSION_WINDOW_NS: u64 = 15 * 60 * 1_000_000_000;
+
+/// How often a deployment asks II which of its sessions have ended
+/// ([`Identities::sweep_ended_sessions`]): a replaced or revoked session leaves
+/// the live gauge within about this long. Ten minutes matches the shortest
+/// grant II issues, so it is as fine as a session's own lifetime is coarse, and
+/// costs II one query per thousand sessions per sweep.
+pub const LIVE_SESSION_SWEEP_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+/// Most session principals one II `mcp_filter_live_sessions` call looks up:
+/// II's own limit, past which it refuses the whole call.
+const FILTER_LIVE_SESSIONS_MAX_PRINCIPALS: usize = 1_000;
+
+/// How long a sweep waits for one `mcp_filter_live_sessions` call before
+/// giving the round up as failed. An update call is answered within seconds;
+/// this bounds the wait even when the injected agent's HTTP client sets no
+/// timeout of its own, which would otherwise leave a sweep parked on a silent
+/// connection forever and every later round with it.
+const FILTER_LIVE_SESSIONS_CALL_DEADLINE: Duration = Duration::from_secs(120);
 
 /// The two `/version` session gauges, returned together by
 /// [`McpServer::session_gauges`](crate::McpServer::session_gauges) so a scrape
@@ -720,12 +739,24 @@ impl Identities {
     /// closed" here, once: the reaper later removes the entry silently. One
     /// whose grant already expired is left to the reaper, which logs its close
     /// as for any expiry; one that never opened has nothing to close.
-    async fn end_grant(&self, session_id: &str) {
+    ///
+    /// With `seen_expiration_ns`, only the grant that expires then is ended: a
+    /// caller acting on an earlier II answer passes the expiration it saw, so
+    /// a grant recorded since (II bound the key again, as a retried connect
+    /// redemption does) is left alone. II stamps every registration with a
+    /// fresh expiration, so a different value means a different grant.
+    ///
+    /// Returns whether it closed the session.
+    async fn end_grant(&self, session_id: &str, seen_expiration_ns: Option<u64>) -> bool {
         let now = now_ns();
         let closed = {
             let mut sessions = self.sessions.write().await;
             match sessions.get_mut(session_id) {
-                Some(s) if s.holds_live_grant(now) => {
+                Some(s)
+                    if s.holds_live_grant(now)
+                        && seen_expiration_ns
+                            .is_none_or(|seen| s.grant_expiration_ns == Some(seen)) =>
+                {
                     s.grant_gone = true;
                     s.app_delegations.clear();
                     true
@@ -741,6 +772,97 @@ impl Identities {
                 "session closed"
             );
         }
+        closed
+    }
+
+    /// Close every session whose grant Internet Identity no longer holds, and
+    /// return how many were closed. II tells the server neither when a newer
+    /// connection from the same identity replaces a grant nor when the user
+    /// revokes it at id.ai, so without this such a session would count as
+    /// live until its recorded expiry. Run periodically
+    /// ([`LIVE_SESSION_SWEEP_INTERVAL`]).
+    ///
+    /// Asks II's public `mcp_filter_live_sessions` which of this store's live
+    /// session principals it still holds, anonymously and in batches of
+    /// 1000 (`FILTER_LIVE_SESSIONS_MAX_PRINCIPALS`). A query is answered by one
+    /// replica, which may lag behind a registration made a moment ago or
+    /// misreport, so the sessions it leaves out are asked about once more in an
+    /// update call, answered from the state the subnet agreed on. Only those
+    /// left out again are closed (`end_grant`), and only if the session still
+    /// holds the grant it held when the sweep began. Any failed call, including
+    /// one unanswered after 2 minutes (`FILTER_LIVE_SESSIONS_CALL_DEADLINE`), closes
+    /// nothing and is returned as the error; the next sweep retries. That
+    /// includes an II that does not serve the method yet.
+    pub async fn sweep_ended_sessions(&self) -> Result<usize, String> {
+        let agent = self.agent_as(AnonymousIdentity);
+        let canister = self.instance.ii_canister;
+        self.sweep_ended_sessions_with(|session_principals, call_mode| {
+            let agent = agent.clone();
+            async move {
+                filter_live_sessions(&agent, canister, session_principals, call_mode).await
+            }
+        })
+        .await
+    }
+
+    /// [`Self::sweep_ended_sessions`] with II's `mcp_filter_live_sessions`
+    /// injected: `filter_live` sends one call for the given session principals,
+    /// as a query or an update call per [`IiCallMode`], and yields the ones II
+    /// reports live.
+    async fn sweep_ended_sessions_with<F, Fut>(&self, mut filter_live: F) -> Result<usize, String>
+    where
+        F: FnMut(Vec<Principal>, IiCallMode) -> Fut,
+        Fut: Future<Output = Result<Vec<Principal>, String>>,
+    {
+        let now = now_ns();
+        // Each session with the grant expiration seen now: II's answers below
+        // are about that grant, and only that grant may be ended on them.
+        let seen_grants: HashMap<Principal, (String, u64)> = {
+            let sessions = self.sessions.read().await;
+            sessions
+                .iter()
+                .filter(|(_, s)| s.holds_live_grant(now))
+                .filter_map(|(sid, s)| {
+                    let expiration_ns = s.grant_expiration_ns?;
+                    Some((
+                        Principal::self_authenticating(&s.pubkey_der),
+                        (sid.clone(), expiration_ns),
+                    ))
+                })
+                .collect()
+        };
+        let candidates: Vec<Principal> = seen_grants.keys().copied().collect();
+
+        let mut left_out: Vec<Principal> = Vec::new();
+        for batch in candidates.chunks(FILTER_LIVE_SESSIONS_MAX_PRINCIPALS) {
+            let live: HashSet<Principal> =
+                within_call_deadline(filter_live(batch.to_vec(), IiCallMode::Query))
+                    .await?
+                    .into_iter()
+                    .collect();
+            left_out.extend(batch.iter().filter(|p| !live.contains(p)));
+        }
+
+        let mut ended: Vec<Principal> = Vec::new();
+        for batch in left_out.chunks(FILTER_LIVE_SESSIONS_MAX_PRINCIPALS) {
+            let live: HashSet<Principal> =
+                within_call_deadline(filter_live(batch.to_vec(), IiCallMode::Update))
+                    .await?
+                    .into_iter()
+                    .collect();
+            ended.extend(batch.iter().filter(|p| !live.contains(p)));
+        }
+
+        let mut closed = 0;
+        for principal in &ended {
+            let Some((session_id, expiration_ns)) = seen_grants.get(principal) else {
+                continue;
+            };
+            if self.end_grant(session_id, Some(*expiration_ns)).await {
+                closed += 1;
+            }
+        }
+        Ok(closed)
     }
 
     /// II's answer to `mcp_prepare_delegation` for `account_number`, as
@@ -784,7 +906,7 @@ impl Identities {
             Ok(v) => Ok(v),
             Err(e) => {
                 if matches!(e, AccountDelegationError::Unauthorized(_)) {
-                    self.end_grant(session_id).await;
+                    self.end_grant(session_id, None).await;
                 }
                 Err(map_delegation_error(e))
             }
@@ -818,10 +940,11 @@ impl Identities {
     ///   statelessly here, so a client that disconnects for good produces no
     ///   server-side event and keeps counting until its grant expires. A grant
     ///   that ends early at II — replaced by a newer connection from the same
-    ///   identity, or revoked at id.ai — stops counting once a signed update
-    ///   call learns of it (`end_grant`); until then it counts too, as nothing
-    ///   else tells the server. Sessions mid-connect, and v1 sessions whose completion
-    ///   POST never delivered an expiry (`None`), are not counted.
+    ///   identity, or revoked at id.ai — stops counting once the server learns
+    ///   of it: at the next sweep ([`Self::sweep_ended_sessions`]), or sooner
+    ///   from a signed update call (`end_grant`). Sessions mid-connect, and v1
+    ///   sessions whose completion POST never delivered an expiry (`None`), are
+    ///   not counted.
     ///   Brackets the "session opened"/"session closed" lifecycle logs modulo the
     ///   reaper's cadence: the count drops the instant a grant expires, whereas
     ///   the paired "closed" log lands on the reaper's next sweep (up to 60s
@@ -1784,6 +1907,91 @@ struct McpRegisterV2Ok {
 /// `Decode!` macro doesn't choke on the comma inside the generic.
 type McpRegisterV2Reply = std::result::Result<McpRegisterV2Ok, String>;
 
+/// How one `mcp_filter_live_sessions` call goes out: as a query, answered by a
+/// single replica, or as an update call, answered from the state the subnet
+/// agreed on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IiCallMode {
+    Query,
+    Update,
+}
+
+/// II `McpFilterLiveSessionsRequest`: the session principals to look up.
+#[derive(CandidType)]
+struct FilterLiveSessionsRequest {
+    session_principals: Vec<Principal>,
+}
+
+/// II `McpLiveSession`, decoded by name: the grant `expiration` the wire record
+/// also carries is skipped, as nothing here reads it.
+#[derive(CandidType, Deserialize)]
+struct IiLiveSession {
+    session_principal: Principal,
+}
+
+/// II `McpFilterLiveSessionsResponse`: the requested principals II holds a live
+/// session for.
+#[derive(CandidType, Deserialize)]
+struct FilterLiveSessionsResponse {
+    live_sessions: Vec<IiLiveSession>,
+}
+
+/// II `McpFilterLiveSessionsError`.
+#[derive(CandidType, Deserialize)]
+enum FilterLiveSessionsError {
+    TooManySessions { limit: u64 },
+}
+
+/// `mcp_filter_live_sessions`'s reply, aliased so the `Decode!` macro doesn't
+/// choke on the comma inside the generic.
+type FilterLiveSessionsReply =
+    std::result::Result<FilterLiveSessionsResponse, FilterLiveSessionsError>;
+
+/// `call`'s result, or an error once it has taken longer than
+/// [`FILTER_LIVE_SESSIONS_CALL_DEADLINE`].
+async fn within_call_deadline<T>(
+    call: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::time::timeout(FILTER_LIVE_SESSIONS_CALL_DEADLINE, call).await.unwrap_or_else(|_| {
+        Err(format!(
+            "mcp_filter_live_sessions did not answer within {} s",
+            FILTER_LIVE_SESSIONS_CALL_DEADLINE.as_secs()
+        ))
+    })
+}
+
+/// One II `mcp_filter_live_sessions` call to `canister` through `agent`, for
+/// `session_principals` (at most [`FILTER_LIVE_SESSIONS_MAX_PRINCIPALS`]), sent
+/// per `call_mode`. Yields the principals II reports live.
+async fn filter_live_sessions(
+    agent: &Agent,
+    canister: Principal,
+    session_principals: Vec<Principal>,
+    call_mode: IiCallMode,
+) -> Result<Vec<Principal>, String> {
+    let arg = Encode!(&FilterLiveSessionsRequest { session_principals })
+        .map_err(|e| format!("could not encode mcp_filter_live_sessions args: {e}"))?;
+    let reply = match call_mode {
+        IiCallMode::Query => {
+            agent.query(&canister, "mcp_filter_live_sessions").with_arg(arg).call().await
+        }
+        IiCallMode::Update => {
+            agent.update(&canister, "mcp_filter_live_sessions").with_arg(arg).call_and_wait().await
+        }
+    }
+    .map_err(|e| format!("mcp_filter_live_sessions failed: {e}"))?;
+    let reply = Decode!(&reply, FilterLiveSessionsReply)
+        .map_err(|e| format!("could not decode mcp_filter_live_sessions reply: {e}"))?;
+    match reply {
+        Ok(response) => {
+            Ok(response.live_sessions.into_iter().map(|s| s.session_principal).collect())
+        }
+        Err(FilterLiveSessionsError::TooManySessions { limit }) => Err(format!(
+            "mcp_filter_live_sessions refused a batch over its limit of {limit} session principals"
+        )),
+    }
+}
+
 /// One of an anchor's accounts at an origin (II `AccountInfo`). Decoded by name,
 /// so field order is irrelevant and the wire record's `origin` and `last_used`
 /// fields are skipped — the origin because we already know the one we queried,
@@ -2514,6 +2722,232 @@ mod tests {
             ids.accept_derived("live", app, None, derived(fresh)).await.expect("accepted");
         assert_eq!(resolved, None);
         assert!(ids.cached_fresh("live", app, None).await.is_some());
+    }
+
+    // Stand in for II's `mcp_filter_live_sessions`: `answer` decides each
+    // reply from the call's principals and mode, and every call is recorded
+    // (its principals sorted, and its mode) so a test can check what was asked.
+    type FilterCalls = Arc<Mutex<Vec<(Vec<Principal>, IiCallMode)>>>;
+    type FilterReply = std::future::Ready<Result<Vec<Principal>, String>>;
+
+    fn recorded_filter<A>(
+        mut answer: A,
+    ) -> (impl FnMut(Vec<Principal>, IiCallMode) -> FilterReply, FilterCalls)
+    where
+        A: FnMut(&[Principal], IiCallMode) -> Result<Vec<Principal>, String>,
+    {
+        let calls: FilterCalls = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&calls);
+        let filter = move |principals: Vec<Principal>, call_mode: IiCallMode| {
+            let reply = answer(&principals, call_mode);
+            let mut sorted_principals = principals;
+            sorted_principals.sort();
+            log.lock().expect("call log").push((sorted_principals, call_mode));
+            std::future::ready(reply)
+        };
+        (filter, calls)
+    }
+
+    async fn principal_of(ids: &Identities, session_id: &str) -> Principal {
+        let text = ids.session_principal(session_id).await.expect("session exists");
+        Principal::from_text(text).expect("a principal")
+    }
+
+    // The sweep asks II about every session holding a live grant (not an
+    // expired one, not a connect in progress), then asks again in an update
+    // call about the ones the query left out, and closes only those the update
+    // call leaves out too. A query answered by a lagging or faulty replica can
+    // therefore never close a session II still holds.
+    #[tokio::test]
+    async fn sweep_closes_only_the_sessions_ii_confirms_ended() {
+        let ids = test_ids();
+        let future = now_ns() + 3_600_000_000_000;
+        for session_id in ["replaced", "lagging", "live"] {
+            ids.set_grant_expiration(session_id, future).await;
+        }
+        ids.set_grant_expiration("expired", now_ns().saturating_sub(1)).await;
+        ids.ensure_session("pending").await.expect("room for a session");
+        let replaced = principal_of(&ids, "replaced").await;
+        let lagging = principal_of(&ids, "lagging").await;
+        let live = principal_of(&ids, "live").await;
+
+        // The query wrongly leaves out "lagging"; the update call has it.
+        let (filter, calls) = recorded_filter(|_, call_mode| match call_mode {
+            IiCallMode::Query => Ok(vec![live]),
+            IiCallMode::Update => Ok(vec![lagging]),
+        });
+        assert_eq!(ids.sweep_ended_sessions_with(filter).await, Ok(1));
+
+        let mut asked = vec![replaced, lagging, live];
+        asked.sort();
+        let mut confirmed = vec![replaced, lagging];
+        confirmed.sort();
+        assert_eq!(
+            *calls.lock().expect("call log"),
+            vec![(asked, IiCallMode::Query), (confirmed, IiCallMode::Update)]
+        );
+        assert_eq!(ids.live_session_count().await, 2);
+        assert_eq!(ids.session_signer("replaced").await.err().as_deref(), Some(RECONNECT_MSG));
+        assert!(ids.session_signer("lagging").await.is_ok());
+        assert!(ids.session_signer("live").await.is_ok());
+    }
+
+    // A connect whose redemption was cut off after II registered its key may
+    // retry, registering the same key again. If that lands after II's answers
+    // but before the sweep acts on them, the session holds a new grant those
+    // answers say nothing about: the sweep leaves it open, and still closes a
+    // session whose grant is the one it asked about.
+    #[tokio::test]
+    async fn sweep_leaves_a_grant_registered_after_ii_answered() {
+        let ids = test_ids();
+        let future = now_ns() + 3_600_000_000_000;
+        ids.set_grant_expiration("retried", future).await;
+        ids.set_grant_expiration("ended", future).await;
+        let redeeming = ids.clone();
+        // II holds neither grant when it answers; the retried redemption of
+        // "retried" lands right after its update-call answer.
+        let filter = move |_: Vec<Principal>, call_mode: IiCallMode| {
+            let redeeming = redeeming.clone();
+            async move {
+                if call_mode == IiCallMode::Update {
+                    redeeming.set_grant_expiration("retried", future + 1).await;
+                }
+                Ok::<Vec<Principal>, String>(vec![])
+            }
+        };
+
+        assert_eq!(ids.sweep_ended_sessions_with(filter).await, Ok(1));
+        assert!(ids.session_signer("retried").await.is_ok(), "its new grant stays open");
+        assert_eq!(ids.session_signer("ended").await.err().as_deref(), Some(RECONNECT_MSG));
+        assert_eq!(ids.live_session_count().await, 1);
+    }
+
+    // A failed call - II unreachable, or an II that does not serve the method
+    // yet - closes nothing, whichever of the two calls fails; the next sweep
+    // tries again.
+    #[tokio::test]
+    async fn sweep_closes_nothing_when_ii_cannot_answer() {
+        let ids = test_ids();
+        let future = now_ns() + 3_600_000_000_000;
+        ids.set_grant_expiration("a", future).await;
+        ids.set_grant_expiration("b", future).await;
+
+        let (filter, _) = recorded_filter(|_, _| Err("no such method".to_string()));
+        assert_eq!(ids.sweep_ended_sessions_with(filter).await, Err("no such method".to_string()));
+        assert_eq!(ids.live_session_count().await, 2);
+
+        let (filter, calls) = recorded_filter(|_, call_mode| match call_mode {
+            IiCallMode::Query => Ok(vec![]),
+            IiCallMode::Update => Err("connection reset".to_string()),
+        });
+        assert_eq!(
+            ids.sweep_ended_sessions_with(filter).await,
+            Err("connection reset".to_string())
+        );
+        assert_eq!(calls.lock().expect("call log").len(), 2, "the update call was the one to fail");
+        assert_eq!(ids.live_session_count().await, 2);
+    }
+
+    // A call II never answers - a silent connection through an HTTP client
+    // with no timeout of its own - fails the round after the call deadline,
+    // closing nothing, rather than leaving the sweep (and every later round)
+    // parked on it. Paused time: the deadline passes without being waited out.
+    #[tokio::test(start_paused = true)]
+    async fn sweep_gives_up_on_a_call_ii_never_answers() {
+        let ids = test_ids();
+        ids.set_grant_expiration("sess", now_ns() + 3_600_000_000_000).await;
+        let never_answers = |_: Vec<Principal>, _: IiCallMode| {
+            std::future::pending::<Result<Vec<Principal>, String>>()
+        };
+
+        let swept = tokio::time::timeout(
+            Duration::from_secs(60 * 60),
+            ids.sweep_ended_sessions_with(never_answers),
+        )
+        .await
+        .expect("the sweep gives up long before an hour");
+        assert_eq!(swept, Err("mcp_filter_live_sessions did not answer within 120 s".to_string()));
+        assert_eq!(ids.live_session_count().await, 1);
+    }
+
+    // II looks up at most 1000 principals per call, so 1001 live sessions are
+    // asked about in two calls of 1000 and 1.
+    #[tokio::test]
+    async fn sweep_asks_ii_in_batches_of_1000() {
+        let ids = test_ids();
+        let future = now_ns() + 3_600_000_000_000;
+        for index in 0..1001 {
+            ids.set_grant_expiration(&format!("session {index}"), future).await;
+        }
+
+        let (filter, calls) = recorded_filter(|principals, _| Ok(principals.to_vec()));
+        assert_eq!(ids.sweep_ended_sessions_with(filter).await, Ok(0));
+
+        let batch_sizes: Vec<usize> = calls
+            .lock()
+            .expect("call log")
+            .iter()
+            .map(|(principals, _)| principals.len())
+            .collect();
+        assert_eq!(batch_sizes, vec![1000, 1]);
+        assert_eq!(ids.live_session_count().await, 1001);
+    }
+
+    // Lock the `mcp_filter_live_sessions` wire shapes to II's candid: the
+    // argument's field name, and a reply carrying each live session's
+    // `expiration` (skipped here) or the `TooManySessions` refusal. A drift
+    // would fail every sweep, closing nothing, until noticed.
+    #[test]
+    fn filter_live_sessions_wire_shapes_match_ii() {
+        use candid::types::value::IDLArgs;
+
+        let literal = |text: &str| {
+            candid_parser::parse_idl_args(text).expect("parse literal").to_bytes().expect("encode")
+        };
+        let principal = Principal::from_text("aaaaa-aa").expect("principal");
+
+        let request = Encode!(&FilterLiveSessionsRequest { session_principals: vec![principal] })
+            .expect("encode request");
+        let expected = literal(r#"(record { session_principals = vec { principal "aaaaa-aa" } })"#);
+        assert_eq!(
+            IDLArgs::from_bytes(&request).expect("decode request").to_string(),
+            IDLArgs::from_bytes(&expected).expect("decode literal").to_string()
+        );
+
+        let live = literal(
+            r#"(variant { Ok = record { live_sessions = vec { record {
+                session_principal = principal "aaaaa-aa"; expiration = 5 : nat64 } } } })"#,
+        );
+        match Decode!(&live, FilterLiveSessionsReply).expect("decode live reply") {
+            Ok(response) => {
+                let principals: Vec<Principal> =
+                    response.live_sessions.into_iter().map(|s| s.session_principal).collect();
+                assert_eq!(principals, vec![principal]);
+            }
+            Err(FilterLiveSessionsError::TooManySessions { limit }) => {
+                panic!("expected the live sessions, got TooManySessions {{ limit: {limit} }}")
+            }
+        }
+
+        let refused = literal(
+            "(variant { Err = variant { TooManySessions = record { limit = 1000 : nat64 } } })",
+        );
+        match Decode!(&refused, FilterLiveSessionsReply).expect("decode refusal") {
+            Err(FilterLiveSessionsError::TooManySessions { limit }) => assert_eq!(limit, 1000),
+            Ok(_) => panic!("expected TooManySessions, got Ok"),
+        }
+    }
+
+    // With no session holding a live grant there is nothing to ask II about.
+    #[tokio::test]
+    async fn sweep_asks_ii_nothing_without_a_live_session() {
+        let ids = test_ids();
+        ids.set_grant_expiration("expired", now_ns().saturating_sub(1)).await;
+        ids.ensure_session("pending").await.expect("room for a session");
+
+        let (filter, calls) = recorded_filter(|_, _| Err("must not be called".to_string()));
+        assert_eq!(ids.sweep_ended_sessions_with(filter).await, Ok(0));
+        assert!(calls.lock().expect("call log").is_empty());
     }
 
     // "session opened" and "session closed" pair one to one, and a session
