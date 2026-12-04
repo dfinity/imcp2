@@ -145,8 +145,15 @@ Exit 0 = all four pass, 1 = at least one blocks, 2 = could not evaluate. Add
 Only on exit 0:
 
 ```bash
-gh api repos/{owner}/{repo}/pulls/<pr>/ccr/ready_for_review -X POST
+gh api repos/dfinity/imcp2/pulls/287/ccr/ready_for_review -X POST
 ```
+
+Substitute the real owner, repository and number — written out in full, as
+above. The promotion guard refuses any promotion it cannot pin to one pull
+request, so a `{placeholder}`, a `$VARIABLE` or a `-R` redirect is denied
+rather than checked: it has no way to tell which pull request's gates to
+read. The same applies to the `gh api` calls earlier in this file — those
+are templates for you to fill in, not text to paste.
 
 Promotion then triggers the separate CODEOWNERS-notification automation. That
 is a sibling piece of automation; do not build or invoke it here.

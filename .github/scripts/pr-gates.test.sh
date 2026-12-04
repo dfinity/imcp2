@@ -319,6 +319,43 @@ printf 'gh: HTTP 500\n' > "$FIXTURES/repos_o_r_pulls_1_comments.fail"
 check_gate 1 threads_resolved open "unreadable comments still leave the thread open"
 
 echo
+echo "gate 3 — a check that EXISTS is not a check that RAN:"
+# The race this closes: the draft-review workflow finishes and reports
+# `skipped` seconds before the CI workflow registers its first check run.
+# "Every check present is green" is then perfectly true and means nothing,
+# so one unrelated skipped job stood in for a whole test suite.
+scenario
+fx "$(sha_key "$SHA")_check-runs" "$(jq -nc \
+  '{total_count:1, check_runs:[
+     {name:"Request a Copilot review", status:"completed", conclusion:"skipped", html_url:"u"}]}')"
+check_gate 1 ci_green none "one skipped check is not CI having run"
+
+scenario
+fx "$(sha_key "$SHA")_check-runs" "$(jq -nc \
+  '{total_count:1, check_runs:[
+     {name:"Request a Copilot review", status:"completed", conclusion:"skipped", html_url:"u"}]}')"
+got="$(bash "$GATES" --repo "$REPO" --json --mergeable-retries 0 --allow-no-ci "$PR" \
+  | jq -r '.gates.ci_green.pass')"
+if [ "$got" = true ]; then
+  pass=$((pass + 1)); printf '  ok    true     --allow-no-ci still opts out\n'
+else
+  fail=$((fail + 1)); printf '  FAIL  --allow-no-ci with only skipped: want true, got %s\n' "$got"
+fi
+
+# A named check that never registered at all. Nothing about the checks that
+# DID register can reveal an absent one, so the expected names are the only
+# evidence available.
+scenario
+export PR_GATES_REQUIRED_CHECKS="test,Formatting"
+check_gate 1 ci_green missing_checks "a required check that never registered"
+unset PR_GATES_REQUIRED_CHECKS
+
+scenario
+export PR_GATES_REQUIRED_CHECKS="test,fmt"
+check_gate 0 ci_green ok "required checks all present and green"
+unset PR_GATES_REQUIRED_CHECKS
+
+echo
 echo "the head moving mid-check — a pass must describe the commit it checked:"
 # Everything above is read over several API calls, and the mergeable retries
 # alone can span ten seconds. Without the re-read, a push landing in that

@@ -10,41 +10,88 @@
 # this exists so that an agent cannot promote a branch by forgetting a step
 # or by believing it had checked something it had not.
 #
-# Fail closed, everywhere. Every uncertainty in here resolves to "deny":
-# a missing `jq`, a missing gate checker, a checker that errored, a command
-# whose target cannot be determined. A guard that waves through what it does
-# not understand is not a guard — and an unverifiable state is never a
-# passing state.
+# ---------------------------------------------------------------------------
+# Why this is built the way it is.
+#
+# The first version tried to work out what a command DID by pattern-matching
+# the command text, and defaulted to allowing anything it could not parse.
+# Two rounds of review found nine ways through it: an unquoted heredoc whose
+# body the shell expands (so `$(gh api …)` inside it runs), a delimiter with
+# a hyphen that the parser mangled so the terminator never matched, an
+# arithmetic `$((1<<2))` read as a heredoc, `/bin/bash <<'EOF'` and
+# `cat <<'EOF' | bash` whose interpreter sat where the parser did not look,
+# `gh  pr ready` with two spaces, a `--undo` anywhere exempting a real
+# promotion later in the same line, and `repos/$REPO/pulls/$PR/…` or
+# `repos/{owner}/{repo}/…` resolving to no literal target at all.
+#
+# Every one of those is the same bug: the guard defaulted to ALLOW when it
+# did not understand something. Shell is not a regular language, so a parser
+# built this way will always have a tenth hole.
+#
+# So the default is inverted. The question is no longer "does this command
+# promote?" but "can I PROVE this command promotes nothing I have not
+# checked?". Concretely:
+#
+#   1. If the raw text mentions no promotion at all, stay silent. This is
+#      the overwhelming majority of commands and costs one grep.
+#   2. Otherwise the command is promotion-shaped and the default is DENY.
+#   3. A heredoc body is dropped only when dropping it is provably safe: the
+#      delimiter is quoted (so the shell expands nothing inside), no
+#      interpreter appears anywhere on the line, and there is no pipe. Any
+#      doubt and nothing is stripped, which leaves the text promotion-shaped
+#      and therefore denied.
+#   4. Every promotion in the command must resolve to a literal
+#      owner/repo/number whose gates pass. If the count of promotions does
+#      not equal the count of resolvable targets, something in there cannot
+#      be checked — deny.
+#
+# The only way to reach ALLOW is to be understood completely.
 #
 # Reads the hook payload on stdin; writes a PreToolUse decision on stdout.
 
 set -uo pipefail
 
 # Read stdin with a shell builtin rather than `cat`. The guard must still
-# reach its own fail-closed branches when PATH is impoverished; depending on
-# an external binary just to read the payload would make a missing coreutils
-# silently allow everything, which is the same fail-open this guard is for.
+# reach its fail-closed branches when PATH is impoverished; depending on an
+# external binary just to read the payload would make missing coreutils
+# silently allow everything, which is the fail-open this guard is for.
 payload=""
 while IFS= read -r _line || [ -n "$_line" ]; do
   payload="${payload}${_line}"$'\n'
 done
 
+# A promotion, however it is spelled. Whitespace-tolerant because `gh  pr
+# ready` promotes exactly as well as `gh pr ready`.
+INDICATOR='ready_for_review|pr[[:space:]]+ready'
+
+# Something that could actually perform a call, as opposed to text that
+# merely mentions one. `grep -r ccr/ready_for_review .` invokes nothing.
+CALLER='(^|[[:space:]|;&(`'"'"'"])(gh|curl|wget)([[:space:]]|$)'
+
 # ---------------------------------------------------------------------------
-# jq is needed both to read the payload and to emit a decision. Without it we
-# cannot tell whether this call promotes anything — so anything that even
-# looks like a promotion is denied, using hand-rolled JSON. (Kept free of
-# quotes, backslashes and newlines so no escaping is required.)
-if ! command -v jq >/dev/null 2>&1; then
+# Without these the payload can be neither parsed nor judged, so anything
+# that even looks like a promotion is denied, using hand-rolled JSON (kept
+# free of quotes, backslashes and newlines so no escaping is required).
+# The glob below is deliberately broader than INDICATOR: in a broken
+# environment, over-denying is the correct error.
+missing=""
+for _t in jq awk grep sed sort; do
+  command -v "$_t" >/dev/null 2>&1 || missing="${missing}${missing:+ }${_t}"
+done
+if [ -n "$missing" ]; then
   case "$payload" in
-    *ready_for_review*|*"pr ready"*)
-      printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Promotion blocked: jq is not installed, so this hook cannot check the four gates. Install jq, or run the gate checker by hand and promote outside Claude."}}'
+    *ready_for_review*|*ready*)
+      printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Promotion blocked: this hook needs jq, awk, grep, sed and sort to check the four gates, and at least one is not installed. Install them, or run the gate checker by hand and promote outside Claude."}}'
       exit 0
       ;;
     *) exit 0 ;;
   esac
 fi
 
-cmd="$(printf '%s' "$payload" | jq -r '.tool_input.command // ""' 2>/dev/null)"
+if ! cmd="$(printf '%s' "$payload" | jq -r '.tool_input.command // ""' 2>/dev/null)"; then
+  # The payload exists but could not be parsed. Judge the raw text.
+  cmd="$payload"
+fi
 [ -n "$cmd" ] || exit 0
 
 deny() {
@@ -59,79 +106,119 @@ deny() {
 }
 
 # ---------------------------------------------------------------------------
-# Work out what the command actually DOES, which is not the same as what text
-# it contains.
+# Step 1. Does this mention a promotion at all? Almost nothing does, and that
+# is the whole cost of this hook for ordinary work.
+printf '%s' "$cmd" | grep -Eq "$INDICATOR" || exit 0
+
+# ---------------------------------------------------------------------------
+# Step 2. Drop heredoc bodies, but ONLY where dropping them is provably safe.
 #
-# Heredoc bodies that feed an ordinary command are inert text: `cat > doc.md
-# <<EOF ... EOF` writing about the promotion endpoint is documentation, not a
-# promotion. The first thing this guard ever did was block the command that
-# was writing its own documentation, and a guard that cannot tell writing
-# about an action from performing it blocks ordinary work — which is how
-# guards get switched off.
+# The point of dropping them at all: `cat > doc.md <<'EOF' … EOF` that quotes
+# the promotion endpoint is documentation, not a promotion. The guard's first
+# ever action was to block the command writing its own documentation, and a
+# guard that cannot tell writing about an action from performing it blocks
+# ordinary work, which is how guards get switched off.
 #
-# But a heredoc fed to a SHELL is executable input: `bash <<EOF ... EOF` runs
-# every line in it. Those bodies are kept and scanned.
-#
-# Here-strings (`<<<`) are neutralised before the heredoc match, because
-# `<<<"abc"` otherwise matches as a heredoc opening on delimiter `abc` — a
-# delimiter no here-string ever supplies — and silently swallows the rest of
-# the command, promotion and all.
+# The point of the conditions: a heredoc is only inert when the shell expands
+# nothing inside it (quoted delimiter) and nothing executes it. `awk` exits
+# non-zero the moment it meets a form it cannot classify, and the caller then
+# judges the unsimplified text — which, being promotion-shaped, is denied.
 scan="$(printf '%s' "$cmd" | awk '
-  BEGIN { ind = 0; keep = 0 }
+  BEGIN { ind = 0 }
   ind == 1 {
     line = $0
     sub(/^[[:space:]]+/, "", line); sub(/[[:space:]]+$/, "", line)
-    if (line == delim) { ind = 0; next }
-    if (keep) print
-    next
+    if (line == delim) { ind = 0 }
+    next                                   # the body itself is dropped
   }
   {
     print
     probe = $0
-    gsub(/<<</, "@HERESTRING@", probe)          # here-strings are not heredocs
-    if (match(probe, /<<-?[[:space:]]*[^[:space:];|&<)]+/)) {
-      pre = substr(probe, 1, RSTART - 1)
-      d   = substr(probe, RSTART, RLENGTH)
+    gsub(/<<</, "@HERESTRING@", probe)     # a here-string is not a heredoc
+
+    # $((1<<2)) is arithmetic, not a heredoc, and misreading it swallows the
+    # rest of the command.
+    if (probe ~ /\$\(\(/) { exit 3 }
+
+    if (match(probe, /<<-?[[:space:]]*('"'"'[^'"'"']*'"'"'|"[^"]*"|[^[:space:];|&<)]+)/)) {
+      d = substr(probe, RSTART, RLENGTH)
       sub(/^<<-?[[:space:]]*/, "", d)
-      gsub(/[^A-Za-z0-9_]/, "", d)              # drop any quoting around it
-      if (d == "") next
+
+      # An UNQUOTED delimiter means the shell expands the body: a promotion
+      # inside $( ) runs even though the body is "just text" to `cat`.
+      if (d !~ /^'"'"'.*'"'"'$/ && d !~ /^".*"$/) { exit 3 }
+      gsub(/^['"'"'"]|['"'"'"]$/, "", d)   # quotes off, the rest VERBATIM
+      if (d == "") { exit 3 }
+
+      # Strip only for a consumer PROVEN not to execute its input. Listing
+      # the dangerous interpreters instead would mean enumerating them all
+      # — bash, sh, python3, perl, ruby, node, php … — and the first one
+      # forgotten is the next bypass. This is the same mistake one level
+      # down, so it is an allow-list: cat, tee and dd write their stdin and
+      # git reads it as data. Anything else, including a pipe to something
+      # not visible here, is unsafe and nothing is stripped.
+      pre = substr(probe, 1, RSTART - 1)
+      sub(/^.*[;&|(]/, "", pre)      # keep the segment that owns the heredoc
+      sub(/^[[:space:]]+/, "", pre)  # ...since `cd x && cat > f <<EOF` is one
+      if (pre !~ /^([^[:space:];|&]*\/)?(cat|tee|dd|git)([[:space:]]|$)/) { exit 3 }
+      if (probe ~ /\|/) { exit 3 }
+
       delim = d; ind = 1
-      # Does this heredoc feed something that will EXECUTE its body?
-      keep = (pre ~ /(^|[[:space:]|;&(])(bash|sh|zsh|ksh|dash|eval|source|\.)([[:space:]]|$)/)
     }
   }')"
+if [ $? -ne 0 ] || [ -z "$scan" ]; then
+  scan="$cmd"        # could not simplify safely; judge what was written
+fi
+
+# If the simplification removed every promotion, the command was writing
+# ABOUT the endpoint rather than calling it.
+printf '%s' "$scan" | grep -Eq "$INDICATOR" || exit 0
 
 # ---------------------------------------------------------------------------
-# The porcelain form. `gh pr` is refused in these sessions anyway, and its
-# target cannot be resolved safely from the command text alone: `-R`,
-# `--repo`, `--repo=` and the GH_REPO environment variable all redirect it,
-# and this hook sees only the string. `gh pr ready 123 -R other/repo` would
-# otherwise have the checker clear the local PR #123 while gh promotes a
-# different repository's.
+# Step 3. The porcelain form, whose target cannot be resolved from the text:
+# -R, --repo, --repo= and GH_REPO all redirect it, and only the string is
+# visible here. `gh pr ready 123 -R other/repo` would otherwise have the
+# checker clear the local #123 while gh promotes a different repository's.
 #
-# `--undo` converts a PR back TO draft. Demoting is always allowed: it is the
-# correct response to a gate that has re-opened, and blocking it would trap a
-# PR in the state the guard exists to prevent.
-case "$scan" in
-  *"gh pr ready"*)
-    case "$scan" in
-      *--undo*) exit 0 ;;
-    esac
-    deny "Promotion blocked: this hook cannot safely determine which pull request \`gh pr ready\` would promote — -R, --repo and GH_REPO all redirect it, and only the command text is visible here. (\`gh pr\` porcelain is refused in cloud sessions regardless.) Use the explicit form instead: gh api repos/OWNER/REPO/pulls/N/ccr/ready_for_review -X POST"
-    ;;
-esac
+# Demoting is always allowed — it is the correct response to a gate that has
+# re-opened, and blocking it would trap a PR in the state the guard exists to
+# prevent. But ONLY as the whole command: `--undo` sitting somewhere in a
+# compound line does not license a promotion elsewhere in it.
+if printf '%s' "$scan" | grep -Eq '(^|[[:space:]|;&(])gh[[:space:]]+pr[[:space:]]+ready([[:space:]]|$)'; then
+  lines="$(printf '%s\n' "$scan" | grep -c '[^[:space:]]' || true)"
+  if [ "$lines" -eq 1 ] \
+     && printf '%s' "$scan" | grep -Eq '^[[:space:]]*gh[[:space:]]+pr[[:space:]]+ready[[:space:]]+[^;&|]*--undo[[:space:]]*$' \
+     && ! printf '%s' "$scan" | grep -q 'ready_for_review'; then
+    exit 0
+  fi
+  deny "Promotion blocked: this hook cannot safely determine which pull request \`gh pr ready\` would promote — -R, --repo and GH_REPO all redirect it, and only the command text is visible here. (\`gh pr\` porcelain is refused in cloud sessions regardless.) Use the explicit form instead, with owner, repo and number all in the path: gh api repos/OWNER/REPO/pulls/N/ccr/ready_for_review -X POST"
+fi
 
 # ---------------------------------------------------------------------------
-# The gh api form. The target is unambiguous because owner, repo and number
-# are all in the path — so collect EVERY promotion in the command, not just
-# the first. A command may otherwise pair a passing PR with a second,
-# unchecked one and ride through on the first.
+# Step 4. The API form. Text that merely mentions the endpoint — a grep, a
+# note — calls nothing, so require something that could actually perform it.
+printf '%s' "$scan" | grep -Eq "$CALLER" || exit 0
+
+# Every promotion must resolve to a literal owner/repo/number. If some
+# promotion does not — `repos/$REPO/pulls/$PR/…`, `repos/{owner}/{repo}/…` —
+# the gates cannot be checked for it, and an unverifiable promotion is not a
+# permitted one. Counting rather than matching is what makes this hold even
+# when a resolvable target sits beside an unresolvable one.
+occurrences="$(printf '%s' "$scan" | grep -oE 'ccr/ready_for_review' | grep -c . || true)"
+resolved="$(printf '%s' "$scan" \
+  | grep -oE 'repos/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/pulls/[0-9]+/ccr/ready_for_review' \
+  | grep -c . || true)"
+
+if [ "$occurrences" -ne "$resolved" ] || [ "$resolved" -eq 0 ]; then
+  deny "Promotion blocked: this command promotes a pull request this hook cannot identify. $((occurrences - resolved)) of ${occurrences} promotion(s) do not resolve to a literal owner, repository and number — a variable, a {placeholder} or a redirected target. Spell it out so the gates can be checked: gh api repos/OWNER/REPO/pulls/N/ccr/ready_for_review -X POST"
+fi
+
+# Collect EVERY target, not just the first: a passing pull request must not
+# escort a second, unchecked one through on the same line.
 targets="$(printf '%s' "$scan" \
   | grep -oE 'repos/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/pulls/[0-9]+/ccr/ready_for_review' \
   | sed -E 's#repos/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/pulls/([0-9]+)/ccr/ready_for_review#\1 \2#' \
   | sort -u)"
-
-[ -n "$targets" ] || exit 0   # nothing here promotes anything
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 gates="${here}/../../.github/scripts/pr-gates.sh"

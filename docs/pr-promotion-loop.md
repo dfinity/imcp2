@@ -227,42 +227,97 @@ step, or believing it had checked something it had not — not access control.
 What actually binds a merge is the repository ruleset: code-owner review and
 thread resolution.
 
-### Telling writing about an action from performing it
+### Why it refuses rather than parses
 
-The guard strips heredoc bodies before deciding what a command does. The first
-thing it ever blocked was the command writing its own documentation, because
-the doc text contained the promotion endpoint. A guard that cannot tell
-writing *about* an action from performing it blocks ordinary work, which is
-how guards get switched off.
+The first version of this guard asked "does this command promote?", matched
+the command text to find out, and allowed anything it could not parse. Two
+rounds of review found **nine** ways through it:
 
-But stripping every heredoc is itself a bypass, because a heredoc fed to a
-*shell* is executable input: `bash <<'EOF' … EOF` runs what is inside it. So
-bodies are stripped only when they feed an ordinary command, and kept when
-they feed `bash`, `sh`, `eval`, `source` and friends.
+| Bypass | Why it worked |
+|---|---|
+| `cat <<EOF` with `$(gh api …)` inside | an unquoted heredoc body is expanded by the shell, so it runs |
+| `<<'END-DOC'` | the delimiter was normalised to `ENDDOC`, so the real terminator never matched and the rest of the command was swallowed |
+| `x=$((1<<2))` | arithmetic read as a heredoc on delimiter `2` |
+| `/bin/bash <<'EOF'` | the interpreter check wanted a bare name |
+| `cat <<'EOF' \| bash` | it looked only *before* the operator |
+| `gh  pr ready` | the pattern matched one space |
+| `gh pr ready 1 --undo; gh api …` | `--undo` anywhere exempted the whole line |
+| `repos/$REPO/pulls/$PR/…` | no literal target, so no target was found |
+| `repos/{owner}/{repo}/…` | likewise |
 
-Here-strings are neutralised before that match. `cat <<<"abc"` otherwise reads
-as a heredoc opening on delimiter `abc` — which no here-string ever supplies —
-so everything after it is swallowed as "body", and a promotion on the next
-line becomes invisible to the guard. That one was found by Copilot.
+Every one is the same bug: **the guard defaulted to allow when it did not
+understand something.** Shell is not a regular language, so a parser built
+that way will always have a tenth hole — patching each case in turn is a
+losing game.
+
+So the default is inverted. The question is no longer "does this promote?"
+but "can I *prove* this promotes nothing I have not checked?":
+
+1. If the raw text mentions no promotion, stay silent. That is nearly every
+   command, and it costs one `grep`.
+2. Otherwise the command is promotion-shaped and the default is **deny**.
+3. A heredoc body is dropped only when dropping it is provably safe.
+4. Every promotion must resolve to a literal owner, repository and number
+   whose gates pass. If the count of promotions does not equal the count of
+   *resolvable* targets, something in there cannot be checked — deny.
+
+The only route to allow is to be understood completely.
+
+### Writing about an action is not performing it
+
+The guard still drops heredoc bodies, because the first thing it ever blocked
+was the command writing its own documentation — the doc text quoted the
+promotion endpoint. A guard that cannot tell writing *about* an action from
+performing it blocks ordinary work, which is how guards get switched off.
+
+What changed is the burden of proof. A body is dropped only when the
+delimiter is quoted (so the shell expands nothing inside it), there is no
+pipe, and the command owning the heredoc is one **proven not to execute its
+input**: `cat`, `tee`, `dd`, `git`. Anything else — `bash`, but equally
+`python3`, `perl`, `node` — is not stripped, so a promotion inside it stays
+visible and is denied.
+
+That allow-list is deliberate. Naming the *dangerous* interpreters means
+enumerating them, and the first one forgotten is the next bypass — which is
+exactly how `/bin/bash` and `cat <<'EOF' | bash` got through.
+
+Here-strings are neutralised before any of this: `cat <<<"abc"` otherwise
+reads as a heredoc opening on delimiter `abc`, which no here-string ever
+supplies, so everything after it is swallowed as body.
+
+**Practical consequence.** Editing these files with a `python3 - <<'PY'`
+heredoc is denied, because the patch text quotes the endpoint and `python3`
+cannot be proven inert. Write the script to a file with `cat` and run the
+file: the command that runs it mentions no endpoint. This is the guard
+working, not a bug — it was hit twice while writing this page.
 
 ### Fail closed, everywhere
 
-Every uncertainty in the guard resolves to deny: a missing `jq`, a missing or
-erroring `pr-gates.sh`, a command whose target cannot be determined. An
-unverifiable state is never a passing state.
+Every uncertainty resolves to deny: a missing `jq`, `awk`, `grep`, `sed` or
+`sort`; a missing or erroring `pr-gates.sh`; a scanner that cannot classify
+what it is reading; a target that cannot be determined. An unverifiable state
+is never a passing state.
 
-That last one is why `gh pr ready` is refused outright rather than parsed.
-`-R`, `--repo`, `--repo=` and the `GH_REPO` environment variable all redirect
-it, and the hook sees only the command string — so `gh pr ready 123 -R
-other/repo` would have the checker clear the *local* PR #123 while `gh`
-promoted a different repository's. (`gh pr` porcelain is refused in these
-sessions anyway.) `--undo` is always allowed: demoting is the correct response
-to a gate that has re-opened, and blocking it would trap a PR in exactly the
-state the guard exists to prevent.
+`gh pr ready` is refused outright rather than parsed, because `-R`, `--repo`,
+`--repo=` and `GH_REPO` all redirect it and the hook sees only the command
+string — `gh pr ready 123 -R other/repo` would have the checker clear the
+*local* #123 while `gh` promoted another repository's. (`gh pr` porcelain is
+refused in these sessions anyway.) A lone `--undo` is allowed, since demoting
+is the correct response to a gate that has re-opened and blocking it would
+trap a PR in the state the guard exists to prevent — but only as the whole
+command, never as a licence for a promotion later on the same line.
 
-For the same reason the guard collects *every* promotion in a command rather
-than the first: otherwise a passing pull request could escort a second,
-unchecked one through on the same line.
+The guard checks *every* promotion in a command, not the first, so a passing
+pull request cannot escort an unchecked one through beside it.
+
+### The hook must see every Bash call
+
+`.claude/settings.json` carries **no** `if` filter. A filter such as
+`Bash(gh *)` reads the start of the command string, so the hook would never
+be invoked for `bash -c 'gh api …'`, `env GH_TOKEN=x gh api …`, or anything
+behind `cd x && …` — commands the guard can judge perfectly well once it sees
+them. The offline tests cannot catch that, because they invoke the script
+directly rather than through the config.
 
 ## Testing the machinery
 
@@ -274,8 +329,8 @@ serves canned API responses from fixtures.
 
 | Suite | Covers |
 |---|---|
-| `.github/scripts/pr-ready-guard.test.sh` | 16 cases: the guard allows what does not promote, denies what it cannot prove safe |
-| `.github/scripts/pr-gates.test.sh` | 41 cases: all four gates, the effort ladder, and the draft workflow's step body |
+| `.github/scripts/pr-ready-guard.test.sh` | 36 cases: the guard allows what does not promote, denies what it cannot prove safe |
+| `.github/scripts/pr-gates.test.sh` | 45 cases: all four gates, the effort ladder, and the draft workflow's step body |
 
 Run them directly:
 
@@ -291,8 +346,15 @@ Why they exist at all. Both scripts fail *silently* when they fail: a hook
 that waves a promotion through looks exactly like one that checked and
 approved it, and a gate that reads an unknown as a pass looks exactly like a
 gate that passed. Nearly every case in either suite is a fail-open that was
-once live — the guard's bypasses mostly found by Copilot reviewing the pull
-request that introduced it, the gate checker's by the same review.
+once live — the guard's bypasses found by Copilot reviewing the pull request
+that introduced it, over two rounds.
+
+A test can also look like it covers a regression without doing so. The
+two-target case originally ran against a stub that blocked *both* pull
+requests, so it passed whether the guard checked both targets or only the
+first — the very regression it existed to catch. It now runs against a stub
+that **passes #1 and blocks #2**, and that change was confirmed by making the
+guard check only the first target and watching the case go red.
 
 Two cases are worth knowing about because they cannot be written any other
 way:
@@ -302,6 +364,13 @@ way:
   only way to reproduce a push landing between the first API call and the
   verdict — which, without the re-read, yields a clean pass for code that was
   never reviewed or tested.
+- **A check that exists versus a check that ran.** The CI gate once passed
+  when the only check present was a `skipped` one — the draft-review workflow
+  reporting seconds before the CI workflow registered anything. "Every check
+  present is green" was true and meant nothing. The gate now counts checks
+  that actually ran, and `PR_GATES_REQUIRED_CHECKS` can pin names that must
+  have reported, since nothing about the checks that *did* register can
+  reveal an absent one.
 - **The workflow's `set +e`.** The test extracts the `run:` body straight out
   of `copilot-review-drafts.yml` and executes it under `bash -e`, the way
   Actions does. Asserting that the string `set +e` appears in the file would
@@ -341,6 +410,15 @@ Traps worth knowing:
   request**, and converting back to draft does not clear existing CODEOWNERS
   requests either.
 - **Writes under `check-runs` / `check-suites` are refused.**
+- **`check-suites` is not a usable "has CI finished?" signal.** The obvious
+  fix for a CI gate that passes too early is to require every check suite on
+  the head commit to be `completed`. On this repository that blocks forever:
+  three suites (`zeropath-ai`, `cursor`, `claude`) sit `queued` with zero
+  check runs permanently, even on commits whose CI finished long ago. Worse,
+  Copilot's own review runs as a `github-actions` suite, so requiring all of
+  them folds the Copilot gate into the CI gate — the exact confusion
+  `PR_GATES_CI_EXCLUDE` exists to prevent. Count check *runs* that actually
+  ran instead.
 - **Don't poll.** `subscribe_pr_activity` delivers comments, reviews and CI
   results into a session as turns, so the loop waits by being woken rather
   than by sleeping.

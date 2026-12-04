@@ -33,6 +33,13 @@
 #                       merge state asynchronously, so a `null` right after a
 #                       push means "not known yet", never "no conflict".
 #
+# Environment:
+#   PR_GATES_CI_EXCLUDE       Check runs to keep out of the CI gate (regex).
+#   PR_GATES_REQUIRED_CHECKS  Comma-separated check-run names that MUST have
+#                             reported successfully. Use this where "every
+#                             check present is green" is too weak a promise,
+#                             e.g. where CI can be slow to register at all.
+#
 # Exit: 0 all four gates pass, 1 at least one blocks, 2 usage or API error.
 
 set -euo pipefail
@@ -52,6 +59,10 @@ CI_EXCLUDE="${PR_GATES_CI_EXCLUDE:-^copilot-pull-request-reviewer$}"
 
 COPILOT_LOGIN="copilot-pull-request-reviewer[bot]"
 
+# Checks that must have reported, named explicitly. Empty by default: most
+# repositories do not need it, and a wrong list here blocks every promotion.
+REQUIRED_CHECKS="${PR_GATES_REQUIRED_CHECKS:-}"
+
 die() { printf '%s\n' "$*" >&2; exit 2; }
 
 while [ $# -gt 0 ]; do
@@ -60,7 +71,7 @@ while [ $# -gt 0 ]; do
     --json) JSON_ONLY=1; shift ;;
     --allow-no-ci) ALLOW_NO_CI=1; shift ;;
     --mergeable-retries) MERGEABLE_RETRIES="${2:-}"; shift 2 ;;
-    -h|--help) sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,47p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     -*) die "pr-gates.sh: unknown option $1" ;;
     *) PR="$1"; shift ;;
   esac
@@ -178,6 +189,30 @@ ci_running="$(jq -c --arg re "$CI_EXCLUDE" \
 n_failed="$(jq 'length' <<<"$ci_failed")"
 n_running="$(jq 'length' <<<"$ci_running")"
 
+# How many checks actually RAN, as opposed to merely existing. A `skipped`
+# check reports that a job declined to run, which is no evidence at all about
+# this commit — so counting it as CI lets one unrelated skipped job stand in
+# for a whole test suite that has not started. That is a real race: the
+# draft-review workflow can finish and report `skipped` seconds before the CI
+# workflow registers its first check run.
+ci_ran="$(jq --arg re "$CI_EXCLUDE" \
+  '[.[] | select(.name | test($re) | not)
+        | select(.status == "completed" and .conclusion != "skipped")] | length' <<<"$checks")"
+
+# Named checks that have not reported successfully, when the caller pinned a
+# list. Absence is the point: this catches a check that never registered,
+# which no amount of looking at the checks that DID register can reveal.
+missing_required=""
+if [ -n "$REQUIRED_CHECKS" ]; then
+  missing_required="$(jq -r --arg want "$REQUIRED_CHECKS" '
+    ($want | split(",") | map(sub("^\\s+";"") | sub("\\s+$";"")) | map(select(. != ""))) as $req
+    | . as $runs
+    | [ $req[] | . as $r
+        | select( [ $runs[] | select(.name == $r and .status == "completed"
+                            and (.conclusion | IN("success","neutral"))) ] | length == 0 ) ]
+    | join(", ")' <<<"$checks")"
+fi
+
 # Legacy commit statuses (not check runs) still gate some repositories.
 #
 # A failed read is NOT an empty list. Defaulting to `{"statuses":[]}` on error
@@ -206,16 +241,22 @@ elif [ "$n_running" -gt 0 ]; then
 elif [ "$status_count" -gt 0 ] && [ "$status_state" != "success" ]; then
   g3_pass=false; g3_state=failing
   g3_detail="commit status is ${status_state}"
-elif [ "$ci_total" -eq 0 ] && [ "$status_count" -eq 0 ]; then
+elif [ -n "$missing_required" ]; then
+  g3_pass=false; g3_state=missing_checks
+  g3_detail="required check(s) have not reported successfully on ${HEAD_SHA:0:7}: ${missing_required}"
+elif [ "$ci_ran" -eq 0 ] && [ "$status_count" -eq 0 ]; then
   if [ "$ALLOW_NO_CI" -eq 1 ]; then
-    g3_pass=true; g3_state=none; g3_detail="no checks are configured (--allow-no-ci)"
-  else
+    g3_pass=true; g3_state=none; g3_detail="no checks ran (--allow-no-ci)"
+  elif [ "$ci_total" -eq 0 ]; then
     g3_pass=false; g3_state=none
     g3_detail="no check runs on ${HEAD_SHA:0:7}; CI may not have started yet"
+  else
+    g3_pass=false; g3_state=none
+    g3_detail="${ci_total} check run(s) on ${HEAD_SHA:0:7} but none of them ran (all skipped); CI may not have started yet"
   fi
 else
   g3_pass=true; g3_state=ok
-  g3_detail="${ci_total} check run(s) green on ${HEAD_SHA:0:7}"
+  g3_detail="${ci_ran} of ${ci_total} check run(s) ran and are green on ${HEAD_SHA:0:7}"
 fi
 
 # ---------------------------------------------------------------- gate 4 ----

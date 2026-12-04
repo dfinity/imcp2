@@ -1,5 +1,15 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "_comment": [
+    "The guard runs on EVERY Bash call, with no `if` filter. A filter such as",
+    "`Bash(gh *)` reads the start of the command string, so it misses a",
+    "promotion the hook could perfectly well judge: `bash -c 'gh api ...'`,",
+    "`env GH_TOKEN=x gh api ...`, or anything behind `cd x && ...`. The hook",
+    "would never be invoked, and the offline tests cannot catch that because",
+    "they invoke the script directly rather than through this config.",
+    "The cost of dropping the filter is one grep per Bash call: the hook's",
+    "first action is to exit silently unless the command mentions a promotion."
+  ],
   "hooks": {
     "PreToolUse": [
       {
@@ -8,7 +18,6 @@
           {
             "type": "command",
             "command": "bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/pr-ready-guard.sh\"",
-            "if": "Bash(gh *)",
             "timeout": 120,
             "statusMessage": "Checking the four promotion gates",
             "onFailure": "block"
