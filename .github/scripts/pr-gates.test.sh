@@ -1,0 +1,482 @@
+#!/usr/bin/env bash
+#
+# Tests for .github/scripts/pr-gates.sh and
+# .github/scripts/pr-request-copilot-review.sh.
+#
+# The gate checker decides whether a pull request may be promoted to code
+# owners. Its failure mode is silent and expensive: a gate that reads an
+# unknown as a pass looks exactly like a gate that checked and approved.
+# Every case below that asserts a BLOCK is guarding one of those, and several
+# of them are fixes for fail-opens that were live in an earlier version.
+#
+# Offline and deterministic. `gh` is replaced by a stub that serves canned
+# responses from a fixture directory, so these assert the script's own logic
+# rather than the state of some live pull request, and they pass on a runner
+# with no credentials and no network.
+#
+# Usage: pr-gates.test.sh
+# Exit:  0 all pass, 1 some failed.
+
+set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+GATES="${HERE}/pr-gates.sh"
+REQUEST="${HERE}/pr-request-copilot-review.sh"
+WORKFLOW="${HERE}/../workflows/copilot-review-drafts.yml"
+for f in "$GATES" "$REQUEST" "$WORKFLOW"; do
+  [ -f "$f" ] || { echo "cannot find $f" >&2; exit 1; }
+done
+command -v jq >/dev/null || { echo "these tests need jq" >&2; exit 1; }
+
+pass=0; fail=0
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+BIN="$tmp/bin"; mkdir -p "$BIN"
+FIXTURES="$tmp/fixtures"
+COUNTDIR="$tmp/counts"
+
+SHA=1111111111111111111111111111111111111111
+SHA2=2222222222222222222222222222222222222222
+OLD=9999999999999999999999999999999999999999
+
+# --------------------------------------------------------------- the stub ---
+# Serves $FIXTURES keyed by API path, with two extras the tests need:
+#   * explicit paging  — `<key>.page<N>.json`, so a response can span pages
+#     and prove the checker reads past the first one.
+#   * call counting    — `<key>.call<N>.json`, so a value can CHANGE between
+#     reads, which is the only way to build the "head moved mid-check" case.
+# A `<key>.fail` (or `<key>.call<N>.fail`) makes that read fail, which is how
+# the unreadable-API branches are reached.
+cat > "$BIN/gh" <<'STUB'
+#!/usr/bin/env bash
+set -uo pipefail
+[ "${1:-}" = "api" ] || { echo "stub gh: only 'api' is supported: $*" >&2; exit 64; }
+shift
+path=""; jqexpr=""; method="GET"; input=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --jq) jqexpr="${2:-}"; shift 2 ;;
+    -X) method="${2:-}"; shift 2 ;;
+    --input) input="${2:-}"; shift 2 ;;
+    -f|-F) shift 2 ;;
+    --) shift ;;
+    -*) shift ;;
+    *) [ -n "$path" ] || path="$1"; shift ;;
+  esac
+done
+
+base="${path%%\?*}"
+query=""; [ "$base" = "$path" ] || query="${path#*\?}"
+page=1
+case "$query" in *page=*) page="${query##*page=}"; page="${page%%&*}" ;; esac
+key="$(printf '%s' "$base" | tr '/' '_')"
+
+mkdir -p "$COUNTDIR"
+n=$(( $(cat "$COUNTDIR/$key" 2>/dev/null || echo 0) + 1 ))
+printf '%s' "$n" > "$COUNTDIR/$key"
+
+# A POST dispatches on the review effort in the request body, so the ladder
+# can be driven level by level.
+if [ "$method" = "POST" ]; then
+  effort="$(jq -r '.review_effort // "none"' < "$input" 2>/dev/null || echo none)"
+  if [ -f "$FIXTURES/effort_${effort}.fail" ]; then
+    cat "$FIXTURES/effort_${effort}.fail" >&2; exit 1
+  fi
+  if [ -f "$FIXTURES/effort_${effort}.json" ]; then
+    cat "$FIXTURES/effort_${effort}.json"; exit 0
+  fi
+  echo "stub gh: no POST fixture for effort '$effort'" >&2; exit 1
+fi
+
+serve() { if [ -n "$jqexpr" ]; then jq -r "$jqexpr" < "$1"; else cat "$1"; fi; }
+
+[ -f "$FIXTURES/$key.call$n.fail" ] && { cat "$FIXTURES/$key.call$n.fail" >&2; exit 1; }
+[ -f "$FIXTURES/$key.call$n.json" ] && { serve "$FIXTURES/$key.call$n.json"; exit 0; }
+[ -f "$FIXTURES/$key.page$page.json" ] && { serve "$FIXTURES/$key.page$page.json"; exit 0; }
+[ -f "$FIXTURES/$key.fail" ] && { cat "$FIXTURES/$key.fail" >&2; exit 1; }
+[ "$page" = 1 ] && [ -f "$FIXTURES/$key.json" ] && { serve "$FIXTURES/$key.json"; exit 0; }
+# Past the last page. `{}` is the shape-neutral "nothing here": the checker
+# reads it as an empty array whether or not it unwraps a key out of it.
+[ "$page" != 1 ] && { echo '{}'; exit 0; }
+echo "stub gh: no fixture for $base (key $key, page $page, call $n)" >&2
+exit 1
+STUB
+chmod +x "$BIN/gh"
+
+export FIXTURES COUNTDIR
+PATH="$BIN:$PATH"; export PATH
+
+REPO=o/r
+PR=1
+
+# ------------------------------------------------------------- fixtures -----
+fx() { printf '%s' "$2" > "$FIXTURES/$1.json"; }            # fx <key> <json>
+sha_key() { printf 'repos_o_r_commits_%s' "$1"; }
+
+# A pull request where all four gates pass. Each scenario starts from this and
+# breaks exactly one thing, so a failing assertion names its own cause.
+scenario() {
+  rm -rf "$FIXTURES" "$COUNTDIR"; mkdir -p "$FIXTURES" "$COUNTDIR"
+  fx repos_o_r_pulls_1 "$(jq -nc --arg sha "$SHA" \
+    '{number:1, state:"open", draft:false, mergeable:true, mergeable_state:"clean",
+      head:{sha:$sha}, base:{ref:"main"}}')"
+  fx repos_o_r_pulls_1_reviews "$(jq -nc --arg sha "$SHA" \
+    '[{user:{login:"copilot-pull-request-reviewer[bot]"}, commit_id:$sha, state:"COMMENTED"}]')"
+  fx repos_o_r_pulls_1_requested_reviewers '{"users":[],"teams":[]}'
+  fx "$(sha_key "$SHA")_check-runs" "$(jq -nc \
+    '{total_count:2, check_runs:[
+       {name:"test", status:"completed", conclusion:"success", html_url:"u"},
+       {name:"fmt",  status:"completed", conclusion:"success", html_url:"u"}]}')"
+  fx "$(sha_key "$SHA")_status" '{"state":"success","statuses":[]}'
+  fx repos_o_r_pulls_1_ccr_review_threads '[]'
+  fx repos_o_r_pulls_1_comments '[]'
+}
+
+gates() { bash "$GATES" --repo "$REPO" --json --mergeable-retries 0 "$PR" 2>"$tmp/err"; }
+
+# check_gate <want-exit> <gate> <want-state> <name>
+check_gate() {
+  local want_exit="$1" gate="$2" want_state="$3" name="$4" out got_state got_exit
+  out="$(gates)"; got_exit=$?
+  got_state="$(printf '%s' "$out" | jq -r ".gates.\"$gate\".state // \"<no json>\"" 2>/dev/null)"
+  if [ "$got_exit" = "$want_exit" ] && [ "$got_state" = "$want_state" ]; then
+    pass=$((pass + 1)); printf '  ok    %-8s exit %s  %s\n' "$got_state" "$got_exit" "$name"
+  else
+    fail=$((fail + 1))
+    printf '  FAIL  %s: want %s/exit %s, got %s/exit %s\n' \
+      "$name" "$want_state" "$want_exit" "$got_state" "$got_exit"
+    sed -n '1,3p' "$tmp/err" | sed 's/^/        /'
+  fi
+}
+
+# check_json <jq-filter> <want> <name> — assert on the verdict as a whole.
+check_json() {
+  local filter="$1" want="$2" name="$3" got
+  got="$(gates | jq -r "$filter" 2>/dev/null)"
+  if [ "$got" = "$want" ]; then
+    pass=$((pass + 1)); printf '  ok    %-8s %s\n' "$got" "$name"
+  else
+    fail=$((fail + 1)); printf '  FAIL  %s: want %s, got %s\n' "$name" "$want" "$got"
+  fi
+}
+
+echo "pr-gates.sh"
+echo
+echo "the happy path:"
+scenario
+check_gate 0 copilot_review ok "all four gates pass"
+scenario
+check_json '.all_pass' true "verdict says all_pass"
+scenario
+check_json '.blocking | length' 0 "nothing is listed as blocking"
+
+echo
+echo "gate 1 — Copilot reviewed THIS head, not merely the pull request:"
+scenario
+fx repos_o_r_pulls_1_reviews "$(jq -nc --arg old "$OLD" \
+  '[{user:{login:"copilot-pull-request-reviewer[bot]"}, commit_id:$old, state:"COMMENTED"}]')"
+check_gate 1 copilot_review stale "a review of an earlier push does not count"
+
+scenario
+fx repos_o_r_pulls_1_reviews '[]'
+check_gate 1 copilot_review missing "no Copilot review at all"
+
+scenario
+fx repos_o_r_pulls_1_reviews '[]'
+fx repos_o_r_pulls_1_requested_reviewers \
+  '{"users":[{"login":"Copilot"}],"teams":[]}'
+check_gate 1 copilot_review pending "a requested review reads as in flight"
+
+scenario
+fx repos_o_r_pulls_1_reviews '[]'
+fx "$(sha_key "$SHA")_check-runs" "$(jq -nc \
+  '{total_count:2, check_runs:[
+     {name:"test", status:"completed", conclusion:"success", html_url:"u"},
+     {name:"copilot-pull-request-reviewer", status:"in_progress", conclusion:null, html_url:"u"}]}')"
+check_gate 1 copilot_review pending "Copilot's own check run, still running"
+# ...and that same in-flight check run must NOT be judged as CI: folding it in
+# would report "CI pending" when the truth is "the Copilot gate is pending".
+check_json '.gates.ci_green.state' ok "Copilot's check run is excluded from CI"
+
+scenario
+fx repos_o_r_pulls_1_reviews "$(jq -nc --arg sha "$SHA" \
+  '[{user:{login:"some-human"}, commit_id:$sha, state:"APPROVED"}]')"
+check_gate 1 copilot_review missing "a human review is not a Copilot review"
+
+echo
+echo "gate 2 — conflicts, where a null is not a no:"
+scenario
+fx repos_o_r_pulls_1 "$(jq -nc --arg sha "$SHA" \
+  '{number:1, state:"open", draft:false, mergeable:false, mergeable_state:"dirty",
+    head:{sha:$sha}, base:{ref:"main"}}')"
+check_gate 1 no_conflicts conflict "a conflicting branch blocks"
+
+scenario
+fx repos_o_r_pulls_1 "$(jq -nc --arg sha "$SHA" \
+  '{number:1, state:"open", draft:false, mergeable:null, mergeable_state:"unknown",
+    head:{sha:$sha}, base:{ref:"main"}}')"
+check_gate 1 no_conflicts unknown "an uncomputed merge state blocks, never passes"
+
+echo
+echo "gate 3 — CI, where unfinished and unreadable both block:"
+scenario
+fx "$(sha_key "$SHA")_check-runs" "$(jq -nc \
+  '{total_count:2, check_runs:[
+     {name:"test", status:"completed", conclusion:"failure", html_url:"u"},
+     {name:"fmt",  status:"completed", conclusion:"success", html_url:"u"}]}')"
+check_gate 1 ci_green failing "a red check run blocks"
+
+scenario
+fx "$(sha_key "$SHA")_check-runs" "$(jq -nc \
+  '{total_count:2, check_runs:[
+     {name:"test", status:"in_progress", conclusion:null, html_url:"u"},
+     {name:"fmt",  status:"completed", conclusion:"success", html_url:"u"}]}')"
+check_gate 1 ci_green pending "a still-running check run blocks"
+
+scenario
+fx "$(sha_key "$SHA")_check-runs" "$(jq -nc \
+  '{total_count:2, check_runs:[
+     {name:"release", status:"completed", conclusion:"skipped", html_url:"u"},
+     {name:"nightly", status:"completed", conclusion:"neutral", html_url:"u"}]}')"
+check_gate 0 ci_green ok "skipped and neutral are not failures"
+
+scenario
+fx "$(sha_key "$SHA")_check-runs" '{"total_count":0,"check_runs":[]}'
+check_gate 1 ci_green none "no checks at all blocks by default"
+
+scenario
+fx "$(sha_key "$SHA")_check-runs" '{"total_count":0,"check_runs":[]}'
+got="$(bash "$GATES" --repo "$REPO" --json --mergeable-retries 0 --allow-no-ci "$PR" \
+  | jq -r '.gates.ci_green.pass')"
+if [ "$got" = true ]; then
+  pass=$((pass + 1)); printf '  ok    true     --allow-no-ci opts out deliberately\n'
+else
+  fail=$((fail + 1)); printf '  FAIL  --allow-no-ci: want true, got %s\n' "$got"
+fi
+
+# The fix: a failed read of the commit-status API is not an empty one.
+# Defaulting to `{"statuses":[]}` on error made an unreachable API look like a
+# repository with no commit statuses, and with the check runs green that
+# passed the CI gate on evidence nobody could read.
+scenario
+printf 'gh: HTTP 503\n' > "$FIXTURES/$(sha_key "$SHA")_status.fail"
+check_gate 1 ci_green unknown "an unreadable commit-status API blocks"
+
+# The fix: `check-runs` wraps its array in an object, and `--paginate` has
+# been seen to stop after page 1. Page 1 here is a full 100 green runs; the
+# failure is alone on page 2. A checker that stops early, or that cannot
+# unwrap the object, reports this pull request green.
+scenario
+fx "$(sha_key "$SHA")_check-runs.page1" "$(jq -nc \
+  '{total_count:101, check_runs:[range(100) |
+     {name:"job-\(.)", status:"completed", conclusion:"success", html_url:"u"}]}')"
+fx "$(sha_key "$SHA")_check-runs.page2" "$(jq -nc \
+  '{total_count:101, check_runs:[
+     {name:"flaky", status:"completed", conclusion:"failure", html_url:"u"}]}')"
+check_gate 1 ci_green failing "a failure alone on page 2 is still found"
+scenario
+fx "$(sha_key "$SHA")_check-runs.page1" "$(jq -nc \
+  '{total_count:101, check_runs:[range(100) |
+     {name:"job-\(.)", status:"completed", conclusion:"success", html_url:"u"}]}')"
+fx "$(sha_key "$SHA")_check-runs.page2" "$(jq -nc \
+  '{total_count:101, check_runs:[
+     {name:"flaky", status:"completed", conclusion:"failure", html_url:"u"}]}')"
+check_json '.gates.ci_green.detail' "flaky → failure" "and it is named in the detail"
+
+echo
+echo "gate 4 — threads, where outdated is not answered:"
+scenario
+fx repos_o_r_pulls_1_ccr_review_threads "$(jq -nc \
+  '[{resolved:false, outdated:false, path:"a.sh", line:10, comment_ids:[7]}]')"
+fx repos_o_r_pulls_1_comments "$(jq -nc \
+  '[{id:7, user:{login:"copilot-pull-request-reviewer[bot]"}, body:"this leaks a file descriptor"}]')"
+check_gate 1 threads_resolved open "an open thread blocks"
+scenario
+fx repos_o_r_pulls_1_ccr_review_threads "$(jq -nc \
+  '[{resolved:false, outdated:false, path:"a.sh", line:10, comment_ids:[7]}]')"
+fx repos_o_r_pulls_1_comments "$(jq -nc \
+  '[{id:7, user:{login:"copilot-pull-request-reviewer[bot]"}, body:"this leaks a file descriptor"}]')"
+check_json '.open_threads[0].excerpt' "this leaks a file descriptor" "the open thread is quoted back"
+
+scenario
+fx repos_o_r_pulls_1_ccr_review_threads "$(jq -nc \
+  '[{resolved:false, outdated:true, path:"a.sh", line:null, comment_ids:[7]}]')"
+check_gate 1 threads_resolved open "an OUTDATED open thread still blocks"
+
+scenario
+fx repos_o_r_pulls_1_ccr_review_threads "$(jq -nc \
+  '[{resolved:true, outdated:false, path:"a.sh", line:10, comment_ids:[7]},
+    {resolved:true, outdated:true,  path:"b.sh", line:3,  comment_ids:[8]}]')"
+check_gate 0 threads_resolved ok "resolved threads pass"
+
+# A failed read of the comments is not a crash and not a pass: the thread is
+# still reported, just without its text.
+scenario
+fx repos_o_r_pulls_1_ccr_review_threads "$(jq -nc \
+  '[{resolved:false, outdated:false, path:"a.sh", line:10, comment_ids:[7]}]')"
+printf 'gh: HTTP 500\n' > "$FIXTURES/repos_o_r_pulls_1_comments.fail"
+check_gate 1 threads_resolved open "unreadable comments still leave the thread open"
+
+echo
+echo "the head moving mid-check — a pass must describe the commit it checked:"
+# Everything above is read over several API calls, and the mergeable retries
+# alone can span ten seconds. Without the re-read, a push landing in that
+# window produces a clean verdict for code that was never reviewed or tested.
+scenario
+fx repos_o_r_pulls_1.call2 "$(jq -nc --arg sha "$SHA2" \
+  '{number:1, state:"open", draft:false, mergeable:true, mergeable_state:"clean",
+    head:{sha:$sha}, base:{ref:"main"}}')"
+check_gate 1 copilot_review stale "a push during the check blocks the pass"
+
+scenario
+fx repos_o_r_pulls_1.call2 "$(jq -nc --arg sha "$SHA2" \
+  '{number:1, state:"open", draft:false, mergeable:true, mergeable_state:"clean",
+    head:{sha:$sha}, base:{ref:"main"}}')"
+check_json '.blocking[0]' head_unchanged "and it says why"
+
+scenario
+printf 'gh: HTTP 502\n' > "$FIXTURES/repos_o_r_pulls_1.call2.fail"
+check_gate 1 copilot_review unknown "a head re-read that fails blocks too"
+
+echo
+echo "usage — a malformed invocation must not look like a verdict:"
+for bad in "" abc -- ; do
+  out="$(bash "$GATES" --repo "$REPO" --json ${bad:+"$bad"} 2>/dev/null)"; st=$?
+  name="rejects '${bad:-<no pr number>}'"
+  if [ "$st" = 2 ]; then
+    pass=$((pass + 1)); printf '  ok    exit 2   %s\n' "$name"
+  else
+    fail=$((fail + 1)); printf '  FAIL  %s: want exit 2, got %s\n' "$name" "$st"
+  fi
+done
+
+# --------------------------------------------------------------------------
+echo
+echo "pr-request-copilot-review.sh"
+echo
+req() { bash "$REQUEST" --repo "$REPO" --json "$@" "$PR" 2>/dev/null; }
+check_req() {  # check_req <want-exit> <jq-filter> <want> <name>
+  local want_exit="$1" filter="$2" want="$3" name="$4" out got st
+  out="$(req ${5:-})"; st=$?
+  got="$(printf '%s' "$out" | jq -r "$filter" 2>/dev/null)"
+  if [ "$st" = "$want_exit" ] && [ "$got" = "$want" ]; then
+    pass=$((pass + 1)); printf '  ok    %-10s exit %s  %s\n' "$got" "$st" "$name"
+  else
+    fail=$((fail + 1)); printf '  FAIL  %s: want %s/exit %s, got %s/exit %s\n' \
+      "$name" "$want" "$want_exit" "$got" "$st"
+  fi
+}
+
+INVALID='{"message":"Invalid request.","errors":[{"code":"INVALID_REVIEW_EFFORT"}]}'
+
+scenario
+fx effort_max '{"node_id":"RR_x","state":"PENDING"}'
+check_req 0 '.effort' max "asks for max by default"
+
+# The ladder steps DOWN when a level is unavailable.
+scenario
+printf '%s\n' "$INVALID" > "$FIXTURES/effort_max.fail"
+fx effort_balanced '{"node_id":"RR_x","state":"PENDING"}'
+check_req 0 '.effort' balanced "steps down from max to balanced"
+
+# ...and ONLY down. The fix: walking the whole list from the requested level
+# meant `--effort lite` falling back to `max`, spending more review budget
+# than the caller asked for — a fallback that escalates is not a fallback.
+# `max` is wired to succeed here, so a ladder that climbed would report it.
+scenario
+printf '%s\n' "$INVALID" > "$FIXTURES/effort_lite.fail"
+fx effort_max '{"node_id":"RR_x","state":"PENDING"}'
+fx effort_balanced '{"node_id":"RR_x","state":"PENDING"}'
+check_req 1 '.error' "no effort level available" "never climbs above the level asked for" "--effort lite"
+
+scenario
+printf '%s\n' "$INVALID" > "$FIXTURES/effort_adaptive.fail"
+fx effort_lite '{"node_id":"RR_x","state":"PENDING"}'
+fx effort_max '{"node_id":"RR_x","state":"PENDING"}'
+check_req 0 '.effort' lite "adaptive falls to lite, not to max" "--effort adaptive"
+
+scenario
+out="$(bash "$REQUEST" --repo "$REPO" --json --effort bogus "$PR" 2>/dev/null)"; st=$?
+if [ "$st" = 2 ]; then
+  pass=$((pass + 1)); printf '  ok    exit 2     an unknown effort level is rejected\n'
+else
+  fail=$((fail + 1)); printf '  FAIL  unknown effort: want exit 2, got %s\n' "$st"
+fi
+
+# 409: re-requesting would only queue a duplicate.
+scenario
+printf '%s\n' '{"message":"A Copilot review is already pending for this pull request."}' \
+  > "$FIXTURES/effort_max.fail"
+check_req 0 '.already_pending' true "an already-pending review is success, not failure"
+
+# Anything else is a real refusal, reported verbatim rather than guessed at.
+scenario
+printf '%s\n' '{"message":"Copilot is not available: no license seat."}' \
+  > "$FIXTURES/effort_max.fail"
+check_req 1 '.requested' false "a genuine refusal fails loudly"
+
+# --------------------------------------------------------------------------
+# The workflow step, run as Actions runs it.
+#
+# The fix under test: a `run:` step starts with `bash -e` already in force,
+# and `set -uo pipefail` does not clear errexit. Without an explicit `set +e`,
+# a requester that exits non-zero (quota, licensing, rate limit) kills the
+# step at the assignment — before the status is read, before the summary is
+# written, and before the trailing `exit 0`. The job whose whole promise is
+# that it never fails the build would then fail it, turning a Copilot outage
+# into a blocked CI gate and a pull request that cannot be promoted.
+#
+# So the step's own body is extracted from the YAML and executed under
+# `bash -e`, rather than asserting that some string appears in the file.
+echo
+echo "copilot-review-drafts.yml (the step body, under Actions' own bash -e)"
+echo
+STEP="$tmp/step.sh"
+awk '
+  !inrun && /^        run: \|[[:space:]]*$/ { inrun = 1; next }
+  inrun {
+    if ($0 ~ /^[[:space:]]*$/) { print ""; next }
+    if ($0 !~ /^          /) { exit }
+    print substr($0, 11)
+  }' "$WORKFLOW" > "$STEP"
+
+if [ ! -s "$STEP" ]; then
+  fail=$((fail + 1))
+  printf '  FAIL  could not extract the run: block from %s\n' "$WORKFLOW"
+else
+  pass=$((pass + 1)); printf '  ok    %-10s extracted the step body (%s lines)\n' "" "$(wc -l < "$STEP")"
+
+  run_step() {  # run_step <requester-exit> <requester-stdout>
+    local rc="$1" msg="$2" sb="$tmp/sandbox-$rc"
+    rm -rf "$sb"; mkdir -p "$sb/.github/scripts"
+    { printf '#!/usr/bin/env bash\n'; printf 'printf %%s\\\\n "%s"\n' "$msg"; printf 'exit %s\n' "$rc"; } \
+      > "$sb/.github/scripts/pr-request-copilot-review.sh"
+    : > "$sb/summary.md"
+    ( cd "$sb" \
+      && PR=1 GITHUB_REPOSITORY="$REPO" GITHUB_STEP_SUMMARY="$sb/summary.md" \
+         bash -e "$STEP" >/dev/null 2>&1 )
+    printf '%s' "$?" > "$sb/exit"
+  }
+
+  check_step() {  # check_step <requester-exit> <want-in-summary> <name>
+    local rc="$1" want="$2" name="$3" sb="$tmp/sandbox-$1" st
+    run_step "$rc" "requested a Copilot review of o/r#1 at effort 'max'"
+    st="$(cat "$sb/exit")"
+    if [ "$st" = 0 ] && grep -qF "$want" "$sb/summary.md"; then
+      pass=$((pass + 1)); printf '  ok    exit 0     %s\n' "$name"
+    else
+      fail=$((fail + 1))
+      printf '  FAIL  %s: step exit %s, summary %s\n' "$name" "$st" \
+        "$(grep -qF "$want" "$sb/summary.md" && echo 'ok' || echo "missing: $want")"
+    fi
+  }
+
+  check_step 0 'Effort: `max`'  "a successful request is summarised"
+  check_step 1 'Not requested'  "a refused request still exits 0 and explains"
+  check_step 2 'Not requested'  "a crashed requester still exits 0 and explains"
+fi
+
+echo
+printf '%d passed, %d failed\n' "$pass" "$fail"
+[ "$fail" -eq 0 ]

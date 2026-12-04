@@ -46,6 +46,7 @@ Two deliberate choices in there:
 | `.claude/skills/pr-drive/SKILL.md` | The agent loop: triage threads, answer them, decide whether to promote | **yes** |
 | `.claude/hooks/pr-ready-guard.sh` | Refuses an agent's promotion command when the gates do not pass | no |
 | `.github/scripts/pr-ready-guard.test.sh` | Tests the guard offline, against a stub checker; runs in CI | no |
+| `.github/scripts/pr-gates.test.sh` | Tests the gate checker, the effort ladder and the workflow step offline, against a stubbed `gh`; runs in CI | no |
 
 The split is deliberate: everything mechanical is a script, so it is checked
 identically every time; the only part left to an agent is reading prose and
@@ -263,14 +264,52 @@ For the same reason the guard collects *every* promotion in a command rather
 than the first: otherwise a passing pull request could escort a second,
 unchecked one through on the same line.
 
-### Its own tests
+## Testing the machinery
 
-`.github/scripts/pr-ready-guard.test.sh` runs the real hook against a stub
-gate checker with a chosen verdict, so it needs no network and no
-credentials, and asserts the guard's logic rather than the live state of some
-pull request. It runs in CI beside the repository's other "guard the guard"
-job, because a hook that waves a promotion through looks exactly like one
-that checked and approved it. Every bypass case in it was real once.
+Both halves of the mechanical path are tested offline, in the CI job
+`Promotion guard`. Neither suite touches the network or needs credentials:
+the hook tests run the real hook against a stub gate checker with a chosen
+verdict, and the gate tests run the real checker against a stubbed `gh` that
+serves canned API responses from fixtures.
+
+| Suite | Covers |
+|---|---|
+| `.github/scripts/pr-ready-guard.test.sh` | 16 cases: the guard allows what does not promote, denies what it cannot prove safe |
+| `.github/scripts/pr-gates.test.sh` | 41 cases: all four gates, the effort ladder, and the draft workflow's step body |
+
+Run them directly:
+
+```bash
+bash .github/scripts/pr-ready-guard.test.sh
+```
+
+```bash
+bash .github/scripts/pr-gates.test.sh
+```
+
+Why they exist at all. Both scripts fail *silently* when they fail: a hook
+that waves a promotion through looks exactly like one that checked and
+approved it, and a gate that reads an unknown as a pass looks exactly like a
+gate that passed. Nearly every case in either suite is a fail-open that was
+once live — the guard's bypasses mostly found by Copilot reviewing the pull
+request that introduced it, the gate checker's by the same review.
+
+Two cases are worth knowing about because they cannot be written any other
+way:
+
+- **The head moving mid-check.** The stub counts reads of each endpoint, so a
+  fixture can return a *different* head SHA on the second read. That is the
+  only way to reproduce a push landing between the first API call and the
+  verdict — which, without the re-read, yields a clean pass for code that was
+  never reviewed or tested.
+- **The workflow's `set +e`.** The test extracts the `run:` body straight out
+  of `copilot-review-drafts.yml` and executes it under `bash -e`, the way
+  Actions does. Asserting that the string `set +e` appears in the file would
+  pass just as happily with the line commented out; running the body catches
+  it losing errexit and turning a Copilot outage into a failed build.
+
+Each suite was checked by reintroducing the bug it guards and confirming the
+relevant case goes red — a test that has never failed is not yet evidence.
 
 ## API notes for this repository
 
