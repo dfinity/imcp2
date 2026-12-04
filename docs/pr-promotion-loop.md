@@ -263,6 +263,53 @@ but "can I *prove* this promotes nothing I have not checked?":
 
 The only route to allow is to be understood completely.
 
+#### The tenth hole, and nine more
+
+That prediction was right. A third round found **ten** further ways through
+the inverted guard — and most were not parsing mistakes but places where the
+inversion had never actually been applied:
+
+| Bypass | Why it worked |
+|---|---|
+| `gh api graphql -f query='mutation { markPullRequestReadyForReview… }'` | a third spelling of the act, which the indicator did not know |
+| a promotion ahead of 64 KiB of command | `printf \| grep -q` under `pipefail`: `grep` exits at its first match, `printf` dies of `SIGPIPE`, and the pipeline reports failure although it *matched* |
+| `git commit -m "use <<'EOF' syntax"` | an operator inside a quoted string read as a heredoc, swallowing the promotion on the next line |
+| `cat > f <<'EOF '` | bash matches the padded terminator verbatim; the scanner trimmed body lines, so it never found the end |
+| `x=$(cat <<'EOF' … EOF)` | command substitution runs the body as the output of the line — the consumer being `cat` proves nothing |
+| `cat <<'EOF' > >(bash)` | a redirection into a process substitution hands the body to a shell, with no `\|` for the pipe check to find |
+| `gh pr ready $(gh pr ready 2) --undo` | the `--undo` exemption read the whole line; the inner command runs first |
+| `/usr/bin/gh api …` | the caller roster was anchored on the bare word |
+| `"gh" api …` | likewise |
+| `python3 -c '…urlopen(…)'` | not on the roster at all |
+
+The last three share one cause, and it is the original bug wearing a
+different hat. Step 4 asked **"is a caller present?"**, naming `gh`, `curl`
+and `wget`, and allowed everything else — a deny-list sitting in the middle
+of a guard built on allow-lists. All three of those promotions are caught by
+the checks below it. They simply never reached them.
+
+So that test is inverted too. A command is mere text only when **every**
+segment of it is provably inert, and the segmentation now splits on command
+substitution and subshells as well as on `;`, `|` and `&` — because in
+`gh pr ready $(gh pr ready 2) --undo` the inner command runs first and has to
+be judged on its own.
+
+Two are worth singling out.
+
+**The `SIGPIPE` one was a fail-open in the cheapest line of the hook**: the
+`grep` that decides whether a command is worth looking at. Under
+`set -o pipefail` a pipeline whose left-hand side is killed reports failure,
+so `grep -q` finding a promotion *early* made the pipeline fail, and
+`|| exit 0` read that as "nothing here". It needs a command larger than the
+64 KiB pipe buffer to fire, which is why it survived two rounds. Every such
+pipeline is now a here-string: `grep -Eq "$INDICATOR" <<<"$cmd"`.
+
+**Overshooting is also a bug.** The first fix for the substitution cases
+rejected any line containing `$(` anywhere, which made the guard refuse
+ordinary scripts — including the one writing this document. The check now
+applies only to the line that *opens* the heredoc, which is the line whose
+inertness is in question.
+
 ### Writing about an action is not performing it
 
 The guard still drops heredoc bodies, because the first thing it ever blocked
@@ -451,6 +498,26 @@ Traps worth knowing:
   further `pull_request` event is ever coming. The draft workflow therefore
   also triggers on `pull_request_review: [submitted]`, skipping when the
   review already covers the current head.
+- **A pending Copilot request can look wedged for a long time.** Measured on
+  this repository: a request sat **nineteen minutes** before Copilot started
+  it — no check run on any commit, no Copilot in `requested_reviewers`, and
+  every new request answered `409`. It was not wedged; it was queued. During
+  that window the gate cannot tell the two apart, and it must not guess: a
+  grace period long enough to be safe is too long to be useful, and calling a
+  healthy queue dead sends a human to fix nothing. Gate 1 reports `pending`
+  with the request time (read from the issue timeline, the only place an
+  accepted-but-unstarted request is visible) and keeps blocking, which is the
+  same answer either way. Worth knowing if it ever *is* wedged: REST offers
+  no way out — `DELETE` on `.../copilot-code-review` is `404`, and removing
+  the bot through `requested_reviewers` is `422`, the same endpoint that
+  silently ignores it on the way in.
+- **An unset `PR_GATES_REQUIRED_CHECKS` leaves the CI gate open to a race.**
+  A check run that has not registered yet is invisible, so a commit whose
+  build has not started looks like one with nothing left to run. Counting
+  runs cannot close that; only asserting presence by name can. The
+  repository's own list therefore lives in `.github/scripts/pr-gates.conf`,
+  beside the checker and sourced by it, because the promotion hook calls the
+  checker with no environment of its own.
 - **Don't poll.** `subscribe_pr_activity` delivers comments, reviews and CI
   results into a session as turns, so the loop waits by being woken rather
   than by sleeping.

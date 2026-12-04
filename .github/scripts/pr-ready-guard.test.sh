@@ -84,8 +84,13 @@ mk_sandbox() {
 }
 
 decide() {  # decide <hook-path> <command>
-  local out
-  out="$(jq -n --arg c "$2" '{tool_name:"Bash",tool_input:{command:$c}}' | bash "$1" 2>/dev/null)"
+  local out f
+  # The command goes to jq through a FILE, not argv: one case here is larger
+  # than the 64 KiB pipe buffer on purpose, and passing it as an argument
+  # hits ARG_MAX and fails the harness rather than the guard.
+  f="$(mktemp)"; printf '%s' "$2" > "$f"
+  out="$(jq -n --rawfile c "$f" '{tool_name:"Bash",tool_input:{command:$c}}' | bash "$1" 2>/dev/null)"
+  rm -f "$f"
   if [ -z "$out" ]; then printf 'allow'
   else printf '%s' "$(printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecision // "allow"')"
   fi
@@ -218,6 +223,64 @@ for tool in jq awk; do
     fail=$((fail + 1)); printf '  FAIL  want deny, got none: %s unavailable\n' "$tool"
   fi
 done
+
+echo
+echo "round-four bypasses — each reproduced before it was fixed (gates all pass):"
+# Every case here runs against the PASSING sandbox, so a denial can only come
+# from the guard refusing the SHAPE. Before the fixes, every one of these was
+# allowed outright.
+
+# GraphQL is a third spelling of the same act, and the indicator did not know
+# it — so the command never reached a single check.
+check deny  "$SB_PASS"  "graphql markPullRequestReadyForReview" \
+  'gh api graphql -f query='"'"'mutation { markPullRequestReadyForReview(input:{pullRequestId:"X"}) }'"'"''
+
+# `grep -q` exits at its first match, `printf` then dies of SIGPIPE, and
+# pipefail turns a MATCH into a non-zero pipeline — which `|| exit 0` read as
+# "nothing here". Only a command larger than the 64 KiB pipe buffer reaches
+# it, which is why it survived two rounds of review.
+_pad="$(printf 'x%.0s' $(seq 1 200))"
+_filler="$(for _i in $(seq 1 800); do printf 'echo %s\n' "$_pad"; done)"
+check deny  "$SB_PASS"  "a promotion ahead of 64 KiB of command" \
+  "$PROMO
+$_filler"
+
+# The operator inside a quoted commit message opens no heredoc, but the
+# scanner took it for one and swallowed the real promotion on the next line.
+check deny  "$SB_PASS"  "heredoc operator inside a quoted string" \
+  "$(printf 'git commit -m "use <<%sEOF%s syntax"\n%s\n' "'" "'" "$PROMO")"
+
+# A delimiter with a trailing space inside the quotes: bash matches the
+# terminator verbatim, the scanner trimmed body lines and never found it.
+check deny  "$SB_PASS"  "padded heredoc delimiter" \
+  "$(printf 'cat > f <<%sEOF %s\n%s\nEOF\n' "'" "'" "$PROMO")"
+
+# Command substitution runs the body as the output of the line...
+check deny  "$SB_PASS"  "heredoc captured by a substitution" \
+  "$(printf 'x=$(cat <<%sEOF%s\n%s\nEOF\n)\n' "'" "'" "$PROMO")"
+
+# ...and a redirection into a process substitution feeds it to a shell while
+# containing no pipe for the old check to find.
+check deny  "$SB_PASS"  "heredoc redirected into a shell" \
+  "$(printf 'cat <<%sEOF%s > >(bash)\n%s\nEOF\n' "'" "'" "$PROMO")"
+
+# The --undo exemption read the whole line. The inner substitution runs
+# first and promotes before any of it is judged.
+check deny  "$SB_PASS"  "--undo with a nested promotion" \
+  'gh pr ready $(gh pr ready 2) --undo'
+
+# Three callers the old roster did not name. Each is caught by the checks
+# further down; they simply never reached them, because a missing caller was
+# read as proof that nothing could be called.
+check deny  "$SB_PASS"  "an absolute path to gh"          "/usr/bin/$PROMO"
+check deny  "$SB_PASS"  "a quoted command name"           "\"gh\" api repos/dfinity/imcp2/pulls/1/${ENDPOINT} -X POST"
+check deny  "$SB_PASS"  "an HTTP client that is not gh" \
+  "python3 -c 'import urllib.request; urllib.request.urlopen(\"https://api.github.com/repos/dfinity/imcp2/pulls/1/${ENDPOINT}\")'"
+
+# ...and the inertness test must not start denying ordinary mentions.
+check allow "$SB_BLOCK" "an absolute path to grep"        "/usr/bin/grep -r ${ENDPOINT} ."
+check allow "$SB_BLOCK" "awk over a file mentioning it"   "awk '/${ENDPOINT}/ {print}' notes.md"
+check allow "$SB_BLOCK" "sed over a file mentioning it"   "sed -n '/${ENDPOINT}/p' notes.md"
 
 echo
 printf '%d passed, %d failed\n' "$pass" "$fail"

@@ -110,6 +110,11 @@ PATH="$BIN:$PATH"; export PATH
 REPO=o/r
 PR=1
 
+# pr-gates.conf supplies this repository's own required checks when the
+# variable is UNSET. Every case below drives synthetic fixtures, so it is
+# pinned to empty here and set deliberately where it is the subject.
+export PR_GATES_REQUIRED_CHECKS=""
+
 # ------------------------------------------------------------- fixtures -----
 fx() { printf '%s' "$2" > "$FIXTURES/$1.json"; }            # fx <key> <json>
 sha_key() { printf 'repos_o_r_commits_%s' "$1"; }
@@ -124,6 +129,7 @@ scenario() {
   fx repos_o_r_pulls_1_reviews "$(jq -nc --arg sha "$SHA" \
     '[{user:{login:"copilot-pull-request-reviewer[bot]"}, commit_id:$sha, state:"COMMENTED"}]')"
   fx repos_o_r_pulls_1_requested_reviewers '{"users":[],"teams":[]}'
+  fx repos_o_r_issues_1_timeline '[]'
   fx "$(sha_key "$SHA")_check-runs" "$(jq -nc \
     '{total_count:2, check_runs:[
        {name:"test", status:"completed", conclusion:"success", html_url:"u"},
@@ -203,6 +209,60 @@ scenario
 fx repos_o_r_pulls_1_reviews "$(jq -nc --arg sha "$SHA" \
   '[{user:{login:"some-human"}, commit_id:$sha, state:"APPROVED"}]')"
 check_gate 1 copilot_review missing "a human review is not a Copilot review"
+
+# A request GitHub has accepted but has not started. Nothing else shows it:
+# `requested_reviewers` has already dropped Copilot and no check run exists
+# yet. Measured on a live pull request this state lasted nineteen minutes
+# before the review arrived, so it must read as pending — a gate that called
+# it dead would send a human to clear a queue that was working.
+scenario
+fx repos_o_r_pulls_1_reviews '[]'
+fx repos_o_r_issues_1_timeline \
+  '[{"event":"review_requested","created_at":"2026-01-01T00:00:00Z","requested_reviewer":{"login":"Copilot"}}]'
+check_gate 1 copilot_review pending "an accepted request that has not started yet"
+
+# The same, with an older review on an earlier commit. Still pending, because
+# the outstanding request is newer than that review. Reporting `stale` here
+# would tell the caller to request again, which only answers 409.
+scenario
+fx repos_o_r_pulls_1_reviews "$(jq -nc --arg old "$OLD" \
+  '[{user:{login:"copilot-pull-request-reviewer[bot]"}, commit_id:$old,
+     state:"COMMENTED", submitted_at:"2026-01-01T00:00:00Z"}]')"
+fx repos_o_r_issues_1_timeline \
+  '[{"event":"review_requested","created_at":"2026-01-02T00:00:00Z","requested_reviewer":{"login":"Copilot"}}]'
+check_gate 1 copilot_review pending "a request newer than the last review is still in flight"
+
+# The reverse: a review submitted after the last request consumed it, so the
+# gate must fall through to `stale` rather than wait for ever.
+scenario
+fx repos_o_r_pulls_1_reviews "$(jq -nc --arg old "$OLD" \
+  '[{user:{login:"copilot-pull-request-reviewer[bot]"}, commit_id:$old,
+     state:"COMMENTED", submitted_at:"2026-01-03T00:00:00Z"}]')"
+fx repos_o_r_issues_1_timeline \
+  '[{"event":"review_requested","created_at":"2026-01-02T00:00:00Z","requested_reviewer":{"login":"Copilot"}}]'
+check_gate 1 copilot_review stale "a review submitted after the request consumed it"
+
+# A withdrawn request is not outstanding.
+scenario
+fx repos_o_r_pulls_1_reviews '[]'
+fx repos_o_r_issues_1_timeline \
+  '[{"event":"review_requested","created_at":"2026-01-01T00:00:00Z","requested_reviewer":{"login":"Copilot"}},
+    {"event":"review_request_removed","created_at":"2026-01-02T00:00:00Z","requested_reviewer":{"login":"Copilot"}}]'
+check_gate 1 copilot_review missing "a withdrawn request does not read as in flight"
+
+# A review requested from a TEAM is not a Copilot request. Counting it would
+# make every pull request with code owners look permanently in flight.
+scenario
+fx repos_o_r_pulls_1_reviews '[]'
+fx repos_o_r_issues_1_timeline \
+  '[{"event":"review_requested","created_at":"2026-01-01T00:00:00Z","requested_team":{"slug":"sdk"}}]'
+check_gate 1 copilot_review missing "a team review request is not a Copilot request"
+
+# An unreadable timeline must not become a pass.
+scenario
+fx repos_o_r_pulls_1_reviews '[]'
+: > "$FIXTURES/repos_o_r_issues_1_timeline.fail"
+check_gate 1 copilot_review missing "an unreadable timeline still blocks"
 
 echo
 echo "gate 2 — conflicts, where a null is not a no:"
@@ -348,12 +408,12 @@ fi
 scenario
 export PR_GATES_REQUIRED_CHECKS="test,Formatting"
 check_gate 1 ci_green missing_checks "a required check that never registered"
-unset PR_GATES_REQUIRED_CHECKS
+export PR_GATES_REQUIRED_CHECKS=""
 
 scenario
 export PR_GATES_REQUIRED_CHECKS="test,fmt"
 check_gate 0 ci_green ok "required checks all present and green"
-unset PR_GATES_REQUIRED_CHECKS
+export PR_GATES_REQUIRED_CHECKS=""
 
 echo
 echo "the head moving mid-check — a pass must describe the commit it checked:"
@@ -540,6 +600,40 @@ else
   check_step 1 'Not requested'  "a refused request still exits 0 and explains"
   check_step 2 'Not requested'  "a crashed requester still exits 0 and explains"
 fi
+
+echo
+echo "repository defaults (pr-gates.conf), with the variable UNSET:"
+# The hook calls the gate checker with no environment, so the defaults have
+# to come from beside the script. A conf that is empty or garbled would
+# silently restore the race it exists to close, so its content is asserted
+# rather than assumed.
+conf_checks="$(unset PR_GATES_REQUIRED_CHECKS; . "${HERE}/pr-gates.conf"; printf '%s' "${PR_GATES_REQUIRED_CHECKS:-}")"
+if [ -n "$conf_checks" ]; then
+  pass=$((pass + 1)); printf '  ok    %-8s pr-gates.conf names %s check(s)\n' "conf" \
+    "$(awk -F, '{print NF}' <<<"$conf_checks")"
+else
+  fail=$((fail + 1)); printf '  FAIL  pr-gates.conf sets no required checks\n'
+fi
+
+# Every default present and green: the gate passes on the defaults alone.
+export -n PR_GATES_REQUIRED_CHECKS 2>/dev/null || true
+unset PR_GATES_REQUIRED_CHECKS
+scenario
+fx "$(sha_key "$SHA")_check-runs" "$(jq -nc --arg names "$conf_checks" \
+  '{total_count:0, check_runs:
+     ($names | split(",")
+      | map({name: ., status:"completed", conclusion:"success", html_url:"u"}))}')"
+check_gate 0 ci_green ok "the defaults are read when nothing sets them"
+
+# ...and one of them absent must block, which is the whole point: a job that
+# never registered leaves nothing behind for a count of runs to notice.
+scenario
+fx "$(sha_key "$SHA")_check-runs" "$(jq -nc --arg names "$conf_checks" \
+  '{total_count:0, check_runs:
+     ($names | split(",") | .[1:]
+      | map({name: ., status:"completed", conclusion:"success", html_url:"u"}))}')"
+check_gate 1 ci_green missing_checks "a required job that never registered blocks"
+export PR_GATES_REQUIRED_CHECKS=""
 
 echo
 printf '%d passed, %d failed\n' "$pass" "$fail"

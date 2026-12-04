@@ -61,6 +61,13 @@ COPILOT_LOGIN="copilot-pull-request-reviewer[bot]"
 
 # Checks that must have reported, named explicitly. Empty by default: most
 # repositories do not need it, and a wrong list here blocks every promotion.
+# Repository defaults live beside this script, so the gate checker carries
+# them wherever it is called from — including the promotion hook, which
+# passes no environment at all.
+_conf="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/pr-gates.conf"
+# shellcheck source=/dev/null
+[ -f "$_conf" ] && . "$_conf"
+
 REQUIRED_CHECKS="${PR_GATES_REQUIRED_CHECKS:-}"
 
 die() { printf '%s\n' "$*" >&2; exit 2; }
@@ -160,12 +167,40 @@ checks="$(api_paged "repos/${REPO}/commits/${HEAD_SHA}/check-runs" '.check_runs'
 copilot_check_status="$(jq -r --arg re "$CI_EXCLUDE" \
   '[.[] | select(.name | test($re))] | last | .status // "none"' <<<"$checks")"
 
+# Is a request outstanding? `requested_reviewers` drops Copilot almost
+# immediately, so the timeline is the only place an accepted-but-not-started
+# request stays visible. It is outstanding when the newest Copilot reviewer
+# event is a `review_requested` rather than a `review_request_removed` and no
+# Copilot review has been submitted since.
+#
+# This is wording, not a verdict. Measured here: a request sat nineteen
+# minutes with no check run on any commit before Copilot picked it up — long
+# enough to look wedged, and it was not. The gate therefore never tries to
+# judge a queued request dead; it reports accurately and keeps blocking,
+# which is the same answer either way.
+timeline="$(api_paged "repos/${REPO}/issues/${PR}/timeline")" || timeline='[]'
+copilot_req_at="$(jq -r '
+  [ .[] | select(.event == "review_requested" or .event == "review_request_removed")
+        | select((.requested_reviewer.login // "") | ascii_downcase | test("copilot")) ]
+  | sort_by(.created_at) | last
+  | if . == null or .event != "review_requested" then "" else .created_at end' <<<"$timeline")"
+copilot_rev_at="$(jq -r --arg who "$COPILOT_LOGIN" \
+  '[ .[] | select(.user.login == $who) | .submitted_at // empty ] | sort | last // ""' <<<"$reviews")"
+
+copilot_outstanding=false
+if [ -n "$copilot_req_at" ] && { [ -z "$copilot_rev_at" ] || [ "$copilot_req_at" \> "$copilot_rev_at" ]; }; then
+  copilot_outstanding=true
+fi
+
 if [ "$copilot_at_head" -gt 0 ]; then
   g1_pass=true; g1_state=ok
   g1_detail="Copilot reviewed ${HEAD_SHA:0:7} (${copilot_at_head} review(s) on this commit)"
-elif [ "$copilot_requested" -gt 0 ] || [ "$copilot_check_status" = "in_progress" ] || [ "$copilot_check_status" = "queued" ]; then
+elif [ "$copilot_check_status" = "in_progress" ] || [ "$copilot_check_status" = "queued" ]; then
   g1_pass=false; g1_state=pending
-  g1_detail="a Copilot review of ${HEAD_SHA:0:7} is in flight; wait for it rather than re-requesting"
+  g1_detail="a Copilot review of ${HEAD_SHA:0:7} is being written; wait for it rather than re-requesting"
+elif [ "$copilot_requested" -gt 0 ] || [ "$copilot_outstanding" = true ]; then
+  g1_pass=false; g1_state=pending
+  g1_detail="a Copilot review requested${copilot_req_at:+ at ${copilot_req_at}} has not started on ${HEAD_SHA:0:7} yet; it can queue for many minutes, and re-requesting only returns 409 until it lands"
 elif [ "$copilot_any" -gt 0 ]; then
   g1_pass=false; g1_state=stale
   g1_detail="Copilot last reviewed ${copilot_last_sha:0:7}, not the current head ${HEAD_SHA:0:7}; request a review of the new push"

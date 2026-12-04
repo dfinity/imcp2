@@ -41,6 +41,13 @@ down the ladder (`max → balanced → adaptive → lite`) if a level is not
 available for that pull request. A 409 means a review is already pending —
 that is success, not an error; never re-request on top of it.
 
+A pending request can be invisible and slow: measured here, one sat nineteen
+minutes with no check run on any commit and no Copilot in
+`requested_reviewers` before the review arrived. Gate 1 reports it as
+`pending` with the time it was requested. Wait for it. Do not escalate to a
+human, and do not keep re-requesting — every attempt answers 409, and REST
+cannot cancel the request either way.
+
 **Do not** try `requested_reviewers` with `copilot-pull-request-reviewer[bot]`.
 It returns HTTP 200 and changes nothing. The script's header comment explains
 why and what replaced it.

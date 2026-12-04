@@ -130,10 +130,25 @@ instructions.
 7. A maintainer will review. Address feedback by pushing follow-up commits to
    the same branch.
 
-Steps 4–6 are automated — including requesting the Copilot review, which a
-draft does not get on its own. See
-[docs/pr-promotion-loop.md](docs/pr-promotion-loop.md) for the four gates,
-the scripts that check them, and the API details behind them.
+How much of steps 5 and 6 happens on its own depends on how you work, so
+do not assume the pull request is driving itself:
+
+- **The Copilot review is requested for you**, but only on a draft opened
+  from a branch in this repository: `.github/workflows/copilot-review-drafts.yml`
+  asks for one at `max` effort, because a draft gets none otherwise. A pull
+  request from a fork is skipped — its token cannot make the call — so ask
+  for one with `.github/scripts/pr-request-copilot-review.sh <pr>`.
+- **Nothing answers the review threads or promotes the pull request.** No
+  workflow does either. Run `.github/scripts/pr-gates.sh <pr>` to see where
+  the four gates stand, and work the threads yourself, or let an agent drive
+  it with the `pr-drive` skill.
+- **In Claude Code**, a `PreToolUse` hook also refuses a promotion whose
+  gates do not pass. That is a backstop for the agent, not a control: it
+  sees only Claude’s own tool calls, so pressing "Ready for review" in the
+  web UI is unaffected.
+
+See [docs/pr-promotion-loop.md](docs/pr-promotion-loop.md) for the four
+gates, the scripts that check them, and the API details behind them.
 
 ## Releasing
 

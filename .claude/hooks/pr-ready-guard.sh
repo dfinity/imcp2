@@ -62,11 +62,7 @@ done
 
 # A promotion, however it is spelled. Whitespace-tolerant because `gh  pr
 # ready` promotes exactly as well as `gh pr ready`.
-INDICATOR='ready_for_review|pr[[:space:]]+ready'
-
-# Something that could actually perform a call, as opposed to text that
-# merely mentions one. `grep -r ccr/ready_for_review .` invokes nothing.
-CALLER='(^|[[:space:]|;&(`'"'"'"])(gh|curl|wget)([[:space:]]|$)'
+INDICATOR='ready_for_review|pr[[:space:]]+ready|[Rr]eadyForReview'
 
 # ---------------------------------------------------------------------------
 # Without these the payload can be neither parsed nor judged, so anything
@@ -108,7 +104,7 @@ deny() {
 # ---------------------------------------------------------------------------
 # Step 1. Does this mention a promotion at all? Almost nothing does, and that
 # is the whole cost of this hook for ordinary work.
-printf '%s' "$cmd" | grep -Eq "$INDICATOR" || exit 0
+grep -Eq "$INDICATOR" <<<"$cmd" || exit 0
 
 # ---------------------------------------------------------------------------
 # Step 2. Drop heredoc bodies, but ONLY where dropping them is provably safe.
@@ -147,8 +143,21 @@ scan="$(printf '%s' "$cmd" | awk '
       # An UNQUOTED delimiter means the shell expands the body: a promotion
       # inside $( ) runs even though the body is "just text" to `cat`.
       if (d !~ /^'"'"'.*'"'"'$/ && d !~ /^".*"$/) { exit 3 }
+      # The operator may sit inside a quoted string rather than open a
+      # heredoc at all: committing a message that mentions the syntax is the
+      # common case. Counting quotes ahead of it is crude, but it errs
+      # towards exit 3, which judges the command unsimplified.
+      head = substr(probe, 1, RSTART - 1)
+      nq  = gsub(/"/,  "&", head)
+      nsq = gsub(/'"'"'/, "&", head)
+      if (nq % 2 == 1 || nsq % 2 == 1) { exit 3 }
+
       gsub(/^['"'"'"]|['"'"'"]$/, "", d)   # quotes off, the rest VERBATIM
-      if (d == "") { exit 3 }
+      # A delimiter with whitespace in it (a trailing space inside the
+      # quotes) is matched verbatim by bash, but this scanner trims body
+      # lines before comparing, so it would never find the terminator and
+      # would swallow the rest of the command.
+      if (d == "" || d ~ /[[:space:]]/) { exit 3 }
 
       # Strip only for a consumer PROVEN not to execute its input. Listing
       # the dangerous interpreters instead would mean enumerating them all
@@ -163,6 +172,13 @@ scan="$(printf '%s' "$cmd" | awk '
       if (pre !~ /^([^[:space:];|&]*\/)?(cat|tee|dd|git)([[:space:]]|$)/) { exit 3 }
       if (probe ~ /\|/) { exit 3 }
 
+      # The pipe was only one way to hand the body to something that runs
+      # it. Command substitution takes the body as the output of this line,
+      # and a redirection into a process substitution feeds it to a shell
+      # without any pipe for the test above to find.
+      if (index(probe, "$(") > 0 || index(probe, "`") > 0) { exit 3 }
+      if (index(probe, ">(") > 0 || index(probe, "<(") > 0) { exit 3 }
+
       delim = d; ind = 1
     }
   }')"
@@ -172,7 +188,7 @@ fi
 
 # If the simplification removed every promotion, the command was writing
 # ABOUT the endpoint rather than calling it.
-printf '%s' "$scan" | grep -Eq "$INDICATOR" || exit 0
+grep -Eq "$INDICATOR" <<<"$scan" || exit 0
 
 # ---------------------------------------------------------------------------
 # Step 3. The porcelain form, whose target cannot be resolved from the text:
@@ -184,20 +200,43 @@ printf '%s' "$scan" | grep -Eq "$INDICATOR" || exit 0
 # re-opened, and blocking it would trap a PR in the state the guard exists to
 # prevent. But ONLY as the whole command: `--undo` sitting somewhere in a
 # compound line does not license a promotion elsewhere in it.
-if printf '%s' "$scan" | grep -Eq '(^|[[:space:]|;&(])gh[[:space:]]+pr[[:space:]]+ready([[:space:]]|$)'; then
+if grep -Eq '(^|[[:space:]|;&(])gh[[:space:]]+pr[[:space:]]+ready([[:space:]]|$)' <<<"$scan"; then
   lines="$(printf '%s\n' "$scan" | grep -c '[^[:space:]]' || true)"
   if [ "$lines" -eq 1 ] \
-     && printf '%s' "$scan" | grep -Eq '^[[:space:]]*gh[[:space:]]+pr[[:space:]]+ready[[:space:]]+[^;&|]*--undo[[:space:]]*$' \
-     && ! printf '%s' "$scan" | grep -q 'ready_for_review'; then
+     && grep -Eq '^[[:space:]]*gh[[:space:]]+pr[[:space:]]+ready[[:space:]]+[^;&|]*--undo[[:space:]]*$' <<<"$scan" \
+     && ! grep -q 'ready_for_review' <<<"$scan" \
+     && ! grep -q '[$`(]' <<<"$scan"; then
     exit 0
   fi
   deny "Promotion blocked: this hook cannot safely determine which pull request \`gh pr ready\` would promote — -R, --repo and GH_REPO all redirect it, and only the command text is visible here. (\`gh pr\` porcelain is refused in cloud sessions regardless.) Use the explicit form instead, with owner, repo and number all in the path: gh api repos/OWNER/REPO/pulls/N/ccr/ready_for_review -X POST"
 fi
 
 # ---------------------------------------------------------------------------
-# Step 4. The API form. Text that merely mentions the endpoint — a grep, a
-# note — calls nothing, so require something that could actually perform it.
-printf '%s' "$scan" | grep -Eq "$CALLER" || exit 0
+# Step 4. The API form. Text that merely MENTIONS the endpoint — a grep, a
+# note — calls nothing, so it must not be blocked.
+#
+# The first version asked the opposite question: "is a caller present?",
+# naming gh, curl and wget, and allowed anything else. That is the same
+# enumeration mistake the heredoc allow-list exists to avoid, and it let
+# three promotions straight through: `/usr/bin/gh` and `"gh"` do not match a
+# roster anchored on the bare word, and `python3 -c "...urlopen(...)"` is not
+# on the roster at all. Every one of them is caught by the checks further
+# down — they simply never reached them.
+#
+# So the test is inverted to match the rest of the guard: a command is mere
+# text only when EVERY segment of it is provably incapable of promoting
+# anything. Unknown is not inert.
+INERT='^([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*(env[[:space:]]+)?["'"'"']?([^[:space:]]*/)?(grep|egrep|fgrep|rg|ag|ack|echo|printf|cat|tee|dd|head|tail|less|more|sed|awk|cut|sort|uniq|wc|tr|comm|diff|jq|ls|git)["'"'"']?([[:space:]]|$)'
+
+# Segment on every shell separator, command substitution and subshell
+# included: in `gh pr ready $(gh pr ready 2) --undo` the inner command runs
+# first, so it has to be judged on its own.
+noninert="$(tr '\n;|&`()' '\n\n\n\n\n\n\n' <<<"$scan" \
+  | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' \
+  | grep -v '^$' \
+  | grep -vE "$INERT" \
+  | head -3)"
+[ -n "$noninert" ] || exit 0
 
 # Every promotion must resolve to a literal owner/repo/number. If some
 # promotion does not — `repos/$REPO/pulls/$PR/…`, `repos/{owner}/{repo}/…` —
