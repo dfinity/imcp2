@@ -634,7 +634,16 @@ Traps worth knowing:
   runs cannot close that; only asserting presence by name can. The
   repository's own list therefore lives in `.github/scripts/pr-gates.conf`,
   beside the checker and sourced by it, because the promotion hook calls the
-  checker with no environment of its own.
+  checker with no environment of its own. That file is sourced *below* the
+  argument loop, once `--repo` has been read, and every default in it is
+  guarded by the repository it describes. Sourced above the loop and
+  unguarded, as it first was, these six job names were demanded of every
+  repository the checker was pointed at: a pull request elsewhere whose own
+  CI was entirely green blocked on check runs its CI does not produce, and
+  `--allow-no-ci` could not clear it, because a named required check
+  deliberately outranks that flag. Repository-specific configuration read
+  before the target repository is known is configuration applied to the
+  wrong repository.
 - **Don't poll.** `subscribe_pr_activity` delivers comments, reviews and CI
   results into a session as turns, so the loop waits by being woken rather
   than by sleeping.

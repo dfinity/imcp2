@@ -117,29 +117,36 @@ export PR_GATES_REQUIRED_CHECKS=""
 
 # ------------------------------------------------------------- fixtures -----
 fx() { printf '%s' "$2" > "$FIXTURES/$1.json"; }            # fx <key> <json>
-sha_key() { printf 'repos_o_r_commits_%s' "$1"; }
+sha_key() { printf 'repos_%s_commits_%s' "$(rkey)" "$1"; }
 
 # A pull request where all four gates pass. Each scenario starts from this and
 # breaks exactly one thing, so a failing assertion names its own cause.
+rkey() { printf '%s' "$REPO" | tr '/' '_'; }
+
 scenario() {
+  local r; r="$(rkey)"
   rm -rf "$FIXTURES" "$COUNTDIR"; mkdir -p "$FIXTURES" "$COUNTDIR"
-  fx repos_o_r_pulls_1 "$(jq -nc --arg sha "$SHA" \
+  fx "repos_${r}_pulls_1" "$(jq -nc --arg sha "$SHA" \
     '{number:1, state:"open", draft:false, mergeable:true, mergeable_state:"clean",
       head:{sha:$sha}, base:{ref:"main"}}')"
-  fx repos_o_r_pulls_1_reviews "$(jq -nc --arg sha "$SHA" \
+  fx "repos_${r}_pulls_1_reviews" "$(jq -nc --arg sha "$SHA" \
     '[{user:{login:"copilot-pull-request-reviewer[bot]"}, commit_id:$sha, state:"COMMENTED"}]')"
-  fx repos_o_r_pulls_1_requested_reviewers '{"users":[],"teams":[]}'
-  fx repos_o_r_issues_1_timeline '[]'
+  fx "repos_${r}_pulls_1_requested_reviewers" '{"users":[],"teams":[]}'
+  fx "repos_${r}_issues_1_timeline" '[]'
   fx "$(sha_key "$SHA")_check-runs" "$(jq -nc \
     '{total_count:2, check_runs:[
        {name:"test", status:"completed", conclusion:"success", html_url:"u"},
        {name:"fmt",  status:"completed", conclusion:"success", html_url:"u"}]}')"
   fx "$(sha_key "$SHA")_status" '{"state":"success","statuses":[]}'
-  fx repos_o_r_pulls_1_ccr_review_threads '[]'
-  fx repos_o_r_pulls_1_comments '[]'
+  fx "repos_${r}_pulls_1_ccr_review_threads" '[]'
+  fx "repos_${r}_pulls_1_comments" '[]'
 }
 
-gates() { bash "$GATES" --repo "$REPO" --json --mergeable-retries 0 "$PR" 2>"$tmp/err"; }
+gates() {
+  local extra=()
+  [ "${allow_no_ci:-0}" = 1 ] && extra=(--allow-no-ci)
+  bash "$GATES" --repo "$REPO" --json --mergeable-retries 0 "${extra[@]+"${extra[@]}"}" "$PR" 2>"$tmp/err"
+}
 
 # check_gate <want-exit> <gate> <want-state> <name>
 check_gate() {
@@ -619,7 +626,13 @@ echo "repository defaults (pr-gates.conf), with the variable UNSET:"
 # to come from beside the script. A conf that is empty or garbled would
 # silently restore the race it exists to close, so its content is asserted
 # rather than assumed.
-conf_checks="$(unset PR_GATES_REQUIRED_CHECKS; . "${HERE}/pr-gates.conf"; printf '%s' "${PR_GATES_REQUIRED_CHECKS:-}")"
+# The conf keys its defaults on the target repository: an unguarded default
+# would demand these job names of a pull request in some other repository
+# whose own CI is green. So these cases run as the repository the conf
+# describes, and the case after them proves another one is left alone.
+CONF_REPO=dfinity/imcp2
+conf_checks="$(unset PR_GATES_REQUIRED_CHECKS; REPO="$CONF_REPO"
+               . "${HERE}/pr-gates.conf"; printf '%s' "${PR_GATES_REQUIRED_CHECKS:-}")"
 if [ -n "$conf_checks" ]; then
   pass=$((pass + 1)); printf '  ok    %-8s pr-gates.conf names %s check(s)\n' "conf" \
     "$(awk -F, '{print NF}' <<<"$conf_checks")"
@@ -630,6 +643,7 @@ fi
 # Every default present and green: the gate passes on the defaults alone.
 export -n PR_GATES_REQUIRED_CHECKS 2>/dev/null || true
 unset PR_GATES_REQUIRED_CHECKS
+REPO="$CONF_REPO"
 scenario
 fx "$(sha_key "$SHA")_check-runs" "$(jq -nc --arg names "$conf_checks" \
   '{total_count:0, check_runs:
@@ -645,6 +659,22 @@ fx "$(sha_key "$SHA")_check-runs" "$(jq -nc --arg names "$conf_checks" \
      ($names | split(",") | .[1:]
       | map({name: ., status:"completed", conclusion:"success", html_url:"u"}))}')"
 check_gate 1 ci_green missing_checks "a required job that never registered blocks"
+
+# ...and none of that may reach a DIFFERENT repository. Before the conf was
+# scoped it was sourced above the argument loop, so --repo had not been read
+# yet and these six names were demanded everywhere: a green pull request
+# elsewhere blocked on check runs its CI never produces, and --allow-no-ci
+# could not clear it because required checks are judged first by design.
+REPO=other/repo
+scenario
+check_gate 0 ci_green ok "another repository does not inherit these defaults"
+
+scenario
+fx "$(sha_key "$SHA")_check-runs" '{"total_count":0,"check_runs":[]}'
+fx "$(sha_key "$SHA")_status" '{"state":"pending","statuses":[]}'
+allow_no_ci=1 check_gate 0 ci_green none "--allow-no-ci works in another repository"
+
+REPO=o/r
 export PR_GATES_REQUIRED_CHECKS=""
 
 echo

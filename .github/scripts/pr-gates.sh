@@ -27,6 +27,8 @@
 #   --json              Emit only the JSON verdict (for hooks and workflows).
 #   --allow-no-ci       Treat "no check runs at all" as green instead of a
 #                       block. Only for repositories that genuinely have no CI.
+#                       It does not override PR_GATES_REQUIRED_CHECKS: a named
+#                       check that has not reported still blocks.
 #   --mergeable-retries N
 #                       How many times to re-poll a `null` mergeable before
 #                       giving up (default 5, ~2s apart). GitHub computes the
@@ -50,35 +52,7 @@ ALLOW_NO_CI=0
 MERGEABLE_RETRIES=5
 PR=""
 
-# Check runs that are not CI and must not be judged as CI. Copilot's own check
-# run sits on the head commit like any other, and it is `in_progress` for as
-# long as the review is being written — folding that into the CI gate would
-# report "CI pending" when the truth is "the Copilot gate is pending". It is
-# excluded here and judged by gate 1 instead.
-CI_EXCLUDE="${PR_GATES_CI_EXCLUDE:-^copilot-pull-request-reviewer$}"
-
-# Checks that are no evidence about the code, for gate 3 only. Copilot's own
-# review check run belongs to gate 1 (CI_EXCLUDE above). The job that
-# REQUESTS that review compiles nothing and tests nothing, yet reports
-# success within seconds of a push — early enough to be the only green check
-# on a commit whose build has not registered. Keeping it out of CI_EXCLUDE
-# matters: gate 1 identifies Copilot's check run with that pattern, and
-# folding the requester in would make the requester look like the review.
-CI_IGNORE="${PR_GATES_CI_IGNORE:-^Request a Copilot review$}"
-CI_SKIP="(${CI_EXCLUDE})|(${CI_IGNORE})"
-
 COPILOT_LOGIN="copilot-pull-request-reviewer[bot]"
-
-# Checks that must have reported, named explicitly. Empty by default: most
-# repositories do not need it, and a wrong list here blocks every promotion.
-# Repository defaults live beside this script, so the gate checker carries
-# them wherever it is called from — including the promotion hook, which
-# passes no environment at all.
-_conf="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/pr-gates.conf"
-# shellcheck source=/dev/null
-[ -f "$_conf" ] && . "$_conf"
-
-REQUIRED_CHECKS="${PR_GATES_REQUIRED_CHECKS:-}"
 
 die() { printf '%s\n' "$*" >&2; exit 2; }
 
@@ -102,6 +76,39 @@ if [ -z "$REPO" ]; then
   REPO="$(printf '%s' "$origin" | sed -n 's#.*github\.com[:/]\([^/]*/[^/]*\)$#\1#p' | sed 's/\.git$//')"
 fi
 [ -n "$REPO" ] || die "pr-gates.sh: could not determine the repository; pass --repo OWNER/REPO"
+
+# Check runs that are not CI and must not be judged as CI. Copilot's own check
+# run sits on the head commit like any other, and it is `in_progress` for as
+# long as the review is being written — folding that into the CI gate would
+# report "CI pending" when the truth is "the Copilot gate is pending". It is
+# excluded here and judged by gate 1 instead.
+CI_EXCLUDE="${PR_GATES_CI_EXCLUDE:-^copilot-pull-request-reviewer$}"
+
+# Checks that are no evidence about the code, for gate 3 only. Copilot's own
+# review check run belongs to gate 1 (CI_EXCLUDE above). The job that
+# REQUESTS that review compiles nothing and tests nothing, yet reports
+# success within seconds of a push — early enough to be the only green check
+# on a commit whose build has not registered. Keeping it out of CI_EXCLUDE
+# matters: gate 1 identifies Copilot's check run with that pattern, and
+# folding the requester in would make the requester look like the review.
+CI_IGNORE="${PR_GATES_CI_IGNORE:-^Request a Copilot review$}"
+CI_SKIP="(${CI_EXCLUDE})|(${CI_IGNORE})"
+
+# Repository defaults live beside this script, so the gate checker carries
+# them wherever it is called from — including the promotion hook, which
+# passes no environment at all. Sourced HERE, below the argument loop,
+# because a default that describes one repository must not be applied to
+# another: this checker is routinely pointed at a different repository, and
+# $REPO is what a conf keys its defaults on. An explicit PR_GATES_* in the
+# environment still wins, the empty string included, because the conf
+# assigns with `=` (set only when unset) rather than `:=`.
+_conf="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/pr-gates.conf"
+# shellcheck source=/dev/null
+[ -f "$_conf" ] && . "$_conf"
+
+# Checks that must have reported, named explicitly. Empty by default: most
+# repositories do not need it, and a wrong list here blocks every promotion.
+REQUIRED_CHECKS="${PR_GATES_REQUIRED_CHECKS:-}"
 
 command -v gh >/dev/null || die "pr-gates.sh: gh is not installed"
 command -v jq >/dev/null || die "pr-gates.sh: jq is not installed"
@@ -286,6 +293,11 @@ elif [ "$n_running" -gt 0 ]; then
 elif [ "$status_count" -gt 0 ] && [ "$status_state" != "success" ]; then
   g3_pass=false; g3_state=failing
   g3_detail="commit status is ${status_state}"
+# Ahead of the no-checks branch on purpose. --allow-no-ci means "this
+# repository has no CI"; a named required check that has not reported is the
+# very race the list exists to catch, so a repository that declares required
+# checks cannot wave them away from the command line. Scoping the conf to its
+# own repository is what keeps that from reaching across to other ones.
 elif [ -n "$missing_required" ]; then
   g3_pass=false; g3_state=missing_checks
   g3_detail="required check(s) have not reported successfully on ${HEAD_SHA:0:7}: ${missing_required}"
