@@ -137,11 +137,15 @@ do not assume the pull request is driving itself:
   from a branch in this repository: `.github/workflows/copilot-review-drafts.yml`
   asks for one at `max` effort, because a draft gets none otherwise. A pull
   request from a fork is skipped — its token cannot make the call — so ask
-  for one with `.github/scripts/pr-request-copilot-review.sh <pr>`.
+  for one with `.github/scripts/pr-request-copilot-review.sh --repo dfinity/imcp2 <pr>`.
 - **Nothing answers the review threads or promotes the pull request.** No
-  workflow does either. Run `.github/scripts/pr-gates.sh <pr>` to see where
+  workflow does either. Run `.github/scripts/pr-gates.sh --repo dfinity/imcp2 <pr>` to see where
   the four gates stand, and work the threads yourself, or let an agent drive
   it with the `pr-drive` skill.
+  Both commands name the repository explicitly on purpose: they otherwise
+  fall back to the `origin` remote, which in a fork clone is your fork, and
+  they would then report on an unrelated pull request that happens to share
+  the number.
 - **In Claude Code**, a `PreToolUse` hook also refuses a promotion whose
   gates do not pass. That is a backstop for the agent, not a control: it
   sees only Claude’s own tool calls, so pressing "Ready for review" in the
