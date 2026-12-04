@@ -91,3 +91,11 @@ their first and last names, call `canister_query` with:
 `canister_query` returns the rows as a `firstName` / `lastName` table — it wraps the
 `execute` query method and does the Candid text-arg escaping for you. (Reaching `execute`
 through a Candid `method` query is rejected on an OQL canister, so use the `oql` argument.)
+
+An OQL surface is a view of a canister's **data**, and nothing requires it to be total: a
+canister may model its records as entities while leaving reads that are not records — the
+caller's own role, a canister's logs or metrics — reachable only as Candid methods. When the
+schema has no entity that answers your question, that method is outside the OQL surface:
+call `canister_query` with the `method` plus `not_in_oql: true`, which runs it as a Candid
+query. Check the schema first — for anything OQL does cover, `oql` is more expressive and
+returns rows.

@@ -326,6 +326,11 @@ const API_DOC: &str = "Messages are plain text, last write wins, and there is no
 
 /// The interface of the OQL canister: the `schema` / `execute` pair the OQL
 /// detection keys on, with `execute`'s real reply type.
+/// `my_role` is the method the OQL surface does NOT model: the schema above
+/// declares one entity, `booking`, and nothing that answers "what access does
+/// the caller have". It is what `not_in_oql` exists for, and it is declared here
+/// so the flag can be exercised against a real canister rather than only against
+/// the redirect helper.
 const OQL_DID: &str = "service : {\n  \
     schema : () -> (text) query;\n  \
     execute : (text) -> (variant { \
@@ -334,8 +339,12 @@ const OQL_DID: &str = "service : {\n  \
             rows : vec vec record { name : text; value : variant { text : text; num : int } } \
         }; \
         err : text \
-    }) query;\n\
+    }) query;\n  \
+    my_role : () -> (text) query;\n\
 }";
+
+/// What the OQL canister's `my_role` returns — a read with no entity behind it.
+const OQL_ROLE: &str = "developer";
 
 /// What the OQL canister's `schema` returns: the `{"entities":[…]}` document the
 /// schema tool reads entity names out of (and builds ready-to-run examples from).
@@ -489,6 +498,7 @@ impl Harness {
                             reply: encode_typed_reply(OQL_DID, "execute", OQL_ROWS),
                         },
                     ),
+                    Method::query("my_role", Behavior::Const(text_reply(OQL_ROLE))),
                 ],
             ),
         )
@@ -934,6 +944,69 @@ async fn reads_reach_a_declared_canister_end_to_end() {
     let msg = refusal(&result);
     assert!(msg.contains("OQL"), "the redirect names OQL: {msg}");
     assert!(msg.contains("get_canister_oql_schema"), "and the path to take: {msg}");
+
+    // --- `not_in_oql`: a method the surface does not model, through the tool ---
+    // The helper tests pin the decision; this pins the WIRING. `not_in_oql` has
+    // to survive deserialization and the hop into the Candid path, and only a
+    // call through `canister_query` itself can show that — forwarding `false` in
+    // its place would compile, and every other test would still pass.
+    let my_role = |not_in_oql: bool| {
+        let mut call = serde_json::json!({
+            "canister_id": oql,
+            "method": "my_role",
+            "args": "()",
+            "app_url": h.origin,
+        });
+        if not_in_oql {
+            call["not_in_oql"] = serde_json::json!(true);
+        }
+        h.call("canister_query", call)
+    };
+
+    // By default it is redirected like any other Candid query here, and the
+    // refusal tells the caller how to get out.
+    let msg = refusal(&my_role(false).await);
+    assert!(
+        msg.contains("not_in_oql"),
+        "the default redirect must name the escape, or this read is unreachable: {msg}"
+    );
+
+    // With the flag, the Candid query runs and its real reply comes back —
+    // decoded against the canister's own interface, not the OQL row shape.
+    let result = my_role(true).await;
+    assert_eq!(
+        ok_text(&result),
+        format!("(\"{OQL_ROLE}\")"),
+        "not_in_oql must reach the method and return its Candid reply"
+    );
+    let structured = ok_structured(&result);
+    assert_eq!(structured["mode"], serde_json::json!("candid"), "the Candid path, not OQL");
+    assert_eq!(structured["method"], serde_json::json!("my_role"));
+    assert_eq!(structured["declared_by"], serde_json::json!(h.origin));
+
+    // The flag does not open the OQL surface itself. `schema` and `execute` ARE
+    // that surface, so the assertion is false for them by construction, and
+    // letting them down the Candid path would walk around the origin the OQL
+    // tools require and, for `execute`, the row decoding.
+    for method in ["schema", "execute"] {
+        let result = h
+            .call(
+                "canister_query",
+                serde_json::json!({
+                    "canister_id": oql,
+                    "method": method,
+                    "args": "()",
+                    "app_url": h.origin,
+                    "not_in_oql": true,
+                }),
+            )
+            .await;
+        let msg = refusal(&result);
+        assert!(
+            msg.contains(&format!("`{method}` IS this canister's OQL surface")),
+            "`{method}` must stay on the OQL tools even with not_in_oql: {msg}"
+        );
+    }
 }
 
 /// The write path, end to end: an update call changes canister state, the next
