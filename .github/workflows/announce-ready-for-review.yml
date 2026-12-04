@@ -1,10 +1,18 @@
 # The per-repository caller. This is the whole of it: every repository that
 # joins the rollout copies this file unchanged apart from the `uses:` line.
 #
-# Both activity types are deliberate. `ready_for_review` catches a draft being
-# promoted; `opened` catches a pull request opened straight as ready, which
-# never fires `ready_for_review` at all. The called workflow drops drafts, so
-# `opened` on a draft announces nothing and the promotion announces it later.
+# All three activity types are deliberate. `ready_for_review` catches a draft
+# being promoted; `opened` catches a pull request opened straight as ready,
+# which never fires `ready_for_review` at all; `reopened` catches a pull
+# request that was closed and brought back. The called workflow drops drafts,
+# so `opened` on a draft announces nothing and the promotion announces it
+# later.
+#
+# `reopened` matters because of the live-state check in the called workflow.
+# That check skips the post when the pull request is no longer open and ready
+# — which is right, but on its own it means a pull request closed while the
+# run was queued would never be announced at all, since reopening it is the
+# only event left and it was not listed here.
 #
 # WHY `pull_request_target` AND NOT `pull_request`. Two reasons, both of which
 # cost a real announcement under `pull_request`:
@@ -36,7 +44,7 @@ name: Announce ready for review
 
 on:
   pull_request_target:
-    types: [ready_for_review, opened]
+    types: [ready_for_review, opened, reopened]
 
 # The called job cannot hold more than the caller grants it. `pull_request_target`
 # would otherwise default to a write-capable token, so pin it to the two read

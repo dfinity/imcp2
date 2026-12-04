@@ -114,39 +114,55 @@ jobs:
 
           fallback=false
           if [ -z "${teams}" ]; then
+            # GitHub honours exactly ONE of these locations, in this order, so
+            # the search must only ever move on because a file is genuinely
+            # absent. Treating any error as "absent" would let a transient 500
+            # on .github/CODEOWNERS fall through to a root CODEOWNERS that
+            # GitHub itself ignores, and announce the wrong team.
             for path in .github/CODEOWNERS CODEOWNERS docs/CODEOWNERS; do
               # `--method GET -f` puts the ref in the query string properly
               # encoded. A plain "?ref=${BASE_REF}" mangles a legal branch
               # name like `release+hotfix`, where the `+` decodes back to a
               # space and the lookup silently 404s.
-              if gh api "repos/${REPO}/contents/${path}" --method GET \
-                   -f ref="${BASE_REF}" \
-                   -H 'Accept: application/vnd.github.raw' > codeowners.txt 2>/dev/null; then
-                # Strip comments from within the line, not just whole-line
-                # ones: in `* @dfinity/identity # was @dfinity/sdk`, the team
-                # named in the comment must not end up in the post.
-                rules=$(sed 's/#.*//' codeowners.txt | grep -vE '^[[:space:]]*$' || true)
-                # CODEOWNERS precedence is the LAST MATCHING rule, per changed
-                # file — so a catch-all is not necessarily this diff's owner.
-                # Resolving it properly means globbing every path in the diff
-                # against every rule in order, which is a lot of machinery for
-                # a branch that only runs when nothing is pending. Take the
-                # catch-all only when it is the ONLY rule in the file. If
-                # there are path-scoped rules, say nothing: naming the wrong
-                # team is worse than naming none.
-                others=$(printf '%s\n' "${rules}" | grep -vE '^[[:space:]]*\*[[:space:]]' || true)
-                if [ -n "${rules}" ] && [ -z "${others}" ]; then
-                  teams=$(printf '%s\n' "${rules}" \
-                          | grep -oE '@[A-Za-z0-9-]+/[A-Za-z0-9._-]+' | sed 's|^@||' \
-                          | sort -u | paste -sd, - || true)
-                  if [ -n "${teams}" ]; then fallback=true; fi
-                elif [ -n "${others}" ]; then
-                  echo "${path} has path-scoped rules; not guessing an owner for this diff."
-                else
-                  echo "${path} names no owners."
+              if ! gh api "repos/${REPO}/contents/${path}" --method GET \
+                     -f ref="${BASE_REF}" \
+                     -H 'Accept: application/vnd.github.raw' \
+                     > codeowners.txt 2>codeowners.err; then
+                if grep -q 'HTTP 404' codeowners.err; then
+                  continue  # genuinely not there; try the next location
                 fi
+                # An error is not an absence. Say so and stop, rather than
+                # reading a file GitHub would not have used.
+                echo "::warning::Could not read ${path}: $(tr '\n' ' ' < codeowners.err)"
                 break
               fi
+
+              # Strip comments from within the line, not just whole-line ones:
+              # in `* @dfinity/identity # was @dfinity/sdk`, the team named in
+              # the comment must not end up in the post.
+              rules=$(sed 's/#.*//' codeowners.txt | grep -vE '^[[:space:]]*$' || true)
+              # CODEOWNERS precedence is the LAST MATCHING rule, per changed
+              # file — so a catch-all is not necessarily this diff's owner.
+              # Resolving that properly means globbing every path in the diff
+              # against every rule in order, which is a lot of machinery for a
+              # branch that only runs when nothing is pending. So: if any rule
+              # is path-scoped, say nothing. Naming the wrong team is worse
+              # than naming none.
+              scoped=$(printf '%s\n' "${rules}" | grep -vE '^[[:space:]]*\*[[:space:]]' || true)
+              if [ -z "${rules}" ]; then
+                echo "${path} names no owners."
+              elif [ -n "${scoped}" ]; then
+                echo "${path} has path-scoped rules; not guessing an owner for this diff."
+              else
+                # Every rule is a catch-all. The LAST one wins — a file
+                # carrying `* @acme/old` then `* @acme/new` is owned by
+                # @acme/new alone, so take that line and not the union.
+                teams=$(printf '%s\n' "${rules}" | tail -n 1 \
+                        | grep -oE '@[A-Za-z0-9-]+/[A-Za-z0-9._-]+' | sed 's|^@||' \
+                        | sort -u | paste -sd, - || true)
+                if [ -n "${teams}" ]; then fallback=true; fi
+              fi
+              break
             done
           fi
 

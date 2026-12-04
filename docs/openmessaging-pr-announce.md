@@ -121,10 +121,10 @@ with the repository.
 ```yaml
 on:
   pull_request_target:
-    types: [ready_for_review, opened]
+    types: [ready_for_review, opened, reopened]
 ```
 
-Two choices there: the pair of activity types, explained here, and
+Two choices there: the three activity types, explained here, and
 `pull_request_target` rather than `pull_request`, explained under
 [The trigger, and what it has to survive](#the-trigger-and-what-it-has-to-survive).
 
@@ -151,6 +151,12 @@ announced when it is promoted. That matches the team convention: open as draft
 → request a Copilot review → work through the feedback → promote to Ready →
 code owners are asked.
 
+`reopened` is there because of the live-state check described below. That check
+skips the post when the pull request is no longer open and ready, which is
+right — but on its own it would mean a pull request closed while its run was
+queued is never announced at all, since reopening it is the only event left.
+The draft guard still applies, so reopening a draft stays silent.
+
 ## Who the post names
 
 The workflow reads the live pending-review list
@@ -173,11 +179,22 @@ of a given diff: with `* @acme/platform` followed by `/payments/
 @acme/payments`, a payments-only pull request is owned by `@acme/payments`.
 Resolving that properly means globbing every path in the diff against every
 rule in order, which is a lot of machinery for a branch that only runs when
-nothing is pending. So the fallback takes the catch-all **only when it is the
-only rule in the file**; if there are path-scoped rules it names nobody and
-says so in the log. Naming the wrong team is worse than naming none. Inline
-comments are stripped before team names are read, so `* @dfinity/identity #
-formerly @dfinity/sdk` names one team, not two.
+nothing is pending. So the fallback is used **only when every rule in the file
+is a catch-all**; if any rule is path-scoped it names nobody and says so in the
+log. Naming the wrong team is worse than naming none.
+
+Three smaller rules follow from the same principle:
+
+- Inline comments are stripped before team names are read, so
+  `* @dfinity/identity # formerly @dfinity/sdk` names one team, not two.
+- Where a file carries more than one catch-all, the **last** one wins, as
+  CODEOWNERS itself resolves them — `* @acme/old` then `* @acme/new` names
+  `@acme/new` alone, not the union.
+- GitHub honours exactly one CODEOWNERS location, searched `.github/`, then
+  the root, then `docs/`. The lookup moves to the next location **only on a
+  404**. Any other error stops the search with a warning, because treating a
+  transient failure as an absence would read a file GitHub itself would have
+  ignored.
 
 Also checked immediately before sending: the pull request's live `state` and
 `draft`. The job guard reads the event snapshot, and a pull request can be
