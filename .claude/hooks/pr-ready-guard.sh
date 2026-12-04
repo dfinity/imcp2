@@ -76,7 +76,7 @@ for _t in jq awk grep sed sort tr head; do
 done
 if [ -n "$missing" ]; then
   case "$payload" in
-    *ready_for_review*|*ready*)
+    *ready_for_review*|*ready*|*Ready*|*READY*)
       printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Promotion blocked: this hook needs jq, awk, grep, sed and sort to check the four gates, and at least one is not installed. Install them, or run the gate checker by hand and promote outside Claude."}}'
       exit 0
       ;;
@@ -254,6 +254,8 @@ INERT='^([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*(env[[:space:]]+)?["'
 # and a guard that blocks everyday work is a guard that gets switched off.
 GIT_INERT='^git[[:space:]]+(commit|log|show|diff|grep|status|add|tag|branch|describe|blame)([[:space:]]|$)'
 
+ASSIGN_INERT='^([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]*)+$'
+
 # Segment on every shell separator, command substitution and subshell
 # included: in `gh pr ready $(gh pr ready 2) --undo` the inner command runs
 # first, so it has to be judged on its own.
@@ -262,6 +264,7 @@ noninert="$(tr '\n;|&`()' '\n\n\n\n\n\n\n' <<<"$scan" \
   | grep -v '^$' \
   | grep -vE "$INERT" \
   | grep -vE "$GIT_INERT" \
+  | grep -vE "$ASSIGN_INERT" \
   | head -3)"
 [ -n "$noninert" ] || exit 0
 

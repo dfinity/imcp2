@@ -208,10 +208,17 @@ check deny  "$SB_ERROR"   "gate checker errored"         "$PROMO"
 # emptied to hide them; bash is invoked by absolute path, since an emptied
 # PATH cannot find it either.
 BASH_ABS="$(command -v bash)"
-jq -n --arg c "$PROMO" '{tool_name:"Bash",tool_input:{command:$c}}' > "$tmp/payload.json"
+jq -n --arg c "$PROMO" '{tool_name:"Bash",tool_input:{command:$c}}' > "$tmp/payload-rest.json"
+# Both spellings of a promotion. The fallback is a plain case-glob that runs
+# BEFORE the indicator regex is reachable, and it never learned the GraphQL
+# spelling when the indicator did — so with any tool missing, a GraphQL
+# promotion was allowed outright while the REST form was correctly denied.
+GRAPHQL_PROMO='gh api graphql -f query=mutation{markPullRequestReadyForReview}'
+jq -n --arg c "$GRAPHQL_PROMO" '{tool_name:"Bash",tool_input:{command:$c}}' > "$tmp/payload-graphql.json"
 # tr and head are as load-bearing as jq: the standalone-command check is a
 # pipeline through both, and an empty result from a missing binary reads as
 # "nothing left over", which is the ALLOW answer.
+for kind in rest graphql; do
 for tool in jq awk tr head; do
   bin="$tmp/bin-$tool"; mkdir -p "$bin"
   # Everything the hook needs EXCEPT the one under test.
@@ -219,12 +226,13 @@ for tool in jq awk tr head; do
     [ "$t" = "$tool" ] && continue
     p="$(command -v "$t" 2>/dev/null)" && ln -sf "$p" "$bin/$t"
   done
-  got="$(PATH="$bin" "$BASH_ABS" "$HOOK" < "$tmp/payload.json" 2>/dev/null | grep -c '"deny"')"
+  got="$(PATH="$bin" "$BASH_ABS" "$HOOK" < "$tmp/payload-$kind.json" 2>/dev/null | grep -c '"deny"')"
   if [ "$got" = "1" ]; then
-    pass=$((pass + 1)); printf '  ok    deny    %s unavailable\n' "$tool"
+    pass=$((pass + 1)); printf '  ok    deny    %s unavailable (%s)\n' "$tool" "$kind"
   else
-    fail=$((fail + 1)); printf '  FAIL  want deny, got none: %s unavailable\n' "$tool"
+    fail=$((fail + 1)); printf '  FAIL  want deny, got none: %s unavailable (%s)\n' "$tool" "$kind"
   fi
+done
 done
 
 echo
@@ -333,6 +341,19 @@ check deny  "$SB_PASS"  "sort --compress-program spawns" \
 check allow "$SB_BLOCK" "git commit with a message about it" \
   'git commit -m "mark the pr ready for review later"'
 check allow "$SB_BLOCK" "git log searching for it"          "git log --grep ${ENDPOINT}"
+
+echo
+echo "a bare assignment executes nothing:"
+# Found by the guard refusing one of my own commands, not by review. A
+# segment that is only variable assignments matched no inert command name,
+# so an ordinary script that merely MENTIONS the endpoint was unclassifiable
+# and therefore denied.
+check allow "$SB_BLOCK" "an assignment beside a grep" \
+  "SP=/tmp/work && grep -r ${ENDPOINT} ."
+check allow "$SB_BLOCK" "two assignments beside a grep" \
+  "A=1 B=2 && grep -r ${ENDPOINT} ."
+# ...but an assignment must not launder a real promotion.
+check deny  "$SB_PASS"  "an assignment beside a promotion" "SP=/tmp/work && $PROMO"
 
 echo
 printf '%d passed, %d failed\n' "$pass" "$fail"

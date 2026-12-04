@@ -383,6 +383,50 @@ actually safe. Each fix was correct in form and wrong in its contents. An
 allow-list only helps when membership is *proved*, and "I cannot think of a
 way to make this execute" is not a proof.
 
+#### The fallback was never taught the second spelling
+
+The guard checks that every tool it needs is on `PATH` before it trusts its
+own answer, because a missing binary makes the pipelines report "nothing
+matched", and "nothing matched" is the allow answer. When one is missing it
+cannot run the indicator regex at all — the regex needs `grep` — so it falls
+back to a plain shell case-glob on the raw payload and denies anything that
+looks like a promotion.
+
+That glob only ever learned the REST spelling. The indicator regex had been
+widened to cover `markPullRequestReadyForReview` rounds earlier; the glob had
+not, and nothing linked the two. The result was a hole that opened only when
+a tool was absent:
+
+| Payload | `jq` present | `jq` absent |
+|---|---|---|
+| `gh api .../ccr/ready_for_review` | deny | deny |
+| `gh api graphql ...markPullRequestReadyForReview...` | deny | **allow, silently** |
+
+Reproduced by running the hook under a `PATH` holding every tool but one, for
+both spellings, which is now what the regression cases do — eight of them,
+four tools against two spellings, rather than the four that only ever tested
+the spelling that already worked.
+
+The fix is a glob that matches `*Ready*` and `*READY*` too. It is deliberately
+cruder than the regex: in the degraded path the only safe failure is a false
+*deny*, and a command that merely contains the letters `ready` is a command
+the author can re-run once the missing tool is back.
+
+**Two spellings of the same thing, widened in one place and not the other, is
+its own recurring shape** — the same shape as the deny-lists, viewed from a
+different angle. The remedy is the test matrix, not vigilance: every
+promotion case now runs in both spellings, so widening one without the other
+fails the suite rather than waiting for a reviewer to notice.
+
+A second, smaller hole surfaced the same day, from the opposite direction.
+The guard refused one of my own commands — a `grep` with a variable
+assignment in front of it — because a segment consisting only of assignments
+matched no inert command name and so was unclassifiable, and unclassifiable
+means deny. That is a false positive, not a bypass, but false positives are
+how a guard earns its own removal. `A=1 B=2` executes nothing; it is now
+recognised as inert, and a test pins that an assignment in front of a *real*
+promotion is still denied.
+
 ### Writing about an action is not performing it
 
 The guard still drops heredoc bodies, because the first thing it ever blocked
