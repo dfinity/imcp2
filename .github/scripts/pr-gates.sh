@@ -77,6 +77,17 @@ if [ -z "$REPO" ]; then
 fi
 [ -n "$REPO" ] || die "pr-gates.sh: could not determine the repository; pass --repo OWNER/REPO"
 
+# GitHub resolves owner and repository names case-insensitively: DFINITY/imcp2
+# and dfinity/imcp2 are one repository, and the API returns the canonical
+# spelling for either. So anything that KEYS on the slug has to compare
+# case-insensitively as well, or a capitalised --repo selects a different
+# configuration for the same repository. That is not hypothetical: it dropped
+# this repository's six required checks, and the CI gate then passed on a lone
+# green check with the build and test jobs not yet registered. Normalised once,
+# here, above everything that reads $REPO, rather than at each comparison --
+# one comparison written literally later is all it takes to reopen.
+REPO="$(printf '%s' "$REPO" | tr '[:upper:]' '[:lower:]')"
+
 # Check runs that are not CI and must not be judged as CI. Copilot's own check
 # run sits on the head commit like any other, and it is `in_progress` for as
 # long as the review is being written — folding that into the CI gate would

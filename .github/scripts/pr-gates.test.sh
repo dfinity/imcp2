@@ -660,6 +660,21 @@ fx "$(sha_key "$SHA")_check-runs" "$(jq -nc --arg names "$conf_checks" \
       | map({name: ., status:"completed", conclusion:"success", html_url:"u"}))}')"
 check_gate 1 ci_green missing_checks "a required job that never registered blocks"
 
+# The SAME repository under another spelling must select the same defaults.
+# GitHub resolves owner/repo case-insensitively, so --repo DFINITY/imcp2 is
+# this repository; a literal comparison dropped all six names for it, and the
+# gate then passed on a lone green check with the build not yet registered.
+for spelling in DFINITY/imcp2 dfinity/IMCP2 Dfinity/Imcp2; do
+  REPO="$CONF_REPO"
+  scenario
+  fx "$(sha_key "$SHA")_check-runs" "$(jq -nc --arg names "$conf_checks" \
+    '{total_count:0, check_runs:
+       ($names | split(",") | .[1:]
+        | map({name: ., status:"completed", conclusion:"success", html_url:"u"}))}')"
+  REPO="$spelling"
+  check_gate 1 ci_green missing_checks "$spelling selects the same defaults"
+done
+
 # ...and none of that may reach a DIFFERENT repository. Before the conf was
 # scoped it was sourced above the argument loop, so --repo had not been read
 # yet and these six names were demanded everywhere: a green pull request

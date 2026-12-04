@@ -643,7 +643,17 @@ Traps worth knowing:
   `--allow-no-ci` could not clear it, because a named required check
   deliberately outranks that flag. Repository-specific configuration read
   before the target repository is known is configuration applied to the
-  wrong repository.
+  wrong repository. Scoping it then needed a second fix of its own:
+  GitHub resolves owner and repository names case-insensitively and returns
+  the canonical spelling for either, so a guard that compared the slug
+  literally dropped all six names for `DFINITY/imcp2` — the same repository,
+  differently typed — and the CI gate passed on a lone green check with the
+  build not yet registered. The slug is now lower-cased once, where the
+  repository is resolved, above everything that reads it, and the promotion
+  hook lower-cases each target too, so two spellings of one pull request are
+  one target rather than two. Normalising at the point of resolution rather
+  than at each comparison is the part that matters: one comparison written
+  literally later is all it takes to reopen.
 - **Don't poll.** `subscribe_pr_activity` delivers comments, reviews and CI
   results into a session as turns, so the loop waits by being woken rather
   than by sleeping.

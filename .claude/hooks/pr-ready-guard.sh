@@ -339,6 +339,7 @@ fi
 targets="$(printf '%s' "$scan" \
   | grep -oE 'repos/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/pulls/[0-9]+/ccr/ready_for_review' \
   | sed -E 's#repos/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/pulls/([0-9]+)/ccr/ready_for_review#\1 \2#' \
+  | tr '[:upper:]' '[:lower:]' \
   | sort -u)"
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

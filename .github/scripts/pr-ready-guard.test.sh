@@ -65,6 +65,16 @@ mk_sandbox() {
       { echo '#!/usr/bin/env bash'
         echo 'echo "pr-gates.sh: cannot read the pull request" >&2'
         echo 'exit 2'; } > "$stub" ;;
+    repolog)
+      # Records the slug it was handed, so a test can assert that two
+      # spellings of one repository reach the checker as a single target
+      # rather than twice.
+      { echo '#!/usr/bin/env bash'
+        echo 'for a in "$@"; do'
+        echo '  case "$a" in */*) printf "%s\n" "$a" >> "$(dirname "$0")/repos.log" ;; esac'
+        echo 'done'
+        echo "echo '$(verdict_json true ok stub)'"
+        echo 'exit 0'; } > "$stub" ;;
     mixed)
       # Passes #1, blocks #2. A stub that blocks BOTH cannot tell "checks
       # every target" apart from "checks only the first", so the two-target
@@ -111,6 +121,7 @@ SB_BLOCK="$(mk_sandbox block)"
 SB_ERROR="$(mk_sandbox error)"
 SB_MISSING="$(mk_sandbox missing)"
 SB_MIXED="$(mk_sandbox mixed)"
+SB_REPOLOG="$(mk_sandbox repolog)"
 
 echo "pr-ready-guard.sh"
 echo
@@ -354,6 +365,26 @@ check allow "$SB_BLOCK" "two assignments beside a grep" \
   "A=1 B=2 && grep -r ${ENDPOINT} ."
 # ...but an assignment must not launder a real promotion.
 check deny  "$SB_PASS"  "an assignment beside a promotion" "SP=/tmp/work && $PROMO"
+
+echo
+echo "one pull request, two spellings:"
+# The hook lower-cases each target before de-duplicating them, because GitHub
+# resolves owner/repo case-insensitively. Without that, these are two targets:
+# the same pull request gate-checked twice, and two spellings of one
+# repository that any later per-repository logic would treat as unrelated.
+rl_log="$tmp/sb-repolog/.github/scripts/repos.log"
+rm -f "$rl_log"
+rl_got="$(decide "$SB_REPOLOG" \
+  "gh api repos/DFINITY/imcp2/pulls/1/ccr/ready_for_review -X POST && gh api repos/dfinity/imcp2/pulls/1/ccr/ready_for_review -X POST")"
+rl_lines="$(grep -c . "$rl_log" 2>/dev/null || echo 0)"
+rl_slug="$(head -1 "$rl_log" 2>/dev/null || true)"
+if [ "$rl_got" = allow ] && [ "$rl_lines" = 1 ] && [ "$rl_slug" = "dfinity/imcp2" ]; then
+  pass=$((pass + 1)); printf '  ok    allow   two spellings are one target (%s)\n' "$rl_slug"
+else
+  fail=$((fail + 1))
+  printf '  FAIL  two spellings are one target: decision=%s checks=%s slug=%s\n' \
+    "$rl_got" "$rl_lines" "$rl_slug"
+fi
 
 echo
 printf '%d passed, %d failed\n' "$pass" "$fail"
