@@ -1805,9 +1805,12 @@ mod tests {
     #[test]
     fn an_entry_that_climbs_out_of_the_root_is_refused() {
         for escape in ["../escaped", "../../escaped", "canisters/../../escaped"] {
+            // Two levels of this test's own directories above `into`, so
+            // both places an escape could land are inside it and empty.
             let (dir, _) = scratch();
-            let into = Utf8PathBuf::from_path_buf(dir.path().join("into")).unwrap();
-            std::fs::create_dir(&into).unwrap();
+            let above = dir.path().join("above");
+            let into = Utf8PathBuf::from_path_buf(above.join("into")).unwrap();
+            std::fs::create_dir_all(&into).unwrap();
             let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(
                 Vec::new(),
                 flate2::Compression::fast(),
@@ -1826,8 +1829,8 @@ mod tests {
             let bytes = archive.into_inner().unwrap().finish().unwrap();
             let err = extract_bundle(&bytes, &into).unwrap_err();
             assert!(err.contains("would land outside the extraction directory"), "{escape}: {err}");
+            assert!(!above.join("escaped").exists(), "{escape}");
             assert!(!dir.path().join("escaped").exists(), "{escape}");
-            assert!(!dir.path().parent().unwrap().join("escaped").exists(), "{escape}");
         }
     }
 
