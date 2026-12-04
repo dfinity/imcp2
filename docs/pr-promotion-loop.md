@@ -1,0 +1,270 @@
+# Driving a pull request from draft to Ready
+
+The team convention is: **open as draft → Copilot reviews → work through all
+the feedback → promote to Ready → code owners are asked automatically.**
+
+Promotion is the signal. A separate automation notifies CODEOWNERS in
+OpenMessaging when a pull request goes Ready, so promoting says "this is
+genuinely reviewable now", and it should only ever be said when it is true.
+This document describes the automation that makes that safe to do without a
+human in the loop, and records what had to be discovered to build it.
+
+Note what this is *not*. CODEOWNERS approval is already required by the
+repository ruleset, and nothing here changes that. This is about driving a
+pull request *forward*, not about gating merges.
+
+## The four gates
+
+A pull request may be promoted only when all four hold:
+
+| # | Gate | Passes when |
+|---|------|-------------|
+| 1 | `copilot_review` | A Copilot review exists whose `commit_id` is the PR's current head SHA |
+| 2 | `no_conflicts` | `mergeable == true` |
+| 3 | `ci_green` | Every check run on the head SHA finished `success`, `neutral` or `skipped` |
+| 4 | `threads_resolved` | No review thread is still unresolved |
+
+Two deliberate choices in there:
+
+- **Gate 1 is per-commit, not per-PR.** A review of an earlier push says
+  nothing about the code a code owner is about to read, so a push after the
+  review re-opens the gate. This mirrors what the organisation ruleset does on
+  its side (`review_on_push: true`).
+- **"Unknown" is never a pass.** `mergeable: null` means GitHub has not
+  finished computing the merge state; a check run that is still `in_progress`
+  means CI has not finished. Both block. The failure this guards against is an
+  agent reading a `null` as "no conflict" and promoting a branch that does not
+  build.
+
+## The pieces
+
+| Piece | Does | Needs judgement |
+|---|---|---|
+| `.github/scripts/pr-gates.sh` | Checks all four gates, human-readable or `--json` | no |
+| `.github/scripts/pr-request-copilot-review.sh` | Requests a Copilot review at the most thorough effort available | no |
+| `.github/workflows/copilot-review-drafts.yml` | Requests that review automatically on drafts | no |
+| `.claude/skills/pr-drive/SKILL.md` | The agent loop: triage threads, answer them, decide whether to promote | **yes** |
+| `.claude/hooks/pr-ready-guard.sh` | Refuses an agent's promotion command when the gates do not pass | no |
+
+The split is deliberate: everything mechanical is a script, so it is checked
+identically every time; the only part left to an agent is reading prose and
+writing prose, which is the part that actually needs a model.
+
+### Usage
+
+```bash
+.github/scripts/pr-gates.sh --repo dfinity/imcp2 <pr>
+```
+
+Exit `0` all four pass, `1` at least one blocks, `2` could not evaluate.
+
+```bash
+.github/scripts/pr-request-copilot-review.sh --repo dfinity/imcp2 <pr>
+```
+
+```bash
+gh api repos/dfinity/imcp2/pulls/<pr>/ccr/ready_for_review -X POST
+```
+
+## The blocker: requesting a Copilot review
+
+This was the part that could not be done, and the reason is worth recording
+because the obvious route fails *silently*.
+
+### What does not work
+
+```bash
+gh api repos/dfinity/imcp2/pulls/284/requested_reviewers -X POST \
+  -f 'reviewers[]=copilot-pull-request-reviewer[bot]'
+```
+
+Returns **HTTP 200 with `requested_reviewers` unchanged and empty**. The same
+for `Copilot` and `copilot`. No error, no warning — a no-op that looks like a
+success, which is the worst possible failure mode for an automated loop.
+
+Copilot is not a reviewer you add to that list. GitHub's documented
+alternative is a GraphQL `requestReviews` mutation against the Copilot bot's
+node id, and **GraphQL is refused in Claude Code cloud sessions** — only
+`gh api` REST works. That is where this stalled.
+
+### What does work
+
+There is a dedicated REST endpoint, usable with nothing but `gh api`:
+
+```bash
+gh api repos/dfinity/imcp2/pulls/<pr>/copilot-code-review -X POST --input - <<'EOF'
+{"review_effort": "max"}
+EOF
+```
+
+`201` on success, `409` if a review is already pending.
+
+### Review depth is selectable, and `max` is available
+
+The depth question has a clean answer: `review_effort` takes **`adaptive`,
+`lite`, `balanced`, `max`**, and `balanced` is the default. The documentation
+page for the levels 404s, so the list was read out of the API itself by
+sending a deliberately invalid value — a request that is rejected before
+anything is created:
+
+```bash
+gh api repos/dfinity/imcp2/pulls/284/copilot-code-review -X POST --input - <<'EOF'
+{"review_effort": "__probe__"}
+EOF
+```
+
+```
+HTTP 422  failure_reason: INVALID_REVIEW_EFFORT
+The requested review effort is not available for this pull request.
+Available review efforts: adaptive, lite, balanced, max.
+```
+
+Availability is **per pull request**, not global — the 422 names the levels
+*that* PR can have. So `pr-request-copilot-review.sh` does not treat an
+unavailable level as a failure: it walks `max → balanced → adaptive → lite`
+and reports which level it got.
+
+### Why a draft needs asking at all
+
+The organisation already has a ruleset that requests Copilot automatically:
+
+```bash
+gh api repos/dfinity/imcp2/rulesets/26842029
+```
+
+```json
+{
+  "name": "Automatic Copilot code review",
+  "source_type": "Organization",
+  "enforcement": "active",
+  "current_user_can_bypass": "never",
+  "rules": [
+    { "type": "copilot_code_review",
+      "parameters": { "review_on_push": true, "review_draft_pull_requests": false } }
+  ]
+}
+```
+
+`review_draft_pull_requests: false` is the catch, and it points the opposite
+way to the team convention: Copilot reviews every non-draft PR and re-reviews
+it on every push, and reviews a draft **never**. Followed literally, "open as
+draft → Copilot review" would wait forever.
+
+The ruleset is organisation-level and cannot be bypassed from this repository,
+so the gap is closed from the other side, in two places:
+
+- `.github/workflows/copilot-review-drafts.yml` asks on `opened`, `reopened`,
+  `synchronize` and `converted_to_draft`, for drafts in this repository only.
+  It never fails the build: CI being green is itself a promotion gate, so a
+  job going red because Copilot was rate-limited would block promotion for a
+  reason that has nothing to do with the code. It writes what happened to the
+  job summary and exits 0.
+- The same script run from a session, which is what the `pr-drive` skill does.
+
+The workflow runs with the built-in `GITHUB_TOKEN`. If that token turns out
+not to be an eligible actor for Copilot reviews in this organisation, the job
+says so in its summary and names the remedy (a PAT from a Copilot-licensed
+account, or requesting from a session); the gate still holds promotion back
+either way, so nothing is promoted unreviewed.
+
+### Raising the org default instead
+
+Longer term the cleaner fix is at the organisation, not here: set
+`review_draft_pull_requests: true` on ruleset `26842029` and the workflow
+becomes redundant. That needs org-admin rights this repository does not have.
+Effort would still be the ruleset's default (`balanced`) rather than `max`, so
+the explicit request is worth keeping for depth even then.
+
+## Handling review threads
+
+This is the part that cannot be mechanised, and the part most worth getting
+right.
+
+`ccr/review_threads` reports resolution state but not comment bodies, so the
+threads have to be joined against `pulls/<pr>/comments` to be read at all.
+`pr-gates.sh` does that join and prints each open thread with author, path,
+line and an excerpt.
+
+Every open thread goes into exactly one of three buckets:
+
+1. **Addressed** — fix the code, reply saying specifically what changed, then
+   resolve. The reply is what the next reader uses to check the work, not a
+   receipt.
+2. **Answered** — the comment is mistaken or the behaviour is deliberate.
+   Reply with the actual reason, in enough detail that a reader could disagree
+   with it, then resolve.
+3. **Needs a human** — the thread asks something the author cannot settle: a
+   product decision, a security trade-off, an intent being guessed at. Reply
+   with what is understood and what needs deciding, and **leave it open.**
+
+Bucket 3 is the one that matters. An unresolved thread blocks gate 4 and
+therefore blocks promotion, which is the correct outcome — the PR is not
+reviewable-without-a-human, and promotion would assert that it is.
+
+On the reference pull request, `dfinity/imcp2#284`, eleven threads were worked
+by hand this way: ten from Copilot and one from a human, each answered
+substantively, ten resolved, and one deliberately left open because it asked a
+question rather than requesting a change. Several of Copilot's findings were
+real bugs, not nits.
+
+So **"answer and resolve" must mean actually fixing things and saying what
+changed.** Resolving a thread to clear the board is the single failure this
+loop exists to prevent: it turns a review into a rubber stamp and hands code
+owners a pull request that looks reviewed and is not.
+
+## The promotion guardrail
+
+`.claude/hooks/pr-ready-guard.sh`, wired up as a `PreToolUse` hook in
+`.claude/settings.json`, inspects Bash commands and denies any that promote a
+pull request whose gates do not pass, quoting which gates blocked and why.
+
+Know what it is and is not. **Hooks only govern Claude's own tool calls.** A
+person clicking "Ready for review" in the web UI is unaffected, and so is any
+other client. It is a guardrail against an agent's own slips — forgetting a
+step, or believing it had checked something it had not — not access control.
+What actually binds a merge is the repository ruleset: code-owner review and
+thread resolution.
+
+One detail the implementation earned the hard way: the guard strips heredoc
+bodies before deciding what a command does. The first thing it ever blocked
+was the command writing its own documentation, because the doc text contained
+the promotion endpoint. A guard that cannot tell writing *about* an action
+from performing it blocks ordinary work, which is how guards get switched off.
+
+A gate checker that cannot run is also not a pass: if `pr-gates.sh` is missing
+or exits `2`, the promotion is denied with that reason rather than waved
+through.
+
+## API notes for this repository
+
+Endpoints that work from a restricted cloud session (REST only, no GraphQL, no
+`gh pr` porcelain):
+
+| Need | Call |
+|---|---|
+| Request a Copilot review | `POST .../pulls/{n}/copilot-code-review` with `{"review_effort":"max"}` |
+| Threads with resolution state | `GET .../pulls/{n}/ccr/review_threads` |
+| Resolve one thread | `POST .../pulls/{n}/ccr/comments/{comment_id}/resolve` |
+| Reply to a review comment | `POST .../pulls/{n}/comments/{comment_id}/replies` |
+| Promote / demote | `POST .../pulls/{n}/ccr/ready_for_review`, `.../ccr/convert_to_draft` |
+| Conflict state | `GET .../pulls/{n}` → `.mergeable`, `.mergeable_state` |
+| CI | `GET .../commits/{sha}/check-runs` |
+| Re-run failed CI | `POST .../actions/runs/{run_id}/rerun-failed-jobs` |
+
+Traps worth knowing:
+
+- **`--paginate` can stop after the first page without saying so.** Page
+  explicitly with `per_page=100&page=N`. `pr-gates.sh` does.
+- **`ccr/review_threads` ignores paging parameters.** It returns every thread
+  in one response; `page=2` returns page 1 again, which a paging loop would
+  read as "more threads". Fetch it once, do not page it.
+- **`check-runs` returns an object**, `{total_count, check_runs: [...]}`, not
+  a bare array — a paging helper that assumes an array merges objects and
+  produces nonsense.
+- **`DELETE requested_reviewers` returns 200 but does not remove a team
+  request**, and converting back to draft does not clear existing CODEOWNERS
+  requests either.
+- **Writes under `check-runs` / `check-suites` are refused.**
+- **Don't poll.** `subscribe_pr_activity` delivers comments, reviews and CI
+  results into a session as turns, so the loop waits by being woken rather
+  than by sleeping.

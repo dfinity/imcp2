@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/pr-ready-guard.sh\"",
+            "if": "Bash(gh *)",
+            "timeout": 120,
+            "statusMessage": "Checking the four promotion gates",
+            "onFailure": "block"
+          }
+        ]
+      }
+    ]
+  }
+}

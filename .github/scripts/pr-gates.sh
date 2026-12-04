@@ -1,0 +1,292 @@
+#!/usr/bin/env bash
+#
+# Check the four gates that must hold before a draft pull request is promoted
+# to "ready for review" and the code owners are pulled in.
+#
+#   1. copilot_review   Copilot has reviewed *this* head commit.
+#   2. no_conflicts     The branch merges into its base without conflict.
+#   3. ci_green         Every check run on the head commit has finished green.
+#   4. threads_resolved No review thread is still open.
+#
+# Why a script and not four ad-hoc `gh api` calls at the keyboard. The gates
+# are only worth anything if they are checked the same way every time: the
+# failure mode this guards against is an agent that checks three of them,
+# reads a `null` as a pass, and promotes a branch that does not build. Each
+# gate below therefore has exactly one definition, and "unknown" is never a
+# pass.
+#
+# Why `commit_id` and not "has Copilot ever reviewed this PR". A review of an
+# earlier push says nothing about the code a code owner is about to read. The
+# Copilot gate matches the review's `commit_id` against the PR's current head,
+# so a push after the review re-opens the gate — which mirrors what the
+# organisation ruleset does on its side (`review_on_push: true`).
+#
+# Usage: pr-gates.sh [options] <pr-number>
+#
+#   --repo OWNER/REPO   Default: $GITHUB_REPOSITORY, else the `origin` remote.
+#   --json              Emit only the JSON verdict (for hooks and workflows).
+#   --allow-no-ci       Treat "no check runs at all" as green instead of a
+#                       block. Only for repositories that genuinely have no CI.
+#   --mergeable-retries N
+#                       How many times to re-poll a `null` mergeable before
+#                       giving up (default 5, ~2s apart). GitHub computes the
+#                       merge state asynchronously, so a `null` right after a
+#                       push means "not known yet", never "no conflict".
+#
+# Exit: 0 all four gates pass, 1 at least one blocks, 2 usage or API error.
+
+set -euo pipefail
+
+REPO="${GITHUB_REPOSITORY:-}"
+JSON_ONLY=0
+ALLOW_NO_CI=0
+MERGEABLE_RETRIES=5
+PR=""
+
+# Check runs that are not CI and must not be judged as CI. Copilot's own check
+# run sits on the head commit like any other, and it is `in_progress` for as
+# long as the review is being written — folding that into the CI gate would
+# report "CI pending" when the truth is "the Copilot gate is pending". It is
+# excluded here and judged by gate 1 instead.
+CI_EXCLUDE="${PR_GATES_CI_EXCLUDE:-^copilot-pull-request-reviewer$}"
+
+COPILOT_LOGIN="copilot-pull-request-reviewer[bot]"
+
+die() { printf '%s\n' "$*" >&2; exit 2; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --repo) REPO="${2:-}"; shift 2 ;;
+    --json) JSON_ONLY=1; shift ;;
+    --allow-no-ci) ALLOW_NO_CI=1; shift ;;
+    --mergeable-retries) MERGEABLE_RETRIES="${2:-}"; shift 2 ;;
+    -h|--help) sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -*) die "pr-gates.sh: unknown option $1" ;;
+    *) PR="$1"; shift ;;
+  esac
+done
+
+[ -n "$PR" ] || die "pr-gates.sh: a pull request number is required (see --help)"
+case "$PR" in (*[!0-9]*|'') die "pr-gates.sh: '$PR' is not a pull request number" ;; esac
+
+if [ -z "$REPO" ]; then
+  origin="$(git remote get-url origin 2>/dev/null || true)"
+  REPO="$(printf '%s' "$origin" | sed -n 's#.*github\.com[:/]\([^/]*/[^/]*\)$#\1#p' | sed 's/\.git$//')"
+fi
+[ -n "$REPO" ] || die "pr-gates.sh: could not determine the repository; pass --repo OWNER/REPO"
+
+command -v gh >/dev/null || die "pr-gates.sh: gh is not installed"
+command -v jq >/dev/null || die "pr-gates.sh: jq is not installed"
+
+# Page explicitly. `gh api --paginate` has been observed to stop after the
+# first page without saying so, which on the threads gate would silently
+# report "all resolved" for a PR whose open threads are on page two.
+# $2 is a jq expression selecting the array out of the response, for the
+# endpoints that wrap it in an object (`check-runs` returns
+# `{total_count, check_runs: [...]}`, not a bare array). Defaults to `.`.
+api_paged() {
+  local path="$1" pick="${2:-.}" sep page=1 out='[]' chunk n
+  case "$path" in (*\?*) sep='&' ;; (*) sep='?' ;; esac
+  while :; do
+    chunk="$(gh api "${path}${sep}per_page=100&page=${page}")" || return 1
+    chunk="$(jq -c "${pick} // []" <<<"$chunk")"
+    n="$(jq 'length' <<<"$chunk")"
+    [ "$n" -eq 0 ] && break
+    out="$(printf '%s%s' "$out" "$chunk" | jq -sc 'add')"
+    [ "$n" -lt 100 ] && break
+    page=$((page + 1))
+    [ "$page" -gt 50 ] && break
+  done
+  printf '%s' "$out"
+}
+
+pr_json="$(gh api "repos/${REPO}/pulls/${PR}")" || die "pr-gates.sh: cannot read ${REPO}#${PR}"
+
+HEAD_SHA="$(jq -r '.head.sha' <<<"$pr_json")"
+BASE_REF="$(jq -r '.base.ref' <<<"$pr_json")"
+IS_DRAFT="$(jq -r '.draft' <<<"$pr_json")"
+PR_STATE="$(jq -r '.state' <<<"$pr_json")"
+
+# ---------------------------------------------------------------- gate 2 ----
+# Conflicts. Re-poll while `mergeable` is null: GitHub kicks off the merge
+# computation when asked, so the first read after a push is routinely null and
+# the second is the answer. Exhausting the retries is reported as `unknown`,
+# which blocks — a gate that cannot be evaluated is not a gate that passed.
+mergeable="$(jq -r '.mergeable' <<<"$pr_json")"
+mergeable_state="$(jq -r '.mergeable_state' <<<"$pr_json")"
+tries=0
+while [ "$mergeable" = "null" ] && [ "$tries" -lt "$MERGEABLE_RETRIES" ]; do
+  sleep 2
+  tries=$((tries + 1))
+  pr_json="$(gh api "repos/${REPO}/pulls/${PR}")" || break
+  mergeable="$(jq -r '.mergeable' <<<"$pr_json")"
+  mergeable_state="$(jq -r '.mergeable_state' <<<"$pr_json")"
+done
+
+case "$mergeable" in
+  true)  g2_pass=true;  g2_state=ok;      g2_detail="merges into ${BASE_REF} cleanly (mergeable_state: ${mergeable_state})" ;;
+  false) g2_pass=false; g2_state=conflict; g2_detail="conflicts with ${BASE_REF} (mergeable_state: ${mergeable_state}); rebase or merge ${BASE_REF} and push" ;;
+  *)     g2_pass=false; g2_state=unknown;  g2_detail="GitHub has not finished computing the merge state after ${MERGEABLE_RETRIES} polls; re-run before promoting" ;;
+esac
+
+# ---------------------------------------------------------------- gate 1 ----
+# Copilot. Pass only on a review whose commit_id is the current head. A
+# pending request is reported separately from a missing one: "the review is
+# being written" and "nobody asked for a review" need different next steps.
+reviews="$(api_paged "repos/${REPO}/pulls/${PR}/reviews")" || die "pr-gates.sh: cannot read reviews"
+copilot_at_head="$(jq --arg sha "$HEAD_SHA" --arg who "$COPILOT_LOGIN" \
+  '[.[] | select(.user.login == $who and .commit_id == $sha)] | length' <<<"$reviews")"
+copilot_any="$(jq --arg who "$COPILOT_LOGIN" '[.[] | select(.user.login == $who)] | length' <<<"$reviews")"
+copilot_last_sha="$(jq -r --arg who "$COPILOT_LOGIN" \
+  '[.[] | select(.user.login == $who)] | last | .commit_id // "none"' <<<"$reviews")"
+
+requested="$(gh api "repos/${REPO}/pulls/${PR}/requested_reviewers")" || requested='{"users":[],"teams":[]}'
+copilot_requested="$(jq '[.users[]? | select(.login | test("copilot"; "i"))] | length' <<<"$requested")"
+
+# Copilot's own check run on the head commit: `in_progress` is the clearest
+# live signal that a review was accepted and is still being written.
+checks="$(api_paged "repos/${REPO}/commits/${HEAD_SHA}/check-runs" '.check_runs')" || die "pr-gates.sh: cannot read check runs"
+copilot_check_status="$(jq -r --arg re "$CI_EXCLUDE" \
+  '[.[] | select(.name | test($re))] | last | .status // "none"' <<<"$checks")"
+
+if [ "$copilot_at_head" -gt 0 ]; then
+  g1_pass=true; g1_state=ok
+  g1_detail="Copilot reviewed ${HEAD_SHA:0:7} (${copilot_at_head} review(s) on this commit)"
+elif [ "$copilot_requested" -gt 0 ] || [ "$copilot_check_status" = "in_progress" ] || [ "$copilot_check_status" = "queued" ]; then
+  g1_pass=false; g1_state=pending
+  g1_detail="a Copilot review of ${HEAD_SHA:0:7} is in flight; wait for it rather than re-requesting"
+elif [ "$copilot_any" -gt 0 ]; then
+  g1_pass=false; g1_state=stale
+  g1_detail="Copilot last reviewed ${copilot_last_sha:0:7}, not the current head ${HEAD_SHA:0:7}; request a review of the new push"
+else
+  g1_pass=false; g1_state=missing
+  g1_detail="Copilot has never reviewed this pull request; request one"
+fi
+
+# ---------------------------------------------------------------- gate 3 ----
+# CI. `neutral` and `skipped` pass: a job that correctly declined to run (a
+# path filter, a release-only job) is not a failure. Anything unfinished is
+# `pending`, which blocks — promoting on a half-finished run is the same
+# mistake as promoting on a null mergeable.
+ci_total="$(jq --arg re "$CI_EXCLUDE" '[.[] | select(.name | test($re) | not)] | length' <<<"$checks")"
+ci_failed="$(jq -c --arg re "$CI_EXCLUDE" \
+  '[.[] | select(.name | test($re) | not)
+        | select(.status == "completed" and (.conclusion | IN("success","neutral","skipped") | not))
+        | {name, conclusion, url: .html_url}]' <<<"$checks")"
+ci_running="$(jq -c --arg re "$CI_EXCLUDE" \
+  '[.[] | select(.name | test($re) | not) | select(.status != "completed") | {name, status}]' <<<"$checks")"
+n_failed="$(jq 'length' <<<"$ci_failed")"
+n_running="$(jq 'length' <<<"$ci_running")"
+
+# Legacy commit statuses (not check runs) still gate some repositories.
+status_json="$(gh api "repos/${REPO}/commits/${HEAD_SHA}/status")" || status_json='{"state":"pending","statuses":[]}'
+status_state="$(jq -r '.state' <<<"$status_json")"
+status_count="$(jq '.statuses | length' <<<"$status_json")"
+
+if [ "$n_failed" -gt 0 ]; then
+  g3_pass=false; g3_state=failing
+  g3_detail="$(jq -r 'map("\(.name) → \(.conclusion)") | join(", ")' <<<"$ci_failed")"
+elif [ "$n_running" -gt 0 ]; then
+  g3_pass=false; g3_state=pending
+  g3_detail="$(jq -r 'map("\(.name) → \(.status)") | join(", ")' <<<"$ci_running")"
+elif [ "$status_count" -gt 0 ] && [ "$status_state" != "success" ]; then
+  g3_pass=false; g3_state=failing
+  g3_detail="commit status is ${status_state}"
+elif [ "$ci_total" -eq 0 ] && [ "$status_count" -eq 0 ]; then
+  if [ "$ALLOW_NO_CI" -eq 1 ]; then
+    g3_pass=true; g3_state=none; g3_detail="no checks are configured (--allow-no-ci)"
+  else
+    g3_pass=false; g3_state=none
+    g3_detail="no check runs on ${HEAD_SHA:0:7}; CI may not have started yet"
+  fi
+else
+  g3_pass=true; g3_state=ok
+  g3_detail="${ci_total} check run(s) green on ${HEAD_SHA:0:7}"
+fi
+
+# ---------------------------------------------------------------- gate 4 ----
+# Threads. This endpoint returns every thread in one response and ignores
+# per_page/page, so it is fetched once and NOT paged — asking for page 2
+# returns page 1 again, which a paging loop would read as "more threads".
+#
+# An outdated thread still counts as open. The diff moving underneath a
+# comment does not answer it, and "it went outdated" is exactly how a real
+# finding gets lost.
+threads="$(gh api "repos/${REPO}/pulls/${PR}/ccr/review_threads")" || die "pr-gates.sh: cannot read review threads"
+
+# Via a file, not --argjson: a busy pull request's comment bodies run to
+# hundreds of kilobytes and overflow the argument list.
+comments_file="$(mktemp)"
+trap 'rm -f "$comments_file"' EXIT
+api_paged "repos/${REPO}/pulls/${PR}/comments" > "$comments_file" || printf '[]' > "$comments_file"
+
+open_threads="$(jq -c --slurpfile cf "$comments_file" '
+  ($cf[0] // []) as $c
+  | [ .[] | select(.resolved == false)
+          | . as $t
+          | ($c | map(select(.id == $t.comment_ids[0])) | first) as $first
+          | { path: $t.path,
+              line: $t.line,
+              outdated: $t.outdated,
+              comment_id: $t.comment_ids[0],
+              replies: (($t.comment_ids | length) - 1),
+              author: ($first.user.login // "unknown"),
+              excerpt: (($first.body // "") | gsub("\\s+"; " ") | .[0:160]) } ]' <<<"$threads")"
+n_threads="$(jq 'length' <<<"$threads")"
+n_open="$(jq 'length' <<<"$open_threads")"
+
+if [ "$n_open" -eq 0 ]; then
+  g4_pass=true; g4_state=ok; g4_detail="all ${n_threads} review thread(s) resolved"
+else
+  g4_pass=false; g4_state=open
+  g4_detail="${n_open} of ${n_threads} thread(s) still open"
+fi
+
+# ------------------------------------------------------------------ verdict --
+blocking="$(jq -cn \
+  --argjson a "$([ "$g1_pass" = true ] && echo true || echo false)" \
+  --argjson b "$([ "$g2_pass" = true ] && echo true || echo false)" \
+  --argjson c "$([ "$g3_pass" = true ] && echo true || echo false)" \
+  --argjson d "$([ "$g4_pass" = true ] && echo true || echo false)" \
+  '[ {k:"copilot_review",v:$a}, {k:"no_conflicts",v:$b},
+     {k:"ci_green",v:$c}, {k:"threads_resolved",v:$d} ]
+   | map(select(.v == false) | .k)')"
+
+all_pass=false
+[ "$(jq 'length' <<<"$blocking")" -eq 0 ] && all_pass=true
+
+verdict="$(jq -n \
+  --arg repo "$REPO" --argjson pr "$PR" --arg sha "$HEAD_SHA" --arg base "$BASE_REF" \
+  --argjson draft "$IS_DRAFT" --arg state "$PR_STATE" \
+  --argjson g1p "$g1_pass" --arg g1s "$g1_state" --arg g1d "$g1_detail" \
+  --argjson g2p "$g2_pass" --arg g2s "$g2_state" --arg g2d "$g2_detail" \
+  --argjson g3p "$g3_pass" --arg g3s "$g3_state" --arg g3d "$g3_detail" \
+  --argjson g4p "$g4_pass" --arg g4s "$g4_state" --arg g4d "$g4_detail" \
+  --argjson open "$open_threads" --argjson blocking "$blocking" --argjson all "$all_pass" '
+  { repo: $repo, pr: $pr, head_sha: $sha, base: $base, draft: $draft, state: $state,
+    gates: {
+      copilot_review:   { pass: $g1p, state: $g1s, detail: $g1d },
+      no_conflicts:     { pass: $g2p, state: $g2s, detail: $g2d },
+      ci_green:         { pass: $g3p, state: $g3s, detail: $g3d },
+      threads_resolved: { pass: $g4p, state: $g4s, detail: $g4d }
+    },
+    open_threads: $open, blocking: $blocking, all_pass: $all }')"
+
+if [ "$JSON_ONLY" -eq 1 ]; then
+  printf '%s\n' "$verdict"
+else
+  printf '%s#%s  %s  head %s  (draft: %s)\n\n' "$REPO" "$PR" "$(jq -r '.state' <<<"$verdict")" "${HEAD_SHA:0:7}" "$IS_DRAFT"
+  jq -r '.gates | to_entries[] | "  \(if .value.pass then "PASS" else "BLOCK" end)  \(.key)\n         \(.value.detail)"' <<<"$verdict"
+  if [ "$n_open" -gt 0 ]; then
+    printf '\n  open threads:\n'
+    jq -r '.open_threads[] | "    - \(.path):\(.line // "?")  by \(.author)\(if .outdated then " (outdated)" else "" end)  comment \(.comment_id)\n      \(.excerpt)"' <<<"$verdict"
+  fi
+  printf '\n'
+  if [ "$all_pass" = true ]; then
+    printf '  => all four gates pass; this pull request may be promoted.\n'
+  else
+    printf '  => blocked by: %s\n' "$(jq -r '.blocking | join(", ")' <<<"$verdict")"
+  fi
+fi
+
+[ "$all_pass" = true ] && exit 0 || exit 1

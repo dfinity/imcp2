@@ -117,10 +117,23 @@ instructions.
    - `cargo fmt --all` (formatting) and `cargo clippy --all-targets`
      (lints) — please leave the tree warning-free.
    - `npm test --prefix monitoring/mcp-status` if you touched the dashboard.
-4. Open a pull request against `main`. Fill in the PR template, describe the
-   motivation, and link any related issues.
-5. A maintainer will review. Address feedback by pushing follow-up commits to
+4. Open a pull request against `main`, **as a draft**. Fill in the PR
+   template, describe the motivation, and link any related issues.
+5. Copilot reviews the draft. Work through every review thread: fix what
+   needs fixing and say what changed, or explain why no change is needed. A
+   thread that asks a question you cannot settle alone should stay open and
+   be escalated, not resolved to clear the board.
+6. Mark the PR **Ready for review** once Copilot has reviewed the current
+   head commit, the branch has no conflicts with `main`, CI is green, and no
+   review thread is still open. That promotion is what asks the code owners,
+   so it should only happen when the PR is genuinely reviewable.
+7. A maintainer will review. Address feedback by pushing follow-up commits to
    the same branch.
+
+Steps 4–6 are automated — including requesting the Copilot review, which a
+draft does not get on its own. See
+[docs/pr-promotion-loop.md](docs/pr-promotion-loop.md) for the four gates,
+the scripts that check them, and the API details behind them.
 
 ## Releasing
 
