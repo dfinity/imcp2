@@ -1798,6 +1798,39 @@ mod tests {
         assert!(!into.join("icp.yaml").exists());
     }
 
+    // An entry whose path climbs out of the root with `..` is refused, and
+    // nothing lands beside or above the extraction directory. `tar`'s own
+    // builder refuses such a path, so the name is written into the header's
+    // bytes directly, as a hostile archive would carry it.
+    #[test]
+    fn an_entry_that_climbs_out_of_the_root_is_refused() {
+        for escape in ["../escaped", "../../escaped", "canisters/../../escaped"] {
+            let (dir, _) = scratch();
+            let into = Utf8PathBuf::from_path_buf(dir.path().join("into")).unwrap();
+            std::fs::create_dir(&into).unwrap();
+            let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(
+                Vec::new(),
+                flate2::Compression::fast(),
+            ));
+            let mut header = tar::Header::new_old();
+            {
+                let name = &mut header.as_old_mut().name;
+                name.fill(0);
+                name[..escape.len()].copy_from_slice(escape.as_bytes());
+            }
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_size(1);
+            header.set_mode(0o644);
+            header.set_cksum();
+            archive.append(&header, &b"x"[..]).unwrap();
+            let bytes = archive.into_inner().unwrap().finish().unwrap();
+            let err = extract_bundle(&bytes, &into).unwrap_err();
+            assert!(err.contains("would land outside the extraction directory"), "{escape}: {err}");
+            assert!(!dir.path().join("escaped").exists(), "{escape}");
+            assert!(!dir.path().parent().unwrap().join("escaped").exists(), "{escape}");
+        }
+    }
+
     // Should a link appear under the root after extraction, the filesystem
     // refuses every path through it, wherever it leads: the vet sees a
     // module named through one as not a regular file of the project, and a
