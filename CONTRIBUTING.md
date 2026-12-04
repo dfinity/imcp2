@@ -117,10 +117,42 @@ instructions.
    - `cargo fmt --all` (formatting) and `cargo clippy --all-targets`
      (lints) — please leave the tree warning-free.
    - `npm test --prefix monitoring/mcp-status` if you touched the dashboard.
-4. Open a pull request against `main`. Fill in the PR template, describe the
-   motivation, and link any related issues.
-5. A maintainer will review. Address feedback by pushing follow-up commits to
+4. Open a pull request against `main`, **as a draft**. Fill in the PR
+   template, describe the motivation, and link any related issues.
+5. Copilot reviews the draft. Work through every review thread: fix what
+   needs fixing and say what changed, or explain why no change is needed. A
+   thread that asks a question you cannot settle alone should stay open and
+   be escalated, not resolved to clear the board.
+6. Mark the PR **Ready for review** once Copilot has reviewed the current
+   head commit, the branch has no conflicts with `main`, CI is green, and no
+   review thread is still open. That promotion is what asks the code owners,
+   so it should only happen when the PR is genuinely reviewable.
+7. A maintainer will review. Address feedback by pushing follow-up commits to
    the same branch.
+
+How much of steps 5 and 6 happens on its own depends on how you work, so
+do not assume the pull request is driving itself:
+
+- **The Copilot review is requested for you**, but only on a draft opened
+  from a branch in this repository: `.github/workflows/copilot-review-drafts.yml`
+  asks for one at `max` effort, because a draft gets none otherwise. A pull
+  request from a fork is skipped — its token cannot make the call — so ask
+  for one with `.github/scripts/pr-request-copilot-review.sh --repo dfinity/imcp2 <pr>`.
+- **Nothing answers the review threads or promotes the pull request.** No
+  workflow does either. Run `.github/scripts/pr-gates.sh --repo dfinity/imcp2 <pr>` to see where
+  the four gates stand, and work the threads yourself, or let an agent drive
+  it with the `pr-drive` skill.
+  Both commands name the repository explicitly on purpose: they otherwise
+  fall back to the `origin` remote, which in a fork clone is your fork, and
+  they would then report on an unrelated pull request that happens to share
+  the number.
+- **In Claude Code**, a `PreToolUse` hook also refuses a promotion whose
+  gates do not pass. That is a backstop for the agent, not a control: it
+  sees only Claude’s own tool calls, so pressing "Ready for review" in the
+  web UI is unaffected.
+
+See [docs/pr-promotion-loop.md](docs/pr-promotion-loop.md) for the four
+gates, the scripts that check them, and the API details behind them.
 
 ## Releasing
 
