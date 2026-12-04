@@ -167,6 +167,18 @@ check allow "$SB_PASS"  "a promotion that earned it"     "$PROMO"
 check allow "$SB_PASS"  "two targets, both passing"      "$PROMO && $PROMO2"
 
 echo
+echo "a promotion must stand alone — must deny (gates all pass here):"
+# The gates are read before the command starts, so anything running first can
+# change the pull request underneath the answer: `git push && promote` ships
+# a head that was never reviewed. No PreToolUse hook can re-check between two
+# halves of one command, so it refuses the shape instead. These run against
+# the PASSING sandbox, so a denial can only come from this rule.
+check deny  "$SB_PASS"  "git push && a promotion"        "git push && $PROMO"
+check deny  "$SB_PASS"  "cd /tmp && a promotion"         "cd /tmp && $PROMO"
+check deny  "$SB_PASS"  "a promotion, then something"    "$PROMO; echo done"
+check deny  "$SB_PASS"  "a promotion piped onward"       "$PROMO | tee log"
+
+echo
 echo "unresolvable target — must deny (nothing identifies the pull request):"
 check deny  "$SB_PASS"  "gh pr ready with -R"            'gh pr ready 1 -R other/repo'
 check deny  "$SB_PASS"  "gh pr ready, bare"              'gh pr ready 1'

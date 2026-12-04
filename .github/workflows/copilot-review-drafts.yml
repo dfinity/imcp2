@@ -33,6 +33,14 @@ name: Copilot review for drafts
 on:
   pull_request:
     types: [opened, reopened, synchronize, converted_to_draft]
+  # Why reviews are an event here. Pushing while Copilot is still reviewing
+  # the previous head gets `409 already pending`, which this job treats as
+  # success and exits. That review then lands on the OLD commit, so gate 1
+  # reads `stale` and no further pull_request event is ever coming. Waking on
+  # the review's completion is what asks for one against the new head; the
+  # job condition below skips it when the review already covers that head.
+  pull_request_review:
+    types: [submitted]
 
 permissions:
   contents: read
@@ -52,7 +60,9 @@ jobs:
     # GITHUB_TOKEN is read-only, so the call could only ever fail.
     if: >-
       github.event.pull_request.draft == true &&
-      github.event.pull_request.head.repo.full_name == github.repository
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event_name != 'pull_request_review' ||
+       github.event.review.commit_id != github.event.pull_request.head.sha)
     runs-on: ubuntu-24.04
     steps:
       # Third-party actions are pinned to a commit SHA (supply-chain

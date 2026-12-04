@@ -310,6 +310,26 @@ command, never as a licence for a promotion later on the same line.
 The guard checks *every* promotion in a command, not the first, so a passing
 pull request cannot escort an unchecked one through beside it.
 
+### A promotion must stand alone
+
+The gates are read when the hook fires — *before* any of the command runs. So
+in:
+
+```bash
+git push && gh api repos/OWNER/REPO/pulls/N/ccr/ready_for_review -X POST
+```
+
+the checker sees the old head: reviewed, green, clean. Then the push replaces
+it with an unreviewed commit. Then the promotion ships that. The check was
+honest; the answer was stale by the time it was used.
+
+No `PreToolUse` hook can close that window, because it cannot run between two
+halves of one command. What it can do is refuse the shape. Every segment of
+the command must itself be a promotion, so `git push && …`, `cd x && …` and
+`… ; something-else` are denied with a message saying to issue the promotion
+on its own. Several promotions together stay allowed — promoting one pull
+request cannot change another's head.
+
 ### The hook must see every Bash call
 
 `.claude/settings.json` carries **no** `if` filter. A filter such as
@@ -329,8 +349,8 @@ serves canned API responses from fixtures.
 
 | Suite | Covers |
 |---|---|
-| `.github/scripts/pr-ready-guard.test.sh` | 36 cases: the guard allows what does not promote, denies what it cannot prove safe |
-| `.github/scripts/pr-gates.test.sh` | 45 cases: all four gates, the effort ladder, and the draft workflow's step body |
+| `.github/scripts/pr-ready-guard.test.sh` | 40 cases: the guard allows what does not promote, denies what it cannot prove safe |
+| `.github/scripts/pr-gates.test.sh` | 49 cases: all four gates, the effort ladder, and the draft workflow's step body |
 
 Run them directly:
 
@@ -364,6 +384,12 @@ way:
   only way to reproduce a push landing between the first API call and the
   verdict — which, without the re-read, yields a clean pass for code that was
   never reviewed or tested.
+- **The base branch moving under a passing verdict.** The final re-read
+  originally checked only the head SHA. But `main` can advance without the
+  head changing, and a merge that was clean when gate 2 ran may conflict by
+  the time the verdict is used — so `all_pass` came back for a branch that
+  no longer merged. The re-read now re-checks `mergeable` as well, and a
+  `null` there blocks like any other unknown.
 - **A check that exists versus a check that ran.** The CI gate once passed
   when the only check present was a `skipped` one — the draft-review workflow
   reporting seconds before the CI workflow registered anything. "Every check
@@ -419,6 +445,12 @@ Traps worth knowing:
   them folds the Copilot gate into the CI gate — the exact confusion
   `PR_GATES_CI_EXCLUDE` exists to prevent. Count check *runs* that actually
   ran instead.
+- **`409 already pending` can strand the Copilot gate.** Push while Copilot
+  is reviewing the previous head and the request is refused as a duplicate;
+  that review then lands on the *old* commit, so gate 1 reads `stale` and no
+  further `pull_request` event is ever coming. The draft workflow therefore
+  also triggers on `pull_request_review: [submitted]`, skipping when the
+  review already covers the current head.
 - **Don't poll.** `subscribe_pr_activity` delivers comments, reviews and CI
   results into a session as turns, so the loop waits by being woken rather
   than by sleeping.

@@ -376,6 +376,21 @@ scenario
 printf 'gh: HTTP 502\n' > "$FIXTURES/repos_o_r_pulls_1.call2.fail"
 check_gate 1 copilot_review unknown "a head re-read that fails blocks too"
 
+# The BASE can advance without the head moving, so a merge that was clean
+# when gate 2 ran may not be by the time the verdict is used. Re-reading only
+# the head would hand back a pass for a branch that now conflicts.
+scenario
+fx repos_o_r_pulls_1.call2 "$(jq -nc --arg sha "$SHA" \
+  '{number:1, state:"open", draft:false, mergeable:false, mergeable_state:"dirty",
+    head:{sha:$sha}, base:{ref:"main"}}')"
+check_gate 1 no_conflicts conflict "the base advancing mid-check blocks"
+
+scenario
+fx repos_o_r_pulls_1.call2 "$(jq -nc --arg sha "$SHA" \
+  '{number:1, state:"open", draft:false, mergeable:null, mergeable_state:"unknown",
+    head:{sha:$sha}, base:{ref:"main"}}')"
+check_gate 1 no_conflicts unknown "a merge state that went unknown blocks"
+
 echo
 echo "usage — a malformed invocation must not look like a verdict:"
 for bad in "" abc -- ; do
@@ -508,6 +523,18 @@ else
         "$(grep -qF "$want" "$sb/summary.md" && echo 'ok' || echo "missing: $want")"
     fi
   }
+
+  # Structural, not behavioural: a job `if:` is evaluated by GitHub, and
+  # nothing runnable here can exercise it. Asserting the trigger and the skip
+  # condition exist at least stops them being dropped silently. Without them,
+  # a 409 on a push leaves gate 1 stale with no event ever coming back.
+  for want in 'pull_request_review:' 'github.event.review.commit_id'; do
+    if grep -qF "$want" "$WORKFLOW"; then
+      pass=$((pass + 1)); printf '  ok    present    workflow keeps %s\n' "$want"
+    else
+      fail=$((fail + 1)); printf '  FAIL  workflow lost %s\n' "$want"
+    fi
+  done
 
   check_step 0 'Effort: `max`'  "a successful request is summarised"
   check_step 1 'Not requested'  "a refused request still exits 0 and explains"

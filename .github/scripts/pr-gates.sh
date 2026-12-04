@@ -317,17 +317,34 @@ all_pass=false
 # verdict for code that was never reviewed or tested. It can only ever turn a
 # pass into a block, never the reverse.
 if [ "$all_pass" = true ]; then
-  head_now="$(gh api "repos/${REPO}/pulls/${PR}" --jq '.head.sha')" || head_now=""
-  if [ -z "$head_now" ]; then
+  if ! final_json="$(gh api "repos/${REPO}/pulls/${PR}")"; then
     all_pass=false
     blocking='["head_unchanged"]'
     g1_pass=false; g1_state=unknown
-    g1_detail="could not re-read the head to confirm it had not moved during the check"
-  elif [ "$head_now" != "$HEAD_SHA" ]; then
-    all_pass=false
-    blocking='["head_unchanged"]'
-    g1_pass=false; g1_state=stale
-    g1_detail="the head moved from ${HEAD_SHA:0:7} to ${head_now:0:7} while the gates were being checked; re-run against the new commit"
+    g1_detail="could not re-read the pull request to confirm it had not moved during the check"
+  else
+    head_now="$(jq -r '.head.sha' <<<"$final_json")"
+    merge_now="$(jq -r '.mergeable' <<<"$final_json")"
+    if [ "$head_now" != "$HEAD_SHA" ]; then
+      all_pass=false
+      blocking='["head_unchanged"]'
+      g1_pass=false; g1_state=stale
+      g1_detail="the head moved from ${HEAD_SHA:0:7} to ${head_now:0:7} while the gates were being checked; re-run against the new commit"
+    elif [ "$merge_now" != "true" ]; then
+      # The BASE can advance without the head changing, and a merge that was
+      # clean when gate 2 ran may not be any more. Re-reading only the head
+      # would hand back all_pass for a branch that now conflicts.
+      all_pass=false
+      blocking='["no_conflicts"]'
+      g2_pass=false
+      if [ "$merge_now" = "false" ]; then
+        g2_state=conflict
+        g2_detail="${BASE_REF} advanced while the gates were being checked and the branch now conflicts; merge ${BASE_REF} and push"
+      else
+        g2_state=unknown
+        g2_detail="the merge state became unknown while the gates were being checked (${BASE_REF} moved); re-run before promoting"
+      fi
+    fi
   fi
 fi
 

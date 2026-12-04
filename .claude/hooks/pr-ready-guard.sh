@@ -213,6 +213,36 @@ if [ "$occurrences" -ne "$resolved" ] || [ "$resolved" -eq 0 ]; then
   deny "Promotion blocked: this command promotes a pull request this hook cannot identify. $((occurrences - resolved)) of ${occurrences} promotion(s) do not resolve to a literal owner, repository and number — a variable, a {placeholder} or a redirected target. Spell it out so the gates can be checked: gh api repos/OWNER/REPO/pulls/N/ccr/ready_for_review -X POST"
 fi
 
+# A promotion must be the ONLY thing in the command.
+#
+# The gates are read here, before any of the command runs. So in
+# `git push && gh api .../ccr/ready_for_review -X POST` the checker sees the
+# old, reviewed, green head; then the push replaces it with an unreviewed
+# one; then the promotion ships that. The check was honest and the answer
+# was stale by the time it was used.
+#
+# Nothing in a PreToolUse hook can close that window, because the hook
+# cannot run between two halves of one command. What it CAN do is refuse
+# commands where the window exists. Promotions alongside other promotions
+# are fine: promoting one pull request cannot change another's head.
+leftovers="$(printf '%s' "$scan" \
+  | tr '\n;|&' '\n\n\n\n' \
+  | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' \
+  | grep -v '^$' \
+  | grep -vE '^gh[[:space:]]+api[[:space:]]+.*repos/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/pulls/[0-9]+/ccr/ready_for_review' \
+  | head -3)"
+if [ -n "$leftovers" ]; then
+  deny "Promotion blocked: run the promotion as a command of its own.
+
+The four gates are checked before this command starts, so anything that runs
+first can change the pull request underneath the answer — \`git push && gh api
+.../ccr/ready_for_review\` promotes a head that was never reviewed. This hook
+cannot re-check between two halves of one command, so it refuses the shape.
+
+Not a promotion:
+$(printf '%s' "$leftovers" | sed 's/^/    /')"
+fi
+
 # Collect EVERY target, not just the first: a passing pull request must not
 # escort a second, unchecked one through on the same line.
 targets="$(printf '%s' "$scan" \
