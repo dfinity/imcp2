@@ -341,6 +341,48 @@ The general lesson is worth more than either case: **a reviewer's claim about
 shell behaviour is a hypothesis until it is run.** Both of these arrived with
 equal confidence in the same comment.
 
+#### The allow-list caught the same disease
+
+Replacing the caller roster with an allow-list of inert tools was the right
+move, and the list itself was then wrong in exactly the way the roster had
+been. It named `sed`, `awk`, `sort` and `git` as incapable of executing
+anything. All four can:
+
+| On the "inert" list | What it actually does |
+|---|---|
+| `sed -n 'e CMD' <<<x` | GNU sed's `e` command executes `CMD` — so does the `s///e` flag |
+| `awk 'BEGIN{system("CMD")}'` | plus `print \| "sh"` and `"CMD" \| getline` |
+| `sort --compress-program=CMD f` | sort spawns `CMD` |
+| `git -c alias.p='!CMD' p` | a `!` alias is a shell command |
+
+Each was confirmed by running it with `echo` in place of the promotion, not
+by reading a manual page. Three of the four were live bypasses; `awk` was
+denied only by accident, because the segmentation happens to split on the
+parentheses of `system(...)`.
+
+The fix is not a longer list of caveats but a shorter list of tools. What
+remains has no execution primitive at all — `grep`, `rg`, `echo`, `printf`,
+`cat`, `tee`, `dd`, `head`, `tail`, `cut`, `uniq`, `wc`, `tr`, `comm`,
+`diff`, `jq`, `ls`. `less` and `more` left with the rest (`!`, `LESSOPEN`).
+
+`git` is the one exception, kept in a validated shape: the subcommand must
+follow the word `git` immediately, which is what excludes `-c`, `-C` and
+`--exec-path`, since all three must precede it. It earns the exception
+because `git commit -m "...mark the pr ready..."` is an everyday command, and
+a guard that blocks everyday work is a guard that gets switched off.
+
+Two tests had to change their expectation from `allow` to `deny`: searching a
+file with `awk` or `sed` is no longer treated as mere text. That is a real
+cost, and the right trade — the same search with `grep` or `rg` is still
+allowed, and those cannot run a command whatever their arguments say.
+
+**The pattern to notice is the recursion.** Three rounds in a row found the
+same bug at a different depth: a deny-list of dangerous heredoc interpreters,
+then a deny-list of callers, then an allow-list whose members were not
+actually safe. Each fix was correct in form and wrong in its contents. An
+allow-list only helps when membership is *proved*, and "I cannot think of a
+way to make this execute" is not a proof.
+
 ### Writing about an action is not performing it
 
 The guard still drops heredoc bodies, because the first thing it ever blocked

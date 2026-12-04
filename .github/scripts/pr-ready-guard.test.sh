@@ -282,8 +282,12 @@ check deny  "$SB_PASS"  "an HTTP client that is not gh" \
 
 # ...and the inertness test must not start denying ordinary mentions.
 check allow "$SB_BLOCK" "an absolute path to grep"        "/usr/bin/grep -r ${ENDPOINT} ."
-check allow "$SB_BLOCK" "awk over a file mentioning it"   "awk '/${ENDPOINT}/ {print}' notes.md"
-check allow "$SB_BLOCK" "sed over a file mentioning it"   "sed -n '/${ENDPOINT}/p' notes.md"
+# These two asserted `allow` when they were written, on the assumption that
+# awk and sed are inert. They are not — see the round-seven section below —
+# so the expectation is now `deny`. Searching a file for the endpoint is
+# still allowed; it just has to be done with a tool that cannot execute.
+check deny  "$SB_PASS"  "awk over a file mentioning it"   "awk '/${ENDPOINT}/ {print}' notes.md"
+check deny  "$SB_PASS"  "sed over a file mentioning it"   "sed -n '/${ENDPOINT}/p' notes.md"
 
 echo
 echo "round-five bypasses (gates all pass):"
@@ -309,6 +313,26 @@ check deny  "$SB_PASS"  "a commented heredoc opener" \
 # landed in the output file rather than executing. Allowing it is correct.
 check allow "$SB_BLOCK" "an unterminated heredoc body" \
   "$(printf 'cat > f <<%sEOF%s\ndocumentation text\n%s\n' "'" "'" "$PROMO")"
+
+echo
+echo "round-seven: the inert list had the same disease, one level down:"
+# Four tools that were on the allow-list and can all run a command. Each was
+# verified by running it, not read off a manual page.
+check deny  "$SB_PASS"  "sed -n 'e CMD' executes CMD" \
+  "sed -n 'e $PROMO' <<<x"
+check deny  "$SB_PASS"  "awk system() executes" \
+  "awk 'BEGIN{system(\"$PROMO\")}'"
+check deny  "$SB_PASS"  "a git !alias is a shell command" \
+  "git -c alias.p='!$PROMO' p"
+check deny  "$SB_PASS"  "sort --compress-program spawns" \
+  "sort --compress-program='$PROMO' /dev/null"
+
+# ...and the everyday git command that keeps the list worth having must
+# still pass. The subcommand has to follow `git` immediately, which is what
+# excludes `-c`, `-C` and --exec-path.
+check allow "$SB_BLOCK" "git commit with a message about it" \
+  'git commit -m "mark the pr ready for review later"'
+check allow "$SB_BLOCK" "git log searching for it"          "git log --grep ${ENDPOINT}"
 
 echo
 printf '%d passed, %d failed\n' "$pass" "$fail"

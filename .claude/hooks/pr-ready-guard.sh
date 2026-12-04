@@ -232,7 +232,27 @@ fi
 # So the test is inverted to match the rest of the guard: a command is mere
 # text only when EVERY segment of it is provably incapable of promoting
 # anything. Unknown is not inert.
-INERT='^([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*(env[[:space:]]+)?["'"'"']?([^[:space:]]*/)?(grep|egrep|fgrep|rg|ag|ack|echo|printf|cat|tee|dd|head|tail|less|more|sed|awk|cut|sort|uniq|wc|tr|comm|diff|jq|ls|git)["'"'"']?([[:space:]]|$)'
+# Tools that cannot execute anything, whatever their arguments say.
+#
+# The first version of this list had the same disease as the caller roster it
+# replaced, one level down: it named `sed`, `awk`, `sort` and `git` as inert,
+# and every one of them can run a command. Verified, not assumed:
+#
+#   sed -n 'e CMD' <<<x                 GNU sed's `e` executes CMD
+#   awk 'BEGIN{system("CMD")}'          and `print | "sh"`, and getline
+#   sort --compress-program=CMD f       sort spawns CMD
+#   git -c alias.p='!CMD' p             a `!` alias is a shell command
+#
+# So they are gone. `diff`, `jq`, `comm` and the rest below have no execution
+# primitive at all; `less` and `more` do (`!`, LESSOPEN) and are gone too.
+INERT='^([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*(env[[:space:]]+)?["'"'"']?([^[:space:]]*/)?(grep|egrep|fgrep|rg|ag|ack|echo|printf|cat|tee|dd|head|tail|cut|uniq|wc|tr|comm|diff|jq|ls|basename|dirname)["'"'"']?([[:space:]]|$)'
+
+# `git` kept, but only in a validated shape: the subcommand must follow the
+# word `git` immediately. That is what excludes the execution vectors, since
+# `-c`, `-C` and `--exec-path` all have to sit before it. Worth keeping
+# because `git commit -m "...mark the pr ready..."` is an everyday command,
+# and a guard that blocks everyday work is a guard that gets switched off.
+GIT_INERT='^git[[:space:]]+(commit|log|show|diff|grep|status|add|tag|branch|describe|blame)([[:space:]]|$)'
 
 # Segment on every shell separator, command substitution and subshell
 # included: in `gh pr ready $(gh pr ready 2) --undo` the inner command runs
@@ -241,6 +261,7 @@ noninert="$(tr '\n;|&`()' '\n\n\n\n\n\n\n' <<<"$scan" \
   | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' \
   | grep -v '^$' \
   | grep -vE "$INERT" \
+  | grep -vE "$GIT_INERT" \
   | head -3)"
 [ -n "$noninert" ] || exit 0
 
