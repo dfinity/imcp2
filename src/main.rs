@@ -1009,7 +1009,7 @@ mod tests {
         landing_redirects_router, metrics_router, openai_apps_challenge_router, parse_command,
         serve_metrics, site_metadata_router, version_router, Command, HELP,
     };
-    use imcp2::{Agent, IiInstance, McpConfig, McpServer, SharedClients, SharedSessions, IC_URL};
+    use imcp2::{Agent, IiInstance, McpConfig, McpServer, SharedSessions, IC_URL};
 
     use axum::http::{Request, StatusCode};
     use http_body_util::BodyExt;
@@ -1415,25 +1415,25 @@ mod tests {
         }
     }
 
-    /// The binary's `/mcp` server, alone or on `shared`, with a throwaway
-    /// operational directory.
-    fn prod_server(shared: Option<&SharedSessions>) -> McpServer {
-        let state_dir = std::env::temp_dir().join("imcp2-main-tests");
-        std::fs::create_dir_all(&state_dir).unwrap();
+    /// The binary's `/mcp` server, alone or on `shared`, over a throwaway
+    /// operational directory, which lives as long as the returned guard.
+    fn prod_server(shared: Option<&SharedSessions>) -> (tempfile::TempDir, McpServer) {
+        let dir = tempfile::tempdir().unwrap();
         let config = McpConfig {
             agent: Agent::builder().with_url(IC_URL).build().unwrap(),
             instance: IiInstance::prod().unwrap(),
             public_url: "https://mcp.example.com".into(),
             mcp_path: "/mcp".into(),
-            clients: SharedClients::load(&state_dir),
-            state_dir,
+            state_dir: dir.path().to_path_buf(),
             require_resource: true,
             cimd_enabled: true,
+            deploy: Default::default(),
         };
-        match shared {
+        let server = match shared {
             Some(shared) => McpServer::with_shared_sessions(config, shared),
             None => McpServer::new(config),
-        }
+        };
+        (dir, server.unwrap())
     }
 
     async fn get_json(router: axum::Router, path: &str) -> (StatusCode, serde_json::Value) {
@@ -1449,9 +1449,9 @@ mod tests {
     /// Sharing off: `/version` is what it always was, with no `shared` key.
     #[tokio::test]
     async fn version_has_no_shared_key_when_sharing_is_off() {
+        let (_dir, prod) = prod_server(None);
         let (status, body) =
-            get_json(version_router(prod_server(None), None, None, 1_700_000_000), "/version")
-                .await;
+            get_json(version_router(prod, None, None, 1_700_000_000), "/version").await;
         assert_eq!(status, StatusCode::OK);
         let keys: Vec<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(
@@ -1476,7 +1476,7 @@ mod tests {
     #[tokio::test]
     async fn version_reports_the_shared_status_when_sharing_is_on() {
         let shared = crate::shared_setup::unreachable_engine();
-        let prod = prod_server(Some(&shared));
+        let (_dir, prod) = prod_server(Some(&shared));
         let (status, body) =
             get_json(version_router(prod, None, Some(shared), 1_700_000_000), "/version").await;
         assert_eq!(status, StatusCode::OK);

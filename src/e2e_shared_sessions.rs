@@ -96,7 +96,7 @@ use crate::shared::keys::{self, at_bind, code_lock, code_proof, put_op, record_k
 use crate::shared::resolve::Resolution;
 use crate::shared::seal::{self, Nonce, Purpose};
 use crate::shared::test_support::{self, test_identities, test_ns, Granted, TestNode};
-use crate::{Agent, McpConfig, McpServer, SealingKeys, SharedClients, SharedSessions};
+use crate::{Agent, McpConfig, McpServer, SealingKeys, SharedSessions};
 use crate::{SharedSessionsConfig, SharedStatus};
 
 // ---- Fixed inputs ------------------------------------------------------------------
@@ -1296,36 +1296,36 @@ struct Server {
     server: McpServer,
     shared: SharedSessions,
     app: Router,
+    /// Its own state directory, as each process has (a server locks the one
+    /// it runs over); removed with it.
+    _state: StateDir,
 }
 
 impl Server {
     /// A server for II canister `ii`, sharing through `shared`, its own
     /// (anonymous) agent on the gateway for II, its engine and reaper started.
-    async fn start(
-        gateway: &url::Url,
-        ii: Principal,
-        state: &StateDir,
-        shared: SharedSessions,
-    ) -> Self {
+    async fn start(gateway: &url::Url, ii: Principal, shared: SharedSessions) -> Self {
+        let state = StateDir::new();
         let server = McpServer::with_shared_sessions(
             McpConfig {
                 agent: gateway_agent(gateway, None).await,
                 instance: IiInstance { name: "e2e", ii_url: gateway.to_string(), ii_canister: ii },
                 public_url: PUBLIC_URL.into(),
                 mcp_path: "/mcp".into(),
-                clients: SharedClients::load(&state.0),
                 state_dir: state.0.clone(),
                 require_resource: false,
                 cimd_enabled: false,
+                deploy: Default::default(),
             },
             &shared,
-        );
+        )
+        .expect("the server builds");
         server.spawn_session_reaper();
         let app = Router::new()
             .nest_service(server.mcp_path(), server.mcp_router())
             .merge(server.well_known_router())
             .merge(crate::auth_callbacks_router(&[&server]));
-        Self { server, shared, app }
+        Self { server, shared, app, _state: state }
     }
 
     async fn send(&self, request: Request<Body>) -> Response {
@@ -1475,7 +1475,6 @@ async fn a_real_internet_identity_sign_in_hops_across_two_servers() {
     else {
         return;
     };
-    let state = StateDir::new();
     let mut pic = PocketIcBuilder::new()
         .with_nns_subnet()
         .with_ii_subnet()
@@ -1497,11 +1496,9 @@ async fn a_real_internet_identity_sign_in_hops_across_two_servers() {
     eprintln!("II at {ii}, session canister {}, gateway {gateway}", canister.id);
 
     let server_a =
-        Server::start(&gateway, ii, &state, engine(&gateway, canister.id, &keys, SEED_A).await)
-            .await;
+        Server::start(&gateway, ii, engine(&gateway, canister.id, &keys, SEED_A).await).await;
     let server_b =
-        Server::start(&gateway, ii, &state, engine(&gateway, canister.id, &keys, SEED_B).await)
-            .await;
+        Server::start(&gateway, ii, engine(&gateway, canister.id, &keys, SEED_B).await).await;
     wait_for("both servers' engines ready", WAIT, || {
         server_a.shared.ready() && server_b.shared.ready()
     })
@@ -1588,7 +1585,7 @@ async fn a_real_internet_identity_sign_in_hops_across_two_servers() {
     // another II (the beta canister, on A's engine as the binary serves prod
     // and beta) refuses a genuine chain from this one, before any II or
     // canister call.
-    let beta = Server::start(&gateway, beta_ii(), &state, server_a.shared.clone()).await;
+    let beta = Server::start(&gateway, beta_ii(), server_a.shared.clone()).await;
     let elsewhere = SignIn::start(&beta).await;
     let (_, chain) =
         consent(&pic, ii, anchor, &format!("{PUBLIC_URL}/mcp"), &elsewhere.registration_key, DAY)
@@ -1635,7 +1632,6 @@ async fn an_ordinary_internet_identity_login_passes_the_root_check_and_ii_refuse
     ) else {
         return;
     };
-    let state = StateDir::new();
     let mut pic = PocketIcBuilder::new()
         .with_nns_subnet()
         .with_ii_subnet()
@@ -1657,8 +1653,7 @@ async fn an_ordinary_internet_identity_login_passes_the_root_check_and_ii_refuse
     eprintln!("II at {ii}, session canister {}, gateway {gateway}", canister.id);
 
     let server =
-        Server::start(&gateway, ii, &state, engine(&gateway, canister.id, &keys, SEED_A).await)
-            .await;
+        Server::start(&gateway, ii, engine(&gateway, canister.id, &keys, SEED_A).await).await;
     wait_for("the server's engine ready", WAIT, || server.shared.ready()).await;
 
     // 1. Someone signs in to another dapp through II, the ordinary way, with a

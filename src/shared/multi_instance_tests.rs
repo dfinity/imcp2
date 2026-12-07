@@ -77,7 +77,7 @@ use super::sessions::{SharedSessions, SharedSessionsConfig};
 use super::sync::FetchReport;
 use super::test_support::{gather, metric_value, test_agent, test_ns, ISSUER};
 use super::test_vectors;
-use crate::{McpConfig, McpServer, SharedClients};
+use crate::{McpConfig, McpServer};
 
 /// The deployment's public origin.
 const PUBLIC_URL: &str = "https://mcp.shared.test";
@@ -129,24 +129,28 @@ impl Mount {
         keys::ns(&self.ii_canister, &self.issuer())
     }
 
-    /// The configuration every node builds this instance's server from: one
-    /// II, one public URL, one mount path, so one namespace.
-    fn config(&self) -> McpConfig {
-        // Nothing is written there: shared mode stores no client registration.
-        let dir = std::env::temp_dir().join("imcp2-multi-instance-tests");
+    /// Its Internet Identity.
+    fn instance(&self) -> IiInstance {
+        IiInstance {
+            name: self.name,
+            ii_url: self.ii_url.into(),
+            ii_canister: Principal::from_slice(&self.ii_canister),
+        }
+    }
+
+    /// The configuration a node builds this instance's server from, over the
+    /// node's state directory `dir`: one II, one public URL, one mount path,
+    /// so one namespace.
+    fn config(&self, dir: &std::path::Path) -> McpConfig {
         McpConfig {
             agent: test_agent(),
-            instance: IiInstance {
-                name: self.name,
-                ii_url: self.ii_url.into(),
-                ii_canister: Principal::from_slice(&self.ii_canister),
-            },
+            instance: self.instance(),
             public_url: PUBLIC_URL.into(),
             mcp_path: self.path.into(),
-            clients: SharedClients::load(&dir),
-            state_dir: dir,
+            state_dir: dir.to_path_buf(),
             require_resource: true,
             cimd_enabled: false,
+            deploy: Default::default(),
         }
     }
 }
@@ -233,6 +237,10 @@ struct Node {
     beta: Option<McpServer>,
     /// The servers' routers, composed as the binary serves them.
     app: Router,
+    /// The process's state directory, of its own as on every host (a server
+    /// locks the one it runs over). Each start gets a fresh one: shared mode
+    /// keeps nothing there that a restart would need.
+    _state: tempfile::TempDir,
 }
 
 impl Node {
@@ -349,20 +357,21 @@ impl Deployment {
             Arc::new(self.clock.clone()),
             pacer,
         );
-        let serve = |mount: &Mount| {
-            McpServer::with_shared_sessions_and_registrar(
-                mount.config(),
-                &shared,
-                Registrar::Stub(self.ii.clone()),
-            )
-        };
-        let server = serve(&PROD);
-        let beta = self.beta.then(|| serve(&BETA));
+        // Built as the binary builds them: production on the engine, and
+        // beta, when served, as its sibling.
+        let state = tempfile::tempdir().expect("a state directory");
+        let server = McpServer::with_shared_sessions_and_registrar(
+            PROD.config(state.path()),
+            &shared,
+            Registrar::Stub(self.ii.clone()),
+        )
+        .expect("the server builds");
+        let beta = self.beta.then(|| server.sibling(BETA.instance(), BETA.path));
         let app = match &beta {
             Some(beta) => app(&[&server, beta]),
             None => app(&[&server]),
         };
-        Node { principal, keys, shared, server, beta, app }
+        Node { principal, keys, shared, server, beta, app, _state: state }
     }
 
     /// Restart node `i`: its server shuts down, its process goes with
@@ -1640,7 +1649,8 @@ async fn a_server_without_sharing_behaves_as_today_beside_the_fleet() {
     let d = Deployment::started(Spec::default()).await;
     let session = d.sign_in(A, B, C).await;
     let pending = d.pending(A, B).await;
-    let legacy = McpServer::new(PROD.config());
+    let state = tempfile::tempdir().unwrap();
+    let legacy = McpServer::new(PROD.config(state.path())).unwrap();
     assert!(legacy.shared_status().is_none());
     let send = |request| {
         let app = app(&[&legacy]);

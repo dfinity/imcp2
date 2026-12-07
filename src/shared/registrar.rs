@@ -290,7 +290,7 @@ mod tests {
             ii_url: "https://ii.test".into(),
             ii_canister: Principal::anonymous(),
         };
-        Identities::new(instance, "https://mcp.test".into(), agent)
+        Identities::new(instance, agent)
     }
 
     fn stub() -> (MockClock, Arc<StubRegistrar>, Registrar) {

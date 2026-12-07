@@ -26,7 +26,7 @@
 //! `get_key_checks` and `get_status` are updates only: a node acts on both
 //! answers, so it never asks for a hint.
 //!
-//! Query signature verification is on by default in ic-agent 0.49
+//! Query signature verification is on by default in ic-agent 0.50
 //! (`AgentConfig::default` sets `verify_query_signatures: true`, and
 //! `QueryBuilder::call` follows the agent's setting): a query reply is then
 //! signed by the replica that answered. That still is one replica, which is why
@@ -48,7 +48,7 @@
 //! allow-list with a typed `Unauthorized`, but only queries reach the method
 //! itself: an update call (every call but the two query twins) first passes
 //! the canister's `inspect_message`, which refuses such a caller before the
-//! method runs. ic-agent 0.49 (which sends updates to the synchronous `v4`
+//! method runs. ic-agent 0.50 (which sends updates to the synchronous `v4`
 //! call endpoint) reports that refusal as a non-replicated reject, so a node
 //! that is not allow-listed sees `Unauthorized` from its queries and
 //! [`CallError::Reject`] from everything else. The test double reproduces

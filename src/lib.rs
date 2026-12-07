@@ -100,7 +100,7 @@
 //! ```rust,no_run
 //! use imcp2::{
 //!     ic_agent::export::Principal, Agent, IiInstance, McpConfig, McpServer, SealingKeys,
-//!     SharedClients, SharedSessions, SharedSessionsConfig, IC_URL,
+//!     SharedSessions, SharedSessionsConfig, IC_URL,
 //! };
 //!
 //! # fn node_identity() -> anyhow::Result<Box<dyn imcp2::ic_agent::Identity>> { unimplemented!() }
@@ -115,21 +115,21 @@
 //! ));
 //! shared.register_metrics(prometheus::default_registry())?;
 //!
-//! let state_dir = std::path::PathBuf::from("/var/lib/imcp2");
 //! let server = McpServer::with_shared_sessions(
 //!     McpConfig {
 //!         agent: Agent::builder().with_url(IC_URL).build()?,
 //!         instance: IiInstance::prod().map_err(anyhow::Error::msg)?,
 //!         public_url: "https://mcp.example.com".into(),
 //!         mcp_path: "/mcp".into(),
-//!         clients: SharedClients::load(&state_dir),
-//!         state_dir,
+//!         state_dir: "/var/lib/imcp2".into(),
 //!         require_resource: true,
 //!         cimd_enabled: true,
+//!         deploy: Default::default(),
 //!     },
 //!     &shared,
-//! );
-//! // Also starts the engine's sync loop (once per process).
+//! )?;
+//! // Also starts the engine's sync loop (once per process). A sibling (beta II
+//! // at `/mcp-beta`, say) shares through the same engine, in its own namespace.
 //! server.spawn_session_reaper();
 //! // ... serve `server` as above; then, after draining:
 //! server.shutdown();
@@ -1099,7 +1099,7 @@ mod lib_tests {
         use axum::http::{header, Request};
         use tower::ServiceExt;
 
-        let server = server_with_dir(std::env::temp_dir().join("imcp2-lib-state-dir-test"));
+        let (_dir, server) = server();
         assert!(server.shared_status().is_none());
         assert!(server.sharing.is_none());
         let request = Request::post("/")
@@ -1138,29 +1138,51 @@ mod lib_tests {
         cluster.start().await;
         let node = cluster.node(0);
         let stub = Arc::new(StubRegistrar::new(Arc::new(cluster.clock.clone())));
-        let dir = std::env::temp_dir().join("imcp2-lib-shared-sessions-test");
+        let dir = tempfile::tempdir().unwrap();
         let config = McpConfig {
             agent: test_agent(),
             instance: node.ids.instance().clone(),
             // Normalized as for any server: the issuer is still `ISSUER`.
             public_url: "HTTPS://mcp.shared.test/".into(),
             mcp_path: "mcp/".into(),
-            clients: SharedClients::load(&dir),
-            state_dir: dir,
+            state_dir: dir.path().to_path_buf(),
             require_resource: true,
             cimd_enabled: false,
+            deploy: Default::default(),
         };
         let server = McpServer::with_shared_sessions_and_registrar(
             config,
             &node.shared,
             Registrar::Stub(stub.clone()),
-        );
+        )
+        .unwrap();
 
         // `Refuse`: recording a grant for an unknown session creates nothing.
         server.identities.set_grant_expiration("sess-probe", u64::MAX).await;
         assert!(server.identities.grant_expiration_ns("sess-probe").await.is_none());
         let status = server.shared_status().expect("a sharing server reports its engine");
         assert!(status.instances.iter().any(|label| label == "test"), "{:?}", status.instances);
+
+        // A sibling (another II at another path) joins the same engine under
+        // its own label and namespace, its cache refusing as the first's does.
+        let beta = IiInstance {
+            name: "test-beta",
+            ii_url: "https://beta.ii.test".into(),
+            ii_canister: candid::Principal::from_slice(&[9; 10]),
+        };
+        let sibling = server.sibling(beta, "/mcp-beta");
+        sibling.identities.set_grant_expiration("sess-probe", u64::MAX).await;
+        assert!(sibling.identities.grant_expiration_ns("sess-probe").await.is_none());
+        let status = server.shared_status().unwrap();
+        assert!(
+            status.instances.iter().any(|label| label == "test-beta"),
+            "{:?}",
+            status.instances
+        );
+        // Its namespace is derived from its own II and issuer.
+        assert_ne!(server.store.issuer(), sibling.store.issuer());
+        sibling.shutdown();
+        assert!(!server.shared_status().unwrap().instances.iter().any(|l| l == "test-beta"));
 
         // A sign-in through the router.
         let app = server.mcp_router();
@@ -1301,28 +1323,29 @@ mod lib_tests {
         // Only the servers below hold the engine.
         node.attachment.release();
         let stub = Arc::new(StubRegistrar::new(Arc::new(cluster.clock.clone())));
-        let server = |name: &str| {
-            let dir = std::env::temp_dir().join(format!("imcp2-lib-shared-holders-{name}"));
+        let (dir_first, dir_second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let server = |dir: &std::path::Path| {
             let config = McpConfig {
                 agent: test_agent(),
                 instance: node.ids.instance().clone(),
                 public_url: "https://mcp.shared.test".into(),
                 mcp_path: "/mcp".into(),
-                clients: SharedClients::load(&dir),
-                state_dir: dir,
+                state_dir: dir.to_path_buf(),
                 require_resource: true,
                 cimd_enabled: false,
+                deploy: Default::default(),
             };
             McpServer::with_shared_sessions_and_registrar(
                 config,
                 &node.shared,
                 Registrar::Stub(stub.clone()),
             )
+            .unwrap()
         };
         let attached = || node.shared.status().instances.len();
 
         // The reaper starts the loop, the router is built, the handle goes.
-        let first = server("first");
+        let first = server(dir_first.path());
         first.spawn_session_reaper();
         let app = first.mcp_router();
         drop(first);
@@ -1335,7 +1358,7 @@ mod lib_tests {
 
         // A server whose last holder is one of its routers: attached while
         // the router lives, detached when it goes.
-        let second = server("second");
+        let second = server(dir_second.path());
         let well_known = second.well_known_router();
         drop(second);
         assert_eq!(attached(), 2);

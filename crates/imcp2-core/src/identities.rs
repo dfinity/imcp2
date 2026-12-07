@@ -3596,7 +3596,8 @@ mod tests {
         let mut sessions = ids.sessions.write().await;
         // Fast-forward "ended" past its recorded expiry.
         sessions.get_mut("ended").expect("kept until expiry").grant_expiration_ns = Some(past);
-        let (mut closed, abandoned) = prune_stale(&mut sessions, now_ns());
+        let (closed, abandoned) = prune_stale(&mut sessions, now_ns());
+        let mut closed: Vec<String> = closed.into_iter().map(|(sid, _)| sid).collect();
         closed.sort();
         assert_eq!(closed, ["expired", "expired-then-refused"]);
         assert!(abandoned.is_empty());
@@ -4381,11 +4382,11 @@ mod tests {
             ids.delegated_identity("x", "oisy.com", None).await.err().as_deref(),
             Some(RECONNECT_MSG)
         );
-        assert_eq!(ids.management_identity("x").await.err().as_deref(), Some(RECONNECT_MSG));
         assert_eq!(ids.list_accounts("x", "oisy.com").await.err().as_deref(), Some(RECONNECT_MSG));
+        // A redemption never re-creates its connect's session, under any policy.
         assert_eq!(
             ids.redeem_registration_delegation("x", vec![1], vec![]).await.err().as_deref(),
-            Some(RECONNECT_MSG)
+            Some(SIGN_IN_DROPPED_MSG)
         );
         ids.set_grant_expiration("x", an_hour_from_now()).await;
         ids.set_permissions("x", "all").await;

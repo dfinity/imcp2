@@ -75,7 +75,7 @@ pub(crate) fn test_identities(cap: usize) -> Identities {
         ii_url: "https://ii.test".into(),
         ii_canister: Principal::from_slice(&test_vectors::II_CANISTER),
     };
-    Identities::new(instance, "https://mcp.shared.test".into(), test_agent())
+    Identities::new(instance, test_agent())
         .with_missing_session(MissingSession::Refuse)
         .with_session_cap(cap)
 }
