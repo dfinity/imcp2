@@ -922,6 +922,9 @@ pub(crate) enum PutFailure {
     GrantExpired,
     /// The store (or the namespace) is full of sessions it may not evict.
     CapacityExceeded,
+    /// A running admin purge would remove the session. Not retried: a purge
+    /// can take minutes; the sign-in can succeed once it is done.
+    PurgeInProgress,
     /// The canister refused this node's identity.
     Unauthorized,
     /// The argument breaks a documented bound (a bug on this side); the
@@ -940,6 +943,7 @@ impl PutFailure {
             Self::Deleted => "deleted",
             Self::GrantExpired => "grant_expired",
             Self::CapacityExceeded => "capacity_exceeded",
+            Self::PurgeInProgress => "purge_in_progress",
             Self::Unauthorized => "unauthorized",
             Self::InvalidArgument(_) => "invalid_argument",
             Self::Unavailable(reason) => reason,
@@ -1261,6 +1265,7 @@ impl Inner {
                     Some(Case::Deleted) => return Err(PutFailure::Deleted),
                     Some(Case::GrantExpired) => return Err(PutFailure::GrantExpired),
                     Some(Case::CapacityExceeded) => return Err(PutFailure::CapacityExceeded),
+                    Some(Case::PurgeInProgress) => return Err(PutFailure::PurgeInProgress),
                     Some(Case::Unauthorized) => return Err(PutFailure::Unauthorized),
                     Some(Case::InvalidArgument) => {
                         return Err(PutFailure::InvalidArgument(err.err_str))
@@ -1405,6 +1410,7 @@ impl Inner {
 mod tests {
     use std::time::Duration;
 
+    use imcp2_session_api::{Match, PurgeFilter};
     use prometheus::Registry;
     use zeroize::Zeroizing;
 
@@ -1710,6 +1716,20 @@ mod tests {
             ..arg.clone()
         };
         assert_eq!(node.shared.put_session(expired).await, Err(PutFailure::GrantExpired));
+
+        // A running purge that would remove the session: refused at once, not
+        // retried, since a purge can take minutes.
+        cluster.canister.reset_counters();
+        let ns = Match::Is(node.ns.to_vec());
+        cluster
+            .canister
+            .admin_purge_sessions(PurgeFilter { namespace: ns, ..Default::default() })
+            .expect("a purge");
+        let purged = PutSessionArg { key: record_key(&node.ns, &[11; 16]).to_vec(), ..arg.clone() };
+        assert_eq!(node.shared.put_session(purged).await, Err(PutFailure::PurgeInProgress));
+        assert_eq!(cluster.canister.calls(method::PUT_SESSION, CallMode::Update), 1);
+        cluster.canister.tick();
+        assert!(cluster.canister.status().purge_job.is_some_and(|job| job.done));
 
         // Down for good: attempts at 0, 1, 3, 7 and 11 s, then the window is
         // spent.

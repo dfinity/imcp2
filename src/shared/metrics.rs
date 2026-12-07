@@ -233,7 +233,9 @@ impl SharedMetrics {
 
     /// The difference between this node's clock and the canister's, both read
     /// at the same reply (positive: this node is ahead). Alert well before
-    /// `CLOCK_SKEW` (60 s), which every expiry check tolerates.
+    /// `CLOCK_SKEW` (60 s), which the connect cookie and code checks tolerate.
+    /// A grant's expiry has no such margin: a node judges it by its own clock,
+    /// so one that runs ahead ends sessions early by its lead.
     pub(crate) fn set_clock_skew(&self, local_now_ns: u64, canister_now_ns: u64) {
         if let Some(c) = self.on() {
             let skew_ns = i128::from(local_now_ns) - i128::from(canister_now_ns);
