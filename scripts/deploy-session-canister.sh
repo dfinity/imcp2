@@ -274,6 +274,25 @@ restart_after_failure() {
   fi
 }
 
+# The names the argument gives a value (`name = …`, record fields and variant
+# tags) that the interface `$2` does not declare, one per line. Candid drops a
+# record field its type does not declare, and icp encodes the argument with the
+# interface before sending it, so a misspelled field vanishes unseen:
+# `authorised` makes a ConfigPatch the empty patch, which succeeds and changes
+# nothing, and `namspace` beside the five purge-filter fields is one more field
+# nobody reads. Strings are removed first, so their text is not taken for a
+# name, and so are the interface's comments.
+unknown_fields() {
+  local declared label
+  declared="$(sed -E 's://.*$::' <<<"$2" |
+    { grep -oE '[A-Za-z_][A-Za-z0-9_]*[[:space:]]*:' || true; } | tr -d ': \t' | sort -u)"
+  sed -E 's/"([^"\\]|\\.)*"//g' <<<"$1" |
+    { grep -oE '[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=' || true; } | tr -d '= \t' | sort -u |
+    while read -r label; do
+      grep -qxF "$label" <<<"$declared" || echo "$label"
+    done
+}
+
 cmd_admin() {
   [[ $# -ge 2 && $# -le 3 ]] || usage
   local method="$1" arg="$2" expect="${3:-}" out rc compact outcome
@@ -282,6 +301,22 @@ cmd_admin() {
     *) die "'$method' is not one of: $ADMIN_METHODS" ;;
   esac
   [[ -n "${arg//[[:space:]]/}" ]] || die "the argument is empty; even admin_update_config takes one: (record {})"
+
+  local iface unknown
+  if [[ -n "${SESSION_CANISTER_DID:-}" ]]; then
+    iface="$(cat "$SESSION_CANISTER_DID")"
+  else
+    iface="$(icp_canister metadata "$CANISTER_ID" candid:service </dev/null)" ||
+      die "cannot read the interface of $CANISTER_ID (candid:service); set SESSION_CANISTER_DID"
+  fi
+  unknown="$(unknown_fields "$arg" "$iface" | paste -sd ' ' -)"
+  if [[ -n "$unknown" ]]; then
+    summary "### Admin call \`$method\`" "" \
+      "| | |" "|---|---|" \
+      "| Canister | \`$CANISTER_ID\` |" \
+      "| Outcome | refused before the call: the interface declares no field \`${unknown// /\`, \`}\` |" ""
+    die "the interface declares no field $unknown (misspelled?): Candid would drop it unseen"
+  fi
 
   read_info
   require_controller

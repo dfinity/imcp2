@@ -24,6 +24,11 @@
 //! change is just examined and passed over, so neither costs the backends a
 //! resync, and a snapshot load followed by an upgrade is still caught.
 //!
+//! A state that has never examined the history (a fresh install, or a snapshot
+//! taken before the first probe succeeded) has no watermark to count from: for
+//! it a load counts if it came after the code's latest install
+//! ([`History::loaded_since_install`]).
+//!
 //! The reply is decoded generically ([`IDLArgs`]), not into a fixed Rust enum
 //! of change kinds: a kind the IC adds later must not make every probe fail.
 
@@ -51,15 +56,26 @@ impl CanisterInfoArgs {
     }
 }
 
+/// What a change of the canister history means to the restore check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChangeKind {
+    /// A snapshot load.
+    Load,
+    /// A code deployment in mode `install` or `reinstall`: a fresh state.
+    Install,
+    /// Anything else: an upgrade, a controllers change, a kind added later.
+    Other,
+}
+
 /// The part of a `canister_info` reply the restore check needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct History {
     /// `total_num_changes`: every change ever recorded. It only grows (a
     /// canister renaming aside), and a snapshot load cannot rewind it.
     pub total_changes: u64,
-    /// For each of the most recent changes, oldest first (the last one is
-    /// change number `total_changes - 1`): whether it loaded a snapshot.
-    pub recent_loads: Vec<bool>,
+    /// The most recent changes, oldest first (the last one is change number
+    /// `total_changes - 1`).
+    pub recent: Vec<ChangeKind>,
 }
 
 impl History {
@@ -81,14 +97,27 @@ impl History {
             return Err("recent_changes: not a vector".into());
         };
         let load = idl_hash("load_snapshot");
-        let recent_loads = changes
+        let deployment = idl_hash("code_deployment");
+        let fresh = [idl_hash("install"), idl_hash("reinstall")];
+        let recent = changes
             .iter()
             .map(|change| match field(change, "details")? {
-                IDLValue::Variant(v) => Ok(v.0.id.get_id() == load),
+                IDLValue::Variant(v) if v.0.id.get_id() == load => Ok(ChangeKind::Load),
+                // A deployment whose mode does not decode counts as an upgrade,
+                // which errs towards detecting a load.
+                IDLValue::Variant(v) if v.0.id.get_id() == deployment => {
+                    Ok(match field(&v.0.val, "mode") {
+                        Ok(IDLValue::Variant(mode)) if fresh.contains(&mode.0.id.get_id()) => {
+                            ChangeKind::Install
+                        }
+                        _ => ChangeKind::Other,
+                    })
+                }
+                IDLValue::Variant(_) => Ok(ChangeKind::Other),
                 other => Err(format!("details: not a variant: {other:?}")),
             })
             .collect::<Result<_, String>>()?;
-        Ok(History { total_changes, recent_loads })
+        Ok(History { total_changes, recent })
     }
 
     /// Whether a snapshot may have been loaded after the first `seen` changes
@@ -97,11 +126,31 @@ impl History {
     pub(crate) fn loaded_since(&self, seen: u64) -> bool {
         let unseen = self.total_changes.saturating_sub(seen);
         match usize::try_from(unseen) {
-            Ok(n) if n <= self.recent_loads.len() => {
-                self.recent_loads[self.recent_loads.len() - n..].contains(&true)
+            Ok(n) if n <= self.recent.len() => {
+                self.recent[self.recent.len() - n..].contains(&ChangeKind::Load)
             }
             _ => true,
         }
+    }
+
+    /// For a state that has never examined the history: whether a snapshot may
+    /// have been loaded since the code's latest install (or reinstall). A fresh
+    /// install starts with no watermark, but so does every snapshot taken before
+    /// the first probe succeeded, and loading one of those later must not pass
+    /// unseen. Loads before that install belong to earlier installs. With no
+    /// install in view, older changes out of view might hide a load after it,
+    /// which has to be assumed. A load counted wrongly costs the backends a
+    /// resync and the store a raised idle floor; a load missed leaves mirrors
+    /// stale and lets the idle purge judge rewound activity.
+    pub(crate) fn loaded_since_install(&self) -> bool {
+        for kind in self.recent.iter().rev() {
+            match kind {
+                ChangeKind::Load => return true,
+                ChangeKind::Install => return false,
+                ChangeKind::Other => {}
+            }
+        }
+        self.total_changes > self.recent.len() as u64
     }
 }
 
@@ -179,6 +228,8 @@ mod tests {
     #[derive(CandidType)]
     #[allow(non_camel_case_types)]
     enum Mode {
+        install,
+        reinstall,
         upgrade,
     }
 
@@ -208,11 +259,13 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_decodes_to_the_load_flags_oldest_first() {
+    fn a_reply_decodes_to_the_change_kinds_oldest_first() {
+        use ChangeKind::{Install, Load, Other};
         let bytes = reply(
-            9,
+            11,
             vec![
                 Details::creation { controllers: vec![], environment_variables_hash: None },
+                Details::code_deployment { mode: Mode::install, module_hash: vec![1; 32] },
                 Details::code_deployment { mode: Mode::upgrade, module_hash: vec![1; 32] },
                 Details::load_snapshot {
                     from_canister_id: None,
@@ -222,6 +275,7 @@ mod tests {
                     source: Source::taken_from_canister(candid::Reserved),
                 },
                 Details::code_uninstall,
+                Details::code_deployment { mode: Mode::reinstall, module_hash: vec![2; 32] },
                 Details::controllers_change { controllers: vec![] },
                 // A change kind this module does not know does not break it.
                 Details::some_future_change { anything: "x".into() },
@@ -230,8 +284,8 @@ mod tests {
         assert_eq!(
             History::from_candid(&bytes),
             Ok(History {
-                total_changes: 9,
-                recent_loads: vec![false, false, true, false, false, false],
+                total_changes: 11,
+                recent: vec![Other, Install, Other, Load, Other, Install, Other, Other],
             })
         );
         // `total_num_changes` as a `nat` decodes too.
@@ -259,19 +313,34 @@ mod tests {
 
     #[test]
     fn a_load_counts_only_among_the_unseen_changes() {
+        use ChangeKind::{Install, Load, Other};
         // Changes 0..=5; change 3 is a load.
-        let history = History {
-            total_changes: 6,
-            recent_loads: vec![false, false, false, true, false, false],
-        };
+        let history =
+            History { total_changes: 6, recent: vec![Other, Install, Other, Load, Other, Other] };
         assert!(!history.loaded_since(5));
         assert!(!history.loaded_since(4));
         assert!(history.loaded_since(3));
         assert!(history.loaded_since(0));
         // Only the last four changes are in view: older unseen ones might hide a load.
-        let partial = History { total_changes: 6, recent_loads: vec![false; 4] };
+        let partial = History { total_changes: 6, recent: vec![Other; 4] };
         assert!(!partial.loaded_since(2));
         assert!(partial.loaded_since(1));
+    }
+
+    #[test]
+    fn without_a_watermark_a_load_counts_after_the_latest_install() {
+        use ChangeKind::{Install, Load, Other};
+        let history = |recent: Vec<ChangeKind>| History { total_changes: 6, recent };
+        // A load under an earlier install, then this one: nothing to detect.
+        assert!(!history(vec![Other, Install, Load, Install, Other, Other]).loaded_since_install());
+        // A load after the install: a snapshot taken before the first probe.
+        assert!(history(vec![Other, Install, Other, Load, Other, Other]).loaded_since_install());
+        // A reinstall after the load starts over.
+        assert!(!history(vec![Other, Install, Load, Other, Install, Other]).loaded_since_install());
+        // The install is out of view: a load may hide among the older changes.
+        assert!(history(vec![Other, Other, Other]).loaded_since_install());
+        // Everything in view and no load at all.
+        assert!(!History { total_changes: 2, recent: vec![Other, Other] }.loaded_since_install());
     }
 
     #[test]

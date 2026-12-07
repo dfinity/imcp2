@@ -289,9 +289,10 @@ impl<M: Memory + Clone> State<M> {
     /// Create-only and idempotent per `op_id`: the same key with the same
     /// `op_id` returns the stored record (whatever the retry's other fields),
     /// so a redeem retried on any node adopts the one record; another `op_id`
-    /// is `AlreadyExists`, a tombstoned key `Deleted`. At a capacity cap it
-    /// evicts at most one record, and only one whose idleness can be trusted
-    /// (see [`evictable`]).
+    /// is `AlreadyExists`, a tombstoned key `Deleted`. A session the running
+    /// admin purge's filter matches is `PurgeInProgress` (see
+    /// [`Self::purge_job_matches`]). At a capacity cap it evicts at most one
+    /// record, and only one whose idleness can be trusted (see [`evictable`]).
     pub fn put_session(&mut self, env: &Env, arg: PutSessionArg) -> PutSessionResult {
         if !self.admits(Access::Authorized, env) {
             return Err(PutSessionError::of(PutSessionErrorCase::Unauthorized));
@@ -328,6 +329,9 @@ impl<M: Memory + Clone> State<M> {
                 now.saturating_add(MAX_GRANT_ACCEPTED),
                 arg.grant_expires_at
             )));
+        }
+        if self.purge_job_matches(&key, &arg.sealed, &env.caller, now) {
+            return Err(PutSessionError::of(PutSessionErrorCase::PurgeInProgress));
         }
         self.make_room(env, &namespace(&key))?;
 
@@ -734,7 +738,10 @@ impl<M: Memory + Clone> State<M> {
     ///    `history_observed` (below).
     /// 4. **Tombstones** past `grant_exp + TOMBSTONE_GRACE`, collected with
     ///    their feed position.
-    /// 5. The **admin purge** job, if one runs: a resumable scan.
+    /// 5. The **admin purge** job, if one runs: a resumable scan. While it
+    ///    runs, half the budget is held back for it, and it also gets what
+    ///    phases 1 to 4 leave: otherwise a backlog of routine removals could
+    ///    take every unit, run after run, and keep an emergency purge waiting.
     ///
     /// `history_observed` says whether this run's restore probe read the
     /// canister history and handed it to `State::observe_history`. When it
@@ -761,13 +768,15 @@ impl<M: Memory + Clone> State<M> {
         self.check_restore(env);
         let now = env.now();
         let budget = self.config().purge_batch;
-        let mut left = budget;
+        let reserved = if self.purge_job_running() { budget / 2 } else { 0 };
+        let mut left = budget - reserved;
         self.purge_abandoned(now, &mut left);
         self.purge_expired(now, &mut left);
         if history_observed {
             self.purge_idle(env, &mut left);
         }
         self.collect_tombstones(now, &mut left);
+        left += reserved;
         self.advance_purge_job(env, &mut left);
         self.update_header(|h| h.last_purge_at = now);
         PurgeStep { more: left == 0 && self.has_due_work(now), processed: budget - left }
@@ -827,9 +836,12 @@ impl<M: Memory + Clone> State<M> {
     /// runs with the history's change count as the counter; otherwise the
     /// watermark just moves past them (upgrades, controller changes).
     ///
-    /// A watermark of [`HISTORY_UNSEEN`] (a fresh install, which cannot query
-    /// the history synchronously) adopts the count without a check: earlier
-    /// changes belong to previous installs. A probe that is not ahead of the
+    /// A watermark of [`HISTORY_UNSEEN`] means the history was never examined:
+    /// a fresh install, which cannot query it synchronously, or the state of a
+    /// snapshot taken before the first probe succeeded, loaded since. For it a
+    /// load counts only after the code's latest install
+    /// ([`History::loaded_since_install`]); earlier changes belong to previous
+    /// installs. A probe that is not ahead of the
     /// watermark changes nothing: its reply was overtaken by a later probe's
     /// (or a canister renaming reset the count, which is then ignored until it
     /// passes the old one).
@@ -838,7 +850,12 @@ impl<M: Memory + Clone> State<M> {
         if history.total_changes <= seen {
             return;
         }
-        if seen != HISTORY_UNSEEN && history.loaded_since(seen) {
+        let loaded = if seen == HISTORY_UNSEEN {
+            history.loaded_since_install()
+        } else {
+            history.loaded_since(seen)
+        };
+        if loaded {
             self.check_restore(&Env { canister_version: history.total_changes, ..env.clone() });
         } else {
             self.update_header(|h| h.version_watermark = history.total_changes);
@@ -1230,6 +1247,31 @@ impl<M: Memory + Clone> State<M> {
         self.purge_job.set(StoredPurgeJob(Some(state)));
     }
 
+    /// Whether an admin purge job is running (started, not done).
+    fn purge_job_running(&self) -> bool {
+        self.purge_job.get().0.as_ref().is_some_and(|s| !s.job.done)
+    }
+
+    /// Whether the running admin purge's filter matches a session `caller`
+    /// would store now under `key`, sealed as `sealed`. `put_session` refuses
+    /// such a session: the job scans the store once, and a key that lands behind
+    /// its cursor would never be visited, so the job could report `done` with a
+    /// matching session stored (one ahead of the cursor it would remove later
+    /// anyway). The caller is compared by principal, so a principal that had
+    /// stored nothing when the job started is matched too.
+    fn purge_job_matches(&self, key: &RecKey, sealed: &[u8], caller: &Principal, now: u64) -> bool {
+        let job = self.purge_job.get();
+        let Some(state) = job.0.as_ref().filter(|s| !s.job.done) else {
+            return false;
+        };
+        let f = &state.job.filter;
+        f.namespace.as_option().is_none_or(|ns| key[..NAMESPACE_LEN] == ns[..])
+            && f.kid.as_option().is_none_or(|kid| sealed.get(SEALED_KID_OFFSET) == Some(kid))
+            && f.opened_by.as_option().is_none_or(|p| p == caller)
+            && f.created_from.as_option().is_none_or(|&from| now >= from)
+            && f.created_to.as_option().is_none_or(|&to| now <= to)
+    }
+
     /// Whether any removal is due now: what decides [`PurgeStep::more`].
     fn has_due_work(&self, now: u64) -> bool {
         let idle = self.config().idle_timeout_secs;
@@ -1249,7 +1291,7 @@ impl<M: Memory + Clone> State<M> {
                         .is_some()
                 })
             })
-            || self.purge_job.get().0.as_ref().is_some_and(|s| !s.job.done)
+            || self.purge_job_running()
     }
 
     /// How long the most overdue removal has been due, from the index heads

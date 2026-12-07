@@ -31,8 +31,15 @@
 #         without a final Outcome row (cancelled, timed out, failed, its
 #         runner lost; the script marks the call "submitted" before it sends
 #         it) is treated like a failed call: compare its intent with
-#         get_status / get_key_checks, or replay it, since every admin method
-#         is idempotent or harmless to repeat.
+#         get_status / get_key_checks before repeating it. The config, key
+#         check and retirement calls are idempotent; admin_purge_sessions is
+#         not: once its job is done, the same filter starts a new purge,
+#         which also removes the matching sessions created since. Look for
+#         the filter in get_status's purge_job first (running, or done with
+#         a started_at after the run began), and treat repeating a completed
+#         purge as a new destructive call.
+#         The script refuses, before calling, an argument that names a field
+#         the interface does not declare: Candid would drop it unseen.
 #
 # Inputs:
 #   tag       rc-X.Y.Z-N or vX.Y.Z. deploy: the release to install. admin: the

@@ -13,6 +13,7 @@ use imcp2_session_api::{
 };
 
 use super::*;
+use crate::history::ChangeKind;
 
 const T0: u64 = 1_700_000_000;
 const HOUR: u64 = 3_600;
@@ -1439,10 +1440,17 @@ impl Wasm {
         Env { canister_version: self.0.state.restore_watermark(), ..self.0.node_env() }
     }
 
-    /// A probe reply: `total` changes, the last `recent.len()` of them in view.
-    fn probe(&mut self, total: u64, recent: &[bool]) {
+    /// A probe reply: `total` changes, the last `recent.len()` of them in view,
+    /// oldest first: `l` a snapshot load, `i` an install (or reinstall), any
+    /// other letter another change (`c` creation or controllers, `u` upgrade).
+    fn probe(&mut self, total: u64, recent: &str) {
         let env = self.env();
-        let history = History { total_changes: total, recent_loads: recent.to_vec() };
+        let kind = |c| match c {
+            'l' => ChangeKind::Load,
+            'i' => ChangeKind::Install,
+            _ => ChangeKind::Other,
+        };
+        let history = History { total_changes: total, recent: recent.chars().map(kind).collect() };
         self.0.state.observe_history(&env, &history);
         self.sync();
     }
@@ -1471,39 +1479,39 @@ fn in_the_wasm_only_a_snapshot_load_in_the_history_is_a_restore() {
     w.0.state.purge_step(&env, true);
     assert_eq!((w.epoch(), w.0.state.restore_watermark()), (0, HISTORY_UNSEEN));
 
-    // The first probe adopts the history as it finds it: creation, install,
-    // and a load from before this install.
-    w.probe(3, &[false, true, false]);
+    // The first probe adopts the history as it finds it: creation, a load
+    // under an earlier install, and this install.
+    w.probe(3, "cli");
     assert_eq!((w.epoch(), w.0.state.restore_watermark()), (0, 3));
     // Upgrades and controller changes are examined and passed over.
-    w.probe(5, &[false, true, false, false, false]);
+    w.probe(5, "cliuc");
     assert_eq!((w.epoch(), w.0.state.restore_watermark()), (0, 5));
     // A probe overtaken by a later one changes nothing.
-    w.probe(4, &[false, true, false, false]);
+    w.probe(4, "cliu");
     assert_eq!(w.0.state.restore_watermark(), 5);
 
     // A load followed by an upgrade, both after the last probe: detected.
     w.0.advance(HOUR);
-    w.probe(7, &[false, false, false, false, false, true, false]);
+    w.probe(7, "cliuclu");
     let h = w.0.header();
     assert_eq!((h.epoch, h.version_watermark, h.idle_floor_at), (7, 7, w.0.now));
     assert_eq!(h.counters.restores_detected, 1);
     // Seen once only.
-    w.probe(7, &[false, false, false, false, false, true, false]);
+    w.probe(7, "cliuclu");
     assert_eq!(w.epoch(), 7);
     // More unexamined changes than the probe can see count as a load.
-    w.probe(30, &[false; 20]);
+    w.probe(30, &"u".repeat(20));
     assert_eq!((w.epoch(), w.0.state.restore_watermark()), (30, 30));
 }
 
 #[test]
 fn in_the_wasm_a_snapshot_load_is_detected_by_the_next_probe() {
     let mut w = Wasm::install();
-    w.probe(2, &[false, false]);
+    w.probe(2, "ci");
     let a = w.0.open(&key(1, 1));
     let snapshot = w.0.snapshot(); // the watermark in it is 2
     w.0.advance(HOUR);
-    w.probe(3, &[false, false, false]); // a controller change
+    w.probe(3, "cic"); // a controller change
     let b = w.0.open(&key(1, 2));
 
     // The load rewinds the memory; the history keeps counting.
@@ -1512,15 +1520,43 @@ fn in_the_wasm_a_snapshot_load_is_detected_by_the_next_probe() {
     let env = w.env();
     w.0.state.touch_sessions(&env, vec![]).unwrap();
     assert_eq!(w.epoch(), 0, "a message alone cannot tell");
-    w.probe(4, &[false, false, false, true]);
+    w.probe(4, "cicl");
     assert_eq!((w.epoch(), w.0.header().idle_floor_at), (4, w.0.now));
     assert_eq!(w.0.lookup(&a.key), Lookup::Live(a));
     assert_eq!(w.0.lookup(&b.key), Lookup::Absent);
 
     // The same snapshot again: a new epoch, as the history moved on.
     w.load(&snapshot);
-    w.probe(5, &[false, false, false, true, true]);
+    w.probe(5, "cicll");
     assert_eq!(w.epoch(), 5);
+}
+
+/// A snapshot taken before the first probe succeeded holds no watermark (it is
+/// still "history unseen"), so loading it later leaves nothing to count from.
+/// The probe then counts a load after the code's latest install.
+#[test]
+fn in_the_wasm_a_snapshot_from_before_the_first_probe_is_detected_when_loaded() {
+    let mut w = Wasm::install();
+    let a = w.0.open(&key(1, 1));
+    let snapshot = w.0.snapshot(); // no probe yet: the watermark in it is unseen
+    w.probe(2, "ci");
+    assert_eq!((w.epoch(), w.0.state.restore_watermark()), (0, 2));
+    w.0.advance(HOUR);
+    let b = w.0.open(&key(1, 2));
+
+    w.load(&snapshot);
+    assert_eq!(w.0.state.restore_watermark(), HISTORY_UNSEEN);
+    w.probe(3, "cil");
+    let h = w.0.header();
+    assert_eq!((h.epoch, h.version_watermark, h.idle_floor_at), (3, 3, w.0.now));
+    assert_eq!(h.counters.restores_detected, 1);
+    assert_eq!(w.0.lookup(&a.key), Lookup::Live(a));
+    assert_eq!(w.0.lookup(&b.key), Lookup::Absent);
+
+    // With the install out of view, a load among the hidden changes is assumed.
+    let mut w = Wasm::install();
+    w.probe(30, &"u".repeat(20));
+    assert_eq!(w.epoch(), 30);
 }
 
 /// A snapshot load rewinds `last_active` and the idle floor, and in the wasm
@@ -1534,7 +1570,7 @@ fn in_the_wasm_a_snapshot_load_is_detected_by_the_next_probe() {
 #[test]
 fn in_the_wasm_a_failed_probe_skips_the_idle_purge_until_a_probe_sees_the_load() {
     let mut w = Wasm::install();
-    w.probe(2, &[false, false]);
+    w.probe(2, "ci");
     // Short enough for touches to count (`touches_effective`).
     w.0.update_config(ConfigPatch { idle_timeout_secs: Some(DAY), ..patch() }).unwrap();
     let active = w.0.open(&key(1, 1));
@@ -1578,7 +1614,7 @@ fn in_the_wasm_a_failed_probe_skips_the_idle_purge_until_a_probe_sees_the_load()
     // The next run's probe reads the history: it detects the load and raises
     // the floor to now, and its step finds nobody idle.
     w.0.advance(60);
-    w.probe(3, &[false, false, true]);
+    w.probe(3, "cil");
     let h = w.0.header();
     assert_eq!((h.epoch, h.idle_floor_at, h.counters.restores_detected), (3, w.0.now, 1));
     assert_eq!(w.0.step(true), PurgeStep { more: false, processed: 0 });
@@ -1779,13 +1815,71 @@ fn an_admin_purge_resumes_across_steps() {
     };
     assert_eq!(fx.purge(), PurgeStep { more: true, processed: 100 });
     assert_eq!(progress(&fx), (100, 100, false));
-    // A record stored meanwhile ahead of the cursor is scanned too.
-    fx.put(&key(1, 1_000));
     assert_eq!(fx.purge(), PurgeStep { more: true, processed: 100 });
     assert_eq!(progress(&fx), (200, 200, false));
-    assert_eq!(fx.purge(), PurgeStep { more: false, processed: 51 });
-    assert_eq!(progress(&fx), (251, 251, true));
-    assert_eq!(fx.status().tombstones, 251);
+    assert_eq!(fx.purge(), PurgeStep { more: false, processed: 50 });
+    assert_eq!(progress(&fx), (250, 250, true));
+    assert_eq!(fx.status().tombstones, 250);
+}
+
+/// The scan visits the store once, and a new key lands anywhere in it: one
+/// behind the cursor would never be visited. So while a job runs, a session
+/// its filter matches is refused, wherever it would land, and a job that is
+/// done leaves none behind.
+#[test]
+fn a_running_purge_refuses_the_sessions_it_would_remove() {
+    let mut fx = Fx::with(ConfigPatch { purge_batch: Some(MIN_PURGE_BATCH), ..patch() });
+    for n in 0..250 {
+        fx.put(&key(1, 2 * n));
+    }
+    fx.start_purge(PurgeFilter { namespace: Match::Is(ns(1)), ..PurgeFilter::default() }).unwrap();
+    fx.purge();
+    assert_eq!(fx.status().purge_job.unwrap().scanned, 100);
+    let refused =
+        |r: PutSessionResult| matches!(r, Err(e) if e.is(PutSessionErrorCase::PurgeInProgress));
+    let grant = fx.now + MAX_GRANT;
+    // Behind the cursor and ahead of it alike.
+    assert!(refused(fx.try_put(put_arg(&key(1, 1), grant, 1))));
+    assert!(refused(fx.try_put(put_arg(&key(1, 999), grant, 1))));
+    // Another namespace is not the job's.
+    let other = fx.put(&key(2, 1));
+    fx.purge_all();
+    let job = fx.status().purge_job.unwrap();
+    assert_eq!((job.scanned, job.purged, job.done), (250, 250, true));
+    assert!(matches!(fx.lookup(&key(2, 1)), Lookup::Live(r) if r == other));
+    // A finished job refuses nothing.
+    fx.put(&key(1, 1));
+
+    // By opener: compared by principal, so one that had stored nothing when
+    // the job started is refused too.
+    fx.start_purge(PurgeFilter { opened_by: Match::Is(node(2)), ..PurgeFilter::default() })
+        .unwrap();
+    let env = fx.env_as(node(2), false);
+    let put = fx.state.put_session(&env, put_arg(&key(3, 1), grant, 1));
+    assert!(refused(put));
+    fx.put(&key(3, 2)); // node(1)'s
+}
+
+/// Routine removals cannot take the whole budget while an admin purge runs:
+/// half of it is held back for the job.
+#[test]
+fn a_routine_backlog_does_not_starve_an_admin_purge() {
+    let mut fx = Fx::with(ConfigPatch { purge_batch: Some(MIN_PURGE_BATCH), ..patch() });
+    for n in 0..300 {
+        fx.put(&key(1, n)); // never consumed: abandoned below
+    }
+    for n in 0..80 {
+        fx.open(&key(2, n));
+    }
+    fx.advance(ABANDON_AFTER);
+    fx.start_purge(PurgeFilter { namespace: Match::Is(ns(2)), ..PurgeFilter::default() }).unwrap();
+    assert_eq!(fx.purge(), PurgeStep { more: true, processed: 100 });
+    let job = fx.status().purge_job.unwrap();
+    assert_eq!((job.scanned, job.purged), (50, 50));
+    assert_eq!(fx.status().sessions, 380 - 50 - 50, "50 abandoned, 50 purged");
+    // Without a job, routine removals get the whole budget again.
+    fx.purge_all();
+    assert!(fx.status().purge_job.unwrap().done);
 }
 
 #[test]
