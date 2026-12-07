@@ -379,12 +379,12 @@ impl<T> From<Option<T>> for Match<T> {
 /// every session in every namespace.
 ///
 /// **Every field is required.** Candid drops record fields a type does not
-/// declare, and dfx annotates a textual argument with the canister's published
-/// interface before sending it. With optional fields, a misspelled one
+/// declare, and the icp CLI encodes a textual argument with the canister's
+/// published interface before sending it. With optional fields, a misspelled one
 /// (`namspace = …`) would silently become "no constraint": a targeted purge
 /// would widen to a namespace, or to everything. As required variants, a
 /// misspelled or missing field, or a misspelled tag, is refused before the call
-/// is made (by dfx) and when it is decoded, so purging everything has to be
+/// is made (by icp) and when it is decoded, so purging everything has to be
 /// written out as every field `variant { Any }`. A field added later must be
 /// `opt` under the interface's evolution rules, and would not have this
 /// protection. [`PurgeFilter::default`] is the all-`Any` filter.

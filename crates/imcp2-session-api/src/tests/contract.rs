@@ -130,15 +130,15 @@ fn a_renamed_field_is_caught() {
     assert_equal::<Renamed>(&env, &expected, "ListChangesArg");
 }
 
-/// What dfx sends for a textual argument: parsed, annotated with the method's
-/// argument types from the canister's published interface (which drops record
-/// fields the type does not declare, and fills a missing `opt` field with
-/// `null`), then encoded.
-fn as_dfx_sends(method: &str, text: &str) -> Result<Vec<u8>, String> {
+/// What `icp canister call` sends for a textual argument: parsed, then encoded
+/// with the method's argument types from the canister's published interface
+/// (or `--candid`), as icp does. Encoding with types annotates each value with
+/// its type first, which drops record fields the type does not declare and
+/// fills a missing `opt` field with `null`.
+fn as_icp_sends(method: &str, text: &str) -> Result<Vec<u8>, String> {
     let (env, actor) = did();
     let func = env.get_method(&actor, method).map_err(|e| e.to_string())?;
     let args = candid_parser::parse_idl_args(text).map_err(|e| e.to_string())?;
-    let args = args.annotate_types(true, &env, &func.args).map_err(|e| e.to_string())?;
     args.to_bytes_with_types(&env, &func.args).map_err(|e| e.to_string())
 }
 
@@ -173,10 +173,10 @@ fn a_misspelled_or_missing_purge_field_is_refused() {
         "(record {})".to_string(),
     ];
     for text in &refused {
-        assert!(as_dfx_sends("admin_purge_sessions", text).is_err(), "sent: {text}");
+        assert!(as_icp_sends("admin_purge_sessions", text).is_err(), "sent: {text}");
     }
 
-    let sent = as_dfx_sends("admin_purge_sessions", &full(&ns, "variant { Is = 3 }"))
+    let sent = as_icp_sends("admin_purge_sessions", &full(&ns, "variant { Is = 3 }"))
         .expect("a full filter type-checks");
     let filter = Decode!(&sent, PurgeFilter).expect("decodes");
     assert_eq!(
@@ -188,6 +188,6 @@ fn a_misspelled_or_missing_purge_field_is_refused() {
         }
     );
     let everything =
-        as_dfx_sends("admin_purge_sessions", &full(any, any)).expect("all Any type-checks");
+        as_icp_sends("admin_purge_sessions", &full(any, any)).expect("all Any type-checks");
     assert_eq!(Decode!(&everything, PurgeFilter).unwrap(), PurgeFilter::default());
 }
