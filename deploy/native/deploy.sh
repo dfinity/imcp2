@@ -152,7 +152,15 @@ $SSH "sudo install -d -o \$(id -un) -g \$(id -gn) $REMOTE_DIR"
 # stopped there is replaced (rm -f first, so nothing is written into a file
 # that may be open). Mode 755 whatever the login's umask: the check below runs
 # this file as root, so no group may write it.
-echo ">> shipping binary"
+# Logged, so that whoever later runs this binary as root by hand can first check
+# a root-owned copy against it (runbook 2.2): the file the service runs belongs
+# to the service's user, which could replace it.
+if command -v sha256sum >/dev/null; then
+  shipped="$(sha256sum "$repo_root/build-out/imcp2" | cut -d' ' -f1)"
+else
+  shipped="$(shasum -a 256 "$repo_root/build-out/imcp2" | cut -d' ' -f1)"
+fi
+echo ">> shipping binary (sha256 $shipped)"
 new_bin="$REMOTE_DIR/imcp2.new"
 $SSH "rm -f $new_bin && cat > $new_bin && chmod 755 $new_bin" < "$repo_root/build-out/imcp2"
 # Status dashboard (Node tool): shipped as source — it has no build step.
@@ -181,11 +189,6 @@ if [ -n "$shared_canister_id" ]; then
   echo ">> checking the shared-sessions configuration with the new binary"
   check_dir=/usr/local/libexec/imcp2-check
   check_bin="$check_dir/imcp2"
-  if command -v sha256sum >/dev/null; then
-    shipped="$(sha256sum "$repo_root/build-out/imcp2" | cut -d' ' -f1)"
-  else
-    shipped="$(shasum -a 256 "$repo_root/build-out/imcp2" | cut -d' ' -f1)"
-  fi
   copied="$($SSH "sudo install -d -m 700 -o root -g root $check_dir && sudo install -m 700 -o root -g root $new_bin $check_bin && sudo sha256sum $check_bin" | cut -d' ' -f1)"
   if [ "$copied" != "$shipped" ]; then
     $SSH "sudo rm -rf $check_dir" || true

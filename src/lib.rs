@@ -93,8 +93,9 @@
 //! - A sign-in costs two canister updates (one at redeem, one at the token
 //!   exchange); an authenticated MCP request for a mirrored session is served
 //!   from the mirror. In the background each process also makes paid calls:
-//!   a replicated `list_changes` every 300 s and a `get_status` every 900 s by
-//!   default, its batched activity reports (when an idle timeout below the
+//!   a replicated `list_changes`, at most every 30 s while the feed moves
+//!   (`replicated_debounce`) and every 300 s otherwise, a `get_status` every
+//!   900 s, its batched activity reports (when an idle timeout below the
 //!   default makes them count), and a replicated read-through for a session
 //!   its mirror misses (at most one per session per 30 s).
 //!

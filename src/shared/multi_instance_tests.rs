@@ -1783,6 +1783,14 @@ async fn a_redeem_replayed_past_a_lagging_replica_opens_the_canisters_record() {
     d.advance(Duration::from_secs(10));
     let replay = d.send(C, redeem_request(&replayer, &link, &delegation)).await;
     let code = code_from(&client, replay).await;
+    // A replay that misses the record (the query's replica lags) registers S
+    // with II again. For the same S that only re-binds it; but II keeps one
+    // grant per identity, so had the same identity completed another connect
+    // in between, this would replace that newer grant. It takes a lost redeem
+    // response (a delivered one clears the connect cookie, so nothing can
+    // replay it), a second connect within seconds, and a lagging replica:
+    // accepted, rather than a paid replicated read before every redeem's II
+    // call (design record 7, redeem step 6).
     assert_eq!(d.ii.register_calls(), 2, "C could not see the record: II was asked again");
     assert_eq!(d.ii.registered()[0], d.ii.registered()[1], "for the same S");
     let status = d.canister.status();
