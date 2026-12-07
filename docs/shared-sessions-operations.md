@@ -218,11 +218,14 @@ records it, and a snapshot load can be followed by a replay ([8.10](#810-disaste
   each entry somewhere durable if it must outlive that.
   <!-- TODO(reconcile): ownership decision. Name the durable place for journal entries (design record, 13 item 12). -->
 - If you ever call an `admin_*` method by hand, record it in the incident notes as a journal entry.
-- **Field names are checked before the call.** The run refuses an argument that names a field the
-  release's `.did` does not declare (`authorised`, `namspace`): Candid would drop the field
-  unseen, so `admin_update_config(record { authorised = … })` would succeed as the empty patch and
-  change nothing. Such a run's *Outcome* reads `refused before the call`; it changed nothing.
-  Calling by hand, read the returned config, or `purge_job`, to see what the canister took.
+- **The argument is checked before the call** against the method's parameter types in the
+  release's `.did` (`scripts/check-admin-argument.py`). A field or tag they do not declare, at any
+  depth and quoted or not, is refused (`authorised`, `namspace`, or a field nested in the wrong
+  record), and so is an argument the check cannot parse. Candid would drop such a field unseen, so
+  `admin_update_config(record { authorised = … })` would succeed as the empty patch and change
+  nothing. Such a run's *Outcome* reads `refused before the call`, with the reason; it changed
+  nothing. Calling by hand, run the same check first (`python3 scripts/check-admin-argument.py
+  <did> <method> '<argument>'`), and read the returned config, or `purge_job`.
 - **Repeating a call.** `admin_update_config`, `admin_set_key_check` and `admin_retire_kid` are
   idempotent. `admin_purge_sessions` is not: once its job is done, the same filter starts a new
   purge, which also removes the matching sessions created since. Before repeating a purge whose run
@@ -652,6 +655,9 @@ rebuilds its mirror from the canister.
 
 With several nodes:
 
+- **Give every process that serves the same MCP route the same OAuth issuer and II canister.**
+  The two define a server's namespace (`SHA-256("imcp2/ns/v1\0" ‖ ii_canister ‖ 0 ‖ issuer)`):
+  processes that differ in either are ready, yet refuse each other's cookies, codes and tokens.
 - Enable them all together, after the key check is published.
 - Point the load balancer's upstream selection for the MCP routes at `/ready/shared`
   ([9.3](#93-readyshared)).
@@ -994,12 +1000,18 @@ itself. Any upgrade re-arms the timer and ends it at once.
   canister) does not count.
 
 The load balancer skips a node that is not ready: readiness steers the choice of upstreams, it does
-not gate requests. A request that reaches the node anyway gets 503 on the shared paths while the
-canister refuses its identity or none of its kids is verified. While only its first sync is
-pending, it is served: a code exchanges, and a token resolves through a replicated read of the
-canister (the multi-instance test
-`a_token_exchanged_before_a_nodes_first_page_does_not_outlive_a_snapshot_load`). `deploy.sh`
-prints a warning pointing here when `/ready/shared` does not answer 200 within 30 s.
+not gate requests. A request that reaches the node anyway gets what the cause allows:
+
+- **Its identity refused:** 503 on every shared path.
+- **No verified kid:** it issues nothing new (authorize, redeem and the token exchange answer 503:
+  they seal), but it still serves a token or record that opens under a key it holds and the
+  canister has not retired; a value whose key differs from the fleet's answers 503 (`kid_drift`)
+  only when it does not open.
+- **Only its first sync pending:** served. A code exchanges, and a token resolves through a
+  replicated read of the canister (the multi-instance test
+  `a_token_exchanged_before_a_nodes_first_page_does_not_outlive_a_snapshot_load`).
+
+`deploy.sh` prints a warning pointing here when `/ready/shared` does not answer 200 within 30 s.
 
 **Start with `/version`** on the node: `curl -s http://127.0.0.1:8000/version | jq .shared`
 ([9.4](#94-version)). `identity_refused`, `kids[].state`, `synced`, `epoch` and the
@@ -1046,8 +1058,11 @@ verification until a retry succeeds.
 
 **Effect:**
 
-- The node seals under another verified kid if it has one, and otherwise answers 503.
-- Values sealed elsewhere under the drifted kid answer 503 there, never 401.
+- The node seals under another verified kid if it has one; with none, it issues nothing new
+  (authorize, redeem and the token exchange answer 503).
+- A value sealed elsewhere under the drifted kid answers 503 there (`kid_drift`), never 401, when
+  it does not open under this node's key. Values that do open, under any key it holds and the
+  canister has not retired, are served.
 
 **Find the odd node.** Compare the `fingerprint` labels across the nodes, and with the canister's
 check: its first 8 bytes, in hex, are the fingerprint.
@@ -1120,8 +1135,10 @@ key (it lacks the keyring).
 3. **Check the cycle balance** (`icp canister status <CANISTER_ID> -n ic`, *Cycles*), and top it
    up if the flood drained it (8.2).
 4. **Give the node a new identity** (3.2): install the PEM (4.2), restart, and check `ready`.
-5. **If the keyring may leak later,** treat the records as copied: the emergency rotation (4.6)
-   ends every session sealed under the current key, so a later leak opens only dead sessions.
+5. **If the keyring may leak later,** treat the records as copied. The emergency rotation (4.6)
+   ends every session sealed under the current key in imcp2, but it does not revoke anything at
+   Internet Identity: a copied record opened with a key that leaks later yields its session key S,
+   usable at II until that session's grant expires (at most 30 days: 4.6, *Residual risk*).
 
 ### 8.7 Leaked key
 
@@ -1183,14 +1200,18 @@ use it to roll back code (7.2).
   (4.1), so `imcp2_shared_ready` and `imcp2_shared_up` drop to 0 on it at its next replicated
   fetch; when every node is there, the load balancer marks every upstream down. The restored list
   also un-retires every kid retired since, a leaked one included.
-- **An allow-list change made after the snapshot is undone** until step 5 restores the list: a
-  node identity removed since (a stolen one, 8.6) is admitted again, and a node added since is
-  refused.
+- **An allow-list change made after the snapshot is undone,** so the canister is started with the
+  right list (step 3): the restored one would admit again a node identity removed since (a stolen
+  one, 8.6), and refuse a node added since.
 - **No active user is idle-purged:** a timer run idle-purges only after its history probe
   succeeds, and the first probe after the load sees it and raises the idle floor to now. A run
   whose probe fails skips the idle purge, and the next run probes again. Eviction at a capacity
-  cap (6.2) has no such guard: until that first probe, a put at a cap can evict a session whose
-  recent activity the load rewound. Step 4 keeps that window short.
+  cap (6.2) waits for a probe too: a put at a cap evicts only within two purge intervals and a
+  minute of one, and the load brings back the snapshot's, so puts at a cap refuse until the first
+  probe after the start (unless the snapshot was taken just minutes before the load).
+- **The timer is not restored.** A load restores the canister's memory but not its system timer,
+  so the next purge run would come whenever the timer set before the load fires, up to a pre-load
+  purge interval (an hour at most) away. Step 3 re-arms it.
 
 **Which snapshot.** The deploy job keeps exactly one snapshot, taken just before the last upgrade.
 
@@ -1207,10 +1228,11 @@ Steps:
    icp canister snapshot list <CANISTER_ID> -n ic
    ```
 
-2. **Pick the journal entries to replay, before the load:** step 5 replays the key entries and
-   restores the allow-list as soon as the canister is back, so have them at hand. List the admin
-   journal (2.3), and keep this target's `admin` runs whose apply job started after `T_snap`, in
-   any attempt: a run created before the snapshot counts if it was approved, or re-run, after it.
+2. **Pick the journal entries to replay, before the load:** step 3 sets the allow-list before the
+   canister starts, and step 5 replays the key entries as soon as it is back, so have them at
+   hand. List the admin journal (2.3), and keep this target's `admin` runs whose apply job
+   started after `T_snap`, in any attempt: a run created before the snapshot counts if it was
+   approved, or re-run, after it.
    Every such run's `updatedAt` is after `T_snap`, so check the attempts of those runs. Order the
    entries by that start time; "oldest first" in steps 5 and 8 means this order.
    - **Replay** every run whose last *Outcome* row is `Ok`.
@@ -1229,37 +1251,58 @@ Steps:
    - **Add** any admin call made by hand since `T_snap`.
    - **Split them:** step 5 replays the `admin_set_key_check` and `admin_retire_kid` entries and
      the **revocation purges** (`admin_purge_sessions` by `opened_by` for a stolen identity, 8.6, or
-     by `kid` for a leaked key, 4.6), and restores the allow-list; step 8 replays everything else
+     by `kid` for a leaked key, 4.6); step 3 sets the allow-list; step 8 replays everything else
      (the rest of the configuration, other purges). `authorized` replaces the whole list (6.3), so
-     restoring it takes one call with the list the latest entry that set `authorized` sent;
-     replaying older lists, even for a moment, would admit again a node removed since. Note that
-     list, and leave `authorized` out of the `admin_update_config` entries step 8 replays.
-3. **Load it:**
+     restoring it takes one list, the one the latest entry that set `authorized` sent; replaying
+     older lists, even for a moment, would admit again a node removed since. Note that list, and
+     leave `authorized` out of the `admin_update_config` entries step 8 replays.
+3. **Load it, and set the allow-list before the canister runs anything.** Upgrade the stopped,
+   restored canister in place to the module it now runs, with an `Upgrade` patch for
+   `authorized`. That replaces the snapshot's allow-list before the first message, and re-arms the
+   purge timer with a run scheduled at once, which a load alone does not:
 
    ```sh
    icp canister stop <CANISTER_ID> -n ic
    icp canister snapshot restore <CANISTER_ID> <SNAPSHOT_ID> -n ic
-   icp canister start <CANISTER_ID> -n ic
    icp canister status <CANISTER_ID> -n ic --public   # Module hash: the snapshot's release
+   # That release's module, checked against its digest and against the hash above:
+   gh release download <TAG> --repo dfinity/imcp2 --pattern 'imcp2-session-canister.wasm.gz*'
+   sha256sum --check imcp2-session-canister.wasm.gz.sha256
+   icp canister install <CANISTER_ID> -n ic --mode upgrade --wasm imcp2-session-canister.wasm.gz \
+     --args '(variant { Upgrade = opt record { authorized = opt vec { <ALLOW_LIST> } } })'
+   icp canister start <CANISTER_ID> -n ic
    ```
 
-4. **Run the workflow right away:** admin mode, `tag` = the snapshot's release, method
-   `admin_update_config`, argument `(record {})`.
-   - This re-arms the purge timer and schedules an immediate run.
+   - **`<ALLOW_LIST>`:** the list the latest entry since `T_snap` that set `authorized` sent (step
+     2), else the current one.
+   - **Fence instead** when step 2 found revocations since `T_snap` (a removed identity, a
+     revocation purge, a retirement): give `authorized = opt vec {}`. Every node is then refused,
+     not ready, and answers 503 on the shared paths, so no session the load brought back is served
+     until step 5 has replayed the revocations and restored the list. That is an outage of the
+     shared paths for the length of step 5; without revocations, the plain list is enough.
+   - **`install_code` may be rate limited** right after the restore (`Canister … is rate limited
+     because it executed too many instructions in the previous install_code messages`): retry
+     after a few minutes, with the canister still stopped. Rehearsed on a local icp network: icp
+     runs the upgrade although the module is the same, `post_upgrade` applies the patch before
+     the start, and the first run after the start detects the load.
+   - Record this install in the incident notes as an admin-journal entry (2.3).
+4. **Check that the first run probed the history:** `get_status` shows the new `epoch` (step 6).
    - That run's history probe sees the `load_snapshot` change. It sets
      `epoch = max(epoch + 1, change count)` and `idle_floor_at = now`, and adds 1 to
      `restores_detected`.
    - A run whose probe fails skips the idle purge (nothing is judged idle on the snapshot's
      stale activity times), and the next run, within `purge_interval_secs`, probes again.
-   - Without this call, the next timer run does the same within `purge_interval_secs`, but only if
-     the timer is armed.
-5. **Replay the key checks, retirements and revocation purges, and restore the allow-list, right
-   away,** before the checks below: the `admin_set_key_check` and `admin_retire_kid` entries of
-   step 2, oldest first, with the same argument, and `tag` = the release now installed. They are
-   idempotent. If an entry since `T_snap` set `authorized`, then run `admin_update_config` with
-   `(record { authorized = opt vec { … } })` and the list step 2 noted (Appendix B). Then start
-   the revocation purges step 2 picked, one at a time (wait for `purge_job.done` in `get_status`
-   before the next).
+   - If step 3's upgrade was skipped, run the workflow right away: admin mode, `tag` = the
+     snapshot's release, method `admin_update_config`, argument `(record {})`. It re-arms the
+     timer and schedules a run at once; without it, the next run comes only when the timer set
+     before the load fires.
+5. **Replay the key checks, retirements and revocation purges right away,** before the checks
+   below: the `admin_set_key_check` and `admin_retire_kid` entries of step 2, oldest first, with
+   the same argument, and `tag` = the release now installed. They are idempotent. Then start the
+   revocation purges step 2 picked, one at a time (wait for `purge_job.done` in `get_status`
+   before the next). If step 3 fenced the canister, restore the allow-list last, once they are
+   done: `admin_update_config` with `(record { authorized = opt vec { … } })` and the list step 3
+   would have used (Appendix B).
    - **Until then, a key rotation finished since `T_snap` takes every node down.** The restored
      key list is the snapshot's, so a kid published since is `unpublished` in it. A node that
      holds no kid the snapshot verified has no sealing kid (4.1): at its next replicated fetch,
@@ -1271,13 +1314,13 @@ Steps:
      `T_snap`. A node that still holds such a kid (an emergency rotation before its step 5, 4.6)
      would accept values under it until the retirement is replayed, and seal under it too when no
      earlier kid of its keyring is verified, as kid n is not if its check was published since.
-   - **So does restoring the allow-list.** The restored allow-list is the snapshot's. It admits
-     again a node identity removed since `T_snap` (a stolen one, 8.6), which can flood
-     `put_session` up to the caps meanwhile, and refuses a node added since, which is not ready
-     until then.
+   - **Step 3 closed the allow-list's hole.** The restored allow-list is the snapshot's: it would
+     admit again a node identity removed since `T_snap` (a stolen one, 8.6), which could read the
+     records and flood `put_session`, and refuse a node added since. The upgrade's patch replaced
+     it before the canister ran a message.
    - **And replaying the revocation purges.** The load brought back the sessions they removed,
      and every node mirrors them again at its resync: until the purge runs again, their tokens
-     work.
+     work, unless step 3 fenced the canister.
 6. **Check the canister:**
    - its log shows
      `restore check: the canister history shows a snapshot load; epoch <a> -> <b>, idle floor raised to now`;
@@ -1291,12 +1334,13 @@ Steps:
      `imcp2_shared_resyncs_total{reason="first_page"}` if requests had mirrored anything before
      that page (9.1), and nothing otherwise. Its `imcp2_shared_epoch` is what shows it caught up;
    - `imcp2_shared_ready` is 1 (a node that dropped before step 5 is back within about 35 s of
-     it), and `shared.synced` is `true` again once the rebuild is done. A node allow-listed
-     after `T_snap` is ready again once step 5 restored the list, with no restart (8.3).
+     it), and `shared.synced` is `true` again once the rebuild is done. A fenced canister keeps
+     every node not ready until step 5 restores the list; then they come back with no restart
+     (8.3).
 8. **Replay the rest** of step 2's entries (the rest of the configuration, other purges), oldest
    first, with the same method and argument (an `admin_update_config` entry without its `authorized`
-   field, which step 5 restored; one that set nothing else is done), and `tag` = the release now
-   installed.
+   field, which step 3 or 5 restored; one that set nothing else is done), and `tag` = the release
+   now installed.
    - Purges run one at a time: wait for `purge_job.done` in `get_status` before the next.
 9. **Redeploy when ready.** Once the cause is understood, deploy the release you want (7.1). That
    deploy replaces the loaded snapshot with one of the restored state.

@@ -1450,8 +1450,10 @@ How it works:
   MCP request for a mirrored session is served from memory. A miss (a session the mirror
   has not received yet, or one a full mirror left out) reads through: free queries
   first, then a replicated `get_sessions` update (at most one per session per 30 s per
-  node), and a 503 if the canister cannot answer. Activity reports are batched updates,
-  once a minute per node.
+  node), and a 503 if the canister cannot answer. In the background each process also
+  makes paid calls: a replicated `list_changes` every 300 s, a `get_status` every 900 s,
+  and, when an idle timeout below the default makes them count, its activity reports,
+  batched once a minute.
 - **Trouble is a 503, not a sign-out.** A canister outage, replication lag, key drift
   or a newer release's format answers `503` with `Retry-After: 5`, and at `/mcp` without
   `WWW-Authenticate`, so clients retry. A client is sent to sign in again (401) only on
@@ -1505,6 +1507,10 @@ installs that binary or restarts anything.
 
    Prefer the deploy workflow's admin mode, which journals the call; record a call made by
    hand in the admin journal too, so a snapshot load can replay it (runbook 2.3, 4.3).
+4. the same advertised OAuth issuer and the same II canister on every process that serves
+   one MCP route: together they make the server's namespace (`McpServer::attach_shared`),
+   and processes that differ in either are ready, yet refuse each other's cookies, codes and
+   tokens.
 
 **Probes:**
 

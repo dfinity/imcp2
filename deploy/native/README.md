@@ -462,8 +462,10 @@ whether `/ready/shared` answers 200 within 30 s (`shared sessions: /ready/shared
 not on the allow-list, key check not published, first sync pending) is one the load
 balancer should skip: readiness steers upstream selection, it does not gate requests.
 A request that reaches the node anyway gets 503 on the shared paths while its
-identity is refused or no kid it holds is verified; during the first sync it is
-served, tokens resolving through a replicated read of the canister (runbook 8.3).
+identity is refused. With no verified kid it issues nothing new, but still serves
+tokens that open under a key it holds and the canister has not retired; during the
+first sync it is served, tokens resolving through a replicated read of the canister
+(runbook 8.3).
 The service still runs as `ec2-user`; now that it holds a fleet-wide
 key, moving it to a dedicated user is the next hardening step.
 

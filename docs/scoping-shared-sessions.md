@@ -16,8 +16,9 @@ canister), #291 (the engine) and #244 (these docs), to merge in that order. Not 
   assets, the deploy workflow and the staging host's systemd drop-in (12); and the runbook
   (`docs/shared-sessions-operations.md`).
 - **Verified locally only:** the in-process and multi-instance suites (11), on the code as rebased
-  onto 0.8.0. The PocketIC suite, and a smoke run of two binaries and the canister on a local
-  PocketIC 15, last ran before the interface review and that rebase, and are due again.
+  onto 0.8.0, and the PocketIC suite (9 tests, none skipped) against the module built from it,
+  PocketIC 15.0.0 and II `release-2026-07-17`. A smoke run of two binaries and the canister on a
+  local PocketIC last ran before the interface review and that rebase, and is due again.
 
 A `TODO(reconcile)` comment remains only where something cannot be known from the code: a
 measurement on staging, an ownership decision, or a sign-off.
@@ -498,16 +499,19 @@ expired.
 - **A misspelled field beside the correct ones is still dropped.** Required fields catch a
   misspelling only where it leaves a field missing; `namspace` written next to all five, like
   `authorised` in a `ConfigPatch` (whose fields are all optional, so it becomes the empty patch),
-  vanishes unseen. The deploy script therefore refuses an admin argument that names a field the
-  interface does not declare (`scripts/deploy-session-canister.sh`, `unknown_fields`).
+  vanishes unseen, and so does a field nested in the wrong record. The deploy script therefore
+  checks an admin argument against the method's own parameter types before calling
+  (`scripts/check-admin-argument.py`, a Candid-aware walk of the argument): an undeclared field or
+  tag at any depth, quoted or not, is refused, and so is an argument it cannot parse.
 - **One job at a time.** Starting another while one runs is refused with `PurgeInProgress` (code
   30).
 - The timer works through it from a cursor (4.6), and the first step runs right away.
 - **A running job refuses what it would remove.** The scan visits the store once, and a new key
   lands anywhere in it: one behind the cursor would never be visited, yet the job would end `done`.
   So while a job runs, `put_session` refuses a session its filter matches (`PurgeInProgress`),
-  comparing `opened_by` by principal, and a job that is done leaves no matching session. The
-  sign-in fails with "couldn't save" until the job is done
+  comparing `opened_by` by principal (and, when the purged principal did not fit the callers
+  table, matching every caller that does not fit either, as the scan does), and a job that is done
+  leaves no matching session. The sign-in fails with "couldn't save" until the job is done
   (`imcp2_shared_unavailable_total{endpoint="redeem",reason="purge_in_progress"}`); the engine
   does not retry it.
 - **Not idempotent.** Once a job is done, the same filter starts a new one, which also removes the
@@ -551,8 +555,8 @@ session to make room for a new one at a cap.
   timeout is lowered (sessions were not touched under the longer timeout, so their activity is
   stale) and when a snapshot load is detected (activity after the snapshot was lost). Either way,
   every session gets a full timeout from that moment, so **neither event can log out an active
-  user.** A load counts from its detection: the idle purge waits for it (4.6), but eviction at a
-  cap before it can still remove a session whose activity the load rewound (4.7).
+  user.** A load counts from its detection: the idle purge waits for it (4.6), and eviction at a
+  cap for a recent probe (4.7).
 - **`idle_purge_enabled(now, floor, idle)`:** the purge runs only once a full idle span has passed
   since the floor. Until then every deadline lies in the future, and gating on it lets the purge
   compare `last_active_at` with `idle_purge_cutoff` alone, without reading the floor per record.
@@ -755,20 +759,25 @@ count, and none of it is part of a snapshot.
   - the watermark to the counter.
 
   The canister logs the epoch change.
-- **Latency.** A load is noticed by the next timer run, at most `purge_interval_secs` later, or right
-  after the runbook's `admin_update_config(record {})`. `post_upgrade` keeps the watermark, so a load
-  followed directly by an upgrade is still caught by the first probe after it.
+- **Latency.** A load is noticed by the next timer run. A load restores the heap, where the timer
+  library keeps its schedule, but not the system timer it set, and runs no hook: the next run
+  comes when the system timer set before the load fires, which can be a pre-load purge interval
+  away (up to an hour). So the runbook re-arms right after a load: an in-place upgrade before the
+  start (`post_upgrade` arms the timer and schedules a run at once; runbook 8.10, step 3), or
+  `admin_update_config(record {})`. `post_upgrade` keeps the watermark, so a load followed
+  directly by an upgrade is still caught by the first probe after it.
 - **Eviction before detection.** Until a probe detects a load, `last_active_at` and
-  `idle_floor_at` are the snapshot's. The idle purge waits for a probe that read the history (4.6),
-  but eviction at a capacity cap (4.5) has no such guard, because puts never probe. Between the
-  start after a load and the first successful probe, a put at a cap can therefore evict a session
-  whose touches after the snapshot were rewound. That needs effective touches (an idle timeout
-  below 2 570 160 s, 4.4), a store at a cap, and restored activity old enough to pass `evictable`.
-  Each put evicts at most one record. A stored flag cannot close the window: a load rewinds the
-  heap and stable memory alike, and the canister gets no hook when it is started, so a "probe seen
-  since the start" mark would come back from the snapshot already set. The runbook's
-  `admin_update_config(record {})` right after the start triggers a probe at once, which keeps the
-  window short.
+  `idle_floor_at` are the snapshot's. The idle purge waits for a probe that read the history
+  (4.6). Puts never probe, so eviction at a capacity cap (4.5) waits for a *recent* one instead
+  (`State::eviction_trusted`): a put at a cap evicts only within two purge intervals and a minute
+  (`EVICTION_PROBE_SLACK`) of a timer run whose probe read the history, and otherwise answers
+  `CapacityExceeded`. The mark is a time in the heap. A load restores it with everything else, so
+  after a load it is the snapshot's own, and older than the window unless the snapshot was taken
+  within it; the first probe after the start detects the load, raises the floor, and renews the
+  mark. A plain "probe seen" flag could not do this: it would come back from the snapshot already
+  set. An upgrade or install clears the mark until the first run, which follows at once. What
+  remains is a load of a snapshot taken within the window (about three minutes at the 60 s
+  default), whose rewound activity is at most that old.
 - **On a replica.** PocketIC 15 supports snapshots, and `a_snapshot_load_moves_the_epoch_and_a_node_resyncs`
   (11) runs the whole path on the wasm: one load on a fresh canister moved the epoch from 0 to 3
   (its change count), `restores_detected` to 1, and the idle floor to the load time.
@@ -1684,11 +1693,14 @@ runs the planned one across four servers (11).
 
 ### 8.4 Snapshot load (disaster recovery only)
 
-1. The operator loads a snapshot, then calls `admin_update_config(record {})`. That re-arms the
-   timer with an immediate run. Its history probe sees the `load_snapshot`, bumps `epoch` and sets
-   `idle_floor_at = now` (4.7). Without the call, the next timer run does the same within
-   `purge_interval_secs`. A run whose probe fails skips the idle purge, and the next run probes
-   again.
+1. The operator loads a snapshot and, before starting the canister, upgrades it in place to the
+   module it now runs with an `Upgrade` patch that sets the allow-list: the latest list sent since
+   the snapshot, or an empty one to fence every node while revocations are replayed (runbook 8.10,
+   step 3). The restored list would otherwise admit again an identity removed since. The upgrade
+   also re-arms the timer with an immediate run, which a load alone does not (4.7): its history
+   probe sees the `load_snapshot`, bumps `epoch` and sets `idle_floor_at = now`. Without the
+   upgrade, `admin_update_config(record {})` re-arms it. A run whose probe fails skips the idle
+   purge, and the next run probes again.
 2. Right away, the operator replays the key checks and retirements made since the snapshot from
    the admin journal (`admin_set_key_check`, `admin_retire_kid`; idempotent for this reason),
    restores the allow-list the latest entry since then set (`authorized` replaces the whole list),
@@ -1719,7 +1731,8 @@ runs the planned one across four servers (11).
      load kept.
    - **No active user is idle-purged.** A timer run idle-purges only after a successful probe, the
      first of which raises the floor, and the floor gives every session a full timeout. Eviction
-     at a cap is not guarded that way until that probe (4.7).
+     at a cap waits for a recent probe, and the snapshot's own is too old for that, unless the
+     snapshot was taken minutes before the load (4.7).
 5. **Runbook:** replay the rest of the `admin_*` calls made since the snapshot from the admin
    journal: the rest of the configuration, and the other purges. The runbook carries the procedure
    step by step (`docs/shared-sessions-operations.md`, 8.10).
@@ -2177,10 +2190,9 @@ principal icp reports.
      session is judged idle on activity a load may have rewound. A probe that keeps failing stops
      the idle purge along with detection; it shows only as `restore probe: …` lines in the canister
      log and a `purge_backlog_secs` that grows while idle records are overdue.
-   - Eviction at a capacity cap has no such guard: between the start after a load and the first
-     successful probe, a put at a cap can evict a session whose touches the load rewound (4.7). A
-     stored marker cannot close the window, as a load rewinds it too; only a put that probed the
-     history itself before evicting could.
+   - Eviction at a capacity cap waits for a recent probe instead (4.7): a load brings back the
+     snapshot's probe time, so puts at a cap refuse until the next probe, except after a load of a
+     snapshot taken within two purge intervals and a minute.
    - The probe costs one management-canister call per run, not yet in the cycles estimate (4.10).
 10. **Building the canister rlib natively** under `--workspace` feature unification. It builds and
     tests today; the fallback, should that break, is moving `state.rs` into its own crate.
