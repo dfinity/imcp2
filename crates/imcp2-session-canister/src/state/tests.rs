@@ -239,7 +239,7 @@ impl Fx {
         self.memory.borrow().clone()
     }
 
-    /// Loads `snapshot`, as `dfx canister snapshot load` would: the memory
+    /// Loads `snapshot`, as `icp canister snapshot restore` would: the memory
     /// rewinds, the canister version moves on.
     fn restore(&mut self, snapshot: &[u8]) {
         let memory = Rc::new(RefCell::new(snapshot.to_vec()));

@@ -26,7 +26,7 @@
 #         long as the repository's log retention; copy an entry somewhere
 #         durable if it must outlive that. A run that stopped before its
 #         "Admin call" step changed nothing, nor did a call the canister
-#         refused (Err). Once dfx has submitted the call, the IC executes it
+#         refused (Err). Once icp has submitted the call, the IC executes it
 #         whatever becomes of the run, so a run that reached that step
 #         without a final Outcome row (cancelled, timed out, failed, its
 #         runner lost; the script marks the call "submitted" before it sends
@@ -64,7 +64,7 @@
 # `staging` environment the host deploy uses: that one has no reviewers, and
 # any job running in an environment can read its secrets. Each holds:
 #   secret    SESSION_CANISTER_CONTROLLER_PEM  PEM of a controller identity of
-#                                              that canister (what `dfx identity
+#                                              that canister (what `icp identity
 #                                              export` prints). Never anywhere else.
 #   variable  SESSION_CANISTER_ID              the canister id
 # and has these protection rules, which GitHub enforces outside this file, so
@@ -82,10 +82,11 @@
 # The controller key never meets the code being deployed: the module is built
 # in the `release` job, which has no environment and a read-only token, and the
 # `apply` job that holds the key runs only this file, scripts/deploy-session-
-# canister.sh from the same (dispatch) ref, and a dfx release verified by its
-# digest. The PEM is written to a mode-600 file under RUNNER_TEMP and imported
-# as a dfx identity; both copies are removed when the job ends, whatever the
-# outcome, and neither is ever printed.
+# canister.sh from the same (dispatch) ref, and an icp CLI release verified by
+# its digest. The PEM is written to a mode-600 file under RUNNER_TEMP and
+# imported as an icp identity kept under RUNNER_TEMP too (ICP_HOME); both
+# copies are removed when the job ends, whatever the outcome, and neither is
+# ever printed.
 name: Deploy session canister
 
 run-name: >-
@@ -274,7 +275,7 @@ jobs:
 
   # Holds the controller key, so it runs nothing from the release being
   # deployed: only this file, the operations script from the same ref, and a
-  # verified dfx.
+  # verified icp CLI.
   apply:
     name: ${{ inputs.mode }} on ${{ inputs.target }}
     needs: release
@@ -287,13 +288,10 @@ jobs:
       contents: read
       actions: read  # read this run's approvals for the record
     env:
-      DFX_VERSION: 0.32.0
-      DFX_NETWORK: ic
-      # dfx 0.32 announces its own deprecation on every command, and warns
-      # about plaintext identities on mainnet; the identity here lives for one
-      # job on an ephemeral runner.
-      DFX_WARNING: -mainnet_plaintext_identity,-deprecation
-      DFX_TELEMETRY: 'off'
+      ICP_VERSION: 1.9.0
+      # Read by icp itself: every call goes to mainnet.
+      ICP_NETWORK: ic
+      ICP_TELEMETRY_DISABLED: '1'
       IDENTITY: session-canister-controller
     steps:
       # The dispatch ref, not the tag: the operations script must come from the
@@ -304,21 +302,26 @@ jobs:
           persist-credentials: false
 
       # Pinned and verified, like the PocketIC server in ci.yml: this binary
-      # signs as the controller. Digest of dfx-0.32.0-x86_64-linux.tar.gz from
-      # https://github.com/dfinity/sdk/releases/tag/0.32.0.
-      - name: Install dfx
+      # signs as the controller. Digest of
+      # icp-cli-x86_64-unknown-linux-gnu.tar.xz from
+      # https://github.com/dfinity/icp-cli/releases/tag/v1.9.0 (its .sha256).
+      # Everything icp keeps (the identity included) goes under ICP_HOME, in
+      # RUNNER_TEMP, which the last step removes.
+      - name: Install icp
         env:
-          DFX_SHA256: 218dad11e0519e11c7a310b5c7cb1eadff109bb5db1ea3432f08c870432a80fc
+          ICP_SHA256: d96a2091de6739480ea7f82f10b22b79898d9fe8a682bdedca7e1eeebf969e2e
         run: |
           set -euo pipefail
-          archive="$RUNNER_TEMP/dfx.tar.gz"
+          archive="$RUNNER_TEMP/icp-cli.tar.xz"
           curl -fsSL -o "$archive" \
-            "https://github.com/dfinity/sdk/releases/download/${DFX_VERSION}/dfx-${DFX_VERSION}-x86_64-linux.tar.gz"
-          echo "$DFX_SHA256  $archive" | sha256sum --check --strict
-          mkdir -p "$RUNNER_TEMP/dfx-bin"
-          tar -xzf "$archive" -C "$RUNNER_TEMP/dfx-bin" dfx
-          echo "$RUNNER_TEMP/dfx-bin" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/dfx-bin/dfx" --version
+            "https://github.com/dfinity/icp-cli/releases/download/v${ICP_VERSION}/icp-cli-x86_64-unknown-linux-gnu.tar.xz"
+          echo "$ICP_SHA256  $archive" | sha256sum --check --strict
+          mkdir -p "$RUNNER_TEMP/icp-bin"
+          tar -xJf "$archive" -C "$RUNNER_TEMP/icp-bin" --strip-components=1 \
+            icp-cli-x86_64-unknown-linux-gnu/icp
+          echo "$RUNNER_TEMP/icp-bin" >> "$GITHUB_PATH"
+          echo "ICP_HOME=$RUNNER_TEMP/icp-home" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/icp-bin/icp" --version
 
       - name: Fetch the verified release files
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -360,10 +363,9 @@ jobs:
             echo
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # The only step that sees the secret. dfx's first run also creates a
-      # throwaway default identity and prints its seed phrase, which has no
-      # business in a public log, so the import's output is kept back unless
-      # it fails (and then without that line).
+      # The only step that sees the secret. The import's output is kept back
+      # unless it fails (and then without any seed-phrase line), so that
+      # nothing about a key reaches the public log.
       - name: Load the controller identity
         env:
           CONTROLLER_PEM: ${{ secrets.SESSION_CANISTER_CONTROLLER_PEM }}
@@ -383,21 +385,21 @@ jobs:
           pem="$RUNNER_TEMP/controller.pem"
           ( umask 077 && printf '%s\n' "$CONTROLLER_PEM" > "$pem" )
           imported=1
-          out="$(dfx identity import --storage-mode plaintext "$IDENTITY" "$pem" 2>&1)" || imported=""
-          # dfx keeps its own copy (mode 400, removed by the last step); this
-          # one is not needed any more.
+          out="$(icp identity import "$IDENTITY" --from-pem "$pem" --storage plaintext 2>&1)" || imported=""
+          # icp keeps its own copy under ICP_HOME (removed by the last step);
+          # this one is not needed any more.
           rm -f "$pem"
           if [ -z "$imported" ]; then
             printf '%s\n' "$out" | grep -vi 'seed phrase' >&2
-            echo "::error::dfx could not import the controller PEM"
+            echo "::error::icp could not import the controller PEM"
             exit 1
           fi
-          echo "acting as $(dfx identity get-principal --identity "$IDENTITY")"
+          echo "acting as $(icp identity principal --identity "$IDENTITY")"
 
       - name: Deploy
         if: inputs.mode == 'deploy'
         env:
-          DFX_IDENTITY: ${{ env.IDENTITY }}
+          ICP_IDENTITY: ${{ env.IDENTITY }}
           # The environment's variable (see the header).
           CANISTER_ID: ${{ vars.SESSION_CANISTER_ID }}
           SESSION_CANISTER_DID: ${{ runner.temp }}/session-canister/imcp2_session.did
@@ -410,7 +412,7 @@ jobs:
       - name: Admin call
         if: inputs.mode == 'admin'
         env:
-          DFX_IDENTITY: ${{ env.IDENTITY }}
+          ICP_IDENTITY: ${{ env.IDENTITY }}
           # The environment's variable (see the header).
           CANISTER_ID: ${{ vars.SESSION_CANISTER_ID }}
           SESSION_CANISTER_DID: ${{ runner.temp }}/session-canister/imcp2_session.did
@@ -423,4 +425,4 @@ jobs:
         if: always()
         run: |
           rm -f "$RUNNER_TEMP/controller.pem"
-          rm -rf "$HOME/.config/dfx/identity/$IDENTITY"
+          rm -rf "$RUNNER_TEMP/icp-home"

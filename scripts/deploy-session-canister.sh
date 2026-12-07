@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Operates the imcp2 session canister as its controller, with dfx: the two
-# modes of .github/workflows/deploy-session-canister.yml. Also runnable by hand,
-# against any network, to rehearse on a local replica (dfx start) first.
+# Operates the imcp2 session canister as its controller, with the icp CLI: the
+# two modes of .github/workflows/deploy-session-canister.yml. Also runnable by
+# hand, against any network, to rehearse on a local network first (in an icp
+# project: `icp network start -d`, then ICP_NETWORK=local).
 #
 # deploy <module.wasm.gz> <sha256> [<git commit>]
 #   Upgrades the canister to the module, which must have the given digest:
@@ -20,8 +21,8 @@
 #   Calls one admin_* method with the argument and prints the result, failing
 #   on a typed Err. Given the digest, refuses unless that is the installed
 #   module, so the record says exactly which interface the call went to. The
-#   record marks the call submitted before dfx sends it, and adds its outcome
-#   once dfx returns: a run that dies in between still shows the call.
+#   record marks the call submitted before icp sends it, and adds its outcome
+#   once icp returns: a run that dies in between still shows the call.
 #
 # Both modes refuse unless the identity controls the canister, and append what
 # they did to $GITHUB_STEP_SUMMARY when it is set: in the workflow, an admin
@@ -30,17 +31,19 @@
 #
 # Environment:
 #   CANISTER_ID           the session canister (required)
-#   DFX_NETWORK           the network, read by dfx itself: ic, or a URL such as
-#                         http://127.0.0.1:4943 for a local replica
-#   DFX_IDENTITY          the dfx identity to act as, read by dfx itself
+#   ICP_NETWORK           the network, read by icp itself: ic, a network of the
+#                         icp project in use (local), or a URL
+#   ICP_ROOT_KEY          the root key of a network given by URL (icp's
+#                         --root-key: fetch, mainnet, or the key in hex)
+#   ICP_IDENTITY          the icp identity to act as (default: icp's default)
 #   SESSION_CANISTER_DID  .did to type the calls with (default: the canister's
 #                         own candid:service metadata)
-#   DFX                   the dfx binary (default: dfx)
+#   ICP                   the icp binary (default: icp)
 #   GITHUB_STEP_SUMMARY   where the record goes (unset: nowhere)
 
 set -euo pipefail
 
-DFX="${DFX:-dfx}"
+ICP="${ICP:-icp}"
 UPGRADE_ARG='(variant { Upgrade = null })'
 ADMIN_METHODS="admin_update_config admin_set_key_check admin_retire_kid admin_purge_sessions"
 
@@ -57,7 +60,7 @@ usage() {
 # A canister id is a 10-byte principal: five base32 groups, the last of three.
 [[ "$CANISTER_ID" =~ ^[a-z2-7]{5}(-[a-z2-7]{5}){3}-[a-z2-7]{3}$ ]] ||
   die "CANISTER_ID '$CANISTER_ID' is not a canister id"
-command -v "$DFX" >/dev/null || die "dfx not found (set DFX)"
+command -v "$ICP" >/dev/null || die "icp not found (set ICP)"
 command -v jq >/dev/null || die "jq not found"
 
 candid_args=()
@@ -65,6 +68,15 @@ if [[ -n "${SESSION_CANISTER_DID:-}" ]]; then
   [[ -f "$SESSION_CANISTER_DID" ]] || die "SESSION_CANISTER_DID: no such file: $SESSION_CANISTER_DID"
   candid_args=(--candid "$SESSION_CANISTER_DID")
 fi
+id_args=()
+[[ -z "${ICP_IDENTITY:-}" ]] || id_args=(--identity "$ICP_IDENTITY")
+net_args=()
+[[ -z "${ICP_ROOT_KEY:-}" ]] || net_args=(--root-key "$ICP_ROOT_KEY")
+
+# `icp canister <args>`, as the identity and on the network chosen above.
+icp_canister() {
+  "$ICP" canister "$@" ${id_args[@]+"${id_args[@]}"} ${net_args[@]+"${net_args[@]}"}
+}
 
 sha256() {
   if command -v sha256sum >/dev/null; then
@@ -102,15 +114,17 @@ print_verbatim() {
   fi
 }
 
-# Sets `controllers` and `installed` (the module hash in lowercase hex, or
-# "none") from `dfx canister info`, which anyone may read.
+# Sets `controllers` (space-separated) and `installed` (the module hash in
+# lowercase hex, or "none") from the canister's public information in the
+# state tree, which anyone may read.
 read_info() {
   local info
-  info="$("$DFX" canister info "$CANISTER_ID")"
-  controllers="$(sed -n 's/^Controllers: //p' <<<"$info")"
-  installed="$(sed -n 's/^Module hash: //p' <<<"$info" | tr '[:upper:]' '[:lower:]')"
+  info="$(icp_canister status "$CANISTER_ID" --public --json)" ||
+    die "could not read the public information of $CANISTER_ID"
+  controllers="$(jq -er '.controllers | select(length > 0) | join(" ")' <<<"$info")" ||
+    die "unexpected output from icp canister status --public: $info"
+  installed="$(jq -r '.module_hash // "none"' <<<"$info" | tr '[:upper:]' '[:lower:]')"
   installed="${installed#0x}"
-  [[ -n "$controllers" && -n "$installed" ]] || die "unexpected output from dfx canister info: $info"
   [[ "$installed" =~ ^[0-9a-f]{64}$ ]] || installed=none
 }
 
@@ -118,7 +132,7 @@ read_info() {
 # the stop, snapshot and install calls would fail anyway, but only after
 # doing part of the work.
 require_controller() {
-  me="$("$DFX" identity get-principal)"
+  me="$("$ICP" identity principal ${id_args[@]+"${id_args[@]}"})"
   case " $controllers " in
     *" $me "*) ;;
     *) die "the identity $me does not control $CANISTER_ID (controllers: $controllers)" ;;
@@ -126,29 +140,44 @@ require_controller() {
 }
 
 canister_status() {
-  "$DFX" canister status "$CANISTER_ID" 2>&1 | sed -n 's/^Status: //p'
+  icp_canister status "$CANISTER_ID" --json 2>/dev/null | jq -r '.status // empty' 2>/dev/null
 }
 
-# get_status as the controller, through consensus (--update), so the reply is
-# certified rather than one replica's word. Sets `status_json`.
+# A field of a reply in Candid text with every space removed: a text field
+# without its quotes, or a number without its separators and type. Only for
+# fields whose name occurs once in the reply.
+field_text() { sed -nE "s/.*[{;]$1=\"([^\"]*)\"[;}].*/\1/p" <<<"$2"; }
+field_nat() { sed -nE "s/.*[{;]$1=([0-9_]+)(:[a-z0-9]+)?[;}].*/\1/p" <<<"$2" | tr -d _; }
+
+# get_status as the controller, an update call (icp's default), so the reply
+# went through consensus rather than being one replica's word. Sets
+# `status_line`: the fields of Status the record keeps, those whose name the
+# reply holds once (Status has sessions and tombstones, but so does each of
+# its per-namespace counts).
 smoke_test() {
-  local expected_commit="$1" out commit
-  out="$("$DFX" canister call "$CANISTER_ID" get_status '(record {})' --update --output json ${candid_args[@]+"${candid_args[@]}"} </dev/null)" ||
+  local expected_commit="$1" out compact commit name value
+  out="$(icp_canister call "$CANISTER_ID" get_status '(record {})' --output candid ${candid_args[@]+"${candid_args[@]}"} </dev/null)" ||
     die "get_status failed"
-  status_json="$(jq -ce 'if type == "object" and has("Ok") then .Ok | {version, git_commit, epoch, sessions, tombstones, head, cycle_balance, stable_memory_bytes} else error("not Ok") end' <<<"$out" 2>/dev/null)" || {
+  compact="$(tr -d '[:space:]' <<<"$out")"
+  if [[ "$compact" != '(variant{Ok=record{'* ]]; then
     print_verbatim "$out"
     die "get_status did not answer Ok"
-  }
-  commit="$(jq -r '.git_commit' <<<"$status_json")"
+  fi
+  commit="$(field_text git_commit "$compact")"
+  status_line="version $(field_text version "$compact"), git_commit $commit"
+  for name in epoch head cycle_balance stable_memory_bytes; do
+    value="$(field_nat "$name" "$compact")"
+    status_line+=", $name ${value:-?}"
+  done
   if [[ -n "$expected_commit" && "$commit" != "$expected_commit" ]]; then
     die "get_status reports commit $commit, expected $expected_commit"
   fi
-  echo "get_status: $status_json"
+  echo "get_status: $status_line"
 }
 
 cmd_deploy() {
   [[ $# -ge 2 && $# -le 3 ]] || usage
-  local wasm="$1" want commit="${3:-}" got before snapshots count snapshot_id
+  local wasm="$1" want commit="${3:-}" got before snapshots count created snapshot_id
   want="$(tr '[:upper:]' '[:lower:]' <<<"$2")"
 
   [[ "$want" =~ ^[0-9a-f]{64}$ ]] || die "the expected digest is not a sha256: '$2'"
@@ -177,11 +206,11 @@ cmd_deploy() {
     echo "module $want is already installed: no stop, snapshot or upgrade"
     if [[ "$(canister_status)" != Running ]]; then
       echo "the canister is not running; starting it"
-      "$DFX" canister start "$CANISTER_ID"
+      icp_canister start "$CANISTER_ID"
     fi
     smoke_test "$commit"
     summary "| Outcome | already installed; nothing upgraded |" \
-      "| get_status | \`$status_json\` |" ""
+      "| get_status | $status_line |" ""
     return 0
   fi
 
@@ -190,54 +219,57 @@ cmd_deploy() {
   # dropped connection) can leave the canister Stopping or Stopped, and a
   # start cancels either.
   trap 'restart_after_failure $?' EXIT
-  "$DFX" canister stop "$CANISTER_ID"
+  icp_canister stop "$CANISTER_ID"
 
   # Keep exactly one deploy snapshot: replace it, or take the first. More than
   # one means someone took one by hand (a DR snapshot, say), and which to
-  # overwrite is not this script's call. (dfx prints the list on stderr.)
-  snapshots="$("$DFX" canister snapshot list "$CANISTER_ID" 2>&1)"
-  count="$(grep -cE '^[0-9a-f]+:' <<<"$snapshots" || true)"
+  # overwrite is not this script's call.
+  # (JSON: icp's --quiet listing still prints the human-readable one too.)
+  snapshots="$(icp_canister snapshot list "$CANISTER_ID" --json | jq -r '.snapshots[].snapshot_id')" ||
+    die "could not list the snapshots"
+  count="$(grep -cE '^[0-9a-f]+$' <<<"$snapshots" || true)"
   case "$count" in
     0)
-      "$DFX" canister snapshot create "$CANISTER_ID"
+      created="$(icp_canister snapshot create "$CANISTER_ID" --json)"
       ;;
     1)
-      snapshot_id="$(grep -oE '^[0-9a-f]+' <<<"$snapshots")"
-      echo "replacing snapshot $snapshot_id"
-      "$DFX" canister snapshot create "$CANISTER_ID" --replace "$snapshot_id"
+      echo "replacing snapshot $snapshots"
+      created="$(icp_canister snapshot create "$CANISTER_ID" --replace "$snapshots" --json)"
       ;;
     *)
-      printf '%s\n' "$snapshots" >&2
-      die "$CANISTER_ID has $count snapshots; delete the ones no longer needed (dfx canister snapshot delete) so that one is left for this deploy to replace"
+      icp_canister snapshot list "$CANISTER_ID" >&2 || true
+      die "$CANISTER_ID has $count snapshots; delete the ones no longer needed (icp canister snapshot delete) so that one is left for this deploy to replace"
       ;;
   esac
-  snapshots="$("$DFX" canister snapshot list "$CANISTER_ID" 2>&1 | grep -E '^[0-9a-f]+:' || true)"
-  echo "$snapshots"
+  snapshot_id="$(jq -r '.snapshot_id // empty' <<<"$created")"
+  [[ "$snapshot_id" =~ ^[0-9a-f]+$ ]] || die "unexpected output from icp canister snapshot create: $created"
+  echo "snapshot $snapshot_id taken"
 
-  # stdin from /dev/null: should dfx ask anything (an interface compatibility
-  # warning, say), the answer is no, and the deploy stops.
-  "$DFX" canister install "$CANISTER_ID" --mode upgrade --wasm "$wasm" --argument "$UPGRADE_ARG" </dev/null
-  "$DFX" canister start "$CANISTER_ID"
+  # stdin from /dev/null: should icp find anything to confirm (an interface
+  # that is not compatible with the installed one, say), it refuses rather
+  # than asks, and the deploy stops.
+  icp_canister install "$CANISTER_ID" --mode upgrade --wasm "$wasm" --args "$UPGRADE_ARG" </dev/null
+  icp_canister start "$CANISTER_ID"
   trap - EXIT
 
   read_info
   [[ "$installed" == "$want" ]] || die "the canister reports module $installed after the upgrade, expected $want"
   smoke_test "$commit"
   echo "upgraded $CANISTER_ID: $before -> $want"
-  summary "| Snapshot (taken before the upgrade) | \`$(head -n 1 <<<"$snapshots")\` |" \
+  summary "| Snapshot (taken before the upgrade) | \`$snapshot_id\` |" \
     "| Module after | \`$installed\` |" \
     "| Outcome | upgraded and running |" \
-    "| get_status | \`$status_json\` |" ""
+    "| get_status | $status_line |" ""
 }
 
 restart_after_failure() {
   local rc="$1"
   [[ "$rc" -ne 0 ]] || return 0
   echo "deploy-session-canister: failed once $CANISTER_ID was being stopped; starting it again on the module it now runs" >&2
-  if "$DFX" canister start "$CANISTER_ID"; then
+  if icp_canister start "$CANISTER_ID"; then
     summary "| Outcome | **failed** (exit $rc); canister started again on the module it now runs |"
   else
-    echo "deploy-session-canister: could not start $CANISTER_ID: start it by hand (dfx canister start)" >&2
+    echo "deploy-session-canister: could not start $CANISTER_ID: start it by hand (icp canister start)" >&2
     summary "| Outcome | **failed** (exit $rc); the canister could **not** be started again |"
   fi
 }
@@ -262,7 +294,7 @@ cmd_admin() {
   echo "calling $method on $CANISTER_ID (module $installed) as $me with:"
   print_verbatim "$arg"
 
-  # Recorded before the call: once dfx has submitted it, the IC executes the
+  # Recorded before the call: once icp has submitted it, the IC executes the
   # call whatever becomes of this run (cancelled, timed out, its runner lost),
   # so a summary that ends here says the call may have taken effect. The
   # runbook's journal replay inspects such a run, as it does a failed call.
@@ -274,12 +306,12 @@ cmd_admin() {
     "| Outcome | submitted; if no later outcome row follows, inspect |"
 
   set +e
-  out="$("$DFX" canister call "$CANISTER_ID" "$method" "$arg" --update ${candid_args[@]+"${candid_args[@]}"} </dev/null)"
+  out="$(icp_canister call "$CANISTER_ID" "$method" "$arg" --output candid ${candid_args[@]+"${candid_args[@]}"} </dev/null)"
   rc=$?
   set -e
   compact="$(tr -d '[:space:]' <<<"$out")"
   if [[ $rc -ne 0 ]]; then
-    outcome="call failed (dfx exit $rc; see the log)"
+    outcome="call failed (icp exit $rc; see the log)"
   elif [[ "$compact" == '(variant{Ok='* ]]; then
     outcome="Ok"
   elif [[ "$compact" == '(variant{Err='* ]]; then

@@ -4,7 +4,7 @@
 #
 #   build-out/session-canister/
 #     imcp2-session-canister.wasm.gz         the module to install
-#     imcp2-session-canister.wasm.gz.sha256  its digest (what `dfx canister info` shows)
+#     imcp2-session-canister.wasm.gz.sha256  its digest (the module hash icp canister status shows)
 #     imcp2_session.did                      the interface it implements
 #     build-info.txt                         toolchain versions and GIT_SHA
 #
@@ -161,7 +161,7 @@ if [[ "$expected" != "$actual" ]]; then
 fi
 
 # ic-wasm's own check, which also refuses any export not accounted for: the
-# lifecycle hooks, the timer entry points, and dfx's candid extraction hook are
+# lifecycle hooks, the timer entry points, and the candid extraction hook are
 # the only non-method exports this canister may have.
 cat >"$WORK/hidden.txt" <<'EOF'
 canister_init
