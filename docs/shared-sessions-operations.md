@@ -3,10 +3,10 @@
 Status: **draft**, for release 0.9.0, in review (dfinity/imcp2#244).
 
 This runbook is for the on-call engineer who runs imcp2 on the staging and production hosts and
-operates the session canister. It assumes you know `dfx` and systemd, but not this design. The
-design record is [scoping-shared-sessions.md](scoping-shared-sessions.md). The host deploy is
-described in [deploy/native/README.md](../deploy/native/README.md), and the canister workflow in
-the header of [deploy-session-canister.yml](../.github/workflows/deploy-session-canister.yml).
+operates the session canister. It assumes you know `icp` (the ICP CLI) and systemd, but not this
+design. The design record is [scoping-shared-sessions.md](scoping-shared-sessions.md). The host
+deploy is described in [deploy/native/README.md](../deploy/native/README.md), and the canister
+workflow in the header of [deploy-session-canister.yml](../.github/workflows/deploy-session-canister.yml).
 
 Everything this runbook describes exists in the code: the canister, its reproducible build, the
 release assets, the `deploy-session-canister.yml` workflow, the staging host's systemd drop-in, and
@@ -81,7 +81,7 @@ or an owner can settle: a measurement, an ownership decision, a threshold.
 | Variable | Meaning | Default |
 |---|---|---|
 | `IMCP2_SHARED_CANISTER_ID` | Turns shared mode on: the session canister's id. It must be a canister id; the anonymous, management (`aaaaa-aa`) and self-authenticating principals are refused. Unset, imcp2 behaves as before. | unset |
-| `IMCP2_SHARED_IDENTITY_PEM_FILE` | This node's identity for the canister, one per node, on the allow-list ([3.2](#32-generate-one-identity-per-node)). An unencrypted secp256k1 key (`EC PRIVATE KEY` as `openssl ecparam` or dfx write it, or PKCS#8 `PRIVATE KEY`) or Ed25519 key (PKCS#8, as `openssl genpkey -algorithm ed25519` writes it). Encrypted keys, other curves (P-256 included) and algorithms, and files with more than one private key are refused. | required in shared mode |
+| `IMCP2_SHARED_IDENTITY_PEM_FILE` | This node's identity for the canister, one per node, on the allow-list ([3.2](#32-generate-one-identity-per-node)). An unencrypted secp256k1 key (`EC PRIVATE KEY` as `openssl ecparam` writes it, or PKCS#8 `PRIVATE KEY` as `icp identity export` does) or Ed25519 key (PKCS#8, as `openssl genpkey -algorithm ed25519` writes it). Encrypted keys, other curves (P-256 included) and algorithms, and files with more than one private key are refused. | required in shared mode |
 | `IMCP2_SHARED_KEYS_FILE` (preferred) | A file holding the keyring ([4.1](#41-generate-a-key-and-the-keyring)). | exactly one of the two |
 | `IMCP2_SHARED_KEYS` | The keyring inline, e.g. `2:<base64>,1:<base64>`. Prefer the file: processes running as the same user can read each other's environment. Setting both is an error. | |
 | `IMCP2_SHARED_IC_URL` | The IC API endpoint the node calls the canister through: an `http://` or `https://` URL with a host. | `https://icp-api.io` |
@@ -207,7 +207,7 @@ gh workflow run deploy-session-canister.yml --ref main \
   deploy run, or compare the module hash with the releases' `.sha256` assets:
 
   ```sh
-  dfx canister info <CANISTER_ID> --network ic   # "Module hash:"
+  icp canister status <CANISTER_ID> -n ic --public   # "Module hash:"
   ```
 
 **The admin journal.** Every `admin_*` call goes through this workflow, so that its run history
@@ -237,24 +237,20 @@ gh run view <RUN_ID> --attempt <N> --json jobs \
     `session-canister-<target>`.
   - `<NODE_n_PRINCIPAL>` is a node identity's principal.
   - `<TAG>` is a release tag.
-- **Who can run the `dfx` commands.** They run as a **controller** unless marked *anyone*. The CI
+- **Who can run the `icp` commands.** They run as a **controller** unless marked *anyone*. The CI
   controller key never leaves its GitHub environment, so commands you run by hand use the
-  break-glass controller ([3.4](#34-set-the-freezing-threshold-and-the-controllers)).
-- **dfx version.** The workflow pins dfx 0.32.0. The commands here were rehearsed on dfx 0.27.0
-  against a local replica, so without `--network ic`. That rehearsal is how 3.5 gained its
-  `dfx build`: as first written, without it, the install failed. Every flag they use was checked
-  against the 0.32.0 sources: `canister create` (`--with-cycles`, `--subnet`, `--subnet-type`),
-  `update-settings`, `install`, `call` (`--update`, `--output json`, `--candid`), `snapshot`
-  (`create --replace`, `list`, `load`, `delete`), `logs`, `cycles` and `ledger top-up`, and
-  `identity import --storage-mode`; `dfx build` is given no flag but `--network`. Use dfx 0.32.0
-  for the manual commands too.
-- **Two dfx 0.27 limits** met in the local rehearsal (not checked on 0.32.0):
-  - it cannot import a PKCS#8 secp256k1 PEM ("missing data"); generate node keys as in 3.2, which
-    writes the SEC1 form both dfx and imcp2 read;
-  - its local replica (`dfx start`, with PocketIC 9) cannot serve imcp2's ic-agent 0.49, which
-    needs the `/api/v4/…/call` and `/api/v3/…/query` endpoints. To rehearse with nodes locally,
-    run a PocketIC 15 server and its HTTP gateway (or icp-cli), and point dfx and
-    `IMCP2_SHARED_IC_URL` at that gateway, with `IMCP2_SHARED_FETCH_ROOT_KEY=1`.
+  break-glass controller ([3.4](#34-set-the-freezing-threshold-and-the-controllers)), as icp's
+  default identity or with `--identity <NAME>`.
+- **icp version.** The workflow pins icp 1.9.0; use 1.9.0 or later for the manual commands too.
+  `-n ic` targets mainnet. A call is an update unless it says `--query`, and is typed by the
+  canister's own interface (its `candid:service` metadata). `icp canister install` is the
+  exception: it sends its `--args` as written (3.5).
+- **Rehearsed with icp 1.9.0** on a local network (`icp network start -d` in a directory holding
+  an `icp.yaml`, then `-n local`): 3.2, 3.3 (`--detached`), 3.5, and both modes of
+  `deploy-session-canister.sh` (an upgrade, a re-run, a downgrade replacing the snapshot, the
+  refusal at two snapshots, and admin calls answering `Ok` and `Err`). The other flags were
+  checked against icp's help and sources: `settings update`, `top-up`, `cycles mint`, `logs` and
+  `snapshot restore`.
 
 ## 3. Creating the canister
 
@@ -267,9 +263,8 @@ published ([4.3](#43-publish-the-key-check)) and the nodes are enabled ([5.2](#5
   subnet costs about 2.6 times more.
 - **Trust.** The canister's state is visible to the node operators of its subnet. Without the
   keyring they still cannot open a record.
-- **Record the choice.** Write down the subnet id: every later procedure assumes this one
-  canister. `dfx ledger show-subnet-types --network ic` lists the subnet types; `--subnet` below
-  pins a specific subnet instead.
+- **Record the choice.** Write down the subnet id (the ICP dashboard lists the subnets): every
+  later procedure assumes this one canister. `--subnet` below pins it.
 
 <!-- TODO(reconcile): ownership decision. Which subnet staging and prod use (design record, 13 item 12). -->
 
@@ -281,10 +276,10 @@ purged, on its own ([8.6](#86-stolen-node-identity)). For each node:
 ```sh
 umask 077
 openssl ecparam -name secp256k1 -genkey -noout -out node-<NAME>.pem
-# Read its principal, then drop dfx's copy of the key.
-dfx identity import --storage-mode plaintext imcp2-node-<NAME> node-<NAME>.pem
-dfx identity get-principal --identity imcp2-node-<NAME>
-dfx identity remove imcp2-node-<NAME>
+# Read its principal, then drop icp's copy of the key.
+icp identity import imcp2-node-<NAME> --from-pem node-<NAME>.pem --storage plaintext
+icp identity principal --identity imcp2-node-<NAME>
+icp identity delete imcp2-node-<NAME>
 ```
 
 Note each principal. The PEM goes to its node only ([4.2](#42-deploy-a-keyring-and-an-identity-to-a-node)).
@@ -292,36 +287,29 @@ Never make a node identity a controller: a controller can call every `admin_*` m
 download the canister's state in a snapshot.
 
 - **imcp2 reads this file as is.** It loads the SEC1 `EC PRIVATE KEY` that `openssl ecparam`
-  writes (with or without an `EC PARAMETERS` block) to the same principal dfx reports.
-- **imcp2 also tells you the principal.** A node started with the PEM logs it at startup
-  (`node_principal=…`), and its `/version` shows it as `shared.node_principal`, so you can check a
-  node's identity without dfx.
+  writes (with or without an `EC PARAMETERS` block), and the PKCS#8 key `icp identity export`
+  writes, to the same principal icp reports.
+- **imcp2 also tells you the principal.** `imcp2 shared-config-check` prints it, a node started
+  with the PEM logs it at startup (`node_principal=…`), and its `/version` shows it as
+  `shared.node_principal`, so you can check a node's identity without icp.
 - **Ed25519 works too:** `openssl genpkey -algorithm ed25519 -out node-<NAME>.pem` (PKCS#8). Not
   P-256: imcp2 refuses an EC key on any curve but secp256k1.
 
 ### 3.3 Create and fund the canister
 
-`dfx canister create` needs a project, so work in a throwaway directory that holds the release's
-module:
+Work in a directory that holds the release's module; no icp project is needed:
 
 ```sh
 mkdir session-canister-<TARGET> && cd session-canister-<TARGET>
 gh release download <TAG> --repo dfinity/imcp2 \
   --pattern 'imcp2-session-canister.wasm.gz*' --pattern imcp2_session.did
 sha256sum -c imcp2-session-canister.wasm.gz.sha256   # macOS: shasum -a 256 -c
-cat > dfx.json <<'EOF'
-{ "canisters": { "imcp2_session": { "type": "custom",
-  "wasm": "imcp2-session-canister.wasm.gz", "candid": "imcp2_session.did" } } }
-EOF
-dfx cycles balance --network ic       # fund it with: dfx cycles convert --amount <ICP> --network ic
-dfx canister create imcp2_session --network ic --with-cycles 20T --subnet <SUBNET_ID>
-dfx canister id imcp2_session --network ic   # this is <CANISTER_ID>
+icp cycles balance -n ic        # fund it with: icp cycles mint --cycles 20t -n ic (from ICP)
+icp canister create --detached -n ic --cycles 20t --subnet <SUBNET_ID>   # prints <CANISTER_ID>
 ```
 
-- **The subnet.** Leave `--subnet` out for a random application subnet, or use
-  `--subnet-type <TYPE>`.
-- **The fee.** `--with-cycles` includes the creation fee, so the canister starts slightly below
-  20 T.
+- **The subnet.** Leave `--subnet` out for an application subnet the IC picks.
+- **The fee.** `--cycles` includes the creation fee, so the canister starts slightly below 20 T.
 - **Use a release's module.** Then the workflow's admin mode can name that release.
 - **Check the digest yourself if you like.** A checkout of the tag rebuilds the module to the same
   digest:
@@ -335,10 +323,9 @@ dfx canister id imcp2_session --network ic   # this is <CANISTER_ID>
 ### 3.4 Set the freezing threshold and the controllers
 
 ```sh
-# 90 days, in seconds.
-dfx canister update-settings <CANISTER_ID> --network ic --freezing-threshold 7776000
-dfx canister update-settings <CANISTER_ID> --network ic --add-controller <CI_CONTROLLER_PRINCIPAL>
-dfx canister status <CANISTER_ID> --network ic   # check controllers, freezing threshold, balance
+icp canister settings update <CANISTER_ID> -n ic --freezing-threshold 90d
+icp canister settings update <CANISTER_ID> -n ic --add-controller <CI_CONTROLLER_PRINCIPAL>
+icp canister status <CANISTER_ID> -n ic   # check controllers, freezing threshold, cycles
 ```
 
 The canister has two kinds of controller:
@@ -357,20 +344,20 @@ The first install is manual. `deploy-session-canister.sh` refuses an empty canis
 only upgrades. Run it in the 3.3 directory:
 
 ```sh
-dfx build imcp2_session --network ic
-dfx canister install imcp2_session --network ic --mode install \
-  --argument '(variant { Init = record { authorized = opt vec { principal "<NODE_1_PRINCIPAL>"; principal "<NODE_2_PRINCIPAL>" } } })'
-dfx canister info <CANISTER_ID> --network ic   # Module hash: the release's .sha256
-dfx canister call <CANISTER_ID> get_status '(record {})' --network ic
+icp canister install <CANISTER_ID> -n ic --mode install --wasm imcp2-session-canister.wasm.gz \
+  --args '(variant { Init = record { authorized = opt vec { principal "<NODE_1_PRINCIPAL>"; principal "<NODE_2_PRINCIPAL>" } } })'
+icp canister status <CANISTER_ID> -n ic --public   # Module hash: the release's .sha256
+icp canister call <CANISTER_ID> get_status '(record {})' -n ic
 ```
 
-- **Build first.** `dfx canister install` by canister name refuses until `dfx build` has run
-  ("The canister must be built before install"). For a `custom` canister the build compiles
-  nothing: it copies the release's `.wasm.gz` into `.dfx/` byte for byte, so the installed module
-  hash still equals the release's `.sha256`, which the workflow's admin mode checks.
-- **Typing.** Installing by the project's canister name types the argument against
-  `imcp2_session.did`.
-- **Never reinstall.** Do not run `dfx canister install --mode reinstall` on this canister, now
+- **The module as released.** icp installs the `.wasm.gz` byte for byte, so the module hash
+  equals the release's `.sha256`, which the workflow's admin mode checks.
+- **Typing.** `icp canister install` sends `--args` as written: it does not type them against
+  the interface, as a call does. So give every number its type, as Appendix B does:
+  `idle_timeout_secs = opt (604800 : nat64)`. An untyped `opt 604800` would arrive as an `int`,
+  which the canister reads as `null` inside an `opt`, so that setting would silently keep its
+  default.
+- **Never reinstall.** Do not run `icp canister install --mode reinstall` on this canister, now
   or later; a wrong `Init` is fixed with `admin_update_config` (6). A reinstall wipes the store
   (records, key checks, retirements) and starts the epoch again at 0. The nodes rebuild their
   mirrors only when the epoch changes, which a reinstall does only if a snapshot load had moved
@@ -418,7 +405,7 @@ can read its secrets. Leave `IMCP2_SHARED_CANISTER_ID` on `staging` unset until 
   subnet. It excludes the history probe, one management-canister call per timer run (about 43 000
   a month at the 60 s default).
 - **The freeze line.** A canister freezes when its balance falls below what it would burn idle
-  during the freezing threshold. `dfx canister status` shows *Idle cycles burned per day*;
+  during the freezing threshold. `icp canister status` shows *Idle cycles burned per day*;
   90 times that is the line.
 
 <!-- TODO(reconcile): staging measurement. The cycles estimate predates any node running against a canister; re-measure it on the staging canister, the history probe included. -->
@@ -513,8 +500,8 @@ Then publish it with the workflow:
 | `method` | `admin_set_key_check` |
 | `argument` | the printed line, e.g. `(record { kid = 2 : nat8; check = blob "\79\fb\95\75\ed\18\e1\c5\09\c1\bc\27\e1\a7\e2\77" }) /* fingerprint 79fb9575ed18e1c5 */` |
 
-By hand, as a controller: `dfx canister call <CANISTER_ID> admin_set_key_check '<the printed
-line>' --network ic` (then record it in the journal, 2.3).
+By hand, as a controller: `icp canister call <CANISTER_ID> admin_set_key_check '<the printed
+line>' -n ic` (then record it in the journal, 2.3).
 
 What the canister does with it:
 
@@ -712,7 +699,7 @@ Every change is an `admin_update_config` run of the workflow (admin mode).
 - **The current configuration** is in `get_status` (`config`):
 
   ```sh
-  dfx canister call <CANISTER_ID> get_status '(record {})' --network ic
+  icp canister call <CANISTER_ID> get_status '(record {})' -n ic
   ```
 
 | Field | Default | Allowed |
@@ -838,7 +825,8 @@ Run the workflow with `tag` = the release to install, `target`, `mode` = `deploy
    1. stop;
    2. snapshot, replacing the previous deploy snapshot (it keeps the sealed records of that
       moment, even after the canister purges them, until the next deploy replaces it);
-   3. `install --mode upgrade --argument '(variant { Upgrade = null })'`;
+   3. `icp canister install --mode upgrade --args '(variant { Upgrade = null })'`, which refuses
+      a module whose interface is not compatible with the installed one;
    4. start;
    5. check the module hash, and that `get_status` reports the tag's commit.
 
@@ -846,7 +834,7 @@ Run the workflow with `tag` = the release to install, `target`, `mode` = `deploy
 
 - **The module is already installed:** nothing is stopped, snapshotted or upgraded.
 - **The canister has more than one snapshot:** delete the ones you no longer need with
-  `dfx canister snapshot delete`.
+  `icp canister snapshot delete <CANISTER_ID> <SNAPSHOT_ID> -n ic`.
 - **The canister is empty:** the first install is 3.5.
 - **A prod deploy of an `rc-*` tag** is allowed, with a warning.
 
@@ -855,7 +843,7 @@ then runs. A failed upgrade keeps the previous module. If the summary says the c
 **not** be started again:
 
 ```sh
-dfx canister start <CANISTER_ID> --network ic
+icp canister start <CANISTER_ID> -n ic
 ```
 
 **While the canister is stopped:**
@@ -937,15 +925,15 @@ unavailable…" before anything was spent, "We couldn't save your sign-in just n
 **Check:**
 
 ```sh
-dfx canister status <CANISTER_ID> --network ic   # Status: Running / Stopping / Stopped
-dfx canister logs <CANISTER_ID> --network ic
+icp canister status <CANISTER_ID> -n ic   # Status: Running / Stopping / Stopped
+icp canister logs <CANISTER_ID> -n ic
 ```
 
 Also check whether a deploy run is in progress: it stops the canister on purpose.
 
 **Fix:**
 
-- **Stopped outside a deploy:** `dfx canister start <CANISTER_ID> --network ic`.
+- **Stopped outside a deploy:** `icp canister start <CANISTER_ID> -n ic`.
 - **Running but unreachable from every node:** suspect the subnet or the boundary nodes.
 - **Down on one node only:** see 8.3.
 
@@ -959,16 +947,16 @@ themselves. Their logs say `fetching the session feed failed` (warn) meanwhile; 
 - Updates fail and queries still work.
 - `imcp2_shared_up` drops to 0 within 6 minutes.
 - Sign-ins fail at redeem and token; `/mcp` keeps working through queries.
-- `dfx canister status` shows the balance and the threshold.
+- `icp canister status` shows the balance (*Cycles*) and the threshold.
 
 **Low cycles:** `max(imcp2_shared_canister_cycles)` is below 3 T.
 
 **Fix either one** by topping up. Anyone can, no controller needed:
 
 ```sh
-dfx cycles top-up <CANISTER_ID> 20T --network ic       # from your cycles ledger balance
-dfx ledger top-up <CANISTER_ID> --amount <ICP> --network ic   # or mint from ICP
-dfx canister status <CANISTER_ID> --network ic
+icp canister top-up <CANISTER_ID> --amount 20t -n ic   # from your cycles ledger balance
+icp cycles mint --cycles 20t -n ic                      # first, to mint that balance from ICP
+icp canister status <CANISTER_ID> -n ic                 # as a controller: the new Cycles
 ```
 
 A frozen canister unfreezes once its balance is back above the threshold. Nodes see `up` return
@@ -1044,7 +1032,7 @@ verification until a retry succeeds.
 check: its first 8 bytes, in hex, are the fingerprint.
 
 ```sh
-dfx canister call <CANISTER_ID> get_key_checks '(record {})' --network ic
+icp canister call <CANISTER_ID> get_key_checks '(record {})' -n ic
 ```
 
 **Fix the node, not the canister.** Copy the keyring from the master copy, install it (4.2),
@@ -1116,7 +1104,7 @@ large `admin_purge_sessions`.
 `restore probe: canister_info failed: …` or `restore probe: unreadable canister_info reply: …`.
 
 ```sh
-dfx canister logs <CANISTER_ID> --network ic
+icp canister logs <CANISTER_ID> -n ic
 ```
 
 **A failing probe holds the idle purge back.** A run whose history probe fails cannot rule out a
@@ -1176,7 +1164,7 @@ Steps:
    *Module before*):
 
    ```sh
-   dfx canister snapshot list <CANISTER_ID> --network ic
+   icp canister snapshot list <CANISTER_ID> -n ic
    ```
 
 2. **Pick the journal entries to replay, before the load:** step 5 replays the key entries and
@@ -1189,7 +1177,7 @@ Steps:
    - **Inspect** a run whose last outcome is `call failed` or `unrecognized reply`, and a run that
      reached its *Admin call* step but has no final outcome (cancelled, timed out, failed, or its
      runner lost): its summary's last *Outcome* row says `submitted`, or it has no *Admin call*
-     section at all. `gh run view <RUN_ID> --verbose` lists the steps a run reached. Once dfx has
+     section at all. `gh run view <RUN_ID> --verbose` lists the steps a run reached. Once icp has
      submitted a call, the IC executes it whatever becomes of the run, so such a call may or may
      not have taken effect: compare its intent with `get_status` and `get_key_checks` now, while
      they still show the state the run left (after the load they show the snapshot's), or simply
@@ -1208,10 +1196,10 @@ Steps:
 3. **Load it:**
 
    ```sh
-   dfx canister stop <CANISTER_ID> --network ic
-   dfx canister snapshot load <CANISTER_ID> <SNAPSHOT_ID> --network ic
-   dfx canister start <CANISTER_ID> --network ic
-   dfx canister info <CANISTER_ID> --network ic    # Module hash: the snapshot's release
+   icp canister stop <CANISTER_ID> -n ic
+   icp canister snapshot restore <CANISTER_ID> <SNAPSHOT_ID> -n ic
+   icp canister start <CANISTER_ID> -n ic
+   icp canister status <CANISTER_ID> -n ic --public   # Module hash: the snapshot's release
    ```
 
 4. **Run the workflow right away:** admin mode, `tag` = the snapshot's release, method
@@ -1273,7 +1261,7 @@ Steps:
    deploy replaces the loaded snapshot with one of the restored state.
 
 **Snapshots taken by hand.** Take them only with the canister stopped
-(`dfx canister snapshot create <CANISTER_ID> --network ic`). Delete them before the next deploy,
+(`icp canister snapshot create <CANISTER_ID> -n ic`). Delete them before the next deploy,
 which refuses to run with more than one snapshot. Each snapshot is about the size of stable memory:
 about 106 MiB for an empty canister.
 
@@ -1408,11 +1396,11 @@ nodes that adopt the session later, to serve `/mcp`, log them at `debug`.
 
 | Command | Who | Shows |
 |---|---|---|
-| `dfx canister info <CANISTER_ID> --network ic` | anyone | controllers, module hash |
-| `dfx canister status <CANISTER_ID> --network ic` | controller | running status, balance, freezing threshold, idle burn, memory |
-| `dfx canister call <CANISTER_ID> get_status '(record {})' --network ic` | controller, or an allow-listed node | version, commit, config, sessions and tombstones per namespace, head, epoch, idle floor, key checks, per-caller statistics, purge job, counters, purge backlog, cycles, stable memory |
-| `dfx canister call <CANISTER_ID> get_key_checks '(record {})' --network ic` | controller, or an allow-listed node | published checks, retired kids, version |
-| `dfx canister logs <CANISTER_ID> --network ic` | controller | install and upgrade lines, purge runs, restore probes and detections |
+| `icp canister status <CANISTER_ID> -n ic --public` | anyone | controllers, module hash |
+| `icp canister status <CANISTER_ID> -n ic` | controller | running status, balance, freezing threshold, idle burn, memory |
+| `icp canister call <CANISTER_ID> get_status '(record {})' -n ic` | controller, or an allow-listed node | version, commit, config, sessions and tombstones per namespace, head, epoch, idle floor, key checks, per-caller statistics, purge job, counters, purge backlog, cycles, stable memory |
+| `icp canister call <CANISTER_ID> get_key_checks '(record {})' -n ic` | controller, or an allow-listed node | published checks, retired kids, version |
+| `icp canister logs <CANISTER_ID> -n ic` | controller | install and upgrade lines, purge runs, restore probes and detections |
 
 The canister has no HTTP interface and no public metrics. The nodes' `imcp2_shared_canister_*`
 gauges are the way to watch it continuously.
@@ -1430,7 +1418,7 @@ Its log lines:
   long stop or freeze (8.2).
 
 An update call refused by `inspect_message` fails with the trap message `inspect_message: <caller>
-may not call <method>` (error code `IC0503`): that is what dfx shows when, say, a non-controller
+may not call <method>` (error code `IC0503`): that is what icp shows when, say, a non-controller
 calls an `admin_*` method or a stranger calls `get_status`. Only the two query methods
 (`get_sessions_non_replicated`, `list_changes_non_replicated`) reach the method from a caller not
 on the allow-list, and answer `Err = record { err_code = 1; err_case = opt variant { Unauthorized
@@ -1504,7 +1492,7 @@ correctly when nothing types it against the `.did`.
 - **Every field is required.** Candid drops record fields a type does not declare, so with optional
   fields a misspelled one (`namspace`) would silently have purged more: everything, if it was the
   only one. As required variants, a misspelled or missing field, or a misspelled tag, is refused by
-  dfx before the call is made. Purging everything has to be written out, every field `Any`.
+  icp before the call is made. Purging everything has to be written out, every field `Any`.
 - `kid` is matched against byte 2 of the sealed envelope.
 - Namespaces appear in `get_status` `per_namespace`.
 - `created_from` and `created_to` are inclusive: they match sessions created at or after, and at or

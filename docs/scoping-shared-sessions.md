@@ -479,13 +479,13 @@ expired.
   key range), `kid` (envelope byte 2), `opened_by`, `created_from` and `created_to` (inclusive
   bounds: `created_at ≥ created_from`, `created_at ≤ created_to`). Each is a required
   `variant { Any; Is : T }` (`Match<T>`), and all `Any` purges everything.
-- **Why required variants.** Candid drops record fields a type does not declare, and dfx annotates a
-  textual argument with the canister's published interface before sending it. With optional fields,
-  a misspelled one silently became "no constraint": alone it purged every session, next to correct
-  fields it widened the purge. Now a misspelled or missing field, or a misspelled tag, is refused
-  before the call is made and when it is decoded (`a_misspelled_or_missing_purge_field_is_refused`
-  runs the arguments through the annotation dfx applies). The stored job keeps `Any` as absent and
-  `Is` as present, the layout an optional filter had.
+- **Why required variants.** Candid drops record fields a type does not declare, and the icp CLI
+  encodes a textual argument with the canister's published interface before sending it. With
+  optional fields, a misspelled one silently became "no constraint": alone it purged every session,
+  next to correct fields it widened the purge. Now a misspelled or missing field, or a misspelled
+  tag, is refused before the call is made and when it is decoded
+  (`a_misspelled_or_missing_purge_field_is_refused` encodes the arguments as icp does). The stored
+  job keeps `Any` as absent and `Is` as present, the layout an optional filter had.
 - **One job at a time.** Starting another while one runs is refused with `PurgeInProgress` (code
   30).
 - The timer works through it from a cursor (4.6), and the first step runs right away.
@@ -1413,7 +1413,7 @@ value counts as unset everywhere.
 | Variable | Rule | Default |
 |---|---|---|
 | `IMCP2_SHARED_CANISTER_ID` | Turns shared mode on. A canister id (an opaque principal): anonymous, `aaaaa-aa` and self-authenticating principals are refused. | unset: sharing off |
-| `IMCP2_SHARED_IDENTITY_PEM_FILE` | This node's identity, one per node, unencrypted: secp256k1 as SEC1 `EC PRIVATE KEY` (with or without an `EC PARAMETERS` block) or PKCS#8, or Ed25519 as PKCS#8 (v1, or the v2 form early dfx releases wrote). Refused: an encrypted key, another curve or algorithm, more than one private key, a damaged file. | required |
+| `IMCP2_SHARED_IDENTITY_PEM_FILE` | This node's identity, one per node, unencrypted: secp256k1 as SEC1 `EC PRIVATE KEY` (with or without an `EC PARAMETERS` block) or PKCS#8 (what `icp identity export` writes), or Ed25519 as PKCS#8 (v1, or v2 with the public key). Refused: an encrypted key, another curve or algorithm, more than one private key, a damaged file. | required |
 | `IMCP2_SHARED_KEYS_FILE` (preferred) or `IMCP2_SHARED_KEYS` | The keyring (3.1). Exactly one; both set is an error. | required |
 | `IMCP2_SHARED_IC_URL` | An `http(s)` URL with a host. | `https://icp-api.io` (`IC_URL`) |
 | `IMCP2_SHARED_FETCH_ROOT_KEY` | Strictly `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`; anything else is an error. Refused with a mainnet host (`icp-api.io`, `ic0.app`, `icp0.io` or a subdomain); a warning with any other remote host. | off |
@@ -1895,7 +1895,7 @@ replica, `a_stopped_canister_leaves_a_node_unavailable_not_broken` checks the fi
     `cutoff_agrees_with_deadline_whenever_purge_is_enabled`);
   - the `.did` against every named type and the install argument
     (`every_did_type_has_an_equal_rust_type`, `the_install_argument_matches_the_rust_type`), and
-    a purge filter's typos refused as dfx would send them
+    a purge filter's typos refused as the icp CLI would send them
     (`a_misspelled_or_missing_purge_field_is_refused`);
   - the error codes, one meaning per code across the error types
     (`codes_are_shared_across_error_types`);
@@ -1979,9 +1979,9 @@ replica, `a_stopped_canister_leaves_a_node_unavailable_not_broken` checks the fi
 - **The binary** (`src/shared_setup.rs`, `src/main.rs`): every refused setting, named and never
   quoting a key; the PEM forms (one principal per key across SEC1, SEC1 with parameters, PKCS#8 and
   a file with preamble text; P-256, X25519, RSA, encrypted and damaged files refused); the
-  `shared-key-check` lines against golden output, parsed and annotated by `candid_parser` as dfx
-  does, typed against the `.did`'s `admin_set_key_check` and decoded into `SetKeyCheckArg`, with and
-  without `replace = opt true` (`each_line_is_the_argument_of_admin_set_key_check`);
+  `shared-key-check` lines against golden output, parsed and encoded by `candid_parser` as the icp
+  CLI does, typed against the `.did`'s `admin_set_key_check` and decoded into `SetKeyCheckArg`, with
+  and without `replace = opt true` (`each_line_is_the_argument_of_admin_set_key_check`);
   `shared-config-check` running the startup checks and nothing after them
   (`shared_config_check_prints_the_principal_and_the_fingerprints`,
   `shared_config_check_refuses_a_p256_or_an_encrypted_identity_by_name`,
@@ -2028,14 +2028,20 @@ time, so nodes can talk only to an instance in live mode; the idle test therefor
 more than an hour in the past and ticks it to just short of the wall clock before a node connects.
 And `inspect_message` refusals arrive as `IC0503` (4.9).
 
-**A local smoke run** (not in the repository). Two binaries (a secp256k1 SEC1 key and an Ed25519
-key) and a third, not allow-listed (a PKCS#8 secp256k1 key), against the reproducibly built module
-on a local PocketIC 15 behind its HTTP gateway, with dfx for the admin calls. It covered
+**A local smoke run** (not in the repository, before the interface review). Two binaries (a
+secp256k1 SEC1 key and an Ed25519 key) and a third, not allow-listed (a PKCS#8 secp256k1 key),
+against the reproducibly built module on a local PocketIC 15 behind its HTTP gateway. It covered
 `shared-key-check` output pasted into `admin_set_key_check`, `/ready/shared`, `/version`, the
 metrics, the allow-list (added: ready; removed: `identity_refused`), a stopped canister, legacy mode
 and every refused setting. No II sign-in ran in it; the PocketIC suite covers that.
-`dfx start` (0.27) could not be used: its bundled PocketIC 9 lacks the `/api/v4/…/call` and
-`/api/v3/…/query` endpoints ic-agent 0.49 uses.
+
+**The canister's operations, rehearsed with icp 1.9.0** on a local network (`icp network start`):
+creating the canister detached, the first install with `Init`, and both modes of
+`deploy-session-canister.sh` (an upgrade from 0.8.0 to 0.9.0 with its commit checked, a re-run that
+changes nothing, a downgrade replacing the deploy snapshot, the refusal at two snapshots with the
+canister started again, and admin calls answering `Ok`, `Err`, and a misspelled purge filter icp
+refuses to send). A node identity made with openssl or exported by icp loads in imcp2 with the
+principal icp reports.
 
 ## 12. Build, release and deployment
 
@@ -2087,10 +2093,11 @@ and every refused setting. No II sign-in ran in it; the PocketIC suite covers th
     from the tag and refuses unless the digest equals the release's.
   - `apply` runs in the environment `session-canister-<target>` (required reviewers, `main` only),
     which holds the controller PEM and the canister id. It runs only the dispatch ref's
-    `scripts/deploy-session-canister.sh` and dfx 0.32.0, checked against its sha256. The PEM is
-    imported as a dfx identity, and both copies are removed when the job ends.
+    `scripts/deploy-session-canister.sh` and the icp CLI 1.9.0, checked against its sha256. The PEM
+    is imported as an icp identity under a temporary `ICP_HOME`, and both copies are removed when
+    the job ends.
   - **Deploy:** stop, snapshot (exactly one is kept: the first is created, then replaced; more than
-    one is refused), `install --mode upgrade --argument '(variant { Upgrade = null })'`, start,
+    one is refused), `install --mode upgrade --args '(variant { Upgrade = null })'`, start,
     then assert the module hash and that `get_status` (an update) reports the tag's
     commit. A module already installed is left alone, an empty canister is refused (the first
     install, with `Init`, is manual), and a failure after the stop starts the canister again.
@@ -2143,8 +2150,9 @@ and every refused setting. No II sign-in ran in it; the PocketIC suite covers th
 10. **Building the canister rlib natively** under `--workspace` feature unification. It builds and
     tests today; the fallback, should that break, is moving `state.rs` into its own crate.
 11. **PocketIC.** PocketIC 15 runs the ic-cdk 0.20 wasm and supports snapshots, including taking
-    one while the canister runs (11). dfx 0.27's bundled PocketIC 9 cannot serve ic-agent 0.49, so
-    a local replica for nodes is PocketIC 15 or later (or icp-cli), not `dfx start` 0.27.
+    one while the canister runs (11). A local replica for nodes must serve the `/api/v4/…/call` and
+    `/api/v3/…/query` endpoints ic-agent 0.50 uses: PocketIC 15 or later, or the network
+    `icp network start` runs, which served icp 1.9.0's own calls (made with ic-agent 0.50 too).
 12. **Ownership.** The subnet, controllers, cycles and per-node identities need an owner.
 13. **Legal and product sign-off** on the privacy policy and directory texts. An encrypted session
     record now lives in an IC canister, and sessions survive restarts. The drafts carry the
