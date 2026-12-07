@@ -239,24 +239,24 @@ regression there stops the rollout), cross-builds the binary with `build.sh`, th
 
 ```sh
 # the version bump (every Cargo.toml of the workspace) has landed on main; then:
-git tag rc-0.7.0-1 <commit on main>
-git push origin rc-0.7.0-1
+git tag rc-0.9.0-1 <commit on main>
+git push origin rc-0.9.0-1
 ```
 
 The workflow refuses a tag whose version does not match the manifests or whose commit
-is not on `main`, deploys, and publishes a GitHub prerelease `rc-0.7.0-1` carrying the
-deployed binary. A failed candidate is followed by a fix on `main` and `rc-0.7.0-2`;
+is not on `main`, deploys, and publishes a GitHub prerelease `rc-0.9.0-1` carrying the
+deployed binary. A failed candidate is followed by a fix on `main` and `rc-0.9.0-2`;
 nothing is bumped after a candidate, so the commit that is promoted is the one tested.
 
 ### Promoting a candidate
 
 ```sh
-git tag v0.7.0 rc-0.7.0-1^{}   # the candidate's commit, exactly
-git push origin v0.7.0
+git tag v0.9.0 rc-0.9.0-1^{}   # the candidate's commit, exactly
+git push origin v0.9.0
 ```
 
 Nothing is deployed by this. `publish-crate.yml` publishes the crates, refusing a
-commit unless an `rc-0.7.0-N` tag on it has its prerelease with the deployed binary,
+commit unless an `rc-0.9.0-N` tag on it has its prerelease with the deployed binary,
 which exists only if that candidate's staging deploy succeeded; `v-release.yml` ships
 the local MCP binaries. Production picks the new crate up with a dependency bump of
 its own.

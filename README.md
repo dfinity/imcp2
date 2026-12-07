@@ -131,10 +131,10 @@ what the bundled binary does on staging, serving production Internet Identity at
 
 A server built with `McpServer::new` keeps its sign-ins in its own memory, so a
 client has to come back to that process. To run several interchangeable processes
-behind a load balancer that is not sticky, build each server with
+behind a load balancer that is not sticky, build the server with
 **`McpServer::with_shared_sessions(config, &shared)`** instead, on one
-`SharedSessions` per process: see [Shared sessions](#shared-sessions-several-processes)
-below.
+`SharedSessions` per process (its siblings follow it onto the same engine): see
+[Shared sessions](#shared-sessions-several-processes) below.
 
 ### Metrics (`imcp2::metrics`)
 
@@ -1539,16 +1539,16 @@ cfg.mirror_cap = 500_000;                       // optional: every field has a d
 let shared = SharedSessions::new(cfg);          // no network call, no task yet
 shared.register_metrics(&registry)?;            // once per process
 
-let server = McpServer::with_shared_sessions(config, &shared); // instead of McpServer::new(config)
+let server = McpServer::with_shared_sessions(config, &shared)?; // not McpServer::new
 server.spawn_session_reaper();                  // also starts the engine's sync loop, once
 // ... nest and merge the routers exactly as for McpServer::new; then, after draining:
 server.shutdown();
 shared.flush().await;                           // send pending activity reports
 ```
 
-- **One engine, many servers.** Give every server of the process (production and beta
-  II, say) the same `SharedSessions`; each is its own namespace, so nothing crosses
-  instances.
+- **One engine, many servers.** A `sibling` of a sharing server (beta II beside
+  production, say) shares through the same `SharedSessions`; each server is its own
+  namespace, so nothing crosses instances.
 - **`SharedSessionsConfig`** (`#[non_exhaustive]`, so set fields after `new`):
   `poll_interval` 1 s, `replicated_debounce` 30 s, `replicated_interval` 300 s,
   `touch_flush_interval` 60 s, `status_interval` 900 s, `call_timeout` 10 s,

@@ -1,7 +1,7 @@
 # Shared sessions across imcp2 processes: design record
 
-Status: **implemented**, uncommitted on `igor/session-sharing`, for release 0.7.0. Not yet run on
-staging or on GitHub.
+Status: **implemented**, for release 0.9.0, in review: dfinity/imcp2#235 (the API crate), #290 (the
+canister), #291 (the engine) and #244 (these docs), to merge in that order. Not yet run on staging.
 
 - **Implemented and reconciled here:** the canister's contract (`crates/imcp2-session-api`), the
   canister itself (`crates/imcp2-session-canister`) and its reproducible build
@@ -15,8 +15,9 @@ staging or on GitHub.
   `src/main.rs`); the in-process, multi-instance and PocketIC suites (11); the CI jobs, the release
   assets, the deploy workflow and the staging host's systemd drop-in (12); and the runbook
   (`docs/shared-sessions-operations.md`).
-- **Verified locally only:** every suite in 11, and a smoke run of two binaries and the canister
-  on a local PocketIC 15 (11).
+- **Verified locally only:** the in-process and multi-instance suites (11), on the code as rebased
+  onto 0.8.0. The PocketIC suite, and a smoke run of two binaries and the canister on a local
+  PocketIC 15, last ran before the interface review and that rebase, and are due again.
 
 A `TODO(reconcile)` comment remains only where something cannot be known from the code: a
 measurement on staging, an ownership decision, or a sign-off.
@@ -88,7 +89,7 @@ These were settled before the design.
 | Scope | **imcp2 only.** New crates live in this workspace. ic-gateway is a follow-up note (14). |
 | Unconfigured behaviour | **As today**, except the DCR id decoder (3.6). |
 
-**What ships in 0.7.0:**
+**What ships in 0.9.0:**
 
 - `imcp2-session-api`: published, types only.
 - `imcp2-session-canister`: not published. It ships as a reproducible wasm release asset.
@@ -106,7 +107,7 @@ These were settled before the design.
 | D5 | **401 only on an authoritative fact.** Anything else (outage, lag, key drift, a newer format, a full cache) gets 503 `temporarily_unavailable` with `Retry-After: 5` and no `WWW-Authenticate`. | A 401 makes an MCP client run a full re-authorization. | `OpenError::{Invalid, Unavailable}`, `CodecError::Newer`, `Resolution`, `shared_flow::mcp_unavailable` (6.5, 6.6). |
 | D6 | **A snapshot load is disaster recovery.** The canister detects one from its own **canister history** (`canister_info`), which a snapshot load does not rewind. It then bumps `epoch` and raises `idle_floor_at`. Nodes discard their mirrors and resync. Operators replay admin changes from a journal. Sessions created after the snapshot must re-authorize. | Correct and simple. Automatic re-push from the nodes proved fragile in review. Routine upgrades never load snapshots. | `history.rs`, `State::observe_history`, `State::check_restore` (4.7). `canister_version` cannot be used (4.7). |
 | D7 | **Idle purge** at `max(last_active, idle_floor_at) + idle + granularity + 300 s`, and silent removal at grant expiry. Touches are batched and sent only when they can move a deadline. A record is evicted for capacity only when its `last_active` can be trusted, apart from a user returning in the seconds before the node's prompt report lands (4.5). | Costs nothing at the 30 d default. Lowering the idle timeout later never logs out an active user. | `rules.rs` (4.4, 4.5), `TouchMap` (6.8). |
-| D8 | **Additive library API.** `McpConfig` and `McpServer::new` are unchanged. The new entry point is `McpServer::with_shared_sessions(config, &shared)`. | ic-gateway builds `McpConfig` as a struct literal. | `src/lib.rs`, `src/shared/sessions.rs` (6.1). |
+| D8 | **Additive library API.** `McpConfig` and `McpServer::new` are unchanged. The new entry point is `McpServer::with_shared_sessions(config, &shared)`, and a `McpServer::sibling` of a sharing server shares through the same engine. | ic-gateway builds `McpConfig` as a struct literal. | `src/lib.rs`, `src/shared/sessions.rs` (6.1). |
 
 ### 2.3 The rejected alternative: sealed credentials
 
@@ -926,16 +927,21 @@ The public API (`src/shared/sessions.rs`, re-exported at the crate root with `Se
   `put_session`, `consume_code`, the exchange cache, `mirror_consumed`, `adopt`, `resolve`,
   `note_activity`). The test-only constructor is `SharedSessions::with_backend(cfg, backend,
   clock, pacer)`.
-- **`McpServer::with_shared_sessions(config, &shared)`** is synchronous and infallible, with the
-  same checks on `config` as `McpServer::new` (both go through `McpServer::build`). It:
+- **`McpServer::with_shared_sessions(config, &shared)`** is synchronous, and fallible exactly as
+  `McpServer::new` is (both go through `McpServer::build`, which takes the state directory as
+  its own). It:
   1. builds `Identities::new(..).with_missing_session(Refuse).with_session_cap(adopted_cap)`
-     before any clone;
+     before any clone (`McpServer::identities_for`);
   2. builds `AuthStore` as `new` does;
   3. computes `ns` from the II canister and the store's issuer (`{public_url}{mcp_path}`);
   4. attaches to `shared` under `ns` and the instance's name (`prod`, `beta`), and gives the store
-     a `SharedHandle` (`ns`, `Registrar::Ii`) that holds a clone of the attachment.
+     a `SharedHandle` (`ns`, `Registrar::Ii`) that holds a clone of the attachment
+     (`McpServer::attach_shared`).
 
-  `McpConfig` and `McpServer::new` do not change. The test-only variant is
+  `McpServer::sibling` (another II at another mount path, sharing the client registrations and
+  the deploy state) runs steps 1, 3 and 4 for its own instance on the same engine, with its
+  parent's registrar, so it gets a namespace of its own. `McpConfig` and `McpServer::new` do not
+  change. The test-only variant is
   `with_shared_sessions_and_registrar`. `McpServer::shared_status()` is `None` for a server built
   with `new`.
 - **Lifecycle.**
@@ -1429,8 +1435,9 @@ value counts as unset everywhere.
   30 s), and the node is not ready until it succeeds.
 - **Servers.** prod and beta (when served) are both built with `with_shared_sessions` on one
   `SharedSessions`, then `register_metrics` once.
-- **Shutdown.** After the drain: `prod.shutdown()`, `beta.shutdown()`, then
-  `timeout(5 s, shared.flush())`, with a warning if it times out.
+- **Shutdown.** After the drain, `timeout(5 s, shared.flush())` (with a warning if it times out)
+  runs alongside the bounded wait for stopped deploys, so the two fit systemd's `TimeoutStopSec`;
+  then `prod.shutdown()` and `beta.shutdown()`.
 - **Logs at startup** (info): `shared sessions on: the canister's allow-list must hold
   node_principal`, with `canister_id`, `node_principal`, `node_key`, `ic_url`, `fetch_root_key`,
   `mirror_cap`, `adopted_cap`, `poll_interval`; then the keyring in sealing order, kids and
@@ -2058,7 +2065,7 @@ and every refused setting. No II sign-in ran in it; the PocketIC suite covers th
   Actions stay pinned by commit SHA.
 - **Versioning.**
   - The new crates move in lockstep with the workspace version.
-  - Every crate is at 0.7.0, and the lockstep version checks of `publish-crate.yml` and
+  - Every crate is at 0.9.0, and the lockstep version checks of `publish-crate.yml` and
     `deploy-candidate.yml` cover all five.
   - `imcp2-session-api` is published with the others (`cargo publish --workspace` uploads it
     before `imcp2`), once a placeholder has been published by hand and its trusted publisher
@@ -2162,6 +2169,14 @@ and every refused setting. No II sign-in ran in it; the PocketIC suite covers th
     misspelled one is refused (4.3). The evolution rules let records gain only `opt` fields, and a
     new condition added that way would be dropped by a typo, widening the purge. Add one as a new
     method, or a new required field in a new filter type, instead.
+19. **Connector branding is per process.** Internet Identity asks the server for a vetted
+    connector's name and logo by the connect's `state` (`/branding?state=`, `crate::branding`),
+    which the server answers from the pending connect it holds in memory. A sharing server holds
+    none: its connect travels sealed in the browser's cookie, which II's request does not carry.
+    So with sharing on the endpoint answers 404, as it does for an unknown connect, and II shows
+    its consent screen without connector branding. Nothing wrong is ever shown. Branding there
+    needs the connector, as the server validated it, to reach II from something the server sealed,
+    such as a sealed `state`: a change to the connect format (3.5).
 
 ## 14. ic-gateway follow-up
 

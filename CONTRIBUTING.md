@@ -353,22 +353,22 @@ workspace (`imcp2`, `imcp2-core`, `imcp2-local`, `imcp2-session-api`,
   (no candidate there is only a warning). Nothing installs
   it: `deploy-session-canister.yml` does, by hand, after rebuilding it from the
   tag to the same digest (see `docs/shared-sessions-operations.md`).
-- **`imcp2-session-api`** is a dependency of `imcp2` from 0.7.0, so it must
+- **`imcp2-session-api`** is a dependency of `imcp2` from 0.9.0, so it must
   reach crates.io first; `cargo publish --workspace` uploads it before `imcp2`.
   It does not exist on crates.io yet, and a trusted publisher can only be
   configured on a crate that exists, so **before the first `vX.Y.Z` tag that
   carries it**:
   1. publish a placeholder by hand (as `imcp2` and `imcp2-core` once were; see
      the header of `publish-crate.yml`), from a throwaway copy of the
-     repository (a fresh clone of `main`, say) that already carries 0.7.0
+     repository (a fresh clone of `main`, say) that already carries 0.9.0
      (before it, the crate's manifest says `publish = false`, which Cargo
      enforces whatever the version or the token):
      - set `version = "0.0.1"` in `crates/imcp2-session-api/Cargo.toml`,
        **and** the `imcp2-session-api` pin in the root `Cargo.toml`'s
        `[workspace.dependencies]` to `version = "0.0.1"`. Editing the crate
-       alone cannot resolve: `imcp2` and the canister require `^0.7.0` of it
+       alone cannot resolve: `imcp2` and the canister require `^0.9.0` of it
        through that pin, and Cargo refuses the workspace ("failed to select a
-       version for the requirement `imcp2-session-api = "^0.7.0"`") before
+       version for the requirement `imcp2-session-api = "^0.9.0"`") before
        it packages anything;
      - rehearse, then publish, with a personal crates.io token
        (`cargo login`, or `CARGO_REGISTRY_TOKEN`):
@@ -379,7 +379,7 @@ workspace (`imcp2`, `imcp2-core`, `imcp2-local`, `imcp2-session-api`,
        ```
 
        Without `--locked`, so that Cargo can rewrite `Cargo.lock` (it records
-       0.7.0), and with `--allow-dirty`, because both edits are uncommitted
+       0.9.0), and with `--allow-dirty`, because both edits are uncommitted
        (Cargo names them and stops otherwise). The dry run reads the
        crates.io index, packages and builds `imcp2-session-api` 0.0.1, and
        uploads nothing;
@@ -393,8 +393,8 @@ workspace (`imcp2`, `imcp2-core`, `imcp2-local`, `imcp2-session-api`,
   `publish-crate.yml` and `deploy-candidate.yml`.
 
 ```sh
-git tag rc-0.7.0-1 <commit on main> && git push origin rc-0.7.0-1   # candidate -> staging
-git tag v0.7.0 rc-0.7.0-1^{}        && git push origin v0.7.0       # promote
+git tag rc-0.9.0-1 <commit on main> && git push origin rc-0.9.0-1   # candidate -> staging
+git tag v0.9.0 rc-0.9.0-1^{}        && git push origin v0.9.0       # promote
 ```
 
 Two repository settings are prerequisites, because GitHub loads a
