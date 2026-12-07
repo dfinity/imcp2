@@ -136,6 +136,13 @@ impl Config {
 
 /// A partial [`Config`] (`ConfigPatch`): each `Some` field replaces the current
 /// value, see [`Config::apply`]. The default patch changes nothing.
+///
+/// Every field is optional, so Candid drops a misspelled one unseen:
+/// `record { authorised = opt vec { … } }` is the empty patch, which succeeds
+/// and leaves the allow-list as it was. The deploy workflow refuses an argument
+/// with a field name the interface does not declare
+/// (`scripts/deploy-session-canister.sh`); whoever calls by hand should read
+/// the returned config.
 #[derive(CandidType, Deserialize, Serialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConfigPatch {
     /// Replaces the whole allow-list (it is not merged).

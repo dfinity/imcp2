@@ -292,6 +292,12 @@ pub struct ChangesPage {
     /// Nothing exists after `next_after`.
     pub complete: bool,
     /// Where to continue: `complete ? max(after, head) : seq of the last change`.
+    ///
+    /// From `list_changes_non_replicated` it is one replica's word, like the
+    /// page: it must never advance the position the backend's replicated
+    /// `list_changes` reads continue from. A query page's tombstone removes
+    /// nothing, so moving that position past it would leave the deletion
+    /// unread with authority, and the revoked session served.
     pub next_after: Seq,
     /// The highest `seq` assigned. The canister never lowers it, but a snapshot
     /// load restores the snapshot's value: until the canister notices the load
@@ -314,6 +320,10 @@ pub struct ChangesPage {
     /// [`idle_deadline`](crate::idle_deadline)).
     pub idle_floor_at: Seconds,
     /// Bumped whenever the key checks change; a backend then refetches them.
+    /// A snapshot load rewinds it with the rest of the state, and the admin
+    /// changes made after the load can bring it back to the number a backend
+    /// holds, with other checks behind it: so on every new `epoch` a backend
+    /// refetches the key checks whatever the version says.
     pub key_checks_version: u64,
 }
 
@@ -383,11 +393,17 @@ impl<T> From<Option<T>> for Match<T> {
 /// published interface before sending it. With optional fields, a misspelled one
 /// (`namspace = …`) would silently become "no constraint": a targeted purge
 /// would widen to a namespace, or to everything. As required variants, a
-/// misspelled or missing field, or a misspelled tag, is refused before the call
-/// is made (by icp) and when it is decoded, so purging everything has to be
-/// written out as every field `variant { Any }`. A field added later must be
-/// `opt` under the interface's evolution rules, and would not have this
-/// protection. [`PurgeFilter::default`] is the all-`Any` filter.
+/// misspelled tag, or a field missing because it was misspelled, is refused
+/// before the call is made (by icp) and when it is decoded, so purging
+/// everything has to be written out as every field `variant { Any }`.
+///
+/// That catches a misspelling only where it leaves a field missing: a
+/// misspelled field written *beside* all five correct ones is dropped like any
+/// extra field. The deploy workflow therefore refuses an argument with a field
+/// name the interface does not declare (`scripts/deploy-session-canister.sh`).
+/// A field added later must be `opt` under the interface's evolution rules,
+/// and would have only that check. [`PurgeFilter::default`] is the all-`Any`
+/// filter.
 #[derive(CandidType, Deserialize, Serialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct PurgeFilter {
     pub namespace: Match<Namespace>,
@@ -406,6 +422,12 @@ pub struct PurgeFilter {
 }
 
 /// The progress of an admin purge (`PurgeJob`).
+///
+/// The job scans the store once. While it runs, `put_session` refuses a new
+/// session its filter matches (`PurgeInProgress`), wherever its key falls
+/// relative to the scan, so a job that is `done` leaves no session the filter
+/// matches. Sessions created after it finished are not its concern: revoke
+/// what created them first (the identity, the key id), then purge.
 #[derive(CandidType, Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct PurgeJob {
     pub filter: PurgeFilter,

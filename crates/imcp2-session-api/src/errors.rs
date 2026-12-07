@@ -41,6 +41,8 @@ pub mod error_code {
     /// `consume_code`: the record is past its consume window.
     pub const CODE_EXPIRED: u64 = 23;
     /// `admin_purge_sessions`: another purge job is still running.
+    /// `put_session`: the running purge job's filter matches the new session,
+    /// which it would have to remove; a sign-in can succeed once the job is done.
     pub const PURGE_IN_PROGRESS: u64 = 30;
 }
 
@@ -155,6 +157,9 @@ error_type! {
         /// See [`error_code::CAPACITY_EXCEEDED`] and
         /// [`evictable`](crate::evictable).
         CapacityExceeded = CAPACITY_EXCEEDED, "the session store is at capacity";
+        /// See [`error_code::PURGE_IN_PROGRESS`]: refused so that a purge job
+        /// that finishes leaves no session its filter matches.
+        PurgeInProgress = PURGE_IN_PROGRESS, "a running purge job would remove this session";
     }
 }
 
@@ -226,6 +231,7 @@ mod tests {
             PutSessionErrorCase::Deleted,
             PutSessionErrorCase::GrantExpired,
             PutSessionErrorCase::CapacityExceeded,
+            PutSessionErrorCase::PurgeInProgress,
         ] {
             check(case.code(), &format!("{case:?}").leak()[..]);
         }

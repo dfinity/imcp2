@@ -79,6 +79,7 @@ type PutSessionErrorCase = variant {
   Deleted;                      // the key is tombstoned; keys are never reused
   GrantExpired;
   CapacityExceeded;             // at a cap, and nothing could safely be evicted
+  PurgeInProgress;              // the running admin purge's filter matches it
 };
 type PutSessionError = record { err_code : nat64; err_case : opt PutSessionErrorCase; err_str : text };
 type PutSessionResult = variant { Ok : SessionRecord; Err : PutSessionError };
@@ -123,7 +124,8 @@ type ChangesPage = record {
   now_ns : nat64;
   idle_timeout_secs : nat64;
   idle_floor_at : Seconds;
-  key_checks_version : nat64;
+  key_checks_version : nat64;   // bumped when the key checks change; a snapshot load
+                                // rewinds it too, so refetch them on every new epoch
 };
 type ListChangesResult = variant { Ok : ChangesPage; Err : CommonError };
 
@@ -209,7 +211,8 @@ service : (InstallArg) -> {
   // At sign-in (`/oauth/connect/redeem`), before the authorization code is
   // issued: store the new session's sealed record, unconsumed and outside the
   // feed. Create-only, and idempotent per `op_id`: a retry from any backend gets
-  // the stored record.
+  // the stored record. While an admin purge runs, a session its filter matches
+  // is refused (PurgeInProgress), so a finished purge leaves none behind.
   put_session : (PutSessionArg) -> (PutSessionResult);
   // At the token exchange (`/oauth/token`): consume the authorization code,
   // once. Checks the code proof against the record's `code_lock` (so a code is
@@ -237,6 +240,9 @@ service : (InstallArg) -> {
   // consensus.
   list_changes : (ListChangesArg) -> (ListChangesResult);
   // The same page from one replica: a hint, as for get_sessions_non_replicated.
+  // Its `next_after` is a hint too: it must never advance the position the
+  // backend's `list_changes` reads continue from, or a tombstone the hint
+  // carried (which removes nothing) would never be read with authority.
   list_changes_non_replicated : (ListChangesArg) -> (ListChangesResult) query;
   // --- Authorized backends and controllers ------------------------------------
   // The published key checks and retired key ids.
@@ -250,6 +256,9 @@ service : (InstallArg) -> {
   admin_update_config : (ConfigPatch) -> (ConfigResult);
   admin_set_key_check : (SetKeyCheckArg) -> (KeyChecksResult);
   admin_retire_kid : (RetireKidArg) -> (KeyChecksResult);
-  // Start a resumable purge, which the timer works through.
+  // Start a resumable purge, which the timer works through. Not idempotent: once
+  // a job is done, the same filter starts a new one, which also removes the
+  // matching sessions created since. Before repeating a call whose answer was
+  // lost, read get_status's purge_job.
   admin_purge_sessions : (PurgeFilter) -> (PurgeJobResult);
 }
