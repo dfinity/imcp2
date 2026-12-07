@@ -109,10 +109,9 @@ const OID_SECP256K1: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x0a];
 
 /// The node identities the canister can be called with, for messages.
 const SUPPORTED_KEYS: &str =
-    "an unencrypted secp256k1 key (`EC PRIVATE KEY`, as `dfx identity new \
-    --storage-mode plaintext` or `openssl ecparam -name secp256k1 -genkey` write it, or PKCS#8 \
-    `PRIVATE KEY`) or Ed25519 key (PKCS#8 `PRIVATE KEY`, as `openssl genpkey -algorithm ed25519` \
-    writes it)";
+    "an unencrypted secp256k1 key (PKCS#8 `PRIVATE KEY`, as `icp identity export` writes it, or \
+    `EC PRIVATE KEY`, as `openssl ecparam -name secp256k1 -genkey` writes it) or Ed25519 key \
+    (PKCS#8 `PRIVATE KEY`, as `openssl genpkey -algorithm ed25519` writes it)";
 
 /// Reads one environment variable: the process environment in production, a
 /// map in tests (which must not race on the process-global environment).
@@ -526,8 +525,8 @@ fn secp256k1(pem: &[u8]) -> Result<Secp256k1Identity, String> {
 }
 
 /// An Ed25519 identity from a PKCS#8 `PrivateKeyInfo` (v1, or v2 with the
-/// public key after the private one, including the nonconforming encoding
-/// early dfx releases wrote): its `privateKey` is an OCTET STRING holding the
+/// public key after the private one, including a nonconforming v2 encoding
+/// some older tools wrote): its `privateKey` is an OCTET STRING holding the
 /// 32-byte seed as another OCTET STRING (RFC 8410).
 fn ed25519(der: &[u8]) -> Result<BasicIdentity, String> {
     let malformed = || "holds an Ed25519 PRIVATE KEY that is not a valid PKCS#8 key".to_string();
@@ -1128,9 +1127,9 @@ mod tests {
         der
     }
 
-    /// The PKCS#8 v2 Ed25519 key early dfx releases wrote: the public key
-    /// follows in a nonconforming `[1]` (constructed, a BIT STRING inside).
-    fn ed25519_early_dfx(seed: &[u8; 32]) -> Vec<u8> {
+    /// A nonconforming PKCS#8 v2 Ed25519 key, as some older tools wrote it:
+    /// the public key follows in a constructed `[1]` (a BIT STRING inside).
+    fn ed25519_nonconforming_v2(seed: &[u8; 32]) -> Vec<u8> {
         let public = BasicIdentity::from_raw_key(seed).public_key().expect("public key");
         let mut der = vec![
             0x30, 0x53, 0x02, 0x01, 0x01, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
@@ -1146,7 +1145,7 @@ mod tests {
         identity_from_pem(text.as_bytes())
     }
 
-    /// One secp256k1 key in each form dfx and openssl write it: one principal.
+    /// One secp256k1 key in each form icp and openssl write it: one principal.
     #[test]
     fn a_secp256k1_key_loads_in_every_form() {
         let d = random::<32>();
@@ -1172,15 +1171,15 @@ mod tests {
         assert_eq!(principals[0].as_slice().last(), Some(&0x02));
     }
 
-    /// An Ed25519 key, as openssl writes it and as early dfx did: the principal
-    /// of that seed.
+    /// An Ed25519 key, as openssl writes it and in the nonconforming v2 form:
+    /// the principal of that seed.
     #[test]
     fn an_ed25519_key_loads_in_every_form() {
         let seed = random::<32>();
         let expected = BasicIdentity::from_raw_key(&seed).sender().unwrap();
         for form in [
             pem("PRIVATE KEY", &rfc8410_pkcs8(0x70, &seed)),
-            pem("PRIVATE KEY", &ed25519_early_dfx(&seed)),
+            pem("PRIVATE KEY", &ed25519_nonconforming_v2(&seed)),
         ] {
             let node = load(&form).unwrap_or_else(|e| panic!("{e}:\n{form}"));
             assert_eq!((node.key_type, node.principal), ("Ed25519", expected));
@@ -1348,12 +1347,13 @@ mod tests {
         assert!(key_check_output(&[(KEYS, &format!("1:{K1}")), (CANISTER_ID, "")]).is_ok());
     }
 
-    /// Each printed line, pasted into `admin_set_key_check '<line>'`, is the
-    /// Candid dfx sends: parsed as dfx parses it, annotated with the
-    /// canister's interface (which fills the missing `replace` with `null`),
-    /// and decoded into the API crate's `SetKeyCheckArg`, it is exactly that
-    /// kid's check, not replacing another. With `; replace = opt true` added
-    /// inside the record, it replaces.
+    /// Each printed line, pasted into `icp canister call <canister>
+    /// admin_set_key_check '<line>'`, is the Candid icp sends: parsed and
+    /// encoded with the canister's interface as icp does (which fills the
+    /// missing `replace` with `null`), and decoded into the API crate's
+    /// `SetKeyCheckArg`, it is exactly that kid's check, not replacing
+    /// another. With `; replace = opt true` added inside the record, it
+    /// replaces.
     #[test]
     fn each_line_is_the_argument_of_admin_set_key_check() {
         use imcp2_session_api::SetKeyCheckArg;
@@ -1363,10 +1363,9 @@ mod tests {
             candid_parser::utils::CandidSource::Text(did).load().expect("the .did loads");
         let actor = actor.expect("a service");
         let method = env.get_method(&actor, "admin_set_key_check").expect("method");
-        let as_dfx_sends = |text: &str| -> SetKeyCheckArg {
+        let as_icp_sends = |text: &str| -> SetKeyCheckArg {
             let args =
                 candid_parser::parse_idl_args(text).unwrap_or_else(|e| panic!("{text}: {e}"));
-            let args = args.annotate_types(true, &env, &method.args).expect("annotates");
             let bytes =
                 args.to_bytes_with_types(&env, &method.args).expect("typed as the .did says");
             candid::decode_one(&bytes).expect("decodes")
@@ -1376,14 +1375,14 @@ mod tests {
         let lines = key_check_lines(&keys);
         assert_eq!(lines.len(), 3);
         for (line, kid) in lines.iter().zip([2u8, 1, 255]) {
-            let arg = as_dfx_sends(line);
+            let arg = as_icp_sends(line);
             assert_eq!(arg.kid, kid);
             assert_eq!(arg.check, keys.key_check(kid).unwrap().to_vec());
             assert_eq!(arg.replace, None);
             assert!(
                 line.ends_with(&format!("/* fingerprint {} */", keys.fingerprint(kid).unwrap()))
             );
-            let replacing = as_dfx_sends(&line.replacen(" })", "; replace = opt true })", 1));
+            let replacing = as_icp_sends(&line.replacen(" })", "; replace = opt true })", 1));
             assert_eq!((replacing.kid, replacing.replace), (kid, Some(true)));
         }
     }
@@ -1453,8 +1452,8 @@ mod tests {
             )
         );
 
-        // A secp256k1 key as dfx writes it, and the settings that are not the
-        // defaults, reported as read.
+        // A secp256k1 key as openssl writes it (SEC1), and the settings that
+        // are not the defaults, reported as read.
         let sec1 = pem("EC PRIVATE KEY", &secp256k1_sec1(&random::<32>()));
         std::fs::write(&identity, &sec1).unwrap();
         let principal = Secp256k1Identity::from_pem(sec1.as_bytes()).unwrap().sender().unwrap();

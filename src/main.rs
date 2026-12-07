@@ -103,7 +103,7 @@ shared-key-check reads only the keyring (IMCP2_SHARED_KEYS_FILE or IMCP2_SHARED_
 no network call, and prints one line per kid, in keyring order, that is admin_set_key_check's
 whole Candid argument:
   (record { kid = 2 : nat8; check = blob \"\\79\\fb...\" }) /* fingerprint 79fb9575ed18e1c5 */
-Publish it with: dfx canister call <canister> admin_set_key_check '<line>'
+Publish it with: icp canister call <canister> admin_set_key_check '<line>' -n ic
 To replace a kid's different check, add `; replace = opt true` inside the record.
 "
 );

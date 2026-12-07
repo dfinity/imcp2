@@ -170,7 +170,7 @@ e2e = ["dep:pocket-ic"]
 # (src/shared: MemoryCanister). Path-only, so `cargo publish` strips it.
 imcp2-session-canister = { path = "crates/imcp2-session-canister" }
 # The binary's tests parse what `imcp2 shared-key-check` prints as the Candid
-# text dfx would, and type it against the canister's interface.
+# text the icp CLI would, and type it against the canister's interface.
 candid_parser = { workspace = true }
 # Router-level contract tests (tests/routers.rs) drive the composed app with
 # tower::ServiceExt::oneshot and read bodies via http-body-util.

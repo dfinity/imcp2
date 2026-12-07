@@ -503,7 +503,7 @@ impl MemoryCanister {
         self.run(Actor::snapshot)
     }
 
-    /// `dfx canister snapshot load`: the state becomes the snapshot's (a deep
+    /// `icp canister snapshot restore`: the state becomes the snapshot's (a deep
     /// copy of it, so it can be loaded again), and the next
     /// [`MemoryCanister::tick`] detects the load. Panics on an id this
     /// canister did not hand out.
