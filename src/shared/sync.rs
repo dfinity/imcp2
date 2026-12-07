@@ -1973,12 +1973,16 @@ mod tests {
             let (_, arg) = connect(b, Duration::from_secs(20 * 86_400)).unwrap();
             b.shared.put_session(arg).await
         };
+        // A timer run, whose history probe lets puts at the cap evict (the
+        // canister evicts only within two purge intervals of one).
+        cluster.canister.tick();
         assert!(matches!(try_put().await, Err(PutFailure::CapacityExceeded)), "not yet evictable");
         // The periodic flush lands within the interval...
         cluster.clock.advance(Duration::from_secs(60));
         a.shared.inner().round().await;
         // ...so once age alone would allow eviction, it takes the idle session.
         cluster.clock.advance(Duration::from_secs(190));
+        cluster.canister.tick();
         try_put().await.expect("evicts the idle session");
         let inner = b.shared.inner();
         assert!(matches!(
@@ -2013,6 +2017,7 @@ mod tests {
             if report_round {
                 a.shared.inner().round().await;
             }
+            cluster.canister.tick(); // a timer run's probe: the canister may evict
             put(b, Duration::from_secs(20 * 86_400)).await;
             let gone = |lookup: Lookup| match lookup {
                 Lookup::Deleted(t) => {

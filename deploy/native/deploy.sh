@@ -169,12 +169,30 @@ if [ -n "$shared_canister_id" ]; then
   # binds, then stops, with no network call (design record §6.10). It prints
   # only public values (canister id, node principal, fingerprints) and its
   # errors never quote a key, so its output is safe in a public Actions log.
-  # `env -i`: those variables and nothing else, as in the drop-in. $REMOTE_DIR
-  # is the deploy user's, and that user already runs root shells without a
-  # password (every `sudo bash -s` here relies on it), so running a binary from
-  # it as root opens nothing that was closed.
+  # `env -i`: those variables and nothing else, as in the drop-in.
+  #
+  # Root runs a ROOT-OWNED copy, never imcp2.new itself: $REMOTE_DIR belongs to
+  # the deploy user, which is also the UID the internet-facing imcp2.service
+  # runs as, so a compromised service could swap imcp2.new between the upload
+  # and this check and have root run its code with the keys readable (the same
+  # boundary as the dashboard's root-owned copy below). Root takes the copy,
+  # and its digest must be the shipped binary's, so whatever was swapped in
+  # before the copy is refused rather than run.
   echo ">> checking the shared-sessions configuration with the new binary"
-  if ! $SSH "sudo env -i IMCP2_SHARED_CANISTER_ID=$shared_canister_id IMCP2_SHARED_KEYS_FILE=/etc/imcp2/keys IMCP2_SHARED_IDENTITY_PEM_FILE=/etc/imcp2/identity.pem $new_bin shared-config-check"; then
+  check_dir=/usr/local/libexec/imcp2-check
+  check_bin="$check_dir/imcp2"
+  if command -v sha256sum >/dev/null; then
+    shipped="$(sha256sum "$repo_root/build-out/imcp2" | cut -d' ' -f1)"
+  else
+    shipped="$(shasum -a 256 "$repo_root/build-out/imcp2" | cut -d' ' -f1)"
+  fi
+  copied="$($SSH "sudo install -d -m 700 -o root -g root $check_dir && sudo install -m 700 -o root -g root $new_bin $check_bin && sudo sha256sum $check_bin" | cut -d' ' -f1)"
+  if [ "$copied" != "$shipped" ]; then
+    $SSH "sudo rm -rf $check_dir" || true
+    echo "ERROR: $new_bin on $HOST (sha256 ${copied:-unreadable}) is not the binary this deploy shipped ($shipped). Nothing has been installed: find out what changed it before deploying again." >&2
+    exit 1
+  fi
+  if ! $SSH "sudo env -i IMCP2_SHARED_CANISTER_ID=$shared_canister_id IMCP2_SHARED_KEYS_FILE=/etc/imcp2/keys IMCP2_SHARED_IDENTITY_PEM_FILE=/etc/imcp2/identity.pem $check_bin shared-config-check"; then
     cat >&2 <<MSG
 ERROR: the new imcp2's shared-config-check failed on this host. Its Error: line
 above names the variable it refuses; with no such line, the check could not run
@@ -184,11 +202,13 @@ the binary and drop-in it had. Fix the file as root
   sudo env -i IMCP2_SHARED_CANISTER_ID=$shared_canister_id \\
     IMCP2_SHARED_KEYS_FILE=/etc/imcp2/keys \\
     IMCP2_SHARED_IDENTITY_PEM_FILE=/etc/imcp2/identity.pem \\
-    $new_bin shared-config-check
-then deploy again, or unset the variable to deploy without sharing.
+    $check_bin shared-config-check
+(the root-owned copy of the new binary; the next deploy replaces it), then
+deploy again, or unset the variable to deploy without sharing.
 MSG
     exit 1
   fi
+  $SSH "sudo rm -rf $check_dir"
 fi
 
 # Every check of the new binary has passed (its architecture, and with sharing

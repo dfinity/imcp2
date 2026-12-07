@@ -90,8 +90,13 @@
 //! - Everything a client carries between hops (the client id, the connect
 //!   cookie, the authorization code, the access token) is self-contained, so
 //!   any process can serve any hop.
-//! - Only a sign-in costs canister updates (one at redeem, one at the token
-//!   exchange); an authenticated MCP request is served from the mirror.
+//! - A sign-in costs two canister updates (one at redeem, one at the token
+//!   exchange); an authenticated MCP request for a mirrored session is served
+//!   from the mirror. In the background each process also makes paid calls:
+//!   a replicated `list_changes` every 300 s and a `get_status` every 900 s by
+//!   default, its batched activity reports (when an idle timeout below the
+//!   default makes them count), and a replicated read-through for a session
+//!   its mirror misses (at most one per session per 30 s).
 //!
 //! Give each process its own identity in the agent it hands the engine (the
 //! canister's allow-list tells processes apart by it), keep that agent separate
