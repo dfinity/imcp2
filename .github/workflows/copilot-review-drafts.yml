@@ -1,0 +1,124 @@
+# Ask Copilot to review draft pull requests, which nothing else reviews.
+#
+# Why this workflow exists. The organisation ruleset "Automatic Copilot code
+# review" (`copilot_code_review`) is set with:
+#
+#     review_on_push: true
+#     review_draft_pull_requests: false
+#
+# so Copilot reviews every *non-draft* pull request and re-reviews it on each
+# push — and reviews a draft never. That is exactly backwards for the team
+# convention this repository follows, which is to open as a draft, get
+# reviewed, work the feedback, and only then promote to Ready so the code
+# owners are pulled in. Without something filling the gap, the draft phase is
+# silent and the first review a draft ever gets arrives after promotion, when
+# it is too late to be the thing that made the PR reviewable.
+#
+# The ruleset is organisation-level and `current_user_can_bypass: never`, so
+# this repository cannot simply flip the flag. This workflow closes the gap
+# from the other side: on a draft, it asks for the review explicitly.
+#
+# It also asks for a more thorough review than the ruleset does. The ruleset
+# takes the default effort (`balanced`); this asks for `max`.
+#
+# This job never fails the build. CI being green is one of the four promotion
+# gates, so a workflow that went red when Copilot was rate-limited or out of
+# quota would block promotion for a reason that has nothing to do with the
+# code. It reports what happened in the job summary and exits 0; the Copilot
+# gate in `pr-gates.sh` is what actually holds promotion back when no review
+# arrives.
+
+name: Copilot review for drafts
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, converted_to_draft]
+  # Why reviews are an event here. Pushing while Copilot is still reviewing
+  # the previous head gets `409 already pending`, which this job treats as
+  # success and exits. That review then lands on the OLD commit, so gate 1
+  # reads `stale` and no further pull_request event is ever coming. Waking on
+  # the review's completion is what asks for one against the new head; the
+  # job condition below skips it when the review already covers that head.
+  pull_request_review:
+    types: [submitted]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  request:
+    name: Request a Copilot review
+    # One request per branch: a rapid series of pushes should queue one
+    # review of the final commit, not one per push.
+    #
+    # On the JOB and not the workflow. At workflow level the group covers
+    # every run, including the ones the condition below skips — so a human
+    # review submitted on the current head starts a run that cancels a
+    # requester still in flight for the same pull request, and the skipped
+    # replacement then does nothing. No review is ever requested.
+    concurrency:
+      group: copilot-draft-review-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    # Drafts only — a non-draft PR is already covered by the org ruleset, and
+    # asking twice would just queue a duplicate. Fork PRs are skipped: their
+    # GITHUB_TOKEN is read-only, so the call could only ever fail.
+    if: >-
+      github.event.pull_request.draft == true &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event_name != 'pull_request_review' ||
+       github.event.review.commit_id != github.event.pull_request.head.sha)
+    runs-on: ubuntu-24.04
+    steps:
+      # Third-party actions are pinned to a commit SHA (supply-chain
+      # hardening); the trailing comment records the human-readable version.
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          # Only the requester script is needed, so keep the clone minimal.
+          sparse-checkout: .github/scripts
+          sparse-checkout-cone-mode: false
+
+      - name: Ask Copilot for a review at max effort
+        id: request
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          # `set +e` explicitly, and not merely by omitting `-e`: Actions
+          # starts a `run:` step with `bash -e` already in force, and
+          # `set -uo pipefail` does not clear errexit. Without this, a
+          # requester that exits non-zero (quota, licensing, rate limit)
+          # kills the step right here — before the status is captured, before
+          # the summary is written, and before the `exit 0` below. The job
+          # this header promises can never fail the build would then fail it,
+          # turning a Copilot outage into a blocked CI gate.
+          set +e
+          set -uo pipefail
+          out="$(bash .github/scripts/pr-request-copilot-review.sh "$PR" 2>&1)"
+          status=$?
+          printf '%s\n' "$out"
+
+          {
+            printf '## Copilot review for draft #%s\n\n' "$PR"
+            if [ "$status" -eq 0 ]; then
+              printf 'Requested. Effort: `%s`.\n' \
+                "$(printf '%s' "$out" | sed -n "s/.*at effort '\([a-z]*\)'.*/\1/p" | tail -1)"
+            else
+              printf 'Not requested. The API refused:\n\n```\n%s\n```\n\n' "$out"
+              printf 'The pull request is not blocked by this job — but its Copilot gate\n'
+              printf 'will not pass until a review of this commit exists. Request one from\n'
+              printf 'a session instead:\n\n'
+              printf '```\n.github/scripts/pr-request-copilot-review.sh --repo %s %s\n```\n\n' \
+                "$GITHUB_REPOSITORY" "$PR"
+              printf 'If the refusal names an ineligible actor or missing quota, the\n'
+              printf 'built-in `GITHUB_TOKEN` cannot request Copilot reviews in this\n'
+              printf 'organisation. Give the job a PAT with `pull_requests: write` from a\n'
+              printf 'Copilot-licensed account (set `GH_TOKEN` to that secret above), or\n'
+              printf 'drop this workflow and request from a session.\n'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # Always succeed: see the header comment.
+          exit 0

@@ -1,6 +1,16 @@
 /target
-.claude/
 candid-wasm/target
+
+# Claude Code configuration. The team-wide pieces are tracked on purpose —
+# .claude/settings.json, .claude/hooks/ and .claude/skills/ are how the
+# draft-to-Ready automation reaches everyone (see docs/pr-promotion-loop.md),
+# and a hook nobody has is not a guardrail. Only the per-developer files,
+# which hold personal overrides and local state, stay ignored.
+.claude/*
+!.claude/settings.json
+!.claude/hooks/
+!.claude/skills/
+.claude/settings.local.json
 
 # native deploy build artifact
 /build-out
