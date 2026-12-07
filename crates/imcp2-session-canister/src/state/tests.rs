@@ -160,6 +160,13 @@ impl Fx {
         self.state.put_session(&env, put_arg(key, grant, kid)).expect("put_session")
     }
 
+    /// A timer run's successful history probe, now: puts at a cap may evict
+    /// until two purge intervals and a minute later.
+    fn probed(&mut self) {
+        let now = self.now;
+        self.state.note_probe(now);
+    }
+
     fn put(&mut self, key: &[u8]) -> SessionRecord {
         self.put_as(node(1), key, self.now + MAX_GRANT, 1)
     }
@@ -733,6 +740,7 @@ fn consuming_a_code_records_the_session_s_first_activity() {
     let other = key(1, 2);
     fx.open(&other);
     fx.advance(imcp2_session_api::eviction_idle(WEEK) - 1);
+    fx.probed();
     let third = put_arg(&key(1, 3), fx.now + DAY, 1);
     assert_eq!(
         fx.try_put(third.clone()),
@@ -785,6 +793,7 @@ fn a_full_namespace_evicts_its_least_active_trustworthy_record() {
     fx.touch(vec![Touch { key: key(1, 2), last_active_at: now }]).unwrap();
     let head_before = fx.header().head;
 
+    fx.probed();
     fx.put(&key(1, 4));
     let changes = fx.feed(head_before, None).changes;
     assert_eq!(changes.len(), 1);
@@ -796,6 +805,66 @@ fn a_full_namespace_evicts_its_least_active_trustworthy_record() {
     let status = fx.status();
     assert_eq!((status.sessions, status.tombstones, status.counters.evicted), (3, 1, 1));
     fx.check_invariants();
+}
+
+/// Eviction judges activity a snapshot load rewinds, and only a history probe
+/// detects the load: a put at a cap evicts only within two purge intervals and
+/// a minute of a probe that read the history, and a load brings back the
+/// snapshot's mark, too old to trust.
+#[test]
+fn a_put_at_a_cap_evicts_only_after_a_recent_history_probe() {
+    let mut fx = Fx::with(ConfigPatch {
+        idle_timeout_secs: Some(WEEK),
+        max_sessions_per_namespace: Some(1),
+        ..patch()
+    });
+    let refused =
+        |r: PutSessionResult| matches!(r, Err(e) if e.is(PutSessionErrorCase::CapacityExceeded));
+    let idle = fx.open(&key(1, 1));
+    fx.advance(2 * DAY);
+    let grant = fx.now + DAY;
+    assert!(refused(fx.try_put(put_arg(&key(1, 2), grant, 1))), "no probe yet");
+    fx.probed();
+    let window = 2 * 60 + EVICTION_PROBE_SLACK;
+    fx.advance(window + 1);
+    assert!(refused(fx.try_put(put_arg(&key(1, 2), grant, 1))), "the probe is too old");
+    fx.purge(); // a timer run whose probe read the history
+    fx.advance(window);
+    fx.try_put(put_arg(&key(1, 2), grant, 1)).unwrap();
+    assert!(matches!(fx.lookup(&idle.key), Lookup::Deleted(t) if t.reason == REASON_EVICTED));
+}
+
+#[test]
+fn in_the_wasm_a_put_at_a_cap_after_a_load_waits_for_the_probe() {
+    let mut w = Wasm::install();
+    w.probe(2, "ci");
+    let env = w.env();
+    let patch = ConfigPatch {
+        idle_timeout_secs: Some(WEEK),
+        max_sessions_per_namespace: Some(1),
+        ..patch()
+    };
+    w.0.state.admin_update_config(&Env { is_controller: true, ..env }, patch).unwrap();
+    let a = w.0.open(&key(1, 1));
+    w.0.state.note_probe(w.0.now);
+    let snapshot = w.0.snapshot();
+    // Days later a touch shows `a` active, then the canister is restored.
+    w.0.advance(2 * DAY);
+    let now = w.0.now;
+    w.0.touch(vec![Touch { key: a.key.clone(), last_active_at: now }]).unwrap();
+    w.load(&snapshot);
+    w.0.state.note_probe(T0); // what the snapshot's heap held
+    let env = w.env();
+    let put = w.0.state.put_session(&env, put_arg(&key(1, 2), now + DAY, 1));
+    assert!(matches!(put, Err(e) if e.is(PutSessionErrorCase::CapacityExceeded)));
+    assert!(matches!(w.0.lookup(&a.key), Lookup::Live(_)), "not evicted on rewound activity");
+    // The next run's probe sees the load and raises the floor: still not evictable.
+    w.probe(3, "cil");
+    let env = w.env();
+    w.0.state.purge_step(&env, true);
+    let put = w.0.state.put_session(&env, put_arg(&key(1, 2), now + DAY, 1));
+    assert!(matches!(put, Err(e) if e.is(PutSessionErrorCase::CapacityExceeded)));
+    assert!(matches!(w.0.lookup(&a.key), Lookup::Live(_)));
 }
 
 #[test]
@@ -832,6 +901,7 @@ fn a_full_store_evicts_the_least_active_record_of_any_namespace() {
     fx.advance(HOUR);
     fx.open(&key(2, 1));
     fx.advance(2 * DAY);
+    fx.probed();
     fx.put(&key(4, 1));
     assert!(matches!(fx.lookup(&oldest.key), Lookup::Deleted(t) if t.reason == REASON_EVICTED));
     let status = fx.status();
@@ -848,6 +918,7 @@ fn a_put_never_evicts_more_than_one_record() {
     }
     fx.advance(2 * DAY);
     fx.update_config(ConfigPatch { max_sessions_per_namespace: Some(1), ..patch() }).unwrap();
+    fx.probed();
     let arg = put_arg(&key(1, 4), fx.now + DAY, 1);
     assert_eq!(fx.try_put(arg), Err(PutSessionError::of(PutSessionErrorCase::CapacityExceeded)));
     assert_eq!(fx.status().counters.evicted, 0);
@@ -1895,7 +1966,8 @@ fn once_the_callers_table_is_full_a_purge_by_opener_errs_towards_purging() {
         }
     }
     let late = identity(MAX_CALLERS);
-    fx.update_config(ConfigPatch { authorized: Some(vec![late]), ..patch() }).unwrap();
+    let later = identity(MAX_CALLERS + 1);
+    fx.update_config(ConfigPatch { authorized: Some(vec![late, later]), ..patch() }).unwrap();
     let k = key(2, 1);
     fx.put_as(late, &k, fx.now + DAY, 1);
     assert_eq!(fx.live(&k).opened_by, UNRECORDED_CALLER);
@@ -1904,10 +1976,16 @@ fn once_the_callers_table_is_full_a_purge_by_opener_errs_towards_purging() {
     assert!(status.callers.iter().all(|c| !c.authorized && c.opened == 1));
 
     fx.start_purge(PurgeFilter { opened_by: Match::Is(late), ..PurgeFilter::default() }).unwrap();
+    // The job matches every unrecorded opener, so it refuses another one's put
+    // too: stored behind the cursor, it would outlive the job.
+    let env = fx.env_as(later, false);
+    let put = fx.state.put_session(&env, put_arg(&key(2, 0), fx.now + DAY, 1));
+    assert!(matches!(put, Err(e) if e.is(PutSessionErrorCase::PurgeInProgress)));
     fx.purge_all();
     let lookup = fx.state.get_sessions(&fx.env_as(late, false), vec![k]).unwrap();
     assert!(matches!(lookup.items[0], Lookup::Deleted(_)));
     assert_eq!(fx.status().counters.admin_purged, 1, "recorded openers are not matched");
+    fx.put_as(later, &key(2, 0), fx.now + DAY, 1);
 }
 
 // --- Status ----------------------------------------------------------------------------------

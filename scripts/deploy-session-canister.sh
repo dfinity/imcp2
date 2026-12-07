@@ -44,6 +44,7 @@
 set -euo pipefail
 
 ICP="${ICP:-icp}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 UPGRADE_ARG='(variant { Upgrade = null })'
 ADMIN_METHODS="admin_update_config admin_set_key_check admin_retire_kid admin_purge_sessions"
 
@@ -62,6 +63,7 @@ usage() {
   die "CANISTER_ID '$CANISTER_ID' is not a canister id"
 command -v "$ICP" >/dev/null || die "icp not found (set ICP)"
 command -v jq >/dev/null || die "jq not found"
+command -v python3 >/dev/null || die "python3 not found (it checks admin arguments)"
 
 candid_args=()
 if [[ -n "${SESSION_CANISTER_DID:-}" ]]; then
@@ -218,6 +220,13 @@ cmd_deploy() {
   # the stop itself: a stop that fails after the IC accepted it (a timeout, a
   # dropped connection) can leave the canister Stopping or Stopped, and a
   # start cancels either.
+  # A cancelled or timed-out run gets INT, TERM or HUP: each exits with its
+  # signal's status, so that the EXIT trap sees a failure and starts the
+  # canister again (left to bash, the EXIT trap of a signalled script can see
+  # the status of the last command that completed, 0).
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   trap 'restart_after_failure $?' EXIT
   icp_canister stop "$CANISTER_ID"
 
@@ -250,7 +259,7 @@ cmd_deploy() {
   # than asks, and the deploy stops.
   icp_canister install "$CANISTER_ID" --mode upgrade --wasm "$wasm" --args "$UPGRADE_ARG" </dev/null
   icp_canister start "$CANISTER_ID"
-  trap - EXIT
+  trap - EXIT HUP INT TERM
 
   read_info
   [[ "$installed" == "$want" ]] || die "the canister reports module $installed after the upgrade, expected $want"
@@ -274,25 +283,6 @@ restart_after_failure() {
   fi
 }
 
-# The names the argument gives a value (`name = …`, record fields and variant
-# tags) that the interface `$2` does not declare, one per line. Candid drops a
-# record field its type does not declare, and icp encodes the argument with the
-# interface before sending it, so a misspelled field vanishes unseen:
-# `authorised` makes a ConfigPatch the empty patch, which succeeds and changes
-# nothing, and `namspace` beside the five purge-filter fields is one more field
-# nobody reads. Strings are removed first, so their text is not taken for a
-# name, and so are the interface's comments.
-unknown_fields() {
-  local declared label
-  declared="$(sed -E 's://.*$::' <<<"$2" |
-    { grep -oE '[A-Za-z_][A-Za-z0-9_]*[[:space:]]*:' || true; } | tr -d ': \t' | sort -u)"
-  sed -E 's/"([^"\\]|\\.)*"//g' <<<"$1" |
-    { grep -oE '[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=' || true; } | tr -d '= \t' | sort -u |
-    while read -r label; do
-      grep -qxF "$label" <<<"$declared" || echo "$label"
-    done
-}
-
 cmd_admin() {
   [[ $# -ge 2 && $# -le 3 ]] || usage
   local method="$1" arg="$2" expect="${3:-}" out rc compact outcome
@@ -302,21 +292,28 @@ cmd_admin() {
   esac
   [[ -n "${arg//[[:space:]]/}" ]] || die "the argument is empty; even admin_update_config takes one: (record {})"
 
-  local iface unknown
+  # Candid drops a record field its type does not declare, and icp encodes the
+  # argument with the interface before sending it, so a misspelled field
+  # (`authorised`) or one nested in the wrong record would vanish unseen and the
+  # call succeed without doing what it says. check-admin-argument.py walks the
+  # argument against this method's parameter types and lists every label they
+  # do not declare; one it cannot parse is refused too.
+  local did problems
   if [[ -n "${SESSION_CANISTER_DID:-}" ]]; then
-    iface="$(cat "$SESSION_CANISTER_DID")"
+    did="$SESSION_CANISTER_DID"
   else
-    iface="$(icp_canister metadata "$CANISTER_ID" candid:service </dev/null)" ||
+    did="$(mktemp)"
+    icp_canister metadata "$CANISTER_ID" candid:service </dev/null >"$did" ||
       die "cannot read the interface of $CANISTER_ID (candid:service); set SESSION_CANISTER_DID"
   fi
-  unknown="$(unknown_fields "$arg" "$iface" | paste -sd ' ' -)"
-  if [[ -n "$unknown" ]]; then
+  problems="$(python3 -I "$SCRIPT_DIR/check-admin-argument.py" "$did" "$method" "$arg" 2>&1)" || {
     summary "### Admin call \`$method\`" "" \
       "| | |" "|---|---|" \
       "| Canister | \`$CANISTER_ID\` |" \
-      "| Outcome | refused before the call: the interface declares no field \`${unknown// /\`, \`}\` |" ""
-    die "the interface declares no field $unknown (misspelled?): Candid would drop it unseen"
-  fi
+      "| Outcome | refused before the call: the argument does not match the interface |" ""
+    summary_block "Why:" "$problems"
+    die "$method: the argument does not match the interface, so nothing was called:"$'\n'"$problems"
+  }
 
   read_info
   require_controller

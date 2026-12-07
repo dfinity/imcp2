@@ -55,17 +55,22 @@
 //! the canister's own history from the management canister (`canister_info`)
 //! and hands it to `State::observe_history`: a snapshot load among the
 //! changes it has not examined yet moves the epoch on (backends resync) and
-//! raises the idle floor. A load is therefore noticed by the next timer run,
-//! at most one interval later, or right after the runbook's
-//! `admin_update_config(record {})`; an upgrade in between does not hide it.
+//! raises the idle floor. A load is noticed by the next timer run, and an
+//! upgrade in between does not hide it. But a load restores the heap, where
+//! the timer library keeps its schedule, without the system timer it set, and
+//! runs no hook: the next run comes when the system timer set before the load
+//! fires, which can be a pre-load purge interval away (up to an hour). So the
+//! runbook re-arms right after a load: an in-place upgrade before the start
+//! (`post_upgrade` arms the timer and schedules a run at once), or
+//! `admin_update_config(record {})`.
 //! The per-message [`State::check_restore`] is handed the state's own
 //! watermark and finds nothing (see [`Env::canister_version`]).
 //!
 //! Until a probe has read the history, a load cannot be ruled out, and the
 //! restored `last_active_at` values and idle floor may be stale. A run whose
-//! probe fails therefore skips the idle purge (the next run probes again).
-//! Eviction at a capacity cap has no such guard, since puts never probe; see
-//! `State::make_room`.
+//! probe fails therefore skips the idle purge (the next run probes again), and
+//! a put at a capacity cap evicts only within two purge intervals of a probe
+//! that read the history (`State::eviction_trusted`).
 
 mod history;
 pub mod state;

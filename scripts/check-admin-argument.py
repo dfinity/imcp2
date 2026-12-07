@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""Refuses a Candid argument that names a field its method's type does not declare.
+
+Usage: check-admin-argument.py <interface.did> <method> <candid argument>
+
+Candid drops a record field the receiving type does not declare, and icp encodes a
+textual argument with the canister's interface before sending it. So a misspelled
+field (`authorised`), or a field nested in the wrong record
+(`record { config = record { idle_timeout_secs = … } }` for admin_update_config),
+vanishes unseen, and the call succeeds without doing what it says. This walks the
+argument against the method's parameter types and lists every record field and
+variant tag the types do not declare, with where it is. Quoted (`"name" = …`) and
+numeric (hashed) labels count too.
+
+Exit status: 0 when every label is declared; 1 when some are not (listed on
+stderr); 2 when the interface or the argument cannot be read (nothing is checked,
+so the caller should refuse the call). Python 3.8+, standard library only.
+"""
+
+import re
+import sys
+
+PRIMITIVES = {
+    "nat", "nat8", "nat16", "nat32", "nat64", "int", "int8", "int16", "int32",
+    "int64", "float32", "float64", "bool", "text", "null", "reserved", "empty",
+    "principal", "blob",
+}
+
+TOKEN = re.compile(
+    r"""
+    (?P<ws>\s+|//[^\n]*|/\*.*?\*/)
+  | (?P<string>"(?:[^"\\]|\\.)*")
+  | (?P<arrow>->)
+  | (?P<number>[+-]?(?:0x[0-9a-fA-F_]+|[0-9][0-9_]*(?:\.[0-9_]*)?(?:[eE][+-]?[0-9]+)?))
+  | (?P<ident>[A-Za-z_][A-Za-z0-9_]*)
+  | (?P<punct>[{}();:,=.])
+    """,
+    re.VERBOSE | re.DOTALL,
+)
+
+
+class ParseError(Exception):
+    pass
+
+
+def tokenize(text):
+    tokens, pos = [], 0
+    while pos < len(text):
+        m = TOKEN.match(text, pos)
+        if not m:
+            raise ParseError(f"unexpected character {text[pos]!r} at offset {pos}")
+        pos = m.end()
+        kind = m.lastgroup
+        if kind != "ws":
+            tokens.append((kind, m.group()))
+    return tokens
+
+
+class Tokens:
+    def __init__(self, text):
+        self.toks = tokenize(text)
+        self.i = 0
+
+    def peek(self, k=0):
+        j = self.i + k
+        return self.toks[j] if j < len(self.toks) else (None, None)
+
+    def next(self):
+        tok = self.peek()
+        if tok[0] is None:
+            raise ParseError("unexpected end of input")
+        self.i += 1
+        return tok
+
+    def expect(self, value):
+        kind, text = self.next()
+        if text != value:
+            raise ParseError(f"expected {value!r}, got {text!r}")
+
+    def accept(self, value):
+        if self.peek()[1] == value:
+            self.i += 1
+            return True
+        return False
+
+
+def idl_hash(name):
+    h = 0
+    for b in name.encode():
+        h = (h * 223 + b) % (1 << 32)
+    return h
+
+
+def label_of(kind, text):
+    """A field label as written: its name, or a number for a hashed or tuple label."""
+    if kind == "string":
+        return bytes(text[1:-1], "utf-8").decode("unicode_escape")
+    if kind == "number":
+        return int(text.replace("_", ""), 0)
+    return text
+
+
+# --- The interface ---------------------------------------------------------------
+
+
+def parse_type(t):
+    kind, text = t.next()
+    if text in ("record", "variant"):
+        t.expect("{")
+        fields, position = {}, 0
+        while not t.accept("}"):
+            k, label = t.peek()
+            if t.peek(1)[1] == ":" and k in ("ident", "string", "number"):
+                t.next()
+                t.next()
+                fields[label_of(k, label)] = parse_type(t)
+            elif text == "variant" and k in ("ident", "string", "number"):
+                t.next()
+                fields[label_of(k, label)] = ("prim", "null")
+            else:
+                fields[position] = parse_type(t)
+                position += 1
+            t.accept(";")
+        return (text, fields)
+    if text in ("opt", "vec"):
+        return (text, parse_type(t))
+    if text == "func":
+        parse_func_sig(t)
+        return ("prim", "func")
+    if text == "service":
+        t.expect("{")
+        depth = 1
+        while depth:
+            _, x = t.next()
+            depth += {"{": 1, "}": -1}.get(x, 0)
+        return ("prim", "service")
+    if kind == "ident":
+        return ("prim", text) if text in PRIMITIVES else ("ref", text)
+    raise ParseError(f"not a type: {text!r}")
+
+
+def parse_type_list(t):
+    """`(T, name : T, …)`: the parameter or result types."""
+    t.expect("(")
+    types = []
+    while not t.accept(")"):
+        if t.peek()[0] == "ident" and t.peek(1)[1] == ":":
+            t.next()
+            t.next()
+        types.append(parse_type(t))
+        t.accept(",")
+    return types
+
+
+def parse_func_sig(t):
+    params = parse_type_list(t)
+    t.expect("->")
+    parse_type_list(t)
+    while t.peek()[1] in ("query", "composite_query", "oneway"):
+        t.next()
+    return params
+
+
+def parse_interface(text):
+    t = Tokens(text)
+    env, methods = {}, {}
+    while t.peek()[0] is not None:
+        kind, word = t.next()
+        if word == "type":
+            _, name = t.next()
+            t.expect("=")
+            env[name] = parse_type(t)
+            t.accept(";")
+        elif word == "import":
+            t.next()
+            t.accept(";")
+        elif word == "service":
+            if t.peek()[0] == "ident":
+                t.next()
+            t.expect(":")
+            if t.peek()[1] == "(":
+                parse_type_list(t)
+                t.expect("->")
+            t.expect("{")
+            while not t.accept("}"):
+                k, name = t.next()
+                t.expect(":")
+                methods[label_of(k, name)] = parse_func_sig(t)
+                t.accept(";")
+            t.accept(";")
+        else:
+            raise ParseError(f"unexpected {word!r} in the interface")
+    return env, methods
+
+
+# --- The argument ----------------------------------------------------------------
+
+
+def parse_value(t):
+    if t.accept("("):
+        value = parse_value(t)
+        if t.accept(":"):
+            parse_type(t)
+        t.expect(")")
+        return value
+    kind, text = t.next()
+    if text == "record":
+        t.expect("{")
+        fields, position = [], 0
+        while not t.accept("}"):
+            k, label = t.peek()
+            if t.peek(1)[1] == "=" and k in ("ident", "string", "number"):
+                t.next()
+                t.next()
+                fields.append((label_of(k, label), parse_value(t)))
+            else:
+                fields.append((position, parse_value(t)))
+                position += 1
+            t.accept(";")
+        return ("record", fields)
+    if text == "variant":
+        t.expect("{")
+        k, label = t.next()
+        value = parse_value(t) if t.accept("=") else ("null",)
+        t.accept(";")
+        t.expect("}")
+        return ("variant", label_of(k, label), value)
+    if text == "opt":
+        return ("opt", parse_value(t))
+    if text == "vec":
+        t.expect("{")
+        items = []
+        while not t.accept("}"):
+            items.append(parse_value(t))
+            t.accept(";")
+        return ("vec", items)
+    if text in ("blob", "principal", "service"):
+        t.next()
+        return ("scalar",)
+    if text == "func":
+        t.next()
+        t.expect(".")
+        t.next()
+        return ("scalar",)
+    if text == "null":
+        return ("null",)
+    if kind in ("string", "number") or text in ("true", "false"):
+        value = ("scalar",)
+    else:
+        raise ParseError(f"not a value: {text!r}")
+    if t.accept(":"):
+        parse_type(t)
+    return value
+
+
+def parse_args(text):
+    t = Tokens(text)
+    t.expect("(")
+    values = []
+    while not t.accept(")"):
+        values.append(parse_value(t))
+        t.accept(",")
+    if t.peek()[0] is not None:
+        raise ParseError(f"unexpected {t.peek()[1]!r} after the argument")
+    return values
+
+
+# --- The check -------------------------------------------------------------------
+
+
+def resolve(env, ty, seen=()):
+    while ty[0] == "ref":
+        if ty[1] in seen or ty[1] not in env:
+            raise ParseError(f"type {ty[1]} is not defined in the interface")
+        seen = seen + (ty[1],)
+        ty = env[ty[1]]
+    return ty
+
+
+def lookup(fields, label):
+    """The declared type of `label` (a name, or a number matched by hash or position)."""
+    if label in fields:
+        return fields[label]
+    if isinstance(label, int):
+        for name, ty in fields.items():
+            if isinstance(name, str) and idl_hash(name) == label:
+                return ty
+    return None
+
+
+def check(env, value, ty, path, problems, type_name=None):
+    if ty[0] == "ref":
+        type_name = ty[1]
+    ty = resolve(env, ty)
+    where = f"{path} ({type_name})" if type_name else path
+    if ty[0] == "opt":
+        inner = value[1] if value[0] == "opt" else value
+        if inner[0] != "null":
+            check(env, inner, ty[1], path, problems)
+    elif ty[0] == "vec" and value[0] == "vec":
+        for i, item in enumerate(value[1]):
+            check(env, item, ty[1], f"{path}[{i}]", problems)
+    elif ty[0] == "record" and value[0] == "record":
+        for label, field_value in value[1]:
+            declared = lookup(ty[1], label)
+            if declared is None:
+                problems.append(f"{where} declares no field `{label}`")
+            else:
+                check(env, field_value, declared, f"{path}.{label}", problems)
+    elif ty[0] == "variant" and value[0] == "variant":
+        declared = lookup(ty[1], value[1])
+        if declared is None:
+            problems.append(f"{where} declares no tag `{value[1]}`")
+        else:
+            check(env, value[2], declared, f"{path}.{value[1]}", problems)
+
+
+def main(argv):
+    if len(argv) != 4:
+        print(__doc__.strip().splitlines()[2], file=sys.stderr)
+        return 2
+    did_path, method, argument = argv[1:]
+    try:
+        with open(did_path, encoding="utf-8") as f:
+            env, methods = parse_interface(f.read())
+        if method not in methods:
+            print(f"the interface has no method {method}", file=sys.stderr)
+            return 2
+        params = methods[method]
+        values = parse_args(argument)
+        problems = []
+        for i, (value, ty) in enumerate(zip(values, params)):
+            check(env, value, ty, f"argument {i + 1}", problems)
+    except (ParseError, ValueError, OSError) as e:
+        print(f"cannot check the argument: {e}", file=sys.stderr)
+        return 2
+    for problem in problems:
+        print(problem, file=sys.stderr)
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

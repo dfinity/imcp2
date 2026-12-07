@@ -206,7 +206,15 @@ pub struct State<M: Memory> {
     retired_kids: BTreeMap<u8, (), Mem<M>>,
     callers: BTreeMap<Principal, CallerRec, Mem<M>>,
     purge_job: Cell<StoredPurgeJob, Mem<M>>,
+    /// When a timer run last read the canister history (IC seconds), kept in
+    /// the heap only: see [`Self::eviction_trusted`].
+    probed_at: Option<u64>,
 }
+
+/// How long past two purge intervals a history probe keeps eviction trusted
+/// ([`State::eviction_trusted`]): room for one run's probe to fail, or to land
+/// a little late, before puts at a cap stop evicting.
+pub(crate) const EVICTION_PROBE_SLACK: u64 = 60;
 
 impl<M: Memory + Clone> State<M> {
     /// A fresh install (`canister_init`): the default configuration with the
@@ -251,6 +259,7 @@ impl<M: Memory + Clone> State<M> {
             retired_kids: BTreeMap::init(mm.get(RETIRED_KIDS_MEMORY)),
             callers: BTreeMap::init(mm.get(CALLERS_MEMORY)),
             purge_job: Cell::init(mm.get(PURGE_JOB_MEMORY), StoredPurgeJob(None)),
+            probed_at: None,
         }
     }
 
@@ -767,6 +776,9 @@ impl<M: Memory + Clone> State<M> {
     pub fn purge_step(&mut self, env: &Env, history_observed: bool) -> PurgeStep {
         self.check_restore(env);
         let now = env.now();
+        if history_observed {
+            self.note_probe(now);
+        }
         let budget = self.config().purge_batch;
         let reserved = if self.purge_job_running() { budget / 2 } else { 0 };
         let mut left = budget - reserved;
@@ -1005,6 +1017,9 @@ impl<M: Memory + Clone> State<M> {
             (0, 1) => self.least_active_overall(),
             _ => return Err(PutSessionError::of(PutSessionErrorCase::CapacityExceeded)),
         };
+        if !self.eviction_trusted(env.now()) {
+            return Err(PutSessionError::of(PutSessionErrorCase::CapacityExceeded));
+        }
         let (key, live) = self
             .first_evictable(env, candidates)
             .ok_or_else(|| PutSessionError::of(PutSessionErrorCase::CapacityExceeded))?;
@@ -1247,6 +1262,31 @@ impl<M: Memory + Clone> State<M> {
         self.purge_job.set(StoredPurgeJob(Some(state)));
     }
 
+    /// Records that a timer run read the canister history at `now` (and handed
+    /// it to [`Self::observe_history`], or, in-process, could not miss a load).
+    pub(crate) fn note_probe(&mut self, now: u64) {
+        self.probed_at = Some(now);
+    }
+
+    /// Whether a put at a cap may evict at `now`: a history probe succeeded
+    /// within the last two purge intervals plus [`EVICTION_PROBE_SLACK`].
+    ///
+    /// Eviction judges `last_active_at` and `idle_floor_at`, which a snapshot
+    /// load rewinds, and only a probe detects the load (then raising the
+    /// floor). Puts never probe, so without this a put at a cap between the
+    /// start after a load and the first probe could evict a session whose
+    /// activity since the snapshot the load lost, and a tombstone is final.
+    /// The mark lives in the heap, which a load restores with the stable
+    /// memory: after a load it is the snapshot's own, older than the window
+    /// unless the snapshot was taken within it, so puts at a cap refuse
+    /// (`CapacityExceeded`) until the next probe. An upgrade or install
+    /// clears it until the first run, which follows at once. The same rule
+    /// as the idle purge, which waits for a probe that read the history.
+    fn eviction_trusted(&self, now: u64) -> bool {
+        let window = 2 * u64::from(self.config().purge_interval_secs) + EVICTION_PROBE_SLACK;
+        self.probed_at.is_some_and(|at| now <= at.saturating_add(window))
+    }
+
     /// Whether an admin purge job is running (started, not done).
     fn purge_job_running(&self) -> bool {
         self.purge_job.get().0.as_ref().is_some_and(|s| !s.job.done)
@@ -1258,7 +1298,10 @@ impl<M: Memory + Clone> State<M> {
     /// its cursor would never be visited, so the job could report `done` with a
     /// matching session stored (one ahead of the cursor it would remove later
     /// anyway). The caller is compared by principal, so a principal that had
-    /// stored nothing when the job started is matched too.
+    /// stored nothing when the job started is matched too. When the purged
+    /// principal did not fit the callers table, the job matches every
+    /// unrecorded opener ([`UNRECORDED_CALLER`], `matches_filter`), and so does
+    /// this: any caller the table has no room for.
     fn purge_job_matches(&self, key: &RecKey, sealed: &[u8], caller: &Principal, now: u64) -> bool {
         let job = self.purge_job.get();
         let Some(state) = job.0.as_ref().filter(|s| !s.job.done) else {
@@ -1267,7 +1310,11 @@ impl<M: Memory + Clone> State<M> {
         let f = &state.job.filter;
         f.namespace.as_option().is_none_or(|ns| key[..NAMESPACE_LEN] == ns[..])
             && f.kid.as_option().is_none_or(|kid| sealed.get(SEALED_KID_OFFSET) == Some(kid))
-            && f.opened_by.as_option().is_none_or(|p| p == caller)
+            && f.opened_by.as_option().is_none_or(|p| {
+                p == caller
+                    || (state.opened_by_index == Some(UNRECORDED_CALLER)
+                        && self.callers.get(caller).is_none())
+            })
             && f.created_from.as_option().is_none_or(|&from| now >= from)
             && f.created_to.as_option().is_none_or(|&to| now <= to)
     }
