@@ -235,8 +235,12 @@ payload = writer_ver u8 ‖ min_reader u8 ‖ fixed fields (big-endian) ‖ u16-
   4 KiB.
 - **Secrets stay redacted.** Every payload's `Debug` redacts its secrets, and the buffers are
   zeroizing and sized up front, so no grown-and-abandoned buffer keeps a secret.
-- **`CLOCK_SKEW`** (60 s) is defined once, in the API crate, and applied wherever one side checks a
-  time the other side set.
+- **`CLOCK_SKEW`** (60 s) is defined once, in the API crate, and applied where one side checks a
+  freshness the other side stamped: the connect cookie's and the code's age, and the activity
+  reports. A grant's expiry has no such margin: a node judges an access token's
+  `grant_exp_ns <= now` by its own clock (`resolve.rs`), so a node ahead of the others ends
+  sessions early by its lead, and one behind serves them late by its lag. The clock-skew alert
+  (runbook 8.5) is there for that.
 
 **Versioning.**
 
@@ -320,7 +324,7 @@ hints have a **query twin** named `*_non_replicated` (D4).
 
 | Method | Kind | Callers | What it does |
 |---|---|---|---|
-| `put_session` | update | authorized nodes | Stores a new, unconsumed record at redeem (`/oauth/connect/redeem`), before the code is issued. Idempotent per `op_id`. |
+| `put_session` | update | authorized nodes | Stores a new, unconsumed record at redeem (`/oauth/connect/redeem`), before the code is issued. Idempotent per `op_id`. Refuses a session the running admin purge's filter matches (`PurgeInProgress`). |
 | `consume_code` | update | authorized nodes | At `/oauth/token`: the single-use code exchange, decided by consensus. Checks the code proof, marks the record consumed (it enters the feed), returns it. Idempotent per `exchange_id`. |
 | `touch_sessions` | update | authorized nodes | Activity reports (`TouchSessionsArg`): raises `last_active_at`, at most 2000 per call. |
 | `get_sessions` | update | authorized nodes | Looks up at most 100 keys (`GetSessionsArg`): `Live`, `Deleted` or `Absent`, agreed by consensus. |
@@ -332,7 +336,7 @@ hints have a **query twin** named `*_non_replicated` (D4).
 | `admin_update_config` | update | controllers | Applies a `ConfigPatch`; re-arms the timer with an immediate run. |
 | `admin_set_key_check` | update | controllers | Publishes a kid's check (`SetKeyCheckArg`); `replace = opt true` is needed to change one. |
 | `admin_retire_kid` | update | controllers | Retires a kid for good (`RetireKidArg`). |
-| `admin_purge_sessions` | update | controllers | Starts a resumable purge by namespace, kid, opener and creation time (`PurgeFilter`). |
+| `admin_purge_sessions` | update | controllers | Starts a resumable purge by namespace, kid, opener and creation time (`PurgeFilter`). Not idempotent: once a job is done, the same filter starts a new one. |
 
 `get_key_checks` and `get_status` have no query twin: a node acts on both answers (its kid states,
 its gauges), and an operator reads them rarely. The sequence diagrams in 8.5 show which call each
@@ -369,7 +373,9 @@ type PutSessionError = record { err_code : nat64; err_case : opt PutSessionError
 - `err_code` is one code space shared by every error type, documented in the `.did` and never
   reused: 1 `Unauthorized`, 2 `InvalidArgument`, 10 `AlreadyExists`, 11 `Deleted`, 12
   `GrantExpired`, 13 `CapacityExceeded`, 20 `AlreadyConsumed`, 21 `BadProof`, 22 `NotFound`, 23
-  `CodeExpired`, 30 `PurgeInProgress`. An older reader still has it when it sees `err_case = null`.
+  `CodeExpired`, 30 `PurgeInProgress` (`admin_purge_sessions` while a job runs, and `put_session`
+  for a session the running job would remove). An older reader still has it when it sees
+  `err_case = null`.
 - `err_str` describes the error, with the detail of an `InvalidArgument` (which bound or format).
 - A node treats an `err_case` it does not know like any condition it has no handling for: no
   definite answer, so 503 and a retry, never a 401 or `invalid_grant`.
@@ -402,8 +408,11 @@ a refused caller writes nothing at all.
    - a tombstone → `Deleted`.
 4. Check the grant: `grant_expires_at ≤ now` → `GrantExpired`; beyond `now + MAX_GRANT_ACCEPTED`
    (31 d) → `InvalidArgument`.
-5. Make room (4.5): evict at most one record, or refuse with `CapacityExceeded`.
-6. Insert the record **unconsumed and outside the feed** (`seq = 0`), with `last_active = created =
+5. A running admin purge whose filter matches the new session (its namespace, the sealed kid,
+   the caller's principal, `now` as its creation time) → `PurgeInProgress` (see
+   `admin_purge_sessions` below).
+6. Make room (4.5): evict at most one record, or refuse with `CapacityExceeded`.
+7. Insert the record **unconsumed and outside the feed** (`seq = 0`), with `last_active = created =
    now`, `opened_by` = the caller's index in the callers table, and the `code_lock`.
 
 **`consume_code`** (`State::consume_code`). The order of checks is deliberate:
@@ -482,13 +491,28 @@ expired.
 - **Why required variants.** Candid drops record fields a type does not declare, and the icp CLI
   encodes a textual argument with the canister's published interface before sending it. With
   optional fields, a misspelled one silently became "no constraint": alone it purged every session,
-  next to correct fields it widened the purge. Now a misspelled or missing field, or a misspelled
-  tag, is refused before the call is made and when it is decoded
+  next to correct fields it widened the purge. Now a misspelled tag, or a field missing because it
+  was misspelled, is refused before the call is made and when it is decoded
   (`a_misspelled_or_missing_purge_field_is_refused` encodes the arguments as icp does). The stored
   job keeps `Any` as absent and `Is` as present, the layout an optional filter had.
+- **A misspelled field beside the correct ones is still dropped.** Required fields catch a
+  misspelling only where it leaves a field missing; `namspace` written next to all five, like
+  `authorised` in a `ConfigPatch` (whose fields are all optional, so it becomes the empty patch),
+  vanishes unseen. The deploy script therefore refuses an admin argument that names a field the
+  interface does not declare (`scripts/deploy-session-canister.sh`, `unknown_fields`).
 - **One job at a time.** Starting another while one runs is refused with `PurgeInProgress` (code
   30).
 - The timer works through it from a cursor (4.6), and the first step runs right away.
+- **A running job refuses what it would remove.** The scan visits the store once, and a new key
+  lands anywhere in it: one behind the cursor would never be visited, yet the job would end `done`.
+  So while a job runs, `put_session` refuses a session its filter matches (`PurgeInProgress`),
+  comparing `opened_by` by principal, and a job that is done leaves no matching session. The
+  sign-in fails with "couldn't save" until the job is done
+  (`imcp2_shared_unavailable_total{endpoint="redeem",reason="purge_in_progress"}`); the engine
+  does not retry it.
+- **Not idempotent.** Once a job is done, the same filter starts a new one, which also removes the
+  matching sessions created since. A call whose answer was lost is checked against
+  `get_status.purge_job` before it is repeated.
 - **`opened_by` resolves to the callers-table index.** The table records at most 1024 principals
   (`MAX_CALLERS`); a record stored by a caller that did not fit carries `UNRECORDED_CALLER`. When
   the table is full and the purged principal is not in it, the job matches those records too. A
@@ -654,7 +678,10 @@ budget units, in this order:
 4. **Tombstone collection:** at `grant_exp + TOMBSTONE_GRACE (600 s)`, a tombstone leaves with its
    feed position. Past that, every token of the session has expired on every node.
 5. **The admin purge job:** a resumable range scan, one budget unit per record scanned. Each match
-   becomes a tombstone (reason `admin_purge`).
+   becomes a tombstone (reason `admin_purge`). While a job runs, half the budget is held back for
+   it, and it also gets what phases 1 to 4 leave: otherwise a backlog of routine removals could
+   take every unit, run after run, and keep an emergency purge waiting
+   (`a_routine_backlog_does_not_starve_an_admin_purge`).
 
 When the budget runs out with removals still due (`PurgeStep::more`), another run follows at once,
 so a backlog drains in back-to-back messages. Each step that did something logs one line, with its
@@ -711,8 +738,10 @@ count, and none of it is part of a snapshot.
 - **Examination** (`State::observe_history`):
   - a count not ahead of the watermark changes nothing (an overtaken reply, or a renaming that
     reset the count);
-  - an unseen watermark adopts the count without a check, since earlier changes belong to previous
-    installs;
+  - an unseen watermark counts a load only after the code's latest install or reinstall
+    (`History::loaded_since_install`): earlier changes belong to previous installs. A fresh install
+    starts there, but so does every snapshot taken before the first probe succeeded, and loading
+    one of those later must not pass unseen. With that install out of view, a load is assumed;
   - if one of the unseen changes is a `load_snapshot`, **or some are out of view**
     (`History::loaded_since`), `check_restore` runs with the change count as the counter;
   - otherwise (upgrades, controllers changes) the watermark just moves past them, so they cost no
@@ -1543,8 +1572,9 @@ label (`no_sealing_kid`, `identity_refused`, `kid_drift`, `capacity_exceeded`, `
 8. Seal the record and await `put_session{key, put_op, grant_exp, sealed, code_lock}`
    (`register_and_put`), retried with the same `op_id` while the canister gives no definite answer,
    pausing 1 s, then doubling up to 4 s, for at most 15 s (`PUT_RETRY_WINDOW`). A definite refusal
-   (`err_case` `AlreadyExists`, `Deleted`, `GrantExpired`, `CapacityExceeded`, `Unauthorized` or
-   `InvalidArgument`) ends it at once; a case this release does not know (`null`) is retried. Any
+   (`err_case` `AlreadyExists`, `Deleted`, `GrantExpired`, `CapacityExceeded`, `PurgeInProgress`,
+   `Unauthorized` or `InvalidArgument`) ends it at once; a case this release does not know (`null`)
+   is retried. Any
    failure → 503 "We couldn't save your sign-in just now. Wait a moment, then restart from your
    client." **No code is issued without a durable record.**
 9. Open the **canister's** record and check that it holds this connect's S (in constant time; else
@@ -1679,9 +1709,14 @@ runs the planned one across four servers (11).
      client re-authorizes.
    - **Sessions purged or evicted after the snapshot come back** until they are purged again.
      Revocation purges are replayed at once (step 2); for the rest, their II grants were still
-     valid, so this is hygiene only. A code consumed after the snapshot is unconsumed again, but
-     useless: by the time a load is done, its 300 s consume window and the node's 120 s code
-     lifetime have usually passed, and a repeated exchange gets only the identical token.
+     valid, so this is hygiene only. A code consumed after the snapshot is unconsumed again.
+     Usually that is moot: by the time a load is done, its 300 s consume window and the node's
+     120 s code lifetime have passed. A snapshot taken minutes before the load leaves a window,
+     though: a client holding the code and its PKCE verifier can exchange it again while it is
+     valid, and an exchange the node's cache no longer answers records a new consumption time, so
+     it mints a second, different token for the same session (the first, from before the load,
+     is valid as well). Only that client can do it, and both tokens are bound to the session the
+     load kept.
    - **No active user is idle-purged.** A timer run idle-purges only after a successful probe, the
      first of which raises the floor, and the floor gives every session a full timeout. Eviction
      at a cap is not guarded that way until that probe (4.7).
@@ -1838,7 +1873,7 @@ sequenceDiagram
 | Attacker holds | Gains |
 |---|---|
 | Nothing (an internet client) | Without an MCP consent of its own at II, at most a free query: no paid call to the canister, and no write. Register and authorize make no call. Redeem reads the canister only after a locally verified II chain, rooted at a canister signature of the server's II canister (a chain rooted at any other key is refused before any call: X is public, so a hop to it proves nothing). That root shows only that some II anchor signed the chain, not consent to this connect: anyone with an ordinary II login for any dapp can root a chain there, and it costs at most one free `get_sessions_non_replicated` query and one `mcp_register_v2` update before II, the consent judge, refuses it (7, redeem step 4). `put_session` follows only II's yes. Token calls it only with a code that opens under the keyring and a matching PKCE verifier. `/mcp` calls it only for a token that opens under the keyring. |
-| A node identity (stolen PEM) | Cannot consume other users' codes (it lacks `code_proof`) or read S (it lacks the keyring). It can flood `put_session` up to the caps. **Response:** remove it from `authorized`, then `admin_purge_sessions{opened_by}`. |
+| A node identity (stolen PEM) | Cannot consume other users' codes (it lacks `code_proof`) or read S (it lacks the keyring). It can: flood `put_session` up to the caps, and at a cap under a lowered idle timeout make each put evict an idle session (those users sign in again, and purging its own records does not bring them back); read every record with its metadata (`get_sessions`, `list_changes`), sealed, so useless without the key but kept, and readable if that key ever leaks; report activity for any consumed record (`touch_sessions` does not check who opened it), which keeps sessions from the idle purge and from eviction until their grants expire; and spend the canister's cycles on updates. **Response:** remove it from `authorized`, then `admin_purge_sessions{opened_by}`, check the cycle balance; treat the records as copied (the leaked-key row) if the key may leak later. |
 | A lying query replica | Cannot remove anything (D4). It can delay removals by at most one replicated interval (5 min). It cannot inject a session: a positive answer must open under AEAD, be consumed, and match the token's `at_bind`. |
 | The key only | Nothing usable. A token needs `at_bind` and a code needs `code_proof`, both from S, and the canister checks the proof. It can still make a node pay: each forged code that passes its own PKCE costs one `consume_code` update (cached per code id, not rate-limited), and each forged token one replicated `get_sessions` (at most one per key per 30 s, and at most 10 000 keys per 30 s per node). |
 | The key + canister state (node operators of a standard subnet, controllers through a snapshot download, a leaked controller key) | Every S. This is the same trust model as the custom-domains certificates. The controller PEM lives in a protected GitHub environment with required reviewers. |
@@ -1872,7 +1907,7 @@ replica, `a_stopped_canister_leaves_a_node_unavailable_not_broken` checks the fi
 | Canister down or stopped (upgrade windows included) | ok | "retry" | 503 within 8 s | ok | 503 |
 | Canister frozen (queries still answer) | ok | "retry" | 503 | ok | ok through a query; `up = 0` within 6 min |
 | Node not authorized, or a fresh start while the canister is down | authorize → `temporarily_unavailable` | 503 | 503 | 503 | 503; not ready, so the load balancer skips the node |
-| Wrong key on this node (`Mismatch`) | seals under another Verified kid, else authorize → `temporarily_unavailable` | 503 | 503 | other nodes' values: 503, never 401 | 503 |
+| Wrong key on this node (`Mismatch` for one kid) | seals under another Verified kid, else authorize → `temporarily_unavailable` | ok under another Verified kid, else 503 | a code under the mismatched kid: 503; others ok | a token under the mismatched kid: 503 (`kid_drift`), never 401; others ok | the same |
 | Lying query replica | | | | removals delayed up to 5 min; nothing removed early | positives AEAD- and binding-checked; negatives replicated |
 | Adopted cache full of active sessions | ok | ok | 503 | 503 if not adopted | 503 |
 | Store at capacity, default idle | ok | "retry" (`CapacityExceeded`) | ok | ok | ok |
@@ -2158,7 +2193,8 @@ principal icp reports.
     record now lives in an IC canister, and sessions survive restarts. The drafts carry the
     proposed wording, each passage marked "NEEDS LEGAL/PRODUCT SIGN-OFF".
 14. **Legacy DCR clients.** `client-…` ids keep working only on the node that issued them until the
-    client re-registers. Merge `oauth-clients.json` across nodes before enabling.
+    client re-registers. Merge `oauth-clients.json` across nodes right after enabling, when the
+    files stop changing (a node with sharing on stores no registration): runbook 5.2.
 15. **Releasing the API crate.** `imcp2` depends on `imcp2-session-api` by version, and the API
     crate does not exist on crates.io yet. Until a placeholder is published by hand and its
     trusted publisher configured, a `vX.Y.Z` tag fails at that upload, after `imcp2-core` is
@@ -2190,8 +2226,8 @@ principal icp reports.
 
 Not part of this work; recorded so the wiring stays additive.
 
-1. **Bump to imcp2 0.7 with sharing off** for one release, so that any rollback target can decode
-   `imcp2_dcr1.` ids.
+1. **Bump to imcp2 0.9.0 or later with sharing off** for one release, so that any rollback target
+   can decode `imcp2_dcr1.` ids (runbook 5.1).
 2. **Add `McpCli` flags:** `--mcp-shared-canister-id`, `--mcp-shared-ic-identity` (per node),
    `--mcp-shared-keys-file`, `--mcp-shared-mirror-cap`, `--mcp-shared-adopted-cap`.
 3. **In `setup_mcp`:**

@@ -227,11 +227,13 @@ server actually does, it should cover at least:
   survive process restarts**. New client registrations are no longer stored
   (the `imcp2_dcr1.` client id carries its redirect URIs); registrations made
   before sharing was turned on stay in each backend's `oauth-clients.json`, as
-  before. Codes and tokens are self-contained sealed values. Codes are not
-  stored; the backend that issues an access token keeps it, sealed, in memory
-  for about seven minutes (longer only while that backend rebuilds its copy of
-  the session records), so that a retried exchange of the same code gets the
-  same answer. See
+  before. Codes and tokens are self-contained sealed values, stored nowhere
+  durably. The backend that ran a sign-in keeps the redirect that carried its
+  code (the sealed code, the redirect URI and the client's state) in memory
+  for about ten minutes, and the backend that issues an access token keeps it,
+  sealed, in memory for about seven minutes (somewhat longer while that backend
+  is slow to clean up, e.g. rebuilding its copy of the session records), so
+  that a repeated step gets the same answer. See
   [`scoping-shared-sessions.md`](scoping-shared-sessions.md), 9.1, for
   everything the canister holds.
 - **Public-network consequence:** calls the user makes execute on the

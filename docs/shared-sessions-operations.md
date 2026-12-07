@@ -218,6 +218,16 @@ records it, and a snapshot load can be followed by a replay ([8.10](#810-disaste
   each entry somewhere durable if it must outlive that.
   <!-- TODO(reconcile): ownership decision. Name the durable place for journal entries (design record, 13 item 12). -->
 - If you ever call an `admin_*` method by hand, record it in the incident notes as a journal entry.
+- **Field names are checked before the call.** The run refuses an argument that names a field the
+  release's `.did` does not declare (`authorised`, `namspace`): Candid would drop the field
+  unseen, so `admin_update_config(record { authorised = … })` would succeed as the empty patch and
+  change nothing. Such a run's *Outcome* reads `refused before the call`; it changed nothing.
+  Calling by hand, read the returned config, or `purge_job`, to see what the canister took.
+- **Repeating a call.** `admin_update_config`, `admin_set_key_check` and `admin_retire_kid` are
+  idempotent. `admin_purge_sessions` is not: once its job is done, the same filter starts a new
+  purge, which also removes the matching sessions created since. Before repeating a purge whose run
+  has no final outcome, look for its filter in `get_status`'s `purge_job` (running, or done with a
+  `started_at` after the run began).
 - **When a call was made** is when its run's apply job (named `admin on <target>`) started, which
   each attempt's summary shows as *Started (UTC)*. It is not the run's creation time: a run waits
   for approval, and a re-run makes its call again later under the same run.
@@ -592,35 +602,22 @@ If the key leaked with a host, the node's identity leaked too: also follow
 
 ### 5.1 Before enabling
 
-1. **Ship 0.9.0 with sharing off first,** and run it for at least one release.
+1. **Have the privacy policy settled first,** for staging as much as for production: the policy
+   covers "any pre-release deployments of the same software", and sharing stores sessions in the
+   canister. Its shared-session passages (`docs/icp-mcp-privacy-policy-draft.md`, marked *NEEDS
+   LEGAL/PRODUCT SIGN-OFF*) need legal and product sign-off, and the served page must say what
+   they decided before any deployment it covers turns sharing on.
+2. **Ship 0.9.0 with sharing off first,** and run it for at least one release.
    - Every release you might roll back to must already decode `imcp2_dcr1.` client ids, which
      0.9.0 and later do even with sharing off.
    - An older binary does not know these ids, so the clients that registered while sharing was on
      would have to register again.
-2. **Create the canister** (3), with every node's principal on the allow-list.
-3. **Generate the keyring** (4.1), and **publish its key check** (4.3).
-4. **Provision the credentials** on every node (4.2), and **check them there** with
+3. **Create the canister** (3), with every node's principal on the allow-list.
+4. **Generate the keyring** (4.1), and **publish its key check** (4.3).
+5. **Provision the credentials** on every node (4.2), and **check them there** with
    `imcp2 shared-config-check` (2.1). Sharing is still off, so nothing reads them yet: the check
    is the first thing that does. Compare the principal it prints with the allow-list, and the
    fingerprints with the ones you published.
-5. **Merge `oauth-clients.json` across the nodes** (more than one node only). Legacy client ids
-   (`client-…`, issued before sharing) live in each node's `/var/lib/imcp2/oauth-clients.json`,
-   and work only on the node that issued them until the client registers again. Give every node
-   the union. Each file is one JSON object keyed by client id:
-
-   ```sh
-   jq -s 'add' node-a.json node-b.json > oauth-clients.json
-   # On every node. Stop imcp2 first: it rewrites this file from memory when a client registers.
-   sudo systemctl stop imcp2
-   sudo install -m 600 -o ec2-user -g ec2-user oauth-clients.json /var/lib/imcp2/oauth-clients.json
-   sudo systemctl start imcp2
-   ```
-
-   - **The 10 000 cap.** The store keeps at most 10 000 clients. Past that, registering a new
-     client evicts the least recently used ones.
-   - **Staging has one host,** so there is nothing to merge there.
-   - **New registrations need no file.** Once sharing is on, new clients get `imcp2_dcr1.` ids,
-     which every node accepts.
 
 ### 5.2 Enable
 
@@ -658,6 +655,25 @@ With several nodes:
 - Enable them all together, after the key check is published.
 - Point the load balancer's upstream selection for the MCP routes at `/ready/shared`
   ([9.3](#93-readyshared)).
+- **Then merge `oauth-clients.json` across the nodes.** Legacy client ids (`client-…`, issued
+  before sharing) live in each node's `/var/lib/imcp2/oauth-clients.json`, and work only on the
+  node that issued them until the client registers again. Give every node the union. Merge only
+  now: with sharing on, a node registers new clients as `imcp2_dcr1.` ids, which every node
+  accepts, and writes nothing to the file, so the files no longer change. Merged earlier, a client
+  registered between the copy and the enabling restart would stay on its node, or be overwritten
+  by the install. Each file is one JSON object keyed by client id:
+
+  ```sh
+  jq -s 'add' node-a.json node-b.json > oauth-clients.json
+  # On every node: imcp2 reads the file at start. A restart signs no one out now.
+  sudo systemctl stop imcp2
+  sudo install -m 600 -o ec2-user -g ec2-user oauth-clients.json /var/lib/imcp2/oauth-clients.json
+  sudo systemctl start imcp2
+  ```
+
+  - **The 10 000 cap** applies when a client registers, by evicting the least recently used. With
+    sharing on, nothing registers into the file, so the union is kept whole.
+  - **Staging has one host,** so there is nothing to merge there.
 
 ### 5.3 Disable
 
@@ -903,7 +919,7 @@ What clients see, per condition:
 | Canister stopped or down (upgrade windows too) | ok | "retry" | 503 (within 8 s) | ok | 503 |
 | Canister frozen (queries still work) | ok | "retry" | 503 | ok | ok via query; `up` = 0 within 6 min |
 | Node not allow-listed, or started while the canister was down | authorize redirects with `temporarily_unavailable` | 503 | 503 | 503 | 503; not ready, so the load balancer skips it |
-| Wrong key on this node (`Mismatch`) | another verified kid, else authorize redirects with `temporarily_unavailable` | 503 | 503 | other nodes' values: 503, never 401 | 503 |
+| Wrong key on this node (`Mismatch` for one kid) | sealed under another verified kid; with none, authorize redirects with `temporarily_unavailable` | ok under another verified kid, else 503 | a code under the mismatched kid: 503; others ok | a token under the mismatched kid: 503 (`kid_drift`), never 401; others ok | the same |
 | Adopted-session cache full of active sessions | ok | ok | 503 | 503 if not adopted | 503 |
 | Store at capacity, default idle timeout | ok | "couldn't save" (503) | ok | ok | ok |
 | Snapshot load | ok | ok | ok | ok after the resync; a lost session gets 401 and signs in again | same |
@@ -977,7 +993,12 @@ itself. Any upgrade re-arms the timer and ends it at once.
   updates rejected, or an update answered `Unauthorized`. A reject alone (a stopped or frozen
   canister) does not count.
 
-A node that is not ready answers 503 on the shared paths, and the load balancer skips it. `deploy.sh`
+The load balancer skips a node that is not ready: readiness steers the choice of upstreams, it does
+not gate requests. A request that reaches the node anyway gets 503 on the shared paths while the
+canister refuses its identity or none of its kids is verified. While only its first sync is
+pending, it is served: a code exchanges, and a token resolves through a replicated read of the
+canister (the multi-instance test
+`a_token_exchanged_before_a_nodes_first_page_does_not_outlive_a_snapshot_load`). `deploy.sh`
 prints a warning pointing here when `/ready/shared` does not answer 200 within 30 s.
 
 **Start with `/version`** on the node: `curl -s http://127.0.0.1:8000/version | jq .shared`
@@ -1049,8 +1070,10 @@ restart, and verify (4.4).
 replicated read. A positive value means the node is ahead. It includes the reply's latency, so a
 small positive value is normal.
 
-- **Why it matters.** Every expiry check tolerates 60 s (`CLOCK_SKEW`). Beyond that, cookies,
-  codes and tokens are judged expired too early or too late.
+- **Why it matters.** The connect cookie's and the code's age tolerate 60 s (`CLOCK_SKEW`); beyond
+  that they are judged expired too early or too late. A grant's expiry has no margin: a node judges
+  a token's grant by its own clock, so a node ahead ends sessions early by its lead, however small,
+  and one behind serves them late by its lag. The alert threshold is not a grace period.
 - **When to page.** Page at 60 s. `src/shared/metrics.rs` advises alerting well before that.
   `/version` shows the same value as `shared.clock_skew_s`.
   <!-- TODO(reconcile): threshold decision. Choose the warning threshold below 60 s. -->
@@ -1061,9 +1084,18 @@ small positive value is normal.
 
 **What a stolen identity can do:**
 
-- flood `put_session` up to the caps;
-- nothing worse. It cannot consume other users' codes (it lacks their code proof), and it cannot
-  read any session key (it lacks the keyring).
+- flood `put_session` up to the caps. At a cap, with the idle timeout lowered below the 30 d
+  default, each such put can evict an idle session (6.2): those users sign in again, and purging
+  its records does not bring theirs back;
+- read every record with its metadata (`get_sessions`, `list_changes`): key, timestamps, the
+  sealed envelope. Without the keyring an envelope is useless, but a copy kept becomes readable if
+  that key ever leaks;
+- report activity for any consumed record (`touch_sessions` does not check who opened it), which
+  keeps sessions from the idle purge and from eviction, up to their grants' expiry;
+- spend the canister's cycles on update calls.
+
+It cannot consume other users' codes (it lacks their code proof), and it cannot read any session
+key (it lacks the keyring).
 
 **If the host itself was compromised,** the keyring leaked too: do [8.7](#87-leaked-key) as well.
 
@@ -1082,7 +1114,14 @@ small positive value is normal.
    - This tombstones every session that node opened at redeem. Those users sign in again.
    - One purge job runs at a time. Starting another meanwhile is refused with `PurgeInProgress`
      (code 30). `get_status` shows `purge_job` and when it is `done`.
-3. **Give the node a new identity** (3.2): install the PEM (4.2), restart, and check `ready`.
+   - Activity it reported for other sessions stays: they are judged idle from that report on.
+     Purging those is a judgement call (by namespace and creation time, Appendix B); left alone,
+     they go at their idle deadline or their grant's expiry.
+3. **Check the cycle balance** (`icp canister status <CANISTER_ID> -n ic`, *Cycles*), and top it
+   up if the flood drained it (8.2).
+4. **Give the node a new identity** (3.2): install the PEM (4.2), restart, and check `ready`.
+5. **If the keyring may leak later,** treat the records as copied: the emergency rotation (4.6)
+   ends every session sealed under the current key, so a later leak opens only dead sessions.
 
 ### 8.7 Leaked key
 
@@ -1097,7 +1136,8 @@ new sign-ins fail until there is room.
 
 `imcp2_shared_canister_purge_backlog_seconds` is the age of the oldest record overdue for
 removal. It includes how long a running admin purge job has been running, so it grows during a
-large `admin_purge_sessions`.
+large `admin_purge_sessions`. While a job runs, half of each run's `purge_batch` is held back for
+it, so routine removals slow down but cannot keep it waiting.
 
 **Check the canister log.** Each run that removed something logs
 `purge: <n> processed, more due: <bool>, <instructions> instructions`. A failed history probe logs
@@ -1181,9 +1221,10 @@ Steps:
      submitted a call, the IC executes it whatever becomes of the run, so such a call may or may
      not have taken effect: compare its intent with `get_status` and `get_key_checks` now, while
      they still show the state the run left (after the load they show the snapshot's), or simply
-     replay it, since every admin method is idempotent or harmless to repeat.
-   - **Skip** runs that stopped before their *Admin call* step, and runs whose outcome is `Err`
-     (the canister refused the call). They changed nothing.
+     replay it. Here that is safe for every method: the load undoes whatever the call did, so a
+     purge has to be made again anyway, and the other methods are idempotent.
+   - **Skip** runs that stopped before their *Admin call* step, runs whose outcome is `Err` (the
+     canister refused the call), and runs `refused before the call` (2.3). They changed nothing.
    - **Skip** the `admin_update_config(record {})` runs of this procedure (step 4).
    - **Add** any admin call made by hand since `T_snap`.
    - **Split them:** step 5 replays the `admin_set_key_check` and `admin_retire_kid` entries and
@@ -1280,7 +1321,7 @@ Each node serves these at `/metrics` on its own port. Caddy answers 404 on the p
 | `imcp2_shared_mirrored_records`, `imcp2_shared_adopted_sessions` | Mirror size; sessions opened on this node. |
 | `imcp2_shared_resolve_total{result}` | Token resolutions: `ready`, `invalid` (401: garbage, forged, or a retired kid), `gone` (401: purged or absent, authoritatively), `unavailable` (503). |
 | `imcp2_shared_sealed_rejected_total{kind,reason}` | Values that did not open. `kind`: `record`, `connect`, `code`, `access_token`. 503 reasons: `kid_drift`, `missing_key`, `newer_format`, `newer_payload`. 401 reasons: `retired_kid`, `unknown_kid`, `bad_seal`, `malformed`, `malformed_payload`, `sid_mismatch`, `wrong_family`, `wrong_purpose`, `bad_base64`, `too_short`, `too_long`. |
-| `imcp2_shared_unavailable_total{endpoint,reason}` | Requests answered 503 (or, at `authorize`, sent back with `temporarily_unavailable`) by shared mode. `endpoint`: `authorize`, `redeem`, `token`, `mcp`. `reason` names the cause, e.g. `no_sealing_kid`, `identity_refused`, `kid_drift`, `missing_key`, `capacity_exceeded`, `timeout`, `reject`, `transport`, `at_capacity`, `read_budget`, `resync`, and at `token` the exchange budget's `deadline`, `spacing`, `budget`. |
+| `imcp2_shared_unavailable_total{endpoint,reason}` | Requests answered 503 (or, at `authorize`, sent back with `temporarily_unavailable`) by shared mode. `endpoint`: `authorize`, `redeem`, `token`, `mcp`. `reason` names the cause, e.g. `no_sealing_kid`, `identity_refused`, `kid_drift`, `missing_key`, `capacity_exceeded`, `purge_in_progress` (a running purge refuses the sign-in), `timeout`, `reject`, `transport`, `at_capacity`, `read_budget`, `resync`, and at `token` the exchange budget's `deadline`, `spacing`, `budget`. |
 | `imcp2_shared_key_info{kid,fingerprint,state,sealing}` | Always 1, one series per kid of the keyring (4.4). |
 | `imcp2_shared_clock_skew_seconds` | 8.5. |
 | `imcp2_shared_touch_backlog` | Activity reports pending (only with a lowered idle timeout). |
@@ -1491,8 +1532,15 @@ correctly when nothing types it against the `.did`.
   `variant { Is = … }` requires that value.
 - **Every field is required.** Candid drops record fields a type does not declare, so with optional
   fields a misspelled one (`namspace`) would silently have purged more: everything, if it was the
-  only one. As required variants, a misspelled or missing field, or a misspelled tag, is refused by
-  icp before the call is made. Purging everything has to be written out, every field `Any`.
+  only one. As required variants, a misspelled tag, or a field missing because it was misspelled,
+  is refused by icp before the call is made. Purging everything has to be written out, every field
+  `Any`. A misspelled field written beside all five correct ones would still be dropped; the
+  workflow refuses it (2.3).
+- **While a purge runs, it refuses the sessions it would remove.** A sign-in its filter matches
+  fails with "couldn't save" (`imcp2_shared_unavailable_total{endpoint="redeem",
+  reason="purge_in_progress"}`) until `purge_job.done`, so a finished purge leaves no matching
+  session behind. Revoke what creates them first (the identity, the kid), then purge.
+- **Not idempotent.** Once a job is done, the same filter starts a new purge (2.3).
 - `kid` is matched against byte 2 of the sealed envelope.
 - Namespaces appear in `get_status` `per_namespace`.
 - `created_from` and `created_to` are inclusive: they match sessions created at or after, and at or

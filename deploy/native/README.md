@@ -459,8 +459,12 @@ root-only. After the restart the deploy asserts that systemd runs imcp2 with the
 drop-in (or without it, when the variable is unset), and reports, without failing,
 whether `/ready/shared` answers 200 within 30 s (`shared sessions: /ready/shared ->
 200`, or a warning pointing at the runbook). A node that is not ready yet (identity
-not on the allow-list, key check not published, first sync pending) answers 503 on
-the MCP routes. The service still runs as `ec2-user`; now that it holds a fleet-wide
+not on the allow-list, key check not published, first sync pending) is one the load
+balancer should skip: readiness steers upstream selection, it does not gate requests.
+A request that reaches the node anyway gets 503 on the shared paths while its
+identity is refused or no kid it holds is verified; during the first sync it is
+served, tokens resolving through a replicated read of the canister (runbook 8.3).
+The service still runs as `ec2-user`; now that it holds a fleet-wide
 key, moving it to a dedicated user is the next hardening step.
 
 What else to know on the host:

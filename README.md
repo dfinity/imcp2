@@ -1444,10 +1444,14 @@ How it works:
   (`imcp2_cx1.…`), the code (`imcp2_ac1.…`) and the access token (`imcp2_at1.…`) carry
   what the next hop needs, so no hop depends on the memory of the process that served
   the previous one.
-- **Two canister updates per sign-in, none per request.** `put_session` at redeem and
-  `consume_code` at `/oauth/token`, about 2 s each. Every process mirrors the canister's
-  records (a free poll every second), so an authenticated MCP request is served from
-  memory.
+- **Two canister updates per sign-in, none per request in the common case.**
+  `put_session` at redeem and `consume_code` at `/oauth/token`, about 2 s each. Every
+  process mirrors the canister's records (a free poll every second), so an authenticated
+  MCP request for a mirrored session is served from memory. A miss (a session the mirror
+  has not received yet, or one a full mirror left out) reads through: free queries
+  first, then a replicated `get_sessions` update (at most one per session per 30 s per
+  node), and a 503 if the canister cannot answer. Activity reports are batched updates,
+  once a minute per node.
 - **Trouble is a 503, not a sign-out.** A canister outage, replication lag, key drift
   or a newer release's format answers `503` with `Retry-After: 5`, and at `/mcp` without
   `WWW-Authenticate`, so clients retry. A client is sent to sign in again (401) only on
