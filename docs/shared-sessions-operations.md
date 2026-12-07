@@ -103,13 +103,14 @@ or an owner can settle: a measurement, an ownership decision, a threshold.
   would print. With `IMCP2_SHARED_CANISTER_ID` unset it says so and exits 0; any argument but
   `--help` (or `-h`) exits 2.
   The staging deploy runs it with the new binary before installing anything (5.2). On a host, as
-  root, with the files the drop-in names (2.2):
+  root, with the files the drop-in names, and from a root-owned copy of the binary (2.2, *Running
+  the binary as root*):
 
   ```sh
   sudo env -i IMCP2_SHARED_CANISTER_ID=<CANISTER_ID> \
     IMCP2_SHARED_KEYS_FILE=/etc/imcp2/keys \
     IMCP2_SHARED_IDENTITY_PEM_FILE=/etc/imcp2/identity.pem \
-    /opt/imcp2/imcp2 shared-config-check
+    /root/imcp2 shared-config-check
   ```
 
   Run it after changing either file and before `sudo systemctl restart imcp2`: the files are read
@@ -150,12 +151,28 @@ Environment=IMCP2_SHARED_KEYS_FILE=%d/keys IMCP2_SHARED_IDENTITY_PEM_FILE=%d/ide
   symlinks), owned by root, mode `600` and not empty. If they are not, it stops and leaves the host
   as it was.
 - **Before installing anything,** it checks what is in them, which the check above cannot see: it
-  ships the new binary beside the running one (`/opt/imcp2/imcp2.new`) and runs its
-  `shared-config-check` (2.1) on both files, as root, with the drop-in's three variables. If that
-  fails, it stops with the binary's `Error:` line: nothing is installed, and imcp2 keeps running,
-  and would restart into, its old binary and drop-in (5.2).
+  ships the new binary beside the running one (`/opt/imcp2/imcp2.new`), logging its digest
+  (`>> shipping binary (sha256 …)`), and runs its `shared-config-check` (2.1) on both files, as
+  root, with the drop-in's three variables. Root runs a root-owned copy whose digest it checks
+  against the shipped one, never `imcp2.new` itself. If that fails, it stops with the binary's
+  `Error:` line: nothing is installed, and imcp2 keeps running, and would restart into, its old
+  binary and drop-in (5.2).
 - **After the restart,** it checks that systemd loaded the drop-in, or did not when sharing is off.
   It also reports, without failing, whether `/ready/shared` answers 200.
+- **Running the binary as root** (the checks of 2.1, 4.2 and 4.3). `/opt/imcp2/imcp2` belongs to
+  the deploy user, which is also the user the internet-facing service runs as: a compromised
+  service could replace it, and root would then run its code with the keys readable. So root runs
+  only a root-owned copy whose digest is the one the last deploy logged
+  (`>> shipping binary (sha256 …)`, in that run's log):
+
+  ```sh
+  sudo install -m 700 -o root -g root /opt/imcp2/imcp2 /root/imcp2
+  sudo sha256sum /root/imcp2      # must equal the digest the last deploy logged; else stop
+  ```
+
+  Taking the copy first and checking it after closes the window: whatever was swapped in before
+  the copy fails the digest. Remove it afterwards with `sudo rm /root/imcp2`, or leave it for the
+  next check (the next deploy changes the digest, so copy and check again then).
 - **The credentials are read when the service starts.** After changing either file, check it with
   the command of 2.1, and restart only if that passes (a restart onto a bad file is an exit loop):
 
@@ -163,7 +180,7 @@ Environment=IMCP2_SHARED_KEYS_FILE=%d/keys IMCP2_SHARED_IDENTITY_PEM_FILE=%d/ide
   sudo env -i IMCP2_SHARED_CANISTER_ID=<CANISTER_ID> \
     IMCP2_SHARED_KEYS_FILE=/etc/imcp2/keys \
     IMCP2_SHARED_IDENTITY_PEM_FILE=/etc/imcp2/identity.pem \
-    /opt/imcp2/imcp2 shared-config-check && sudo systemctl restart imcp2
+    /root/imcp2 shared-config-check && sudo systemctl restart imcp2
   ```
 
   Neither file ever goes in the repository or a GitHub secret.
@@ -226,6 +243,11 @@ records it, and a snapshot load can be followed by a replay ([8.10](#810-disaste
   nothing. Such a run's *Outcome* reads `refused before the call`, with the reason; it changed
   nothing. Calling by hand, run the same check first (`python3 scripts/check-admin-argument.py
   <did> <method> '<argument>'`), and read the returned config, or `purge_job`.
+- **One run at a time.** Dispatch the next run only once the previous one has finished. The
+  workflow's concurrency group (per target) is not a queue: it keeps one running run and one
+  pending one, and a newer dispatch cancels a pending older one. During a rotation or a journal
+  replay, that would drop a key check or a retirement, or change their order. A cancelled run that
+  never reached its *Admin call* step changed nothing: dispatch it again.
 - **Repeating a call.** `admin_update_config`, `admin_set_key_check` and `admin_retire_kid` are
   idempotent. `admin_purge_sessions` is not: once its job is done, the same filter starts a new
   purge, which also removes the matching sessions created since. Before repeating a purge whose run
@@ -461,10 +483,12 @@ sudo install -d -m 700 -o root -g root /etc/imcp2
 sudo install -m 600 -o root -g root keys.txt /etc/imcp2/keys
 sudo install -m 600 -o root -g root node-<NAME>.pem /etc/imcp2/identity.pem   # identity: once per node
 shred -u keys.txt node-<NAME>.pem
+sudo install -m 700 -o root -g root /opt/imcp2/imcp2 /root/imcp2
+sudo sha256sum /root/imcp2                 # the digest the last deploy logged (2.2)
 sudo env -i IMCP2_SHARED_CANISTER_ID=<CANISTER_ID> \
   IMCP2_SHARED_KEYS_FILE=/etc/imcp2/keys \
   IMCP2_SHARED_IDENTITY_PEM_FILE=/etc/imcp2/identity.pem \
-  /opt/imcp2/imcp2 shared-config-check \
+  /root/imcp2 shared-config-check \
   && sudo systemctl restart imcp2         # 2.1; the restart only when sharing is on
 curl -s http://127.0.0.1:8000/metrics | grep '^imcp2_shared_key_info'
 ```
@@ -483,10 +507,11 @@ curl -s http://127.0.0.1:8000/metrics | grep '^imcp2_shared_key_info'
 ### 4.3 Publish the key check
 
 The key check of a kid is `HKDF-SHA256(key, info = "imcp2/keycheck/v1")`, first 16 bytes. It is
-public: it reveals nothing about the key. Print it on a host that holds the keyring:
+public: it reveals nothing about the key. Print it on a host that holds the keyring, with the
+root-owned copy of the binary (2.2, *Running the binary as root*):
 
 ```sh
-sudo env IMCP2_SHARED_KEYS_FILE=/etc/imcp2/keys /opt/imcp2/imcp2 shared-key-check
+sudo env IMCP2_SHARED_KEYS_FILE=/etc/imcp2/keys /root/imcp2 shared-key-check
 ```
 
 It reads only the keyring, from `IMCP2_SHARED_KEYS_FILE` or `IMCP2_SHARED_KEYS` by the server's
@@ -1276,10 +1301,16 @@ Steps:
    - **`<ALLOW_LIST>`:** the list the latest entry since `T_snap` that set `authorized` sent (step
      2), else the current one.
    - **Fence instead** when step 2 found revocations since `T_snap` (a removed identity, a
-     revocation purge, a retirement): give `authorized = opt vec {}`. Every node is then refused,
-     not ready, and answers 503 on the shared paths, so no session the load brought back is served
-     until step 5 has replayed the revocations and restored the list. That is an outage of the
-     shared paths for the length of step 5; without revocations, the plain list is enough.
+     revocation purge, a retirement): give `authorized = opt vec {}`.
+     - No node can then read anything from the canister, so none can learn a session the load
+       brought back. Their mirrors still hold the tombstones of the revocations made before the
+       load, so a revoked token keeps getting 401.
+     - Each node keeps serving its mirror until it notices the refusal, within about 30 s. From
+       then on it is not ready and answers 503 on the shared paths, an outage of the shared paths
+       for the length of step 5.
+     - The fence holds however short it is, so the load balancer need not block anything. What
+       matters is the end: restore the list only once every revocation purge is `done` (step 5).
+     - Without revocations, the plain list is enough.
    - **`install_code` may be rate limited** right after the restore (`Canister … is rate limited
      because it executed too many instructions in the previous install_code messages`): retry
      after a few minutes, with the canister still stopped. Rehearsed on a local icp network: icp

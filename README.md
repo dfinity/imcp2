@@ -1451,7 +1451,8 @@ How it works:
   has not received yet, or one a full mirror left out) reads through: free queries
   first, then a replicated `get_sessions` update (at most one per session per 30 s per
   node), and a 503 if the canister cannot answer. In the background each process also
-  makes paid calls: a replicated `list_changes` every 300 s, a `get_status` every 900 s,
+  makes paid calls: a replicated `list_changes`, at most every 30 s while the feed moves and
+  every 300 s otherwise, a `get_status` every 900 s,
   and, when an idle timeout below the default makes them count, its activity reports,
   batched once a minute.
 - **Trouble is a 503, not a sign-out.** A canister outage, replication lag, key drift

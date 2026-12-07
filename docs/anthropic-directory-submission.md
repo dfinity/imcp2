@@ -204,19 +204,18 @@ server actually does, it should cover at least:
   `client_name` is echoed in the response but not stored), issued tokens and
   auth codes, and tool-call arguments passing through the server (canister
   ids, Candid/OQL arguments — whatever the user's chat sends).
-- **Storage/retention:** session, token, and account state is held in
-  bounded **in-memory** stores (lost on restart; sessions capped at the II
-  grant duration, ≤30 days) — but OAuth client registrations are **persisted
-  to disk** (`oauth-clients.json` in `IMCP2_STATE_DIR`, kept in the unit's
-  `StateDirectory` so client ids survive redeploys) with no time-based expiry, only LRU eviction
-  at 10,000 entries; they contain no user personal data (client id, redirect
-  URI, last-used timestamp). Host-side tracing logs record method, path,
-  status, and latency per request (never query strings or bodies) plus auth
-  events that include session ids and the Service-scoped principal; the
-  Service's own logs do not systematically record client IPs or user agents
-  (Caddy runs without access logs).
-  When a deployment
-  enables shared sessions (several backends sharing sign-ins; off unless
+- **Storage/retention:** session, token, and account state is held in bounded
+  **in-memory** stores (lost on restart; sessions capped at the II grant
+  duration, ≤30 days) — but OAuth client registrations are **persisted to
+  disk** (`oauth-clients.json` in `IMCP2_STATE_DIR`, kept in the unit's
+  `StateDirectory` so client ids survive redeploys) with no time-based expiry,
+  only LRU eviction at 10,000 entries; they contain no user personal data
+  (client id, redirect URI, last-used timestamp). Host-side tracing logs
+  record method, path, status, and latency per request (never query strings or
+  bodies) plus auth events that include session ids and the Service-scoped
+  principal; the Service's own logs do not systematically record client IPs or
+  user agents (Caddy runs without access logs). When a deployment enables
+  shared sessions (several backends sharing sign-ins; off unless
   `IMCP2_SHARED_CANISTER_ID` is set), the storage changes: each session is
   also stored as an **encrypted record in an Internet Computer canister the
   deployment operates**. The record is the session key sealed
@@ -224,16 +223,19 @@ server actually does, it should cover at least:
   grant expiry and access level inside the seal; it holds no user principal,
   anchor, client id or redirect URI. It is kept until the grant expires (at
   most 30 days) or the configured idle purge removes it, and **sessions then
-  survive process restarts**. New client registrations are no longer stored
-  (the `imcp2_dcr1.` client id carries its redirect URIs); registrations made
-  before sharing was turned on stay in each backend's `oauth-clients.json`, as
-  before. Codes and tokens are self-contained sealed values, stored nowhere
-  durably. The backend that ran a sign-in keeps the redirect that carried its
-  code (the sealed code, the redirect URI and the client's state) in memory
-  for about ten minutes, and the backend that issues an access token keeps it,
-  sealed, in memory for about seven minutes (somewhat longer while that backend
-  is slow to clean up, e.g. rebuilding its copy of the session records), so
-  that a repeated step gets the same answer. See
+  survive process restarts**. Separately, the canister's one pre-upgrade
+  snapshot keeps a copy of the records present at the last canister upgrade
+  until the next upgrade replaces it, which has no fixed deadline. New client
+  registrations are no longer stored (the `imcp2_dcr1.` client id carries its
+  redirect URIs); registrations made before sharing was turned on stay in each
+  backend's `oauth-clients.json`, as before. Codes and tokens are
+  self-contained sealed values, stored nowhere durably. The backend that ran a
+  sign-in keeps the redirect that carried its code (the sealed code, the
+  redirect URI and the client's state) in memory for about ten minutes, and
+  the backend that issues an access token keeps it, sealed, in memory for
+  about seven minutes (somewhat longer while that backend is slow to clean up,
+  e.g. rebuilding its copy of the session records), so that a repeated step
+  gets the same answer. See
   [`scoping-shared-sessions.md`](scoping-shared-sessions.md), 9.1, for
   everything the canister holds.
 - **Public-network consequence:** calls the user makes execute on the

@@ -1503,6 +1503,8 @@ value counts as unset everywhere.
   `Restart=always` is an exit loop that takes every route of the host down. So the deploy ships
   the new binary beside the old one and runs its check, as root, on the host's files with the
   drop-in's variables, before it installs the binary, writes the drop-in or restarts anything.
+  Root runs a root-owned copy whose digest matches the shipped binary's, never the file in the
+  deploy user's directory, which the service's user could swap (12).
 - **Command line.** `imcp2` serves, `imcp2 shared-config-check` checks the configuration,
   `imcp2 shared-key-check` prints the checks, and `--help`, `-h` or `help` print the help. Any
   other argument exits 2 (the binary used to ignore arguments).
@@ -1575,7 +1577,14 @@ label (`no_sealing_kid`, `identity_refused`, `kid_drift`, `capacity_exceeded`, `
    or the put is spent on a code that could not be sealed.
 6. If the mirror or one query `get_sessions_non_replicated(key)` shows a `Live` record with
    `op_id == put_op` (`find_own_record`), take it and go to step 9. A replay thus skips II and the
-   put.
+   put. A replay whose query misses the record (its replica lags) registers S with II again
+   (`a_redeem_replayed_past_a_lagging_replica_opens_the_canisters_record`). For the same S that
+   only re-binds it, but II keeps one grant per identity: had the same identity completed another
+   connect in between, the replay would replace that newer grant, and its client would have to
+   connect again. That needs a lost redeem response (a delivered one clears the connect cookie,
+   so nothing can replay it), a second connect within seconds, and a lagging replica. It is
+   accepted rather than closed with a replicated `get_sessions` before every redeem's II call,
+   one more paid update and about 2 s on every sign-in.
 7. `Registrar::register(verified, s_seed)`: the `mcp_register_v2` call, about 2 s. Its refusal is
    the redeem's refusal, as today.
 8. Seal the record and await `put_session{key, put_op, grant_exp, sealed, code_lock}`
@@ -1702,10 +1711,13 @@ runs the planned one across four servers (11).
    upgrade, `admin_update_config(record {})` re-arms it. A run whose probe fails skips the idle
    purge, and the next run probes again.
 2. Right away, the operator replays the key checks and retirements made since the snapshot from
-   the admin journal (`admin_set_key_check`, `admin_retire_kid`; idempotent for this reason),
-   restores the allow-list the latest entry since then set (`authorized` replaces the whole list),
-   and starts again the purges that revoked sessions since (by `opened_by` for a stolen identity,
-   by `kid` for a leaked key), whose sessions the load brought back.
+   the admin journal (`admin_set_key_check`, `admin_retire_kid`; idempotent for this reason), and
+   starts again the purges that revoked sessions since (by `opened_by` for a stolen identity, by
+   `kid` for a leaked key), whose sessions the load brought back, one at a time. A fenced canister
+   gets its allow-list back (the list the latest entry since the snapshot set; `authorized`
+   replaces the whole list) only once every one of those purges reports `purge_job.done`: a purge
+   started is not a purge finished, and a node let in before then would mirror sessions it has
+   not removed yet.
    The load restored the snapshot's allow-list, which admits again a node identity removed since
    (a stolen one, 9.2), and the snapshot's key list, in which a kid published since is
    unpublished. A node whose keyring holds only such kids (a rotation finished since) has no
@@ -2155,14 +2167,17 @@ principal icp reports.
 - **The staging host.** `deploy-native.yml` passes the `staging` environment's
   `IMCP2_SHARED_CANISTER_ID` variable to `deploy.sh`. When it is set, `deploy.sh` checks before
   shipping that `/etc/imcp2/keys` and `/etc/imcp2/identity.pem` are regular, non-empty, root-owned
-  mode-600 files. It then ships the new binary beside the running one (`imcp2.new`) and checks the
-  files' contents with it: `imcp2 shared-config-check`, as root, with the drop-in's three variables
-  (6.10). A failed check stops the deploy before anything is installed, so the host keeps running,
-  and would restart into, its old binary and drop-in. Only once it passes does `deploy.sh` move the
-  binary into place, render the drop-in `imcp2.service.d/shared.conf` (`LoadCredential=` for both,
-  `IMCP2_SHARED_KEYS_FILE=%d/keys`, `IMCP2_SHARED_IDENTITY_PEM_FILE=%d/identity.pem`), restart, and
-  assert that systemd loaded it. Unset, it checks no credentials and removes the drop-in. The
-  operator provisions the credentials; they are never in the repository or a GitHub secret.
+  mode-600 files. It then ships the new binary beside the running one (`imcp2.new`), logging its
+  digest, and checks the files' contents with it: `imcp2 shared-config-check`, as root, with the
+  drop-in's three variables (6.10). Root runs a copy it took into `/usr/local/libexec/imcp2-check`
+  and checked against the shipped digest, never `imcp2.new`: `/opt/imcp2` belongs to the deploy
+  user, the user the internet-facing service runs as. A failed check stops the deploy before
+  anything is installed, so the host keeps running, and would restart into, its old binary and
+  drop-in. Only once it passes does `deploy.sh` move the binary into place, render the drop-in
+  `imcp2.service.d/shared.conf` (`LoadCredential=` for both, `IMCP2_SHARED_KEYS_FILE=%d/keys`,
+  `IMCP2_SHARED_IDENTITY_PEM_FILE=%d/identity.pem`), restart, and assert that systemd loaded it.
+  Unset, it checks no credentials and removes the drop-in. The operator provisions the credentials;
+  they are never in the repository or a GitHub secret.
 
 ## 13. Open items and risks
 

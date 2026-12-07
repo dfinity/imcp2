@@ -424,14 +424,19 @@ shred -u keys.txt node.pem   # or however the copies got onto the box
 `deploy.sh` checks both before it ships anything (each must be a regular file,
 owned by root, mode `600`, not empty) and stops with these instructions otherwise,
 leaving the host as it was. That check cannot see inside them, so the deploy then
-ships the new binary **beside** the running one, as `/opt/imcp2/imcp2.new`, and
-runs it as root on these two files with the variables the drop-in sets:
+ships the new binary **beside** the running one, as `/opt/imcp2/imcp2.new`, logging
+its digest (`>> shipping binary (sha256 …)`), and runs it as root on these two
+files with the variables the drop-in sets. Root never runs `imcp2.new` itself:
+`/opt/imcp2` belongs to the deploy user, which is also the user the service runs
+as, so a compromised service could swap the file. The deploy copies it as root to
+`/usr/local/libexec/imcp2-check/imcp2`, checks the copy's digest against the
+shipped one, runs the check from there, and removes the copy:
 
 ```sh
 sudo env -i IMCP2_SHARED_CANISTER_ID=<canister id> \
   IMCP2_SHARED_KEYS_FILE=/etc/imcp2/keys \
   IMCP2_SHARED_IDENTITY_PEM_FILE=/etc/imcp2/identity.pem \
-  /opt/imcp2/imcp2.new shared-config-check
+  /usr/local/libexec/imcp2-check/imcp2 shared-config-check
 ```
 
 `shared-config-check` runs every check imcp2 makes on its shared-sessions
@@ -483,13 +488,16 @@ What else to know on the host:
   `journalctl -u imcp2` shows the reason. An unreachable canister does not stop it:
   it runs and is not ready. A deploy checks both files before it restarts
   anything (above), but a file changed by hand is read only at the next start,
-  so check it before restarting:
+  so check it before restarting. As root, run only a root-owned copy whose digest
+  is the one the last deploy logged (runbook 2.2, *Running the binary as root*):
 
   ```sh
+  sudo install -m 700 -o root -g root /opt/imcp2/imcp2 /root/imcp2
+  sudo sha256sum /root/imcp2          # must equal the last deploy's digest
   sudo env -i IMCP2_SHARED_CANISTER_ID=<canister id> \
     IMCP2_SHARED_KEYS_FILE=/etc/imcp2/keys \
     IMCP2_SHARED_IDENTITY_PEM_FILE=/etc/imcp2/identity.pem \
-    /opt/imcp2/imcp2 shared-config-check && sudo systemctl restart imcp2
+    /root/imcp2 shared-config-check && sudo systemctl restart imcp2
   ```
 
 - **The check covers what the drop-in sets.** A setting you add in another file
@@ -499,7 +507,7 @@ What else to know on the host:
   Candid argument `admin_set_key_check` takes, with the fingerprint in a comment):
 
   ```sh
-  sudo env IMCP2_SHARED_KEYS_FILE=/etc/imcp2/keys /opt/imcp2/imcp2 shared-key-check
+  sudo env IMCP2_SHARED_KEYS_FILE=/etc/imcp2/keys /root/imcp2 shared-key-check   # checked copy
   ```
 
 - **`/ready/shared` is public** through Caddy, like `/version` (one bit, and
