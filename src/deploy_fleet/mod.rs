@@ -35,7 +35,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{header, request, HeaderMap, HeaderName, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 use sha2_010::{Digest as _, Sha256};
 use tokio::net::TcpListener;
@@ -196,6 +196,21 @@ pub struct Fleet {
     sending: copies::Sending,
     /// Whether the waiting uploads have been handed back (at the stop).
     handed_back: std::sync::atomic::AtomicBool,
+    /// Stops a deploy call kept on this node, by session and request id, as
+    /// a relaying node's stop (see [`Self::stop_call`]); set when the
+    /// process's deploy state joins the fleet.
+    call_stopper: OnceLock<CallStopper>,
+}
+
+/// Stops a deploy call by session and request id (its JSON text), and says
+/// whether one was kept.
+pub(crate) type CallStopper = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
+/// A peer's stop of a deploy call: `POST /peer/v1/calls/stop`.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StopCall {
+    session: String,
+    request: String,
 }
 
 impl std::fmt::Debug for Fleet {
@@ -250,6 +265,7 @@ impl Fleet {
             refreshing: std::sync::Mutex::default(),
             sending: copies::Sending::default(),
             handed_back: std::sync::atomic::AtomicBool::new(false),
+            call_stopper: OnceLock::new(),
         }))
     }
 
@@ -324,13 +340,12 @@ impl Fleet {
         mount: &str,
         body: Body,
     ) -> Result<Response, PeerError> {
-        self.forward_with(to, route, parts, mount, body, &[], || true).await
+        self.forward_with(to, route, parts, mount, body, || true).await
     }
 
-    /// [`Self::forward`], with `extra` headers set on the forward, and a
-    /// failure held against the peer only if `blame` says so when it comes
-    /// (see [`Self::send_judged`]): the client's own body failing is not.
-    #[allow(clippy::too_many_arguments)]
+    /// [`Self::forward`], with a failure held against the peer only if
+    /// `blame` says so when it comes (see [`Self::send_judged`]): the
+    /// client's own body failing is not.
     pub(crate) async fn forward_with(
         &self,
         to: &str,
@@ -338,7 +353,6 @@ impl Fleet {
         parts: &request::Parts,
         mount: &str,
         body: Body,
-        extra: &[(HeaderName, axum::http::HeaderValue)],
         blame: impl FnOnce() -> bool,
     ) -> Result<Response, PeerError> {
         let path = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
@@ -346,9 +360,6 @@ impl Fleet {
         let mut request = axum::http::Request::builder().method(parts.method.clone()).uri(uri);
         let headers = request.headers_mut().expect("a request under construction");
         copy_headers(&parts.headers, headers, &FORWARDED_HEADERS);
-        for (name, value) in extra {
-            headers.insert(name.clone(), value.clone());
-        }
         let request = request.body(body).map_err(|e| PeerError::Connection(e.to_string()))?;
         let head = (route != Route::Upload).then_some(self.timing.head);
         match self.send_judged(to, request, head, blame).await {
@@ -434,11 +445,37 @@ impl Fleet {
     }
 
     /// The fleet's own routes on the peer listener: `GET /peer/v1/health`,
-    /// and the copies' (`/peer/v1/replicas/…`, see [`copies`]).
+    /// `POST /peer/v1/calls/stop`, and the copies' (`/peer/v1/replicas/…`,
+    /// see [`copies`]).
     pub fn routes(self: &Arc<Self>) -> Router {
         Router::new()
             .route(&format!("{PEER_PATH_PREFIX}health"), get(|| async { StatusCode::OK }))
+            .route(&format!("{PEER_PATH_PREFIX}calls/stop"), post(stopped_call))
+            .with_state(self.clone())
             .merge(copies::routes(self.clone()))
+    }
+
+    /// Stop deploy calls kept on this node with `stopper`, for peers that
+    /// relay them and stop ([`Self::stop_call`]).
+    pub(crate) fn stop_calls_with(&self, stopper: CallStopper) {
+        let _ = self.call_stopper.set(stopper);
+    }
+
+    /// Stop the deploy call of `session` under `request` (the JSON text of
+    /// its id) that `to` runs, as this node relays it and stops: over the
+    /// peer channel, which authenticates both nodes, so no bearer is needed
+    /// (the client's may have been retired since). `to` hands the upload back
+    /// to its copies when the deploy ends. Says whether `to` confirmed it.
+    pub(crate) async fn stop_call(&self, to: &str, session: &str, request: &str) -> bool {
+        let body = StopCall { session: session.to_string(), request: request.to_string() };
+        let request = axum::http::Request::post(format!("{PEER_PATH_PREFIX}calls/stop"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&body).expect("JSON")))
+            .expect("a request");
+        matches!(
+            self.send(to, request, Some(self.timing.head)).await,
+            Ok(response) if response.status().is_success()
+        )
     }
 
     /// Serve `app` to the fleet's nodes on `listener` until `stop`: the peer
@@ -502,6 +539,16 @@ impl Fleet {
     pub(crate) fn peers_up(&self) -> usize {
         self.clients.keys().filter(|name| !self.is_down(name)).count()
     }
+}
+
+/// `POST /peer/v1/calls/stop`: a relaying peer stops a deploy call kept here.
+async fn stopped_call(
+    axum::extract::State(fleet): axum::extract::State<Arc<Fleet>>,
+    axum::Json(stop): axum::Json<StopCall>,
+) -> Response {
+    let stopper = fleet.call_stopper.get();
+    let found = stopper.is_some_and(|stop_call| stop_call(&stop.session, &stop.request));
+    if found { StatusCode::NO_CONTENT } else { StatusCode::NOT_FOUND }.into_response()
 }
 
 /// A copy of the head of a request: its method, URI and headers.

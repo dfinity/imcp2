@@ -43,6 +43,10 @@ const SESSION_HEADER: &str = "x-imcp2-session";
 const HOLDERS_HEADER: &str = "x-imcp2-holders";
 /// The longest pause between two attempts at telling a holder.
 const MAX_RETRY_PAUSE: Duration = Duration::from_secs(30);
+/// The first and the longest pause before a `taken` that did not reach its
+/// holder is sent again, while the deploy runs.
+const TAKEN_RETRY_FIRST: Duration = Duration::from_secs(1);
+const TAKEN_RETRY_MAX: Duration = Duration::from_secs(5);
 
 /// What a copy answers the home with once its archive has arrived: what it
 /// received, for the home to compare with its own.
@@ -285,9 +289,14 @@ impl Fleet {
 
         // The copies that arrived as this node's did, within the wait.
         let mut matched = Vec::new();
-        let deadline = tokio::time::Instant::now() + self.timing.commit_wait;
+        // A third of the wait is kept for the commits, so a receipt that
+        // stalls to the end cannot leave a healthy copy no time to commit.
+        let now = tokio::time::Instant::now();
+        let deadline = now + self.timing.commit_wait;
+        let receipts_by = now + self.timing.commit_wait * 2 / 3;
         for ((target, answer), aborted) in targets.iter().zip(answers).zip(&aborts) {
-            let receipt = tokio::time::timeout_at(deadline, answer).await.ok().and_then(|r| r.ok());
+            let receipt =
+                tokio::time::timeout_at(receipts_by, answer).await.ok().and_then(|r| r.ok());
             let expected = Receipt {
                 sha256: hash.clone(),
                 bytes: received.bytes,
@@ -467,16 +476,38 @@ impl Fleet {
         if let Some(old) = lock(&self.refreshing).insert(key.to_string(), stop.clone()) {
             old.cancel();
         }
-        let (fleet, key, holders) = (self.clone(), key.to_string(), holders.to_vec());
-        runtime.spawn(async move {
-            loop {
-                fleet.tell(&key, &holders, HolderMessage::Taken);
-                tokio::select! {
-                    _ = stop.cancelled() => return,
-                    _ = tokio::time::sleep(fleet.timing.refresh) => {}
+        // Each holder is told on its own: one that missed it (unreachable as
+        // the deploy began) is told again within seconds, not at the next
+        // refresh, so that once it is back it does not deploy its copy too.
+        for holder in holders.iter().filter(|h| *h != self.own()) {
+            let (fleet, key, holder, stop) =
+                (self.clone(), key.to_string(), holder.clone(), stop.clone());
+            runtime.spawn(async move {
+                let mut retry = TAKEN_RETRY_FIRST;
+                loop {
+                    let said = Said { state: "taken".to_string() };
+                    let request = json_request(Method::POST, &replica_path(&key, "/state"), &said);
+                    let told = tokio::select! {
+                        _ = stop.cancelled() => return,
+                        sent = fleet.send(&holder, request, Some(fleet.timing.head)) => {
+                            matches!(sent, Ok(response) if response.status().is_success())
+                        }
+                    };
+                    let pause = if told {
+                        retry = TAKEN_RETRY_FIRST;
+                        fleet.timing.refresh
+                    } else {
+                        let pause = retry.min(fleet.timing.refresh);
+                        retry = (retry * 2).min(TAKEN_RETRY_MAX);
+                        pause
+                    };
+                    tokio::select! {
+                        _ = stop.cancelled() => return,
+                        _ = tokio::time::sleep(pause) => {}
+                    }
                 }
-            }
-        });
+            });
+        }
     }
 
     fn on_ended(self: &Arc<Self>, key: &str, holders: &[String], by_stop: bool) {

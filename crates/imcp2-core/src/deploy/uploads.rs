@@ -1240,20 +1240,25 @@ impl Uploads {
         })
     }
 
-    /// Hand the upload `upload_id` back, rather than use it up, when the
-    /// deploy running it here ends: that deploy is being interrupted for a
-    /// reason that is not the client's (the node relaying it is stopping), so
-    /// its copies may deploy it again, as after this node's own stop. False
-    /// when no deploy of it runs here.
+    /// Hand the upload `upload_id` back, rather than use it up, when its
+    /// deploy here ends: that deploy is being interrupted for a reason that
+    /// is not the client's (the node relaying it is stopping), so its copies
+    /// may deploy it again, as after this node's own stop. Kept until that
+    /// deploy ends, or [`Self::forget_hand_back`]: a deploy that has yet to
+    /// take the upload is handed back too. Says whether one runs now.
     pub fn hand_back_when_ended(&self, upload_id: &str) -> bool {
         let key = upload_key(upload_id);
         self.locked(|state, _| {
-            let running = matches!(state.taken.get(key), Some(Taken::Running));
-            if running {
-                state.handing_back.insert(key.to_string());
-            }
-            running
+            state.handing_back.insert(key.to_string());
+            matches!(state.taken.get(key), Some(Taken::Running))
         })
+    }
+
+    /// Forget a hand-back asked for the upload `upload_id`: the call that
+    /// asked has ended, whether or not its deploy took the upload.
+    pub fn forget_hand_back(&self, upload_id: &str) {
+        let key = upload_key(upload_id);
+        self.inner.state().handing_back.remove(key);
     }
 
     /// Stop holding the upload `key`: a holder above this one says it was
@@ -1692,12 +1697,20 @@ pub(crate) mod tests {
 
         uploads.set_holders(&second, holders());
         assert!(!uploads.hand_back_when_ended(&second), "no deploy of it runs yet");
+        uploads.forget_hand_back(&second);
         let taken = uploads.take(&second, "s").await.unwrap();
         assert!(uploads.hand_back_when_ended(&format!("a.b.c.{second}")));
         drop(taken);
         assert_eq!(uploads.state_of(&second), HolderState::HandedBack);
+
+        // Asked before its deploy takes the upload, the hand-back still holds.
+        let third = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
+        uploads.set_holders(&third, holders());
+        assert!(!uploads.hand_back_when_ended(&third));
+        drop(uploads.take(&third, "s").await.unwrap());
+        assert_eq!(uploads.state_of(&third), HolderState::HandedBack);
         assert_eq!(
-            told.0.lock().unwrap()[1..],
+            told.0.lock().unwrap()[1..3],
             [
                 format!("taken {} a,b,c", &second[..4]),
                 format!("handed back {} a,b,c", &second[..4])

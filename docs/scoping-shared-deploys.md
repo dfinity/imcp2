@@ -322,10 +322,14 @@ Keys follow the keyring's kids:
 - **A node marked down** is probed every 10 s (`GET /peer/v1/health`) until it answers, which
   keeps the fence's measure of how long it has been unreachable current.
 - **Shutdown.** A forwarding node that is stopping stops the deploys it relays as it stops its
-  own: it sends each one's node a cancellation marked as a stop (`x-imcp2-relay-stopping`), which
-  interrupts the deploy as a stop does and hands its upload back to the copies when it ends,
-  rather than using it up, so a retry runs from a copy. The answer, naming the canisters it
-  created, still comes back through the stream within the existing grace. A stopping node mints
+  own: it asks each one's node to stop that call over the peer channel (`POST
+  /peer/v1/calls/stop`, authenticated by the channel, so the client's bearer need not still be
+  valid). That node interrupts the deploy as a stop does and hands its upload back to the copies
+  when it ends, rather than using it up, so a retry runs from a copy; a stop that comes before the
+  deploy has taken the upload holds too. The answer, naming the canisters it created, still comes
+  back through the stream within the existing grace, and the relayed stream ends at the latest
+  then, so a node that never confirms the stop cannot hold the drain. An upload the node is
+  forwarding is given up as it stops, as one it receives is. A stopping node mints
   no ticket, for itself or a peer: the mint goes to the next node. A node's peer listener, stopping, lets the streams it carries finish (bounded)
   before the MCP services behind it are shut down.
 
@@ -375,9 +379,10 @@ The home makes them while the archive arrives (hop 2):
 3. Each peer gets an 8 MiB buffer. A peer that falls that far behind the client is cut off, so a
    copy never slows the upload.
 4. Both ends hash the archive (sha256) as it passes; nothing hashes it today.
-5. Once its own extraction is done, the home waits up to 10 s for the peers' answers. It commits
-   each copy whose hash and size match its own (`POST /peer/v1/replicas/<hex>/commit`, with the
-   final list of holders), within the same 10 s, and then answers the client. Every copy left
+5. Once its own extraction is done, the home waits for the peers' answers for up to two thirds
+   of 10 s, and commits each copy whose hash and size match its own (`POST
+   /peer/v1/replicas/<hex>/commit`, with the final list of holders) within the rest, so a copy
+   whose answer stalls cannot leave the others no time to commit. Then it answers the client. Every copy left
    out, one whose commit was not confirmed in time among them, is withdrawn (`DELETE
    /peer/v1/replicas/<hex>`).
 6. A pending copy that is not committed within 60 s is removed.
@@ -458,7 +463,15 @@ none, so a retry may create some canisters again, as a retry after a crash does 
 
 `notifications/cancelled` names a request, not an upload, and the deploy may run on any holder.
 So a node whose own `InFlight` does not hold the request sends the notification to every peer that
-is up. Each one cancels only a request of that session that its own `InFlight` holds.
+is up. Each one cancels only a request of that session that its own `InFlight` holds. A deploy
+call is in `InFlight` from the moment a node routes it, on the node that received it and on each
+holder it is forwarded to, while the fence is asked: a cancellation that comes before the deploy
+has begun stops it there, and the call answers that nothing was deployed. While a node waits for
+a holder or relays its answer, it passes a cancellation it receives on to that holder.
+
+A holder whose `taken` did not reach another holder (unreachable as the deploy began) tells it
+again within seconds while the deploy runs, not only at the next minute's refresh, so that a
+home back from a cut hears of the run before it could start its own.
 
 ### 7.6 What the copies cover
 
