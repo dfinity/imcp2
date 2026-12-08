@@ -79,8 +79,11 @@ pub const MIN_SEALED_LEN: usize = SEALED_KID_OFFSET + 1;
 
 // --- Sign-in timings (seconds) ------------------------------------------------
 
-/// How long a backend accepts an authorization code after issuing it (OAuth
-/// recommends at most 10 minutes; a client exchanges it within seconds).
+/// How long a backend accepts an authorization code (OAuth recommends at most 10
+/// minutes; a client exchanges it within seconds), counted from its record's
+/// `created_at`: a backend stamps every code with that time, not its own clock,
+/// so a code issued again for the same record (a replayed redeem) lives no
+/// longer than the first.
 pub const CODE_TTL: u64 = 120;
 
 /// Tolerated difference between a backend's clock and IC time, applied wherever
@@ -88,9 +91,12 @@ pub const CODE_TTL: u64 = 120;
 pub const CLOCK_SKEW: u64 = 60;
 
 /// `consume_code` is refused after `created_at + CONSUME_WINDOW` (canister
-/// clock). It must outlast any code a backend still accepts: the code is issued
-/// up to 15 s after `put_session` (its retries), lives [`CODE_TTL`] by the
-/// backend's clock, and that clock may lag IC time by [`CLOCK_SKEW`].
+/// clock). It must outlast any code a backend still accepts. A backend accepts
+/// a code until [`CODE_TTL`] past its record's `created_at` by its own clock,
+/// with [`CLOCK_SKEW`] of tolerance, and that clock may itself lag IC time by
+/// [`CLOCK_SKEW`]: the last consume starts by `created_at + CODE_TTL + 2 ×
+/// CLOCK_SKEW` (240 s), whichever backend issued or checks the code. The rest
+/// of the window is room for that call to land.
 pub const CONSUME_WINDOW: u64 = 300;
 
 /// An unconsumed record is removed (silently: it never entered the change feed,

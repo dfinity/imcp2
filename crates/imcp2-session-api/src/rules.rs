@@ -289,11 +289,12 @@ const _: () = {
         ABANDON_AFTER, CODE_TTL, CONSUME_WINDOW, DEFAULT_IDLE_TIMEOUT, MAX_GRANT_ACCEPTED,
         MAX_IDLE_TIMEOUT, MIN_IDLE_TIMEOUT, TOMBSTONE_GRACE,
     };
-    // A code a backend still accepts (issued up to 15 s after the put, alive for
-    // CODE_TTL by a clock up to CLOCK_SKEW behind IC time) is still consumable;
-    // its record outlives the consume window; and every sign-in is over long
+    // A code a backend still accepts (until CODE_TTL past its record's
+    // created_at, ± CLOCK_SKEW, by a clock up to CLOCK_SKEW behind IC time) is
+    // still consumable, with half a minute left for the consume to land; its
+    // record outlives the consume window; and every sign-in is over long
     // before the shortest idle timeout could call its record idle.
-    assert!(CODE_TTL + CLOCK_SKEW + 15 < CONSUME_WINDOW);
+    assert!(CODE_TTL + 2 * CLOCK_SKEW + 30 <= CONSUME_WINDOW);
     assert!(CONSUME_WINDOW < ABANDON_AFTER);
     assert!(ABANDON_AFTER < MIN_IDLE_TIMEOUT);
     // The bookkeeping margins stay below the shortest timeout they pad.

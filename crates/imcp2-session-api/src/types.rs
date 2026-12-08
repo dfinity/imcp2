@@ -173,9 +173,9 @@ pub struct ConsumeCodeArg {
     /// record, from which the backend derives the identical access token, so a
     /// retry never mints a second credential. Only the client holding the
     /// verifier can repeat an exchange, and only while backends still accept
-    /// the code ([`CODE_TTL`](crate::CODE_TTL) from its issue, within
-    /// [`CLOCK_SKEW`](crate::CLOCK_SKEW)); any other exchange of a consumed
-    /// code is refused with `AlreadyConsumed`.
+    /// the code ([`CODE_TTL`](crate::CODE_TTL) from its record's `created_at`,
+    /// within [`CLOCK_SKEW`](crate::CLOCK_SKEW)); any other exchange of a
+    /// consumed code is refused with `AlreadyConsumed`.
     #[serde(with = "serde_bytes")]
     pub exchange_id: OpId,
     /// [`CODE_PROOF_LEN`](crate::CODE_PROOF_LEN) bytes, checked against the
