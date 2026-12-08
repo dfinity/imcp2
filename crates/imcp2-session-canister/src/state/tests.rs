@@ -867,6 +867,46 @@ fn in_the_wasm_a_put_at_a_cap_after_a_load_waits_for_the_probe() {
     assert!(matches!(w.0.lookup(&a.key), Lookup::Live(_)));
 }
 
+/// A snapshot taken a minute before the load holds a probe mark recent enough
+/// to trust. The runbook's restore upgrades the restored canister in place
+/// before starting it, and the upgrade's fresh heap has no mark, so a put at a
+/// cap still waits for the first probe, which raises the floor.
+#[test]
+fn in_the_wasm_the_runbook_restore_of_a_recent_snapshot_waits_for_the_probe() {
+    let mut w = Wasm::install();
+    w.probe(2, "ci");
+    let env = w.env();
+    let patch = ConfigPatch {
+        idle_timeout_secs: Some(WEEK),
+        max_sessions_per_namespace: Some(1),
+        ..patch()
+    };
+    w.0.state.admin_update_config(&Env { is_controller: true, ..env }, patch).unwrap();
+    let a = w.0.open(&key(1, 1));
+    w.0.advance(2 * DAY);
+    w.0.state.note_probe(w.0.now);
+    let snapshot = w.0.snapshot();
+    // A minute later a touch shows `a` active, then the snapshot is loaded
+    // and the canister upgraded in place.
+    w.0.advance(60);
+    let now = w.0.now;
+    w.0.touch(vec![Touch { key: a.key.clone(), last_active_at: now }]).unwrap();
+    w.load(&snapshot);
+    let env = w.env();
+    w.0.state.post_upgrade(InstallArg::Upgrade(None), &env).unwrap();
+    let env = w.env();
+    let put = w.0.state.put_session(&env, put_arg(&key(1, 2), now + DAY, 1));
+    assert!(matches!(put, Err(e) if e.is(PutSessionErrorCase::CapacityExceeded)));
+    assert!(matches!(w.0.lookup(&a.key), Lookup::Live(_)), "not evicted on rewound activity");
+    // The first run's probe sees the load and raises the floor: still not evictable.
+    w.probe(4, "cilu");
+    let env = w.env();
+    w.0.state.purge_step(&env, true);
+    let put = w.0.state.put_session(&env, put_arg(&key(1, 2), now + DAY, 1));
+    assert!(matches!(put, Err(e) if e.is(PutSessionErrorCase::CapacityExceeded)));
+    assert!(matches!(w.0.lookup(&a.key), Lookup::Live(_)));
+}
+
 #[test]
 fn unconsumed_records_count_towards_the_cap_and_are_never_evicted() {
     let mut fx = Fx::with(ConfigPatch {
@@ -1557,9 +1597,9 @@ fn in_the_wasm_only_a_snapshot_load_in_the_history_is_a_restore() {
     // Upgrades and controller changes are examined and passed over.
     w.probe(5, "cliuc");
     assert_eq!((w.epoch(), w.0.state.restore_watermark()), (0, 5));
-    // A probe overtaken by a later one changes nothing.
-    w.probe(4, "cliu");
-    assert_eq!(w.0.state.restore_watermark(), 5);
+    // A probe that finds nothing new changes nothing.
+    w.probe(5, "cliuc");
+    assert_eq!((w.epoch(), w.0.state.restore_watermark()), (0, 5));
 
     // A load followed by an upgrade, both after the last probe: detected.
     w.0.advance(HOUR);
@@ -1600,6 +1640,32 @@ fn in_the_wasm_a_snapshot_load_is_detected_by_the_next_probe() {
     w.load(&snapshot);
     w.probe(5, "cicll");
     assert_eq!(w.epoch(), 5);
+}
+
+/// A canister's change count never falls, so a probe showing fewer changes
+/// than the watermark reads another canister's history: the state was moved
+/// there by a snapshot load. That counts as a load, and the watermark restarts
+/// at that history's count, so its own later loads are detected too.
+#[test]
+fn in_the_wasm_a_history_behind_the_watermark_counts_as_a_load() {
+    let mut w = Wasm::install();
+    w.probe(12, &format!("ci{}", "u".repeat(10)));
+    assert_eq!((w.epoch(), w.0.state.restore_watermark()), (0, 12));
+
+    // Loaded onto a new canister: its creation, then the load.
+    w.0.advance(HOUR);
+    w.probe(2, "cl");
+    let h = w.0.header();
+    assert_eq!((h.epoch, h.version_watermark, h.idle_floor_at), (2, 2, w.0.now));
+    assert_eq!(h.counters.restores_detected, 1);
+
+    // Counted on from there: an upgrade is passed over, a later load is seen.
+    w.probe(3, "clu");
+    assert_eq!((w.epoch(), w.0.state.restore_watermark()), (2, 3));
+    w.0.advance(HOUR);
+    w.probe(4, "clul");
+    let h = w.0.header();
+    assert_eq!((h.epoch, h.idle_floor_at, h.counters.restores_detected), (4, w.0.now, 2));
 }
 
 /// A snapshot taken before the first probe succeeded holds no watermark (it is

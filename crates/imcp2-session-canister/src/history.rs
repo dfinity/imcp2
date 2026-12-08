@@ -70,8 +70,11 @@ pub(crate) enum ChangeKind {
 /// The part of a `canister_info` reply the restore check needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct History {
-    /// `total_num_changes`: every change ever recorded. It only grows (a
-    /// canister renaming aside), and a snapshot load cannot rewind it.
+    /// `total_num_changes`: every change ever recorded. Under one canister id
+    /// it only grows, and a snapshot load cannot rewind it: a renaming (the
+    /// last step of a canister migration) hands the renamed canister the count
+    /// of the id it takes. A state moved to another canister by a snapshot
+    /// load reads that canister's count, which can be below its watermark.
     pub total_changes: u64,
     /// The most recent changes, oldest first (the last one is change number
     /// `total_changes - 1`).
@@ -121,10 +124,17 @@ impl History {
     }
 
     /// Whether a snapshot may have been loaded after the first `seen` changes
-    /// (`seen < total_changes`): one of the newer changes is a load, or some of
-    /// them are no longer in view, which has to be assumed to hide one.
+    /// (`seen != total_changes`): one of the newer changes is a load, or some
+    /// of them are no longer in view, which has to be assumed to hide one.
+    ///
+    /// Fewer than `seen` changes in all is not the history `seen` counts (see
+    /// [`History::total_changes`]): the state was moved onto another
+    /// canister's, by a snapshot load, and that history's own loads cannot be
+    /// placed against `seen`. It counts as a load.
     pub(crate) fn loaded_since(&self, seen: u64) -> bool {
-        let unseen = self.total_changes.saturating_sub(seen);
+        let Some(unseen) = self.total_changes.checked_sub(seen) else {
+            return true;
+        };
         match usize::try_from(unseen) {
             Ok(n) if n <= self.recent.len() => {
                 self.recent[self.recent.len() - n..].contains(&ChangeKind::Load)
@@ -325,6 +335,9 @@ mod tests {
         let partial = History { total_changes: 6, recent: vec![Other; 4] };
         assert!(!partial.loaded_since(2));
         assert!(partial.loaded_since(1));
+        // Fewer changes than were seen: another canister's history.
+        assert!(partial.loaded_since(7));
+        assert!(History { total_changes: 2, recent: vec![Other, Other] }.loaded_since(30));
     }
 
     #[test]

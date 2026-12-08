@@ -19,10 +19,12 @@
 #
 # admin <method> <candid argument> [<sha256 of the installed module>]
 #   Calls one admin_* method with the argument and prints the result, failing
-#   on a typed Err. Given the digest, refuses unless that is the installed
-#   module, so the record says exactly which interface the call went to. The
-#   record marks the call submitted before icp sends it, and adds its outcome
-#   once icp returns: a run that dies in between still shows the call.
+#   on a typed Err. Refuses an argument that the installed module's own
+#   interface (its candid:service) would partly drop. Given the digest, refuses
+#   unless that is the installed module, so the record says exactly which
+#   interface the call went to. The record marks the call submitted, with its
+#   whole argument, before icp sends it, and adds its outcome once icp returns:
+#   a run that dies in between still shows the call.
 #
 # Both modes refuse unless the identity controls the canister, and append what
 # they did to $GITHUB_STEP_SUMMARY when it is set: in the workflow, an admin
@@ -37,7 +39,8 @@
 #                         --root-key: fetch, mainnet, or the key in hex)
 #   ICP_IDENTITY          the icp identity to act as (default: icp's default)
 #   SESSION_CANISTER_DID  .did to type the calls with (default: the canister's
-#                         own candid:service metadata)
+#                         own candid:service metadata); admin refuses one that
+#                         is not that metadata's text
 #   ICP                   the icp binary (default: icp)
 #   GITHUB_STEP_SUMMARY   where the record goes (unset: nowhere)
 
@@ -292,20 +295,33 @@ cmd_admin() {
   esac
   [[ -n "${arg//[[:space:]]/}" ]] || die "the argument is empty; even admin_update_config takes one: (record {})"
 
-  # Candid drops a record field its type does not declare, and icp encodes the
-  # argument with the interface before sending it, so a misspelled field
-  # (`authorised`) or one nested in the wrong record would vanish unseen and the
-  # call succeed without doing what it says. check-admin-argument.py walks the
-  # argument against this method's parameter types and lists every label they
-  # do not declare; one it cannot parse is refused too.
+  # The interface is the installed module's own candid:service, a section of
+  # the module and so covered by its digest. A .did in SESSION_CANISTER_DID (in
+  # the workflow, a release asset, which can be replaced after the release) must
+  # be that same text: icp types the call with it, so a .did declaring a field
+  # the module does not would pass the check below, and the canister would
+  # drop the field.
   local did problems
-  if [[ -n "${SESSION_CANISTER_DID:-}" ]]; then
-    did="$SESSION_CANISTER_DID"
-  else
-    did="$(mktemp)"
-    icp_canister metadata "$CANISTER_ID" candid:service </dev/null >"$did" ||
-      die "cannot read the interface of $CANISTER_ID (candid:service); set SESSION_CANISTER_DID"
+  did="$(mktemp)"
+  icp_canister metadata "$CANISTER_ID" candid:service </dev/null >"$did" ||
+    die "cannot read the interface of $CANISTER_ID (candid:service)"
+  # icp prints the section with a newline after it; $(<) drops trailing ones.
+  if [[ -n "${SESSION_CANISTER_DID:-}" && "$(<"$SESSION_CANISTER_DID")" != "$(<"$did")" ]]; then
+    diff -u "$SESSION_CANISTER_DID" "$did" | head -n 40 >&2 || true
+    summary "### Admin call \`$method\`" "" \
+      "| | |" "|---|---|" \
+      "| Canister | \`$CANISTER_ID\` |" \
+      "| Outcome | refused before the call: the given interface is not the installed module's |" ""
+    die "$SESSION_CANISTER_DID is not the interface of the module $CANISTER_ID runs (its candid:service), so nothing was called: name the release that is deployed"
   fi
+
+  # Candid drops a record field its type does not declare, and an argument past
+  # the method's parameters, and icp encodes the argument with the interface
+  # before sending it, so a misspelled field (`authorised`), one nested in the
+  # wrong record, or a second record would vanish unseen and the call succeed
+  # without doing what it says. check-admin-argument.py walks the argument
+  # against this method's parameter types and lists every label they do not
+  # declare and every surplus value; one it cannot parse is refused too.
   problems="$(python3 -I "$SCRIPT_DIR/check-admin-argument.py" "$did" "$method" "$arg" 2>&1)" || {
     summary "### Admin call \`$method\`" "" \
       "| | |" "|---|---|" \
@@ -326,16 +342,18 @@ cmd_admin() {
   echo "calling $method on $CANISTER_ID (module $installed) as $me with:"
   print_verbatim "$arg"
 
-  # Recorded before the call: once icp has submitted it, the IC executes the
-  # call whatever becomes of this run (cancelled, timed out, its runner lost),
-  # so a summary that ends here says the call may have taken effect. The
+  # Recorded before the call, the argument in full (the run's title may cut it
+  # short): once icp has submitted the call, the IC executes it whatever
+  # becomes of this run (cancelled, timed out, its runner lost), so a summary
+  # that ends here says the call, as given, may have taken effect. The
   # runbook's journal replay inspects such a run, as it does a failed call.
   summary "### Admin call \`$method\`" "" \
     "| | |" "|---|---|" \
     "| Canister | \`$CANISTER_ID\` |" \
     "| Installed module | \`$installed\` |" \
     "| Controller acting | \`$me\` |" \
-    "| Outcome | submitted; if no later outcome row follows, inspect |"
+    "| Outcome | submitted; if no later outcome row follows, inspect |" ""
+  summary_block "Argument:" "$arg"
 
   set +e
   out="$(icp_canister call "$CANISTER_ID" "$method" "$arg" --output candid ${candid_args[@]+"${candid_args[@]}"} </dev/null)"
@@ -355,8 +373,7 @@ cmd_admin() {
   echo "result ($outcome):"
   print_verbatim "$out"
 
-  summary "| Outcome | $outcome |" ""
-  summary_block "Argument:" "$arg"
+  summary "| | |" "|---|---|" "| Outcome | $outcome |" ""
   summary_block "Result:" "${out:-(none)}"
 
   [[ "$outcome" == Ok ]] || die "$method: $outcome"

@@ -9,12 +9,14 @@ field (`authorised`), or a field nested in the wrong record
 (`record { config = record { idle_timeout_secs = … } }` for admin_update_config),
 vanishes unseen, and the call succeeds without doing what it says. This walks the
 argument against the method's parameter types and lists every record field and
-variant tag the types do not declare, with where it is. Quoted (`"name" = …`) and
-numeric (hashed) labels count too.
+variant tag the types do not declare, with where it is, and every value past the
+method's parameters, which Candid drops too. Quoted (`"name" = …`, unescaped by
+Candid's rules) and numeric (hashed) labels count too.
 
-Exit status: 0 when every label is declared; 1 when some are not (listed on
-stderr); 2 when the interface or the argument cannot be read (nothing is checked,
-so the caller should refuse the call). Python 3.8+, standard library only.
+Exit status: 0 when every label is declared and no value is surplus; 1 otherwise
+(the problems listed on stderr); 2 when the interface or the argument cannot be
+read (nothing is checked, so the caller should refuse the call). Python 3.8+,
+standard library only.
 """
 
 import re
@@ -91,10 +93,43 @@ def idl_hash(name):
     return h
 
 
+# A string escape as Candid's lexer (candid_parser) reads it, longest first:
+# `\u{HEX}` a code point, `\HH` one byte, `\c` one of n r t \ " '.
+ESCAPE = re.compile(r"\\(?:u\{([0-9a-fA-F][0-9a-fA-F_]*)\}|([0-9a-fA-F]{2})|(.))", re.DOTALL)
+SIMPLE_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"', "'": "'"}
+
+
+def candid_text(body):
+    """The text of a string literal's body, unescaped by Candid's rules, not
+    Python's: `\\141` is the byte 0x14 then `1` (not `a`), and an escape Candid
+    does not know, or bytes that are not UTF-8, cannot be read."""
+    out, pos = bytearray(), 0
+    for m in ESCAPE.finditer(body):
+        out += body[pos:m.start()].encode()
+        codepoint, byte, char = m.groups()
+        if codepoint is not None:
+            value = int(codepoint.replace("_", ""), 16)
+            if value > 0x10FFFF or 0xD800 <= value <= 0xDFFF:
+                raise ParseError(f"\\u{{{codepoint}}} is not a Unicode scalar value")
+            out += chr(value).encode()
+        elif byte is not None:
+            out.append(int(byte, 16))
+        elif char in SIMPLE_ESCAPES:
+            out += SIMPLE_ESCAPES[char].encode()
+        else:
+            raise ParseError(f"unknown escape \\{char} in a string")
+        pos = m.end()
+    out += body[pos:].encode()
+    try:
+        return out.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ParseError(f"string \"{body}\" is not UTF-8 once unescaped") from None
+
+
 def label_of(kind, text):
     """A field label as written: its name, or a number for a hashed or tuple label."""
     if kind == "string":
-        return bytes(text[1:-1], "utf-8").decode("unicode_escape")
+        return candid_text(text[1:-1])
     if kind == "number":
         return int(text.replace("_", ""), 0)
     return text
@@ -288,6 +323,14 @@ def lookup(fields, label):
     return None
 
 
+def shown(label):
+    """A label for a message: as is, or escaped when it holds an unprintable
+    character (an escape such as `\\14` can put one in)."""
+    if isinstance(label, str) and not label.isprintable():
+        return repr(label)
+    return label
+
+
 def check(env, value, ty, path, problems, type_name=None):
     if ty[0] == "ref":
         type_name = ty[1]
@@ -304,13 +347,13 @@ def check(env, value, ty, path, problems, type_name=None):
         for label, field_value in value[1]:
             declared = lookup(ty[1], label)
             if declared is None:
-                problems.append(f"{where} declares no field `{label}`")
+                problems.append(f"{where} declares no field `{shown(label)}`")
             else:
                 check(env, field_value, declared, f"{path}.{label}", problems)
     elif ty[0] == "variant" and value[0] == "variant":
         declared = lookup(ty[1], value[1])
         if declared is None:
-            problems.append(f"{where} declares no tag `{value[1]}`")
+            problems.append(f"{where} declares no tag `{shown(value[1])}`")
         else:
             check(env, value[2], declared, f"{path}.{value[1]}", problems)
 
@@ -329,6 +372,13 @@ def main(argv):
         params = methods[method]
         values = parse_args(argument)
         problems = []
+        # Candid drops arguments past the method's parameters (icp's encoder
+        # and the receiving canister alike), so a surplus one vanishes too.
+        for i in range(len(params), len(values)):
+            problems.append(
+                f"argument {i + 1}: {method} takes {len(params)} argument(s); "
+                "Candid would drop this one"
+            )
         for i, (value, ty) in enumerate(zip(values, params)):
             check(env, value, ty, f"argument {i + 1}", problems)
     except (ParseError, ValueError, OSError) as e:

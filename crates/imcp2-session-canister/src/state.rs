@@ -853,13 +853,22 @@ impl<M: Memory + Clone> State<M> {
     /// snapshot taken before the first probe succeeded, loaded since. For it a
     /// load counts only after the code's latest install
     /// ([`History::loaded_since_install`]); earlier changes belong to previous
-    /// installs. A probe that is not ahead of the
-    /// watermark changes nothing: its reply was overtaken by a later probe's
-    /// (or a canister renaming reset the count, which is then ignored until it
-    /// passes the old one).
+    /// installs. A probe that shows exactly the watermark changes nothing.
+    ///
+    /// One that shows fewer changes than the watermark is not the history the
+    /// watermark counts. Under one canister id the count never falls (a
+    /// renaming, in a canister migration, hands the renamed canister the count
+    /// of the id it takes), so the state now runs on another canister's
+    /// history, moved there by a snapshot load from another canister. That
+    /// counts as a load ([`History::loaded_since`]) and the watermark restarts
+    /// at the new count; ignored, it would hide every later load on that
+    /// canister until its count passed the old one. A reply overtaken by a
+    /// later probe's, with a change of the history between them, would count
+    /// too (two probes in flight, their replies reordered): the price is one
+    /// resync.
     pub(crate) fn observe_history(&mut self, env: &Env, history: &History) {
         let seen = self.restore_watermark();
-        if history.total_changes <= seen {
+        if history.total_changes == seen {
             return;
         }
         let loaded = if seen == HISTORY_UNSEEN {
@@ -989,17 +998,25 @@ impl<M: Memory + Clone> State<M> {
     /// than one session. Everything is decided before the eviction, so a
     /// refusal changes nothing.
     ///
-    /// Eviction judges `last_active` and `idle_floor_at` as stored, and a put
-    /// never probes the canister history. Between a snapshot load and the first
-    /// probe that detects it, both are the snapshot's, so a put at a cap can
-    /// evict a record whose activity after the snapshot was rewound, which the
-    /// purge timer's idle phase is guarded against ([`State::purge_step`]).
-    /// No stored flag could close that window: a load rewinds the heap and
-    /// stable memory alike, and nothing runs when the canister starts, so a
-    /// "probe seen since the start" mark would come back from the snapshot
-    /// already set. The window ends with the first successful probe, which the
-    /// runbook's `admin_update_config(record {})` after a load triggers at
-    /// once (design record §4.7).
+    /// Eviction judges `last_active` and `idle_floor_at` as stored, which a
+    /// snapshot load rewinds until a history probe detects it, and a put never
+    /// probes. So a put evicts only while [`State::eviction_trusted`]: within
+    /// two purge intervals and a minute of a probe that read the history, as
+    /// the heap records it. An upgrade clears that mark, so after the
+    /// runbook's restore, which upgrades the restored canister in place before
+    /// starting it, puts at a cap refuse until the first probe after the start.
+    ///
+    /// What is left: a load of a snapshot taken within that window, without
+    /// the upgrade. Its heap brings back a mark recent enough to trust, so
+    /// until the first probe (which `admin_update_config(record {})` runs at
+    /// once) a put at a cap can evict a session whose activity since the
+    /// snapshot the load lost. Nothing the canister reads synchronously
+    /// tells such a heap apart: a load restores both memories and runs no
+    /// hook; `ic0.canister_version` grows with every executed message
+    /// (ic-cdk-timers' own included) and may grow at any time, so a gap in
+    /// it is no evidence; and the one value a load leaves alone that the
+    /// canister writes itself, the global timer, belongs to ic-cdk-timers.
+    /// Fresh evidence would take a history probe inside the put, an await.
     fn make_room(&mut self, env: &Env, ns: &Namespace) -> Result<(), PutSessionError> {
         let in_ns = match self.ns_counts.get(ns) {
             Some(count) => count.sessions,

@@ -29,22 +29,27 @@
 #         refused (Err). Once icp has submitted the call, the IC executes it
 #         whatever becomes of the run, so a run that reached that step
 #         without a final Outcome row (cancelled, timed out, failed, its
-#         runner lost; the script marks the call "submitted" before it sends
-#         it) is treated like a failed call: compare its intent with
-#         get_status / get_key_checks before repeating it. The config, key
-#         check and retirement calls are idempotent; admin_purge_sessions is
-#         not: once its job is done, the same filter starts a new purge,
+#         runner lost; the script marks the call "submitted", and records its
+#         whole argument, before it sends it) is treated like a failed call:
+#         compare its intent with get_status / get_key_checks before
+#         repeating it. The config, key check and retirement calls are
+#         idempotent; admin_purge_sessions is not: once its job is done, the
+#         same filter starts a new purge,
 #         which also removes the matching sessions created since. Look for
 #         the filter in get_status's purge_job first (running, or done with
 #         a started_at after the run began), and treat repeating a completed
 #         purge as a new destructive call.
 #         The script refuses, before calling, an argument that names a field
-#         the interface does not declare: Candid would drop it unseen.
+#         the interface does not declare, or holds more values than the
+#         method takes: Candid would drop them unseen. The interface is the
+#         installed module's own (candid:service); the release's
+#         imcp2_session.did, which types the call, must be the same text.
 #
 # Inputs:
 #   tag       rc-X.Y.Z-N or vX.Y.Z. deploy: the release to install. admin: the
 #             release installed now; the run refuses if the canister runs any
-#             other module, and the release's imcp2_session.did types the call.
+#             other module, and the release's imcp2_session.did types the call
+#             (refused unless it is the installed module's candid:service).
 #   target    staging or prod: which canister, through which environment.
 #   mode      deploy or admin.
 #   method    admin only: admin_update_config, admin_set_key_check,
