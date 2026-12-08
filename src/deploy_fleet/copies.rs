@@ -14,7 +14,7 @@
 //! enough that a home cut off from the network while running the deploy has
 //! seen its client go (keep-alive) and stopped it (the deploy stop grace).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,7 @@ use axum::http::{header, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{post, put};
 use axum::{Extension, Json, Router};
+use futures_util::future::join_all;
 use futures_util::{StreamExt, TryStreamExt};
 use imcp2_core::deploy::{
     upload_key, HolderMessage, HolderState, ReceiveError, Received, UploadEvents, Uploads,
@@ -166,8 +167,12 @@ impl Fleet {
     /// Receive an upload on `ticket` (of session `sid`) here, its home, and
     /// copy it to the next nodes as it arrives: those whose copy arrives the
     /// same as this node's are committed, and the id names them after this
-    /// node. A copy that falls behind, fails or differs is left out; the
-    /// upload never waits on one past its own end and [`super::Timing::commit_wait`].
+    /// node. A copy that falls behind, fails or differs is left out, and
+    /// withdrawn; the upload never waits on one past its own end and
+    /// [`super::Timing::commit_wait`]. The upload is let in here, its ticket
+    /// spent and its room reserved, before any node is asked for a copy: a
+    /// copy takes the place of the session's copy a node held, which an
+    /// upload refused here (spent or raced ticket, no room) must not cost.
     pub(crate) async fn receive_with_copies(
         self: &Arc<Self>,
         ticket: &str,
@@ -177,13 +182,17 @@ impl Fleet {
     ) -> Result<CopiedUpload, ReceiveError> {
         let uploads = self.store().expect("a fleet with copies is attached").clone();
         let key = Uploads::new_key();
+        let admitted = uploads.admit(ticket, &key, declared)?;
         let targets = self.place(&key, sid).await;
         let mut holders = vec![self.own().to_string()];
         holders.extend(targets.iter().cloned());
 
-        // Each copy's PUT, streaming what the tap below sends it.
+        // Each copy's PUT, streaming what the tap below sends it. A copy this
+        // node cuts off (it fell behind, or the client's body failed) fails
+        // through no fault of its node's, whose health it then leaves be.
         let mut feeds = Vec::new();
         let mut answers = Vec::new();
+        let mut aborts = Vec::new();
         for target in &targets {
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Chunk>();
             let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
@@ -196,9 +205,11 @@ impl Fleet {
                 request = request.header(header::CONTENT_LENGTH, declared);
             }
             let request = request.body(body).expect("a copy request");
-            let (fleet, target) = (self.clone(), target.clone());
+            let aborted = Arc::new(AtomicBool::new(false));
+            let (fleet, target, cut) = (self.clone(), target.clone(), aborted.clone());
             answers.push(tokio::spawn(async move {
-                let response = fleet.send(&target, request, None).await.ok()?;
+                let blame = move || !cut.load(Ordering::SeqCst);
+                let response = fleet.send_judged(&target, request, None, blame).await.ok()?;
                 if response.status() != StatusCode::OK {
                     tracing::info!(peer = %target, status = %response.status(), "copy refused");
                     return None;
@@ -206,7 +217,9 @@ impl Fleet {
                 let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await.ok()?;
                 serde_json::from_slice::<Receipt>(&bytes).ok()
             }));
-            feeds.push(Some(Feed { tx, room: Arc::new(Semaphore::new(self.timing.copy_buffer)) }));
+            let room = Arc::new(Semaphore::new(self.timing.copy_buffer));
+            feeds.push(Some(Feed { tx, room, aborted: aborted.clone() }));
+            aborts.push(aborted);
         }
 
         // The body, tapped: hashed, and each chunk passed on to every copy
@@ -218,7 +231,7 @@ impl Fleet {
             item.map_err(std::io::Error::other)
         });
         let reader = tokio_util::io::StreamReader::new(stream);
-        let received = uploads.receive_keyed(ticket, &key, declared, reader).await;
+        let received = admitted.receive(reader).await;
         // The copies' bodies end here, whatever the extraction left unread.
         let (hash, cut) = {
             let mut tap = lock(&tap);
@@ -228,12 +241,18 @@ impl Fleet {
         for _ in 0..cut {
             self.count_replica("cut_off");
         }
-        let received = received?;
+        let received = match received {
+            Ok(received) => received,
+            Err(e) => {
+                self.withdraw(&key, &targets);
+                return Err(e);
+            }
+        };
 
         // The copies that arrived as this node's did, within the wait.
         let mut matched = Vec::new();
         let deadline = tokio::time::Instant::now() + self.timing.commit_wait;
-        for (target, answer) in targets.iter().zip(answers) {
+        for ((target, answer), aborted) in targets.iter().zip(answers).zip(&aborts) {
             let receipt = tokio::time::timeout_at(deadline, answer).await.ok().and_then(|r| r.ok());
             let expected = Receipt {
                 sha256: hash.clone(),
@@ -246,6 +265,8 @@ impl Fleet {
                     tracing::warn!(peer = %target, "a copy arrived different: left out");
                     self.count_replica("mismatched");
                 }
+                // Counted as cut off already.
+                None if aborted.load(Ordering::SeqCst) => {}
                 None => self.count_replica("failed"),
             }
         }
@@ -275,6 +296,12 @@ impl Fleet {
         if holders.len() > 1 {
             uploads.set_holders(&key, holders.clone());
         }
+        // Every copy left out is withdrawn, a committed one whose answer was
+        // lost among them: kept, it would hold a holder list the id does not
+        // name, and lie to the holders below it about the upload.
+        let left_out: Vec<String> =
+            targets.iter().filter(|t| !holders.contains(t)).cloned().collect();
+        self.withdraw(&key, &left_out);
         self.count_copies(holders.len());
         let upload_id = format!("{}.{key}", holders.join("."));
         Ok(CopiedUpload { upload_id, copies: holders.len(), received })
@@ -285,7 +312,10 @@ impl Fleet {
     /// Whether this node deploys the upload `upload_id` of `sid` now. A node
     /// that is stopping deploys nothing (the next holder will); an upload
     /// without copies, or the home's own, is deployed unless another holder
-    /// runs it; a copy only once every holder above it is gone.
+    /// runs it; a copy only once every holder above it is gone. The holder a
+    /// `taken` pinned the copy to is asked as well, wherever it ranks: the
+    /// pin holds while it says it runs the deploy, not past its restart or
+    /// the fence.
     pub(crate) async fn verdict(&self, upload_id: &str, sid: &str) -> Verdict {
         let Some(uploads) = self.store() else { return Verdict::Serve };
         let key = upload_key(upload_id);
@@ -305,31 +335,23 @@ impl Fleet {
         if view.pending {
             return Verdict::NotHere;
         }
-        if let Some(runner) = view.pinned_by.as_ref().filter(|by| !view.gone.contains(*by)) {
-            self.count_failover("held_above");
-            return Verdict::Refuse(format!(
-                "its deploy is running on {runner}; retry in {} seconds",
-                self.timing.fence.as_secs()
-            ));
-        }
         let rank = view.holders.iter().position(|h| h == self.own()).unwrap_or(0);
-        for above in &view.holders[..rank] {
-            if view.gone.contains(above) {
-                continue;
-            }
-            let ask = axum::http::Request::get(replica_path(key, ""))
-                .body(Body::empty())
-                .expect("a state request");
-            let said = match self.send(above, ask, Some(self.timing.head)).await {
-                Ok(response) if response.status() == StatusCode::OK => {
-                    let bytes = axum::body::to_bytes(response.into_body(), 4096).await;
-                    bytes
-                        .ok()
-                        .and_then(|b| serde_json::from_slice::<Said>(&b).ok())
-                        .and_then(|said| HolderState::from_label(&said.state))
-                }
-                _ => None,
-            };
+        let mut asked: Vec<&str> = view.holders[..rank]
+            .iter()
+            .map(String::as_str)
+            .filter(|h| !view.gone.contains(*h))
+            .collect();
+        let runner =
+            view.pinned_by.as_deref().filter(|r| *r != self.own() && !view.gone.contains(*r));
+        if let Some(runner) = runner.filter(|r| !asked.contains(r)) {
+            asked.push(runner);
+        }
+        // Asked side by side, each for at most half of what a forward waits
+        // for its answer: the verdict is back before the node that forwarded
+        // the deploy here gives up on this one.
+        let wait = self.timing.head / 2;
+        let said = join_all(asked.iter().map(|holder| self.ask_state(holder, key, wait))).await;
+        for (holder, said) in asked.iter().zip(said) {
             match said {
                 Some(HolderState::Unknown | HolderState::HandedBack) => continue,
                 Some(HolderState::Done) => {
@@ -337,30 +359,56 @@ impl Fleet {
                     self.count_failover("used_up");
                     return Verdict::Refuse("it was deployed already".into());
                 }
+                Some(HolderState::Running) => {
+                    self.count_failover("held_above");
+                    return Verdict::Refuse(format!(
+                        "its deploy is running on {holder}; retry in {} seconds",
+                        self.timing.fence.as_secs()
+                    ));
+                }
                 Some(_) => {
                     self.count_failover("held_above");
                     return Verdict::Refuse(format!(
-                        "{above} holds it; retry in {} seconds",
+                        "{holder} holds it; retry in {} seconds",
                         self.timing.fence.as_secs()
                     ));
                 }
                 None => {
-                    let failing = self.health.failing_for(above).unwrap_or_default();
+                    let failing = self.health.failing_for(holder).unwrap_or_default();
                     if failing < self.timing.fence {
                         self.count_failover("waiting");
                         let wait = (self.timing.fence - failing).as_secs().max(1);
                         return Verdict::Refuse(format!(
-                            "{above}, which holds it, is unreachable; retry in {wait} seconds"
+                            "{holder}, which holds it, is unreachable; retry in {wait} seconds"
                         ));
                     }
                 }
             }
         }
-        if rank > 0 {
+        if rank > 0 || runner.is_some() {
             self.count_failover("served");
             tracing::info!(upload = key, rank, "deploying a copy: the holders above are gone");
         }
         Verdict::Serve
+    }
+
+    /// What `holder` says of the upload `key`, asked for at most `wait`;
+    /// `None` when it does not answer in time (held against its health, as
+    /// any failed request is, which the fence reads).
+    async fn ask_state(&self, holder: &str, key: &str, wait: Duration) -> Option<HolderState> {
+        let ask =
+            axum::http::Request::get(replica_path(key, "")).body(Body::empty()).expect("a request");
+        let response = match tokio::time::timeout(wait, self.send(holder, ask, Some(wait))).await {
+            Ok(Ok(response)) if response.status() == StatusCode::OK => response,
+            Ok(_) => return None,
+            Err(_) => {
+                self.health.failed(holder);
+                return None;
+            }
+        };
+        let bytes = axum::body::to_bytes(response.into_body(), 4096).await.ok()?;
+        let said = serde_json::from_slice::<Said>(&bytes).ok()?;
+        HolderState::from_label(&said.state)
     }
 
     // ---- Telling the other holders ----
@@ -407,36 +455,62 @@ impl Fleet {
     /// repeated while the deploy runs), the others again with growing pauses
     /// until each holder has taken it or [`UPLOAD_TTL`] has passed.
     fn tell(self: &Arc<Self>, key: &str, holders: &[String], message: HolderMessage) {
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
         let label = match message {
             HolderMessage::Taken => "taken",
             HolderMessage::Done => "done",
             HolderMessage::HandedBack => "handed_back",
         };
         for holder in holders.iter().filter(|h| *h != self.own()) {
-            let (fleet, holder, key) = (self.clone(), holder.clone(), key.to_string());
-            fleet.sending.count.fetch_add(1, Ordering::SeqCst);
-            runtime.spawn(async move {
-                let until = Instant::now() + UPLOAD_TTL;
-                let mut pause = Duration::from_secs(1);
-                loop {
-                    let said = Said { state: label.to_string() };
-                    let request = json_request(Method::POST, &replica_path(&key, "/state"), &said);
-                    let delivered = matches!(
-                        fleet.send(&holder, request, Some(fleet.timing.head)).await,
-                        Ok(response) if response.status().is_success()
-                    );
-                    if delivered || label == "taken" || Instant::now() + pause > until {
-                        break;
-                    }
-                    tokio::time::sleep(pause).await;
-                    pause = (pause * 2).min(MAX_RETRY_PAUSE);
-                }
-                if fleet.sending.count.fetch_sub(1, Ordering::SeqCst) == 1 {
-                    fleet.sending.idle.notify_waiters();
-                }
+            let path = replica_path(key, "/state");
+            self.deliver(holder, label != "taken", move || {
+                json_request(Method::POST, &path, &Said { state: label.to_string() })
             });
         }
+    }
+
+    /// Withdraw the copies of `key` on `targets`, which the upload leaves
+    /// out: each is asked to drop its copy, again with growing pauses until
+    /// it has or [`UPLOAD_TTL`] has passed (a pending one lapses on its own
+    /// meanwhile).
+    fn withdraw(self: &Arc<Self>, key: &str, targets: &[String]) {
+        for target in targets {
+            let path = replica_path(key, "");
+            self.deliver(target, true, move || {
+                axum::http::Request::delete(path.as_str()).body(Body::empty()).expect("a request")
+            });
+        }
+    }
+
+    /// Send the request `request` makes to `holder`, in the background:
+    /// once, or with `retry` again with growing pauses until it is taken or
+    /// [`UPLOAD_TTL`] has passed. Counted for [`Self::flush`].
+    fn deliver(
+        self: &Arc<Self>,
+        holder: &str,
+        retry: bool,
+        request: impl Fn() -> axum::http::Request<Body> + Send + 'static,
+    ) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        let (fleet, holder) = (self.clone(), holder.to_string());
+        fleet.sending.count.fetch_add(1, Ordering::SeqCst);
+        runtime.spawn(async move {
+            let until = Instant::now() + UPLOAD_TTL;
+            let mut pause = Duration::from_secs(1);
+            loop {
+                let delivered = matches!(
+                    fleet.send(&holder, request(), Some(fleet.timing.head)).await,
+                    Ok(response) if response.status().is_success()
+                );
+                if delivered || !retry || Instant::now() + pause > until {
+                    break;
+                }
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(MAX_RETRY_PAUSE);
+            }
+            if fleet.sending.count.fetch_sub(1, Ordering::SeqCst) == 1 {
+                fleet.sending.idle.notify_waiters();
+            }
+        });
     }
 
     /// Wait, at most `within`, for the messages to other holders still being
@@ -476,10 +550,12 @@ impl Fleet {
 /// A chunk on its way to a copy, holding its room in the copy's buffer.
 type Chunk = Result<(Bytes, OwnedSemaphorePermit), std::io::Error>;
 
-/// One copy's feed: its channel, and the room left in its buffer.
+/// One copy's feed: its channel, the room left in its buffer, and whether
+/// this node cut it off.
 struct Feed {
     tx: tokio::sync::mpsc::UnboundedSender<Chunk>,
     room: Arc<Semaphore>,
+    aborted: Arc<AtomicBool>,
 }
 
 /// The tap on a home's upload body.
@@ -498,6 +574,7 @@ impl Tap {
             Ok(bytes) => bytes,
             Err(e) => {
                 for feed in self.feeds.iter_mut().filter_map(Option::take) {
+                    feed.aborted.store(true, Ordering::SeqCst);
                     let _ = feed.tx.send(Err(std::io::Error::other(e.to_string())));
                 }
                 return;
@@ -514,6 +591,7 @@ impl Tap {
                     }
                 }
                 None => {
+                    feed.aborted.store(true, Ordering::SeqCst);
                     let _ = feed.tx.send(Err(std::io::Error::other("cut off: fell behind")));
                     *slot = None;
                     self.cut += 1;
@@ -544,11 +622,12 @@ fn json_request<T: Serialize>(method: Method, path: &str, body: &T) -> axum::htt
 // ---- The copies' routes, on the peer listener ----
 
 /// `/peer/v1/replicas/{key}`: receive a copy (`PUT`), say what this node
-/// holds of it (`GET`), take an offer, a commit, and what a holder says.
+/// holds of it (`GET`), drop one its home left out (`DELETE`), take an
+/// offer, a commit, and what a holder says.
 pub(crate) fn routes(fleet: Arc<Fleet>) -> Router {
     let base = format!("{PEER_PATH_PREFIX}replicas/{{key}}");
     Router::new()
-        .route(&base, put(receive_copy).get(state_of))
+        .route(&base, put(receive_copy).get(state_of).delete(withdrawn))
         .route(&format!("{base}/offer"), post(offer))
         .route(&format!("{base}/commit"), post(commit))
         .route(&format!("{base}/state"), post(note))
@@ -640,6 +719,21 @@ async fn commit(
 async fn state_of(State(fleet): State<Arc<Fleet>>, Path(key): Path<String>) -> Response {
     let state = fleet.store().map_or(HolderState::Unknown, |uploads| uploads.state_of(&key));
     Json(Said { state: state.label().to_string() }).into_response()
+}
+
+/// The home of the copy `key` left it out of the upload: it goes, if it is
+/// that home's. Answered the same whether or not there was such a copy, so
+/// a withdrawal sent again is not sent forever.
+async fn withdrawn(
+    State(fleet): State<Arc<Fleet>>,
+    Path(key): Path<String>,
+    Extension(from): Extension<PeerIdentity>,
+) -> Response {
+    let Some(uploads) = fleet.store() else { return StatusCode::NOT_FOUND.into_response() };
+    if uploads.abandon(&key, &from.name) {
+        tracing::info!(upload = %key, home = %from.name, "a copy left out of its upload dropped");
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn note(

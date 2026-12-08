@@ -321,8 +321,11 @@ Keys follow the keyring's kids:
     stop logic, not by the proxy.
 - **A node marked down** is probed every 10 s (`GET /peer/v1/health`) until it answers, which
   keeps the fence's measure of how long it has been unreachable current.
-- **Shutdown.** A forwarding node that is stopping lets its forwarded streams finish within the
-  existing grace, as it does for its own deploys.
+- **Shutdown.** A forwarding node that is stopping stops the deploys it relays as it stops its
+  own: it sends each one's node a cancellation, which interrupts the deploy as a stop does, and
+  the answer, naming the canisters it created, still comes back through the stream within the
+  existing grace. A node's peer listener, stopping, lets the streams it carries finish (bounded)
+  before the MCP services behind it are shut down.
 
 ## 7. Copies of each upload
 
@@ -425,9 +428,13 @@ the deploy:
 - 20 s for `STOP_GRACE`, within which a stopped deploy ends.
 - 20 s of margin.
 
-So by the time a copy is deployed, the home's run has ended. The fence does not cover a home
-process paused for longer than that (a frozen VM) that then resumes mid-deploy. The per-session
-lease (§8) would.
+So by the time a copy is deployed, the home's run has ended. The fence does not cover:
+- a home process paused for longer than that (a frozen VM) that then resumes mid-deploy;
+- a home whose peer port alone is cut off while a client connected straight to it (not through
+  another node) keeps its deploy's stream open, and sends the same deploy again through another
+  node: its first run goes on, and after the fence a copy runs the second.
+
+The per-session lease (§8) would close both.
 
 **Running it.** A deploy from a copy runs like any other:
 - The node adopts the session through the forwarded bearer.
@@ -470,7 +477,11 @@ is up. Each one cancels only a request of that session that its own `InFlight` h
 
 ### 7.8 What remains
 
-- A home paused for longer than the fence (§7.4).
+- A home paused for longer than the fence, or cut off from its peers alone while a client still
+  reaches it (§7.4).
+- Copies are not made again. An upload outlives restarts only while one of its holders has not
+  restarted, so a roll of every node loses the uploads still waiting when their last holder
+  restarts.
 - Copies are placed by name, not by failure domain, so two holders can share a host or a data
   center (§14).
 - An upload still arriving when its home goes down is lost, and its ticket with it.
@@ -483,7 +494,7 @@ is up. Each one cancels only a request of that session that its own `InFlight` h
 | A hop names a node not in the peers list (list changed) | | 410 "upload again" |
 | The home crashes or restarts | Uploads arriving there are lost (the start removes leftover uploads). Waiting uploads and interrupted deploys survive on their copies | An arriving upload is sent again; hop 3, or the retry of an interrupted deploy, runs from a copy (§7.6) |
 | A peer making a copy falls 8 MiB behind the client, or fails | Cut off; the upload goes on with one copy fewer | none: the id lists fewer holders |
-| A copy's hash or size differs from the home's, or its commit is lost | Not in the id; removed after 60 s | none |
+| A copy's hash or size differs from the home's, or its commit is lost | Not in the id; the home withdraws it (`DELETE /peer/v1/replicas/<key>`), or a pending one lapses after 60 s | none |
 | Fewer peers than copies are up, or have room | Fewer copies, counted in `imcp2_deploy_upload_copies` | none |
 | Every holder of an upload is gone | | "no such upload; upload again" |
 | A home that is cut off but alive runs a deploy, and the client retries | The next holder waits until the home has been unreachable for 60 s; the home's deploy has stopped by then (§7.4) | 503 "retry in N seconds" until then |
@@ -495,7 +506,8 @@ is up. Each one cancels only a request of that session that its own `InFlight` h
 **Residual risk.**
 - Around a membership change, one session can briefly have two chains on two nodes, so two
   concurrent deploys of the same project could each create canisters (the #291 concern).
-- A home paused for longer than the fence of §7.4 can resume a deploy while a copy runs it too.
+- A home paused for longer than the fence of §7.4 can resume a deploy while a copy runs it too,
+  and so can a home cut off from its peers alone whose client sends the deploy again elsewhere.
 
 The later hardening for both needs no change now:
 - a per-session deploy lease in the session canister: a small record with expiry, an additive
@@ -602,7 +614,7 @@ These are independent of routing, and needed for the sizes in question either wa
    on at the next home, from where it stopped? Copies cover every later moment (§7.6).
 3. **When the per-session lease (§8) becomes worth its interface change:** first sign of duplicate
    canisters, or before production enables sharing? It now closes two residual risks: the
-   membership change and the paused home.
+   membership change, and the home paused or cut off from its peers alone.
 4. **Failure domains:** should the peers list carry a zone per node, so that copies go to other
    hosts or data centers first?
 5. **The fence's figures:** the keepalive (10 s and 10 s) and the 60 s wait are tunables. A

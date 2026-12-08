@@ -224,7 +224,9 @@ impl Fleet {
         public_url: &str,
         timing: Timing,
     ) -> Result<Arc<Self>, FleetError> {
-        let url = url::Url::parse(public_url)
+        // The same origin the servers serve under: they accept a bare host,
+        // an uppercase scheme or a stray path, and so does the fleet.
+        let url = url::Url::parse(&crate::normalize_public_url(public_url))
             .map_err(|_| FleetError::PublicUrl(public_url.to_string()))?;
         let host = url.host_str().ok_or_else(|| FleetError::PublicUrl(public_url.to_string()))?;
         let public_host = match url.port() {
@@ -302,9 +304,11 @@ impl Fleet {
     }
 
     /// The nodes of `names` in their order, those marked down last, unknown
-    /// names left out.
+    /// names and repeats left out: each node is tried once, however many
+    /// times a client-sent id names it.
     pub(crate) fn in_order(&self, names: &[&str]) -> Vec<String> {
-        let known = names.iter().filter(|name| self.is_node(name));
+        let mut seen = std::collections::HashSet::new();
+        let known = names.iter().filter(|name| self.is_node(name) && seen.insert(**name));
         let (up, down): (Vec<&&str>, Vec<&&str>) = known.partition(|name| !self.is_down(name));
         up.into_iter().chain(down).map(|name| name.to_string()).collect()
     }
@@ -349,6 +353,19 @@ impl Fleet {
         request: axum::http::Request<Body>,
         head: Option<Duration>,
     ) -> Result<Response, PeerError> {
+        self.send_judged(to, request, head, || true).await
+    }
+
+    /// [`Self::send`], with a failure held against the peer only if `blame`
+    /// says so when it comes: a request whose body this node cut off itself
+    /// fails through no fault of the peer's.
+    pub(crate) async fn send_judged(
+        &self,
+        to: &str,
+        request: axum::http::Request<Body>,
+        head: Option<Duration>,
+        blame: impl FnOnce() -> bool,
+    ) -> Result<Response, PeerError> {
         let Some(client) = self.clients.get(to) else {
             return Err(PeerError::Connect(format!("`{to}` is not a peer")));
         };
@@ -369,11 +386,12 @@ impl Fleet {
                 }
                 Ok(Response::from_parts(parts, Body::new(body)))
             }
-            Err(e) => {
+            Err(e) if blame() => {
                 self.health.failed(to);
                 self.count_failure(e.reason());
                 Err(e)
             }
+            Err(e) => Err(e),
         }
     }
 
@@ -388,14 +406,7 @@ impl Fleet {
         for name in self.clients.keys().filter(|name| !self.is_down(name)) {
             let (fleet, name, mount, bytes) =
                 (self.clone(), name.clone(), mount.to_string(), bytes.clone());
-            let mut copy = axum::http::Request::builder()
-                .method(parts.method.clone())
-                .uri(parts.uri.clone())
-                .body(())
-                .expect("a copy of a request head")
-                .into_parts()
-                .0;
-            copy.headers = parts.headers.clone();
+            let copy = copy_head(parts);
             tokio::spawn(async move {
                 let _ = fleet.forward(&name, Route::Cancel, &copy, &mount, Body::from(bytes)).await;
             });
@@ -413,6 +424,9 @@ impl Fleet {
     /// Serve `app` to the fleet's nodes on `listener` until `stop`: the peer
     /// listener. `mounts` are the MCP mounts `app` serves (`/mcp`, …), whose
     /// deploy hops pass the listener's guard along with [`Self::routes`].
+    /// Returns once `stop` has come and the connections open then have
+    /// finished their streams: await it (bounded) before the MCP services
+    /// behind `app` are shut down, for the answers in those streams to go.
     pub async fn serve(
         self: Arc<Self>,
         listener: TcpListener,
@@ -468,6 +482,19 @@ impl Fleet {
     pub(crate) fn peers_up(&self) -> usize {
         self.clients.keys().filter(|name| !self.is_down(name)).count()
     }
+}
+
+/// A copy of the head of a request: its method, URI and headers.
+pub(crate) fn copy_head(parts: &request::Parts) -> request::Parts {
+    let mut copy = axum::http::Request::builder()
+        .method(parts.method.clone())
+        .uri(parts.uri.clone())
+        .body(())
+        .expect("a copy of a request head")
+        .into_parts()
+        .0;
+    copy.headers = parts.headers.clone();
+    copy
 }
 
 /// Copy the headers named in `names` from `from` to `to`.

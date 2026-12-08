@@ -184,6 +184,11 @@ impl PeerKeys {
             .map(|n| n.certified.clone())
     }
 
+    /// The kid of the key this node presents now ([`Self::presented`]).
+    pub(crate) fn presented_kid(&self) -> Option<u8> {
+        self.0.keys.sealing_kid(self.list().as_deref())
+    }
+
     /// Whether keys under `kid` are accepted now: the key checks are known and
     /// `kid` is not retired. (Every kid of a derived key is held.)
     pub(crate) fn still_accepted(&self, kid: u8) -> bool {

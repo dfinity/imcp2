@@ -983,8 +983,12 @@ request reaches and outlives its home (design: `docs/scoping-shared-deploys.md`)
   reach a node that does not hold its state, and the client is told to upload again.
 - **Rolling restarts.** Restart one node at a time, and wait for it to be up (ready) before the
   next. A stopping node hands back the uploads waiting on it at once, and each deploy its stop
-  cut short once that deploy has ended, so a retry runs from a copy with no new upload. With 3
-  copies, every upload keeps a holder through the whole roll.
+  cut short once that deploy has ended, so a retry runs from a copy with no new upload. A node
+  comes back without the uploads it held, and nothing copies them again: an upload outlives the
+  roll only while one of its holders has not restarted. With 3 copies, restarting any two nodes
+  loses no upload, but a roll of every node loses the uploads made before it that are still
+  waiting when their last holder restarts; their clients are told to upload again. Before a
+  full roll, let the deploys in progress finish if a new upload would cost their clients much.
 - **Room.** Each node holds copies of other nodes' uploads: size `MCP_DEPLOY_MAX_STORED_BYTES`
   for about `IMCP2_DEPLOY_UPLOAD_COPIES` times one node's own. A full node is passed over for
   copies (`imcp2_deploy_replica_total{outcome="refused"}`); an upload is never refused for want

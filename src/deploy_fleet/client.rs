@@ -1,6 +1,6 @@
 //! The client side of the peer channel: one HTTP/2 connection per peer, over
 //! TLS keyed by the keyring ([`crate::shared::PeerKeys`]), opened when first
-//! needed and again whenever it has closed or the peer's key is no longer
+//! needed and again whenever it has closed or either side's key is no longer
 //! accepted.
 
 use std::sync::Arc;
@@ -53,10 +53,13 @@ impl std::fmt::Display for PeerError {
     }
 }
 
-/// An open connection to a peer, and the kid its key was accepted under.
+/// An open connection to a peer, the kid its key was accepted under, and
+/// the kid of the key this node presented on it: the peer refuses every
+/// request on the connection once that one is retired.
 struct Open {
     sender: SendRequest<Body>,
     kid: u8,
+    own_kid: u8,
 }
 
 /// The client of one peer.
@@ -110,15 +113,16 @@ impl PeerClient {
     }
 
     /// A sender on an open connection: the one there is, if it is still
-    /// open and its peer's key still accepted, or a new one.
+    /// open and both keys it was made with still accepted, or a new one.
     async fn sender(
         &self,
         keys: &PeerKeys,
         timing: &Timing,
     ) -> Result<SendRequest<Body>, PeerError> {
         let mut open = self.open.lock().await;
-        if let Some(Open { sender, kid }) = open.as_mut() {
-            if !sender.is_closed() && keys.still_accepted(*kid) && sender.ready().await.is_ok() {
+        if let Some(Open { sender, kid, own_kid }) = open.as_mut() {
+            let accepted = keys.still_accepted(*kid) && keys.still_accepted(*own_kid);
+            if !sender.is_closed() && accepted && sender.ready().await.is_ok() {
                 return Ok(sender.clone());
             }
         }
@@ -130,6 +134,10 @@ impl PeerClient {
     }
 
     async fn connect(&self, keys: &PeerKeys, timing: &Timing) -> Result<Open, PeerError> {
+        // What the handshake presents, read the same way it reads it.
+        let own_kid = keys
+            .presented_kid()
+            .ok_or_else(|| PeerError::Handshake("no key to present: no key checks yet".into()))?;
         let address = (self.peer.host.as_str(), self.peer.port);
         let tcp = tokio::time::timeout(timing.connect, TcpStream::connect(address))
             .await
@@ -167,7 +175,7 @@ impl PeerClient {
                 tracing::debug!(peer = %name, error = %e, "peer connection closed");
             }
         });
-        Ok(Open { sender, kid })
+        Ok(Open { sender, kid, own_kid })
     }
 }
 

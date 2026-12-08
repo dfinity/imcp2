@@ -63,7 +63,10 @@ async fn guard(State(guard): State<Arc<Guard>>, mut request: Request, next: Next
     next.run(request).await
 }
 
-/// Serve `app` to the fleet's nodes on `listener` until `stop`.
+/// Serve `app` to the fleet's nodes on `listener` until `stop`, then let
+/// every open connection finish the streams it carries (hyper's graceful
+/// shutdown: no new ones) and return once they all have. A deploy served
+/// here keeps its client's answer in such a stream until its last event.
 pub(super) async fn serve(
     fleet: Arc<Fleet>,
     listener: TcpListener,
@@ -82,7 +85,9 @@ pub(super) async fn serve(
         .unwrap_or_else(|_| HeaderValue::from_static("localhost"));
     let guard = Arc::new(Guard { fleet: fleet.clone(), mounts, host });
     let app = app.layer(axum::middleware::from_fn_with_state(guard, self::guard));
+    let mut connections = tokio::task::JoinSet::new();
     loop {
+        while connections.try_join_next().is_some() {}
         let (tcp, from) = tokio::select! {
             _ = stop.cancelled() => break,
             accepted = listener.accept() => match accepted {
@@ -96,7 +101,7 @@ pub(super) async fn serve(
         };
         let (fleet, acceptor, app, stop) =
             (fleet.clone(), acceptor.clone(), app.clone(), stop.clone());
-        tokio::spawn(async move {
+        connections.spawn(async move {
             let _ = tcp.set_nodelay(true);
             let tls = match tokio::time::timeout(fleet.timing.connect, acceptor.accept(tcp)).await {
                 Ok(Ok(tls)) => tls,
@@ -144,4 +149,5 @@ pub(super) async fn serve(
             }
         });
     }
+    while connections.join_next().await.is_some() {}
 }

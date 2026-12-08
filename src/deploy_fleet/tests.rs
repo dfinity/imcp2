@@ -484,6 +484,9 @@ async fn a_copy_that_falls_behind_is_cut_off() {
     let answer = f.upload(rank[1], &session).await;
     assert_eq!(answer["copies"], 1, "{answer}");
     assert_eq!(f.held(), holding(&rank[..1]), "the home alone holds it");
+    for &i in &rank[1..3] {
+        assert!(!f.fleets[rank[0]].is_down(&name(i)), "a copy cut off is not its node's fault");
+    }
     // The cut-off copies were never committed.
     for &i in &rank[1..3] {
         let key = upload_key(answer["upload_id"].as_str().unwrap()).to_string();
@@ -600,4 +603,158 @@ async fn a_deploy_cut_short_by_its_home_stopping_is_retried_from_a_copy() {
     let retry = tokio::spawn(async move { text(retry.await).await });
     f.until_running(rank[1], 1, "the retry runs at the first copy").await;
     retry.abort();
+}
+
+// ---- Review follow-ups -----------------------------------------------------
+
+impl Fleets {
+    /// What node `i` says of the upload `key`.
+    fn state_on(&self, i: usize, key: &str) -> HolderState {
+        self.d.nodes[i].server.deploys().fleet().unwrap().store().unwrap().state_of(key)
+    }
+}
+
+// The id is read as the tool reads it: padded with spaces, it still deploys
+// at the home. Stripped of every node name, it is judged where it lands like
+// any other, so a copy there waits on its home and is not deployed past it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_id_is_read_as_the_tool_reads_it_and_judged_where_it_lands() {
+    let f = Fleets::new("3").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let upload_id = f.uploaded(rank[3], &session).await;
+    let key = upload_key(&upload_id).to_string();
+
+    let bare = f.deploy(rank[1], &session, &key).await;
+    assert!(bare.contains("holds it") && bare.contains("retry in"), "{bare}");
+    assert_eq!(f.held(), holding(&rank[..3]), "nothing deployed past the home");
+
+    let padded = f.deploy(rank[3], &session, &format!("  {upload_id} ")).await;
+    assert!(padded.contains("mcp_prepare_delegation"), "it ran: {padded}");
+    assert_eq!(f.state_on(rank[0], &key), HolderState::Done, "at the home");
+}
+
+// A holder that refuses for now is what the client hears, not a holder past
+// it that could not be reached, so it retries rather than uploading again.
+// An id naming a node over and over tries it once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_holders_refusal_is_said_over_a_later_holder_unreachable() {
+    let f = Fleets::new("3").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let upload_id = f.uploaded(rank[3], &session).await;
+    let key = upload_key(&upload_id);
+
+    f.cut_off(rank[2]).await;
+    let (first, second) = (name(rank[1]), name(rank[2]));
+    let skipped = format!("{first}.{first}.{second}.{second}.{key}");
+    assert_eq!(f.fleets[0].in_order(&super::copies::holders_of(&skipped)), [first, second]);
+    let result = f.deploy(rank[3], &session, &skipped).await;
+    assert!(result.contains("holds it") && result.contains("retry in"), "{result}");
+    assert!(!result.contains("unavailable"), "{result}");
+}
+
+// A node that is stopping mints no ticket for its peers: it would refuse
+// the upload. The mint goes to the next node in the session's ranking.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopping_node_mints_no_ticket_for_its_peers() {
+    let f = Fleets::new("1").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    f.d.nodes[rank[0]].server.deploys().stop();
+    let ticket = f.mint(rank[2], &session).await;
+    assert!(ticket.starts_with(&format!("{}.", name(rank[1]))), "{ticket}");
+}
+
+// An upload its home refuses (here, on a ticket already spent) asks no node
+// for a copy: the session's copies of its last upload stay where they are.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_the_home_refuses_disturbs_no_copy() {
+    let f = Fleets::new("3").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let ticket = f.mint(rank[3], &session).await;
+    let resp = f.put(rank[3], &ticket, bundle()).await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let key = upload_key(json(resp).await["upload_id"].as_str().unwrap()).to_string();
+
+    let home = &f.fleets[rank[0]];
+    let spent = home.receive_with_copies(&ticket, &session.sid, None, Body::from(bundle())).await;
+    assert!(matches!(spent, Err(imcp2_core::deploy::ReceiveError::UnknownTicket)));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(f.held(), holding(&rank[..3]));
+    for &i in &rank[1..3] {
+        assert_eq!(f.state_on(i, &key), HolderState::Held, "node {i} keeps its copy");
+    }
+}
+
+// A copy pinned to a deploy by its `taken` asks the node running it, rather
+// than waiting out the upload: a runner cut off, which never says it handed
+// the upload back, is waited out for the fence, and then the copy deploys.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_pinned_to_a_runner_cut_off_waits_out_the_fence_alone() {
+    let (_silent, ic_url) = silent_ic();
+    let fence = Duration::from_secs(2);
+    let f = Fleets::with("3", Some(ic_url), Timing { fence, ..timing() }).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let upload_id = f.uploaded(rank[3], &session).await;
+    let key = upload_key(&upload_id).to_string();
+
+    let running = f.d.send(rank[0], f.deploy_request(&session, &upload_id));
+    let running = tokio::spawn(async move { text(running.await).await });
+    f.until_running(rank[0], 1, "the deploy runs at the home").await;
+    let started = std::time::Instant::now();
+    while f.state_on(rank[1], &key) != HolderState::RunningElsewhere {
+        assert!(started.elapsed() < Duration::from_secs(10), "the copy hears `taken`");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    f.cut_off(rank[0]).await;
+    let refused = f.deploy(rank[3], &session, &upload_id).await;
+    assert!(refused.contains("unreachable") && refused.contains("retry in"), "{refused}");
+    tokio::time::sleep(fence + Duration::from_millis(500)).await;
+    let retry = f.d.send(rank[3], f.deploy_request(&session, &upload_id));
+    let retry = tokio::spawn(async move { text(retry.await).await });
+    f.until_running(rank[1], 1, "the retry runs at the first copy").await;
+    retry.abort();
+    running.abort();
+}
+
+// A node relaying a deploy that runs elsewhere stops it as it stops its
+// own: the node running it is told, interrupts it, and its answer still
+// reaches the client through the relaying node.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopping_node_stops_the_deploys_it_relays() {
+    let (_silent, ic_url) = silent_ic();
+    let f = Fleets::calling("1", Some(ic_url)).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let upload_id = f.uploaded(others[0], &session).await;
+
+    let running = f.d.send(others[1], f.deploy_request(&session, &upload_id));
+    let running = tokio::spawn(async move { text(running.await).await });
+    f.until_running(home, 1, "the deploy runs at the home").await;
+    f.d.nodes[others[1]].server.deploys().stop();
+    let answer = tokio::time::timeout(Duration::from_secs(20), running)
+        .await
+        .expect("the deploy answered")
+        .unwrap();
+    assert!(result_of(&answer).contains("interrupted"), "{answer}");
+    f.until_running(home, 0, "the deploy ended at the home").await;
+}
+
+// A public URL is read as the servers read it: a bare host will do.
+#[test]
+fn the_fleet_reads_the_public_url_as_the_servers_do() {
+    let config = FleetConfig::parse("node-0=https://h0:1", "node-0", "127.0.0.1:1", None).unwrap();
+    let keys = crate::shared::PeerKeys::new(
+        &crate::shared::test_vectors::keys(),
+        &config.own,
+        &config.names(),
+        Arc::new(|| None),
+    )
+    .unwrap();
+    let fleet = Fleet::with_keys(config, keys, "MCP.example.com:8443/mcp", timing()).unwrap();
+    assert_eq!(fleet.public_host, "mcp.example.com:8443");
 }

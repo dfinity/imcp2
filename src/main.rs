@@ -850,6 +850,7 @@ async fn serve(started_at: u64) -> anyhow::Result<()> {
     // until the deploys have ended, for the answers of the ones forwarded
     // here to reach their clients.
     let peer_stop = tokio_util::sync::CancellationToken::new();
+    let mut peer_listener = None;
     if let (Some(fleet), Some(config)) = (&fleet, &fleet_config) {
         let mut peer_app = Router::new().nest_service(prod.mcp_path(), prod.mcp_router());
         let mut mounts = vec![prod.mcp_path().to_string()];
@@ -862,7 +863,8 @@ async fn serve(started_at: u64) -> anyhow::Result<()> {
             .await
             .map_err(|e| anyhow::anyhow!("binding the peer listener on {}: {e}", config.listen))?;
         tracing::info!("peer listener on {}", config.listen);
-        tokio::spawn(fleet.clone().serve(listener, peer_app, mounts, peer_stop.clone()));
+        peer_listener =
+            Some(tokio::spawn(fleet.clone().serve(listener, peer_app, mounts, peer_stop.clone())));
     }
 
     let bind = bind_address();
@@ -931,7 +933,17 @@ async fn serve(started_at: u64) -> anyhow::Result<()> {
     if let Some(fleet) = &fleet {
         fleet.flush(FLEET_FLUSH_TIMEOUT).await;
     }
+    // The peer listener closes once the streams it carries have ended: the
+    // answers of the deploys forwarded here go out before the services that
+    // write them are shut down.
     peer_stop.cancel();
+    if let Some(peer_listener) = peer_listener {
+        if tokio::time::timeout(PEER_DRAIN_TIMEOUT, peer_listener).await.is_err() {
+            tracing::warn!(
+                "the peer listener's connections had not closed within {PEER_DRAIN_TIMEOUT:?}"
+            );
+        }
+    }
     // Detaching the servers stops the engine's sync loop.
     prod.shutdown();
     if let Some(beta) = &beta {
@@ -943,6 +955,10 @@ async fn serve(started_at: u64) -> anyhow::Result<()> {
 
 /// How long the shutdown waits for the messages to the fleet's other holders.
 const FLEET_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// How long the shutdown waits for the peer listener's connections to finish
+/// the streams they carry, once the deploys have ended.
+const PEER_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// How long the shutdown waits for the shared-session activity reports.
 const SHARED_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
