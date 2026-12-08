@@ -57,9 +57,13 @@ Environment=IMCP2_STATE_DIR=%S/imcp2
 # reports its link to the canister in /version's "shared" block. deploy.sh runs
 # the new binary's `imcp2 shared-config-check` on both files before it restarts
 # this service, so a bad one fails the deploy rather than looping here; after
-# changing either by hand, run it yourself before `systemctl restart imcp2`.
-# `imcp2 shared-key-check` (with IMCP2_SHARED_KEYS_FILE=/etc/imcp2/keys) prints
-# the key checks to publish; see docs/shared-sessions-operations.md.
+# changing either by hand, run that check yourself before `systemctl restart
+# imcp2`. `imcp2 shared-key-check` (with IMCP2_SHARED_KEYS_FILE=/etc/imcp2/keys)
+# prints the key checks to publish. Both read root-only files, so run them as
+# root only from a root-owned copy whose sha256 matches the one the last deploy
+# logged (">> shipping binary (sha256 ...)"), never /opt/imcp2/imcp2 itself:
+# this service's own user can replace that file. The runbook,
+# docs/shared-sessions-operations.md 2.2, has the commands.
 ExecStart=/opt/imcp2/imcp2
 Restart=always
 RestartSec=3

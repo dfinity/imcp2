@@ -99,7 +99,9 @@ pub(crate) struct ConnectPayload {
 pub(crate) struct CodePayload {
     /// The session's uuid.
     pub(crate) sid_uuid: [u8; 16],
-    /// When the code was issued, in seconds since the Unix epoch.
+    /// The `created_at` of the session's record (canister clock, seconds since
+    /// the Unix epoch): the code is accepted for `CODE_TTL` from then, whichever
+    /// node issued it.
     pub(crate) issued_at_s: u64,
     /// [`client_hash`](super::keys::client_hash) of the client it was issued to.
     pub(crate) client_hash: [u8; 16],

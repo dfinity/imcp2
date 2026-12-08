@@ -482,8 +482,10 @@ fn refuse_to_client(
 ///    local II reply: a second redeem's II call returns a later expiry than the
 ///    record holds, and every node must agree with the record. A full session
 ///    cache does not fail the redeem; the token step adopts it again.
-/// 6. The code, sealed, bound to S (`code_proof`), goes back in the redirect,
-///    and the cookie, which holds the connect secret, is cleared.
+/// 6. The code, sealed, bound to S (`code_proof`) and stamped with the
+///    record's `created_at` (so every code for the record expires together,
+///    inside the canister's consume window), goes back in the redirect, and
+///    the cookie, which holds the connect secret, is cleared.
 pub(super) async fn redeem(
     store: &AuthStore,
     handle: &SharedHandle,
@@ -538,10 +540,13 @@ pub(super) async fn redeem(
 
     let key = keys::record_key(&handle.ns, &sid_uuid);
     let s_seed = keys::s_seed(&connect.connect_secret);
-    let opened = match shared.find_own_record(&key, &keys::put_op(&connect.connect_secret)).await {
-        Some((_, opened)) => {
+    let (created_at, opened) = match shared
+        .find_own_record(&key, &keys::put_op(&connect.connect_secret))
+        .await
+    {
+        Some((record, opened)) => {
             tracing::info!(state = %body.state, "replayed redeem: the session record is stored already");
-            opened
+            (record.created_at, opened)
         }
         None => {
             let record =
@@ -552,7 +557,7 @@ pub(super) async fn redeem(
                     Err(refused) => return *refused,
                 };
             match shared.open_record(&key, &record.sealed) {
-                Ok(opened) => opened,
+                Ok(opened) => (record.created_at, opened),
                 Err(OpenError::Invalid(reason) | OpenError::Unavailable(reason)) => {
                     return redeem_unavailable(handle, reason, REDEEM_NOT_SAVED)
                 }
@@ -574,13 +579,20 @@ pub(super) async fn redeem(
         Err(AdoptFailure::Gone) => return redeem_err(REDEEM_GONE),
     }
 
+    // The code lives from its record's creation, not from now: a redeem
+    // replayed on another node issues a code of its own, and none may outlive
+    // the canister's consume window. One that could no longer be exchanged
+    // is not issued at all.
+    if !fresh(created_at, shared.clock().now_s(), SHARED_CODE_TTL_S) {
+        return redeem_err(REDEEM_EXPIRED);
+    }
     let mut code_id = [0u8; 16];
     if getrandom::fill(&mut code_id).is_err() {
         return redeem_unavailable(handle, "random", REDEEM_NOT_SAVED);
     }
     let code = CodePayload {
         sid_uuid,
-        issued_at_s: shared.clock().now_s(),
+        issued_at_s: created_at,
         client_hash: connect.client_hash,
         challenge: connect.challenge,
         code_id,
@@ -1412,6 +1424,38 @@ mod tests {
             (status, error.as_str(), desc.as_str()),
             (StatusCode::BAD_REQUEST, "invalid_grant", "unknown or used code")
         );
+    }
+
+    // Every code for a record is stamped with the record's creation: a redeem
+    // replayed on another node late in the first code's life gets a code that
+    // expires with it, inside the canister's consume window, and once no code
+    // could still be exchanged the replay is refused as expired.
+    #[tokio::test]
+    async fn a_late_replayed_redeem_issues_no_code_outliving_the_first() {
+        let flow = Flow::start(Pacing::Manual).await;
+        let (started, redirect) = sign_in(&flow.store).await;
+        let handle = flow.store.shared.as_ref().unwrap();
+        let stamp = |redirect: &str| {
+            let code = param(redirect, "code").unwrap();
+            handle.shared.open_code(&handle.ns, &code).ok().unwrap().issued_at_s
+        };
+        let first = stamp(&redirect);
+        assert!(first <= flow.cluster.clock.now_s());
+
+        flow.cluster.clock.advance(Duration::from_secs(SHARED_CODE_TTL_S - 10));
+        let elsewhere = store_on(flow.node(), &flow.stub);
+        let other = redeem(&elsewhere, Some(&started.cookie), &started.state, CHAIN).await;
+        let other = body_json(other).await["redirect"].as_str().unwrap().to_string();
+        assert_ne!(other, redirect, "a new code");
+        assert_eq!(stamp(&other), first, "stamped with the record's creation, not now");
+
+        flow.cluster.clock.advance(Duration::from_secs(10 + CLOCK_SKEW + 1));
+        let late = store_on(flow.node(), &flow.stub);
+        assert_eq!(
+            redeem_error(redeem(&late, Some(&started.cookie), &started.state, CHAIN).await).await,
+            (StatusCode::BAD_REQUEST, auth::REDEEM_EXPIRED.to_string())
+        );
+        assert_eq!(flow.stub.register_calls(), 1, "II is never asked again");
     }
 
     // ---- redeem refusals ---------------------------------------------------

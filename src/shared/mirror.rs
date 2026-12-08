@@ -106,6 +106,9 @@ pub(crate) struct MirrorEntry {
     /// The record's change-feed position (0 until consumed). A lower one never
     /// replaces a higher one.
     pub(crate) seq: u64,
+    /// When the record was stored (seconds, canister clock): authorization
+    /// codes for it are stamped with this time.
+    pub(crate) created_at: u64,
     /// The grant expiry (seconds, canister clock); the entry is pruned then.
     pub(crate) grant_expires_at: u64,
     /// When the authorization code was consumed; a token is honoured only for a
@@ -386,6 +389,7 @@ impl Mirror {
             sid_uuid: *sid_uuid,
             op_id,
             seq: record.seq,
+            created_at: record.created_at,
             grant_expires_at: record.grant_expires_at,
             consumed_at: record.consumed_at,
             sealed: record.sealed.clone(),

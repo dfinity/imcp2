@@ -644,6 +644,7 @@ impl SharedSessions {
                 key: *key,
                 op_id: entry.op_id,
                 seq: entry.seq,
+                created_at: entry.created_at,
                 grant_expires_at: entry.grant_expires_at,
                 consumed_at: entry.consumed_at,
                 sealed: entry.sealed,
@@ -972,6 +973,9 @@ pub(crate) struct LiveRecord {
     pub(crate) op_id: [u8; ID_LEN],
     /// The feed position; 0 while unconsumed.
     pub(crate) seq: u64,
+    /// When the canister stored it (seconds, canister clock); the redeem
+    /// stamps its authorization code with this.
+    pub(crate) created_at: u64,
     pub(crate) grant_expires_at: u64,
     pub(crate) consumed_at: Option<u64>,
     /// The sealed record (`Purpose::Record`, context = the key).
@@ -988,6 +992,7 @@ impl LiveRecord {
             key: *key,
             op_id: record.op_id.as_slice().try_into().ok()?,
             seq: record.seq,
+            created_at: record.created_at,
             grant_expires_at: record.grant_expires_at,
             consumed_at: record.consumed_at,
             sealed: record.sealed,
