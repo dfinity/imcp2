@@ -719,7 +719,8 @@ With several nodes:
   processes that differ in either are ready, yet refuse each other's cookies, codes and tokens.
 - Enable them all together, after the key check is published.
 - Point the load balancer's upstream selection for the MCP routes at `/ready/shared`
-  ([9.3](#93-readyshared)).
+  ([9.3](#93-readyshared)), **keeping its affinity** (or the single upstream) until the merge
+  below is done on every node.
 - **Then merge `oauth-clients.json` across the nodes.** Legacy client ids (`client-…`, issued
   before sharing) live in each node's `/var/lib/imcp2/oauth-clients.json`, and work only on the
   node that issued them until the client registers again. Give every node the union. Merge only
@@ -741,6 +742,8 @@ With several nodes:
     no clients`).
   - **The 10 000 cap** applies when a client registers, by evicting the least recently used. With
     sharing on, nothing registers into the file, so the union is kept whole.
+  - **Only then drop the affinity.** Until every node has the union, a legacy id works only on
+    the node that issued it, and `/oauth/authorize` on another node answers `invalid_client`.
   - **Staging has one host,** so there is nothing to merge there.
 
 ### 5.3 Disable
@@ -1211,7 +1214,13 @@ this one as it is.
 
 1. **Remove it from the allow-list,** and add its replacement in the same call
    (`admin_update_config`, the full list without the stolen principal, plus the new one; 6.3).
-2. **Purge the sessions it opened** with `admin_purge_sessions`:
+2. **Purge the sessions it opened** with `admin_purge_sessions`. First look the principal up in
+   `get_status` `callers`. The table records at most 1 024 principals, and never forgets one; a
+   session opened by a caller it could not record is marked as opened by nobody in particular.
+   So if the principal is **not** in a full table, this purge also matches every session such an
+   unrecorded caller opened, other nodes' among them, and while it runs it refuses their sign-ins
+   it would match (`PurgeInProgress`). It errs towards purging too much: those users sign in
+   again. There are no per-caller figures for it either, so the scope above is unknown.
 
    ```
    (record { namespace = variant { Any }; kid = variant { Any };
