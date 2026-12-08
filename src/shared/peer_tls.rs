@@ -31,9 +31,6 @@
 //! which cannot pick one in a build that also compiles ring (`--features
 //! e2e`).
 
-// The peer channel (src/deploy_fleet) uses these from the next commit on.
-#![allow(dead_code)]
-
 use std::fmt;
 use std::sync::{Arc, LazyLock};
 
@@ -169,11 +166,6 @@ impl PeerKeys {
             }
         }
         Ok(Self(Arc::new(Inner { keys: keys.clone(), own: own.to_string(), nodes, key_list })))
-    }
-
-    /// This node's name.
-    pub(crate) fn own(&self) -> &str {
-        &self.0.own
     }
 
     /// The canister's key checks now.

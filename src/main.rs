@@ -677,8 +677,11 @@ async fn serve(started_at: u64) -> anyhow::Result<()> {
     // running, not ready), but the keyring and the node identity are read now.
     // `imcp2 shared-config-check` runs this same `load_config` and stops, which
     // is how a deploy learns, before restarting, that this step will pass.
-    let shared = match shared_setup::load_config(&shared_setup::process_env)? {
-        Some(config) => Some(shared_setup::build_engine(config).await?),
+    let (shared, fleet_config) = match shared_setup::load_config(&shared_setup::process_env)? {
+        Some(config) => {
+            let fleet = config.settings.fleet.clone();
+            (Some(shared_setup::build_engine(config).await?), fleet)
+        }
         None => {
             let ignored = shared_setup::ignored_vars(&shared_setup::process_env);
             if !ignored.is_empty() {
@@ -688,7 +691,7 @@ async fn serve(started_at: u64) -> anyhow::Result<()> {
                      settings are ignored"
                 );
             }
-            None
+            (None, None)
         }
     };
 
@@ -745,6 +748,25 @@ async fn serve(started_at: u64) -> anyhow::Result<()> {
         Some(beta)
     } else {
         None
+    };
+
+    // The deploy fleet, when the node is in one: each session's deploy hops
+    // go to its home over the peer channel (docs/scoping-shared-deploys.md).
+    // Joined before any router is made, since the routers read it then.
+    let fleet = match (&fleet_config, &shared) {
+        (Some(config), Some(shared)) => {
+            let fleet = imcp2::deploy_fleet::Fleet::new(config.clone(), shared, &public_url)?;
+            deploys.join_fleet(fleet.clone());
+            tracing::info!(
+                node = fleet.own(),
+                nodes = ?config.names(),
+                peer_listener = %config.listen,
+                upload_copies = config.copies_in_effect(),
+                "deploy fleet on: deploy hops go to each session's home over the peer channel"
+            );
+            Some(fleet)
+        }
+        _ => None,
     };
 
     // Every served instance, in one list — the metrics constructor and the
@@ -823,6 +845,26 @@ async fn serve(started_at: u64) -> anyhow::Result<()> {
         ))
         .layer(axum::middleware::from_fn(imcp2::metrics::write_request_logs));
 
+    // The peer listener: the deploy hops of the fleet's other nodes, and the
+    // fleet's own routes, over TLS keyed by the keyring. It keeps serving
+    // until the deploys have ended, for the answers of the ones forwarded
+    // here to reach their clients.
+    let peer_stop = tokio_util::sync::CancellationToken::new();
+    if let (Some(fleet), Some(config)) = (&fleet, &fleet_config) {
+        let mut peer_app = Router::new().nest_service(prod.mcp_path(), prod.mcp_router());
+        let mut mounts = vec![prod.mcp_path().to_string()];
+        if let Some(beta) = &beta {
+            peer_app = peer_app.nest_service(beta.mcp_path(), beta.mcp_router());
+            mounts.push(beta.mcp_path().to_string());
+        }
+        let peer_app = peer_app.merge(fleet.routes());
+        let listener = tokio::net::TcpListener::bind(config.listen)
+            .await
+            .map_err(|e| anyhow::anyhow!("binding the peer listener on {}: {e}", config.listen))?;
+        tracing::info!("peer listener on {}", config.listen);
+        tokio::spawn(fleet.clone().serve(listener, peer_app, mounts, peer_stop.clone()));
+    }
+
     let bind = bind_address();
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     match beta.as_ref() {
@@ -884,6 +926,7 @@ async fn serve(started_at: u64) -> anyhow::Result<()> {
     if !deploys_ended {
         tracing::warn!("a deploy had not ended when the server stopped waiting for it");
     }
+    peer_stop.cancel();
     // Detaching the servers stops the engine's sync loop.
     prod.shutdown();
     if let Some(beta) = &beta {

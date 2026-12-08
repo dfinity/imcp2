@@ -98,7 +98,7 @@ pub use run::{
 };
 pub use server::WithDeploy;
 pub use uploads::{
-    Held, ReceiveError, Received, TakeError, Uploads, DEFAULT_MAX_EXTRACTED_BYTES,
+    upload_key, Held, ReceiveError, Received, TakeError, Uploads, DEFAULT_MAX_EXTRACTED_BYTES,
     DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_STORED_BUNDLES, TICKET_HEADER, TICKET_TTL, UPLOAD_IDLE,
     UPLOAD_TIME, UPLOAD_TTL,
 };

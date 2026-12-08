@@ -1,9 +1,403 @@
-//! A fleet of imcp2 nodes deploying together (`docs/scoping-shared-deploys.md`):
-//! with shared sessions behind a load balancer that is not sticky, each
-//! session's deploy hops are routed to one node over an authenticated peer
-//! channel, and each upload is copied to more nodes so that its deploy
-//! outlives the node that received it.
+//! A fleet of imcp2 nodes deploying together (`docs/scoping-shared-deploys.md`).
+//!
+//! With shared sessions behind a load balancer that is not sticky, any
+//! request can reach any node, but a hosted deploy is three requests that
+//! need state one process holds: the ticket `icp_deploy_upload` mints, the
+//! bundle the `PUT` brings, and the deploy `icp_deploy` runs. A fleet routes
+//! them to one node:
+//!
+//!   * each session has a **home**, the node with the highest rendezvous score
+//!     for its id among those not marked down ([`Fleet::ranked`]); the mint goes
+//!     there;
+//!   * tickets and upload ids **name their node** (`<name>.<hex>`), and the
+//!     later hops are routed by the name they carry, so they reach the state
+//!     even if the home moved in between;
+//!   * a cancellation that finds no deploy here goes to every node.
+//!
+//! The hops travel over the **peer channel**: mutual TLS keyed by the
+//! deployment keyring ([`crate::shared::PeerKeys`]) and HTTP/2 with keep-alive
+//! pings, served by a listener of its own ([`Fleet::serve`]). A hop that
+//! arrives there is served where it lands, never forwarded again; the node it
+//! reaches still checks the bearer or the ticket itself, since the channel
+//! authenticates nodes, not users.
 
+mod client;
 mod config;
+mod health;
+mod listener;
+pub(crate) mod metrics;
+
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{header, request, HeaderMap, HeaderName, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::Router;
+use sha2_010::{Digest as _, Sha256};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
 
 pub use config::{FleetConfig, FleetConfigError, Peer, DEFAULT_COPIES};
+
+pub(crate) use client::PeerError;
+use client::{Clients, PeerClient};
+use health::Health;
+use metrics::FleetMetrics;
+
+use crate::shared::{PeerKeys, PeerTlsError, SharedSessions};
+
+/// Where the fleet's own routes live on the peer listener.
+pub(crate) const PEER_PATH_PREFIX: &str = "/peer/v1/";
+
+/// The label the rendezvous scores start with.
+const HOME_LABEL: &[u8] = b"imcp2/deploy-home/v1\0";
+
+/// The headers a forward carries: what the transport, the bearer gate and the
+/// upload route read. Everything else, hop-by-hop headers and `Host` among
+/// them, stays behind.
+const FORWARDED_HEADERS: [HeaderName; 9] = [
+    header::AUTHORIZATION,
+    header::CONTENT_TYPE,
+    header::CONTENT_LENGTH,
+    header::ACCEPT,
+    header::USER_AGENT,
+    HeaderName::from_static("mcp-protocol-version"),
+    HeaderName::from_static("mcp-session-id"),
+    HeaderName::from_static("last-event-id"),
+    HeaderName::from_static("x-deploy-upload-ticket"),
+];
+
+/// The response headers a forward does not pass back: the hop-by-hop ones.
+const HOP_BY_HOP: [HeaderName; 5] = [
+    header::CONNECTION,
+    header::TRANSFER_ENCODING,
+    header::UPGRADE,
+    HeaderName::from_static("keep-alive"),
+    HeaderName::from_static("proxy-connection"),
+];
+
+/// The node a request came from, as the peer listener's handshake proved it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PeerIdentity {
+    pub(crate) name: String,
+    pub(crate) kid: u8,
+}
+
+/// The durations a fleet works by. Tests shorten them.
+#[derive(Clone, Debug)]
+pub(crate) struct Timing {
+    /// The TCP connect, and then the TLS handshake, each.
+    pub(crate) connect: Duration,
+    /// How long a failure marks a peer down.
+    pub(crate) down_for: Duration,
+    /// The HTTP/2 ping interval on peer connections.
+    pub(crate) keepalive: Duration,
+    /// How long a ping may go unanswered before the connection is closed.
+    pub(crate) keepalive_timeout: Duration,
+    /// How long a forwarded mint, deploy or cancellation may wait for its
+    /// response head. (An upload's comes only once the body has arrived.)
+    pub(crate) head: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(2),
+            down_for: Duration::from_secs(30),
+            keepalive: Duration::from_secs(10),
+            keepalive_timeout: Duration::from_secs(10),
+            head: Duration::from_secs(15),
+        }
+    }
+}
+
+/// Which deploy hop a forward carries, for metrics and timeouts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Route {
+    Mint,
+    Upload,
+    Deploy,
+    Cancel,
+}
+
+impl Route {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Mint => "mint",
+            Self::Upload => "upload",
+            Self::Deploy => "deploy",
+            Self::Cancel => "cancel",
+        }
+    }
+}
+
+/// Why a fleet could not be made.
+#[derive(Debug)]
+pub enum FleetError {
+    /// The channel's keys.
+    Keys(PeerTlsError),
+    /// A TLS configuration was refused.
+    Tls(rustls::Error),
+    /// The public URL names no host.
+    PublicUrl(String),
+}
+
+impl std::fmt::Display for FleetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Keys(e) => write!(f, "{e}"),
+            Self::Tls(e) => write!(f, "the peer channel's TLS configuration: {e}"),
+            Self::PublicUrl(url) => write!(f, "the public URL `{url}` names no host"),
+        }
+    }
+}
+
+impl std::error::Error for FleetError {}
+
+/// A node's part in its fleet: the peers, the channel to them, and what it
+/// knows of their health. Shared by every endpoint of the process.
+pub struct Fleet {
+    config: FleetConfig,
+    pub(crate) keys: PeerKeys,
+    clients: Clients,
+    health: Health,
+    /// The public host (and port), as the transport checks `Host` against.
+    pub(crate) public_host: String,
+    pub(crate) timing: Timing,
+    metrics: OnceLock<FleetMetrics>,
+}
+
+impl std::fmt::Debug for Fleet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Fleet").field("own", &self.config.own).finish_non_exhaustive()
+    }
+}
+
+impl Fleet {
+    /// This node's part in the fleet `config` describes, with the channel's
+    /// keys derived from `shared`'s keyring and judged against its key checks.
+    /// `public_url` is the servers' public URL, whose host the peer listener
+    /// gives forwarded requests.
+    pub fn new(
+        config: FleetConfig,
+        shared: &SharedSessions,
+        public_url: &str,
+    ) -> Result<Arc<Self>, FleetError> {
+        let keys = shared.peer_keys(&config.own, &config.names()).map_err(FleetError::Keys)?;
+        Self::with_keys(config, keys, public_url, Timing::default())
+    }
+
+    pub(crate) fn with_keys(
+        config: FleetConfig,
+        keys: PeerKeys,
+        public_url: &str,
+        timing: Timing,
+    ) -> Result<Arc<Self>, FleetError> {
+        let url = url::Url::parse(public_url)
+            .map_err(|_| FleetError::PublicUrl(public_url.to_string()))?;
+        let host = url.host_str().ok_or_else(|| FleetError::PublicUrl(public_url.to_string()))?;
+        let public_host = match url.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
+        };
+        let mut clients = HashMap::new();
+        for peer in config.peers.iter().filter(|p| p.name != config.own) {
+            let client = PeerClient::new(peer.clone(), &keys).map_err(FleetError::Tls)?;
+            clients.insert(peer.name.clone(), Arc::new(client));
+        }
+        Ok(Arc::new(Self {
+            health: Health::new(timing.down_for),
+            config,
+            keys,
+            clients,
+            public_host,
+            timing,
+            metrics: OnceLock::new(),
+        }))
+    }
+
+    /// This node's name.
+    pub fn own(&self) -> &str {
+        &self.config.own
+    }
+
+    /// The fleet's settings.
+    pub fn config(&self) -> &FleetConfig {
+        &self.config
+    }
+
+    /// Whether `name` is a node of the fleet.
+    pub(crate) fn is_node(&self, name: &str) -> bool {
+        self.config.peers.iter().any(|p| p.name == name)
+    }
+
+    /// Every node, by its rendezvous score for session `sid`, highest first:
+    /// `SHA-256("imcp2/deploy-home/v1\0" ‖ sid ‖ "\0" ‖ name)`. Every node
+    /// computes the same order from the same list, and adding or removing a
+    /// node moves only the sessions whose first it is or was.
+    pub(crate) fn ranked(&self, sid: &str) -> Vec<String> {
+        let mut scored: Vec<([u8; 32], &str)> = self
+            .config
+            .peers
+            .iter()
+            .map(|p| {
+                let score = Sha256::new()
+                    .chain_update(HOME_LABEL)
+                    .chain_update(sid.as_bytes())
+                    .chain_update(b"\0")
+                    .chain_update(p.name.as_bytes())
+                    .finalize();
+                (score.into(), p.name.as_str())
+            })
+            .collect();
+        scored.sort_by(|a, b| b.cmp(a));
+        scored.into_iter().map(|(_, name)| name.to_string()).collect()
+    }
+
+    /// The nodes to mint a ticket for `sid` on, in order: the ranking, less
+    /// the peers marked down. This node is never down to itself, so it is in
+    /// the list.
+    pub(crate) fn mint_candidates(&self, sid: &str) -> Vec<String> {
+        self.ranked(sid).into_iter().filter(|name| !self.is_down(name)).collect()
+    }
+
+    /// Whether `name` is marked down now. This node never is.
+    pub(crate) fn is_down(&self, name: &str) -> bool {
+        name != self.own() && self.health.is_down(name)
+    }
+
+    /// The nodes of `names` in their order, those marked down last, unknown
+    /// names left out.
+    pub(crate) fn in_order(&self, names: &[&str]) -> Vec<String> {
+        let known = names.iter().filter(|name| self.is_node(name));
+        let (up, down): (Vec<&&str>, Vec<&&str>) = known.partition(|name| !self.is_down(name));
+        up.into_iter().chain(down).map(|name| name.to_string()).collect()
+    }
+
+    /// Forward a request to node `to`: the method, the mount and path, the
+    /// headers that matter, and `body` as it comes; the response streams
+    /// back as it comes, and dropping it drops the stream to the peer.
+    pub(crate) async fn forward(
+        &self,
+        to: &str,
+        route: Route,
+        parts: &request::Parts,
+        mount: &str,
+        body: Body,
+    ) -> Result<Response, PeerError> {
+        let Some(client) = self.clients.get(to) else {
+            return Err(PeerError::Connect(format!("`{to}` is not a peer")));
+        };
+        let path = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+        let uri = format!("{}{mount}{path}", client.origin());
+        let mut request = axum::http::Request::builder().method(parts.method.clone()).uri(uri);
+        let headers = request.headers_mut().expect("a request under construction");
+        copy_headers(&parts.headers, headers, &FORWARDED_HEADERS);
+        let request = request.body(body).map_err(|e| PeerError::Connection(e.to_string()))?;
+        let head = (route != Route::Upload).then_some(self.timing.head);
+        match client.send(&self.keys, &self.timing, request, head).await {
+            Ok(response) => {
+                self.health.succeeded(to);
+                let refused = response.status() == StatusCode::MISDIRECTED_REQUEST;
+                self.count_forward(route, if refused { "refused" } else { "answered" });
+                let (mut parts, body) = response.into_parts();
+                for name in &HOP_BY_HOP {
+                    parts.headers.remove(name);
+                }
+                Ok(Response::from_parts(parts, Body::new(body)))
+            }
+            Err(e) => {
+                tracing::warn!(peer = to, route = route.label(), error = %e, "forward failed");
+                self.health.failed(to);
+                self.count_forward(route, "unreachable");
+                self.count_failure(e.reason());
+                Err(e)
+            }
+        }
+    }
+
+    /// Send a cancellation to every other node not marked down, and forget
+    /// it: each stops the call it names if it runs it there.
+    pub(crate) fn broadcast_cancel(
+        self: &Arc<Self>,
+        parts: &request::Parts,
+        mount: &str,
+        bytes: axum::body::Bytes,
+    ) {
+        for name in self.clients.keys().filter(|name| !self.is_down(name)) {
+            let (fleet, name, mount, bytes) =
+                (self.clone(), name.clone(), mount.to_string(), bytes.clone());
+            let mut copy = axum::http::Request::builder()
+                .method(parts.method.clone())
+                .uri(parts.uri.clone())
+                .body(())
+                .expect("a copy of a request head")
+                .into_parts()
+                .0;
+            copy.headers = parts.headers.clone();
+            tokio::spawn(async move {
+                let _ = fleet.forward(&name, Route::Cancel, &copy, &mount, Body::from(bytes)).await;
+            });
+        }
+    }
+
+    /// The fleet's own routes on the peer listener: `GET /peer/v1/health`.
+    pub fn routes(&self) -> Router {
+        Router::new().route(&format!("{PEER_PATH_PREFIX}health"), get(|| async { StatusCode::OK }))
+    }
+
+    /// Serve `app` to the fleet's nodes on `listener` until `stop`: the peer
+    /// listener. `mounts` are the MCP mounts `app` serves (`/mcp`, …), whose
+    /// deploy hops pass the listener's guard along with [`Self::routes`].
+    pub async fn serve(
+        self: Arc<Self>,
+        listener: TcpListener,
+        app: Router,
+        mounts: Vec<String>,
+        stop: CancellationToken,
+    ) {
+        listener::serve(self, listener, app, mounts, stop).await;
+    }
+
+    /// Count forwards and peer failures in `metrics` from now on.
+    pub(crate) fn report_to(&self, metrics: FleetMetrics) {
+        let _ = self.metrics.set(metrics);
+    }
+
+    fn count_forward(&self, route: Route, outcome: &str) {
+        if let Some(metrics) = self.metrics.get() {
+            metrics.forwarded(route, outcome);
+        }
+    }
+
+    pub(crate) fn count_failure(&self, reason: &str) {
+        if let Some(metrics) = self.metrics.get() {
+            metrics.peer_failure(reason);
+        }
+    }
+
+    /// The other nodes not marked down now.
+    pub(crate) fn peers_up(&self) -> usize {
+        self.clients.keys().filter(|name| !self.is_down(name)).count()
+    }
+}
+
+/// Copy the headers named in `names` from `from` to `to`.
+fn copy_headers(from: &HeaderMap, to: &mut HeaderMap, names: &[HeaderName]) {
+    for name in names {
+        for value in from.get_all(name) {
+            to.append(name.clone(), value.clone());
+        }
+    }
+}
+
+/// The answer to a hop that names a node the fleet cannot reach now.
+pub(crate) fn unavailable(what: &str) -> Response {
+    (StatusCode::SERVICE_UNAVAILABLE, what.to_string()).into_response()
+}
+
+#[cfg(test)]
+mod tests;

@@ -137,6 +137,10 @@ struct Inner {
     lease: std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
     /// Cancelled when the server begins to stop: see [`Uploads::stop`].
     stopping: CancellationToken,
+    /// The name of this node in its fleet, when it is in one: tickets carry
+    /// it (`<name>.<hex>`), for a node that gets the `PUT` to know where the
+    /// ticket lives. See [`Uploads::name_node`].
+    node: std::sync::OnceLock<String>,
 }
 
 impl Inner {
@@ -455,8 +459,19 @@ impl Uploads {
                 state: Mutex::default(),
                 lease: std::sync::OnceLock::new(),
                 stopping: CancellationToken::new(),
+                node: std::sync::OnceLock::new(),
             }),
         }
+    }
+
+    /// Name this node, in a fleet of nodes that route each other's deploy
+    /// hops: every ticket minted from now on is `<name>.<hex>`, so that a
+    /// node a `PUT` lands on knows which node holds its ticket. The first
+    /// name stands. Upload ids are given their holders' names by the server
+    /// that answers the `PUT`; [`Self::take`] and the lookups read only the
+    /// random part ([`upload_key`]).
+    pub fn name_node(&self, name: &str) {
+        let _ = self.inner.node.set(name.to_string());
     }
 
     /// Take bundles that carry these sync plugins, in place of the ones a
@@ -539,7 +554,10 @@ impl Uploads {
     pub async fn mint(&self, session: &str) -> Minted {
         self.locked(|state, _| {
             state.tickets.retain(|_, t| t.session != session);
-            let ticket = random_token();
+            let ticket = match self.inner.node.get() {
+                Some(node) => format!("{node}.{}", random_token()),
+                None => random_token(),
+            };
             state.tickets.insert(
                 ticket.clone(),
                 Ticket { session: session.to_string(), expires: Instant::now() + TICKET_TTL },
@@ -698,6 +716,7 @@ impl Uploads {
     /// refused for want of that room is left as it was, to be asked for
     /// again.
     pub async fn take(&self, upload_id: &str, session: &str) -> Result<TakenUpload, TakeError> {
+        let upload_id = upload_key(upload_id);
         let (taken, making_way) = self.locked(|state, lapsed| {
             let Some(bytes) =
                 state.uploads.get(upload_id).filter(|u| u.session == session).map(|u| u.bytes)
@@ -867,6 +886,14 @@ fn make_new_private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir(dir)
 }
 
+/// The part of an upload id the store keys it by: the last of its
+/// dot-separated parts. In a fleet an id names the nodes that hold the upload
+/// before its random part (`<node>.<node>.<hex>`), for routing; the random
+/// part alone is the upload's, and its secret.
+pub fn upload_key(upload_id: &str) -> &str {
+    upload_id.rsplit('.').next().unwrap_or(upload_id)
+}
+
 /// 256 random bits, hex-encoded: a ticket or an upload id.
 fn random_token() -> String {
     let mut bytes = [0u8; 32];
@@ -926,6 +953,25 @@ pub(crate) mod tests {
     ) -> Result<Received, ReceiveError> {
         let t = uploads.mint(session).await;
         uploads.receive(&t.ticket, Some(body.len() as u64), std::io::Cursor::new(body)).await
+    }
+
+    // In a fleet, tickets name the node that minted them, and an upload id
+    // that names its holders before its random part takes the upload keyed
+    // by that part.
+    #[tokio::test]
+    async fn a_named_node_names_its_tickets_and_reads_ids_by_their_random_part() {
+        let (_dir, uploads) = store(limits(1 << 20, 1 << 20));
+        uploads.name_node("node-a");
+        uploads.name_node("node-z");
+        let minted = uploads.mint("s").await;
+        let random = minted.ticket.strip_prefix("node-a.").expect("the first name stands");
+        assert_eq!(random.len(), 64, "{}", minted.ticket);
+        let received = put(&uploads, "s", bundle(10)).await.unwrap();
+        assert_eq!(received.upload_id.len(), 64, "the store answers with the random part");
+        let named = format!("node-a.node-b.{}", received.upload_id);
+        assert!(uploads.take(&named, "s").await.is_ok(), "a named id takes its upload");
+        assert_eq!(upload_key("a.b.c"), "c");
+        assert_eq!(upload_key("c"), "c");
     }
 
     /// Wait for the store to hold `bytes`. A bundle its deploy never took is
@@ -1321,6 +1367,7 @@ pub(crate) mod tests {
                 state: Mutex::default(),
                 lease: std::sync::OnceLock::new(),
                 stopping: CancellationToken::new(),
+                node: std::sync::OnceLock::new(),
             }),
         }
     }

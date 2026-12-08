@@ -105,7 +105,8 @@ use axum::{
 };
 use futures_util::{StreamExt, TryStreamExt};
 use imcp2_core::deploy::{
-    ClientGone, DeploySlots, IcDeployTools, ReceiveError, Uploads, WithDeploy, TICKET_HEADER,
+    ClientGone, DeploySlots, IcDeployTools, ReceiveError, Uploads, WithDeploy, DEPLOY_TOOL,
+    TICKET_HEADER, UPLOAD_TOOL,
 };
 use rmcp::transport::{
     streamable_http_server::{session::local::LocalSessionManager, tower::StreamableHttpService},
@@ -118,6 +119,7 @@ pub use imcp2_core::deploy::PluginLimits;
 
 use crate::{
     auth,
+    deploy_fleet::{self, Fleet, PeerIdentity, Route},
     metrics::deploy::{DeployMetrics, Upload},
     tools::IcTools,
     McpServer,
@@ -248,6 +250,11 @@ pub struct Deploys {
     /// Where deploys and uploads are counted, once a [`crate::metrics::Metrics`]
     /// has been made over a server with this state; until then, nowhere.
     metrics: Reporting,
+    /// The deploy calls running in this process, whichever endpoint or
+    /// listener they came through: a cancellation is looked for here.
+    in_flight: InFlight,
+    /// The fleet this process deploys in, once [`Self::join_fleet`] says so.
+    fleet: Arc<OnceLock<Arc<Fleet>>>,
 }
 
 /// The collectors a process's deploy state reports to, set once (see
@@ -338,7 +345,25 @@ impl Deploys {
             _owned: owned,
             sweeping: Arc::default(),
             metrics: Reporting::default(),
+            in_flight: InFlight::default(),
+            fleet: Arc::default(),
         })
+    }
+
+    /// Deploy as a node of `fleet` (`docs/scoping-shared-deploys.md`): each
+    /// session's deploy hops go to its home over the peer channel, tickets
+    /// and upload ids name their node, and a cancellation not found here goes
+    /// to every node. Call it before the routers are made (they read it
+    /// then), once; a second fleet is ignored. Every endpoint of the process
+    /// shares it, as it shares this state.
+    pub fn join_fleet(&self, fleet: Arc<Fleet>) {
+        self.uploads.name_node(fleet.own());
+        let _ = self.fleet.set(fleet);
+    }
+
+    /// The fleet this process deploys in, if it is in one.
+    pub fn fleet(&self) -> Option<&Arc<Fleet>> {
+        self.fleet.get()
     }
 
     /// The lock on the state directory this owns, for what else keeps
@@ -479,8 +504,13 @@ pub(crate) struct DeployMcp {
     /// free, would clear as leftovers.
     _owned: Arc<std::fs::File>,
     metrics: Reporting,
-    /// The deploy calls running: see [`InFlight`].
+    /// The deploy calls running in the process: see [`InFlight`].
     in_flight: InFlight,
+    /// The fleet the process deploys in, if any.
+    fleet: Option<Arc<Fleet>>,
+    /// The MCP mount this endpoint is served at (`/mcp`), which a forward
+    /// puts back before the path the router sees.
+    mcp_path: String,
     /// The most of a request body the dispatch buffers to read the method
     /// and tool name: the endpoint's own cap
     /// ([`McpServer::with_max_request_body`]), which the layer in front of
@@ -554,7 +584,9 @@ impl McpServer {
             uploads,
             _owned: deploys._owned.clone(),
             metrics: deploys.metrics.clone(),
-            in_flight: InFlight::default(),
+            in_flight: deploys.in_flight.clone(),
+            fleet: deploys.fleet().cloned(),
+            mcp_path: self.mcp_path.clone(),
             max_request_body: self.max_request_body,
         });
         (
@@ -564,8 +596,42 @@ impl McpServer {
     }
 }
 
-/// Hand a deploy call to the SSE transport, with its response body watched
-/// for the client going away, and everything else to the JSON transport.
+/// What a JSON-RPC message is, as far as a fleet's routing goes.
+#[derive(Debug, PartialEq, Eq)]
+enum Hop {
+    /// A `tools/call` of `icp_deploy_upload`, which mints a ticket.
+    Mint,
+    /// A `tools/call` of `icp_deploy`, with the `bundle_upload` it names.
+    Deploy(Option<String>),
+    /// A `notifications/cancelled`.
+    Cancel,
+    /// Anything else.
+    Other,
+}
+
+/// What the JSON-RPC message in `body` is.
+fn hop_of(body: &[u8]) -> Hop {
+    let Ok(message) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return Hop::Other;
+    };
+    match message["method"].as_str() {
+        Some("tools/call") => match message["params"]["name"].as_str() {
+            Some(DEPLOY_TOOL) => Hop::Deploy(
+                message["params"]["arguments"]["bundle_upload"].as_str().map(str::to_string),
+            ),
+            Some(UPLOAD_TOOL) => Hop::Mint,
+            _ => Hop::Other,
+        },
+        Some("notifications/cancelled") => Hop::Cancel,
+        _ => Hop::Other,
+    }
+}
+
+/// Route a request to the MCP endpoint. In a fleet, a deploy hop that
+/// arrived from a client goes where its state is (`docs/scoping-shared-deploys.md`
+/// §4.4): a mint to the session's home, a deploy to the node its upload id
+/// names, and a cancellation not found here to every node. A hop that arrived
+/// from a peer is served here, and nothing else is taken from a peer.
 async fn dispatch(State(mcp): State<Arc<DeployMcp>>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     let bytes = match axum::body::to_bytes(body, mcp.max_request_body).await {
@@ -573,7 +639,12 @@ async fn dispatch(State(mcp): State<Arc<DeployMcp>>, request: Request) -> Respon
         Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response(),
     };
     let post = parts.method == Method::POST;
-    let deploy_call = post && is_deploy_call(&bytes);
+    let hop = if post { hop_of(&bytes) } else { Hop::Other };
+    let from_peer = parts.extensions.get::<PeerIdentity>().is_some();
+    if from_peer && hop == Hop::Other {
+        return (StatusCode::FORBIDDEN, "the peer listener serves the deploy hops alone")
+            .into_response();
+    }
     // Who is asking, as the bearer gate in front of this established: a
     // cancellation reaches only the calls of the session that sends it.
     let session = parts.extensions.get::<auth::AuthedSession>().map(|s| s.session_id.clone());
@@ -581,9 +652,116 @@ async fn dispatch(State(mcp): State<Arc<DeployMcp>>, request: Request) -> Respon
         // The transport acknowledges a notification and drops it, so the
         // deploy a cancellation names is stopped here, before it goes on.
         if let Some(session) = &session {
-            cancel_named(&mcp.in_flight, session, &bytes);
+            let found = cancel_named(&mcp.in_flight, session, &bytes);
+            if let (false, false, Hop::Cancel, Some(fleet)) = (found, from_peer, &hop, &mcp.fleet) {
+                fleet.broadcast_cancel(&parts, &mcp.mcp_path, bytes.clone());
+            }
         }
     }
+    if let (false, Some(fleet), Some(sid)) = (from_peer, &mcp.fleet, &session) {
+        match &hop {
+            Hop::Mint => return mint_at_home(&mcp, fleet, sid, parts, bytes).await,
+            Hop::Deploy(Some(id)) => return deploy_at_holder(&mcp, fleet, id, parts, bytes).await,
+            _ => {}
+        }
+    }
+    serve_here(&mcp, parts, bytes, matches!(hop, Hop::Deploy(_)), session).await
+}
+
+/// Mint a ticket at the session's home: the first node in its ranking that
+/// answers, this one at the latest (it is never down to itself).
+async fn mint_at_home(
+    mcp: &DeployMcp,
+    fleet: &Arc<Fleet>,
+    sid: &str,
+    parts: axum::http::request::Parts,
+    bytes: axum::body::Bytes,
+) -> Response {
+    for name in fleet.mint_candidates(sid) {
+        if name == fleet.own() {
+            break;
+        }
+        let body = Body::from(bytes.clone());
+        if let Ok(response) = fleet.forward(&name, Route::Mint, &parts, &mcp.mcp_path, body).await {
+            return response;
+        }
+    }
+    serve_here(mcp, parts, bytes, false, Some(sid.to_string())).await
+}
+
+/// Run a deploy where its upload is: at the nodes the id names, in order, up
+/// ones first. A node that cannot be reached, or answers that the upload is
+/// not its to deploy (421), passes it to the next; when none takes it, the
+/// call answers why.
+async fn deploy_at_holder(
+    mcp: &DeployMcp,
+    fleet: &Arc<Fleet>,
+    upload_id: &str,
+    parts: axum::http::request::Parts,
+    bytes: axum::body::Bytes,
+) -> Response {
+    let mut names: Vec<&str> = upload_id.trim().split('.').collect();
+    names.pop();
+    let holders = fleet.in_order(&names);
+    if holders.is_empty() {
+        let session = parts.extensions.get::<auth::AuthedSession>().map(|s| s.session_id.clone());
+        return serve_here(mcp, parts, bytes, true, session).await;
+    }
+    let mut why = String::new();
+    for name in &holders {
+        if name == fleet.own() {
+            let session =
+                parts.extensions.get::<auth::AuthedSession>().map(|s| s.session_id.clone());
+            return serve_here(mcp, parts, bytes, true, session).await;
+        }
+        let body = Body::from(bytes.clone());
+        match fleet.forward(name, Route::Deploy, &parts, &mcp.mcp_path, body).await {
+            Ok(response) if response.status() == StatusCode::MISDIRECTED_REQUEST => {
+                why = refusal_of(response).await;
+            }
+            Ok(response) => return response,
+            Err(_) => why = format!("the node holding this upload ({name}) is unavailable"),
+        }
+    }
+    tool_error(
+        &bytes,
+        &format!(
+            "{why}. Call {UPLOAD_TOOL} and upload the bundle again (or, if this says to, retry \
+             later with the same bundle_upload)."
+        ),
+    )
+}
+
+/// The reason a 421 gives, as its text.
+async fn refusal_of(response: Response) -> String {
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap_or_default();
+    String::from_utf8_lossy(&bytes).trim().to_string()
+}
+
+/// The answer to the tool call in `body` that it failed, saying `text`: what
+/// the tool itself answers with when it refuses.
+fn tool_error(body: &[u8], text: &str) -> Response {
+    let id = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .map(|message| message["id"].clone())
+        .unwrap_or(serde_json::Value::Null);
+    Json(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": { "content": [{ "type": "text", "text": text }], "isError": true },
+    }))
+    .into_response()
+}
+
+/// Hand a deploy call to the SSE transport, with its response body watched
+/// for the client going away, and everything else to the JSON transport.
+async fn serve_here(
+    mcp: &DeployMcp,
+    parts: axum::http::request::Parts,
+    bytes: axum::body::Bytes,
+    deploy_call: bool,
+    session: Option<String>,
+) -> Response {
     let mut request = Request::from_parts(parts, Body::from(bytes.clone()));
     if !deploy_call {
         return mcp.json.handle(request).await.into_response();
@@ -615,16 +793,17 @@ fn register(
 }
 
 /// If `body` is a `notifications/cancelled` from `session`, stop the deploy
-/// call of that session's it names, if one is running.
-fn cancel_named(in_flight: &InFlight, session: &str, body: &[u8]) {
-    let Some(id) = cancelled_request(body) else { return };
+/// call of that session's it names, if one is running, and say whether one
+/// was.
+fn cancel_named(in_flight: &InFlight, session: &str, body: &[u8]) -> bool {
+    let Some(id) = cancelled_request(body) else { return false };
     let key = (session.to_string(), id);
     let stop =
         in_flight.lock().unwrap_or_else(|e| e.into_inner()).get(&key).map(|(_, stop)| stop.clone());
-    if let Some(stop) = stop {
-        tracing::info!(session, request = %key.1, "deploy cancelled by the client");
-        stop.cancel();
-    }
+    let Some(stop) = stop else { return false };
+    tracing::info!(session, request = %key.1, "deploy cancelled by the client");
+    stop.cancel();
+    true
 }
 
 /// A deploy call's place in [`InFlight`], given up when its response body
@@ -666,11 +845,9 @@ fn cancelled_request(body: &[u8]) -> Option<String> {
 }
 
 /// Whether `body` is a JSON-RPC `tools/call` of `icp_deploy`.
+#[cfg(test)]
 fn is_deploy_call(body: &[u8]) -> bool {
-    let Ok(message) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return false;
-    };
-    message["method"] == "tools/call" && message["params"]["name"] == "icp_deploy"
+    matches!(hop_of(body), Hop::Deploy(_))
 }
 
 /// `response` with its body wrapped so that dropping the body — the client
@@ -725,6 +902,28 @@ impl Drop for Abandoned {
 /// ended — at the byte that passes a limit, or the entry a bundle never
 /// carries — with the rest unread.
 async fn upload(State(mcp): State<Arc<DeployMcp>>, request: Request) -> Response {
+    // In a fleet the ticket names the node that minted it, which is where
+    // the bundle goes; one that came from a peer is served here.
+    if let (Some(fleet), false) = (&mcp.fleet, request.extensions().get::<PeerIdentity>().is_some())
+    {
+        let node = request
+            .headers()
+            .get(TICKET_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|ticket| ticket.trim().split_once('.'))
+            .map(|(node, _)| node.to_string())
+            .filter(|node| node != fleet.own() && fleet.is_node(node));
+        if let Some(node) = node {
+            let (parts, body) = request.into_parts();
+            return match fleet.forward(&node, Route::Upload, &parts, &mcp.mcp_path, body).await {
+                Ok(response) => response,
+                Err(_) => deploy_fleet::unavailable(&format!(
+                    "the node holding this upload ticket ({node}) is unavailable; call \
+                     {UPLOAD_TOOL} for a new ticket and upload again"
+                )),
+            };
+        }
+    }
     let count = |outcome: Upload| {
         if let Some(metrics) = mcp.metrics.0.get() {
             metrics.upload(outcome);
@@ -772,7 +971,10 @@ async fn upload(State(mcp): State<Arc<DeployMcp>>, request: Request) -> Response
         Ok(received) => (
             StatusCode::CREATED,
             Json(Uploaded {
-                upload_id: received.upload_id,
+                upload_id: match &mcp.fleet {
+                    Some(fleet) => format!("{}.{}", fleet.own(), received.upload_id),
+                    None => received.upload_id,
+                },
                 bytes: received.bytes,
                 archive_bytes: received.archive_bytes,
                 expires_in_secs: received.expires_in.as_secs(),

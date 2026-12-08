@@ -456,7 +456,6 @@ impl SharedSessions {
     /// The keys of the deploy peer channel for node `own` of the fleet whose
     /// nodes are `names`: derived from the keyring, and judged against the key
     /// checks as this engine fetches them.
-    #[allow(dead_code)] // The peer channel uses it from the next commit on.
     pub(crate) fn peer_keys(&self, own: &str, names: &[String]) -> Result<PeerKeys, PeerTlsError> {
         let inner = self.0.clone();
         PeerKeys::new(&self.0.keys, own, names, Arc::new(move || inner.key_list()))

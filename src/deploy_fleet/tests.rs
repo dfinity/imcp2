@@ -1,0 +1,382 @@
+//! A fleet over real peer listeners: the nodes of the shared-sessions
+//! harness ([`crate::shared::multi_instance_tests`]), each with its fleet
+//! joined and its peer listener on `127.0.0.1:0`. A client's requests still
+//! reach a node in process, as the load balancer sends them; the hops the
+//! node forwards cross real TLS to the others.
+
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{header, Request, StatusCode};
+use axum::response::Response;
+use serde_json::{json, Value};
+
+use super::*;
+use crate::shared::multi_instance_tests::{
+    app, json, text, Deployment, Session, Spec, HOST, NODES, PROD, PUBLIC_URL,
+};
+
+/// The name of node `i`.
+fn name(i: usize) -> String {
+    format!("node-{i}")
+}
+
+/// Short enough for tests, long enough not to flake.
+fn timing() -> Timing {
+    Timing {
+        connect: Duration::from_secs(2),
+        down_for: Duration::from_secs(30),
+        keepalive: Duration::from_secs(1),
+        keepalive_timeout: Duration::from_secs(1),
+        head: Duration::from_secs(10),
+    }
+}
+
+/// The harness's nodes, every one a node of one fleet.
+struct Fleets {
+    d: Deployment,
+    fleets: Vec<Arc<Fleet>>,
+    /// Each node's peer listener stops with its token.
+    stops: Vec<CancellationToken>,
+}
+
+impl Fleets {
+    /// Every node started, in a fleet holding `copies` of each upload.
+    async fn new(copies: &str) -> Self {
+        Self::calling(copies, None).await
+    }
+
+    /// [`Self::new`], the servers calling the IC at `ic_url` when given.
+    async fn calling(copies: &str, ic_url: Option<String>) -> Self {
+        let mut d = Deployment::started(Spec { ic_url, ..Spec::default() }).await;
+        let mut listeners = Vec::new();
+        for _ in 0..NODES {
+            listeners.push(TcpListener::bind("127.0.0.1:0").await.expect("a port"));
+        }
+        let peers = listeners
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                format!("{}=https://127.0.0.1:{}", name(i), l.local_addr().unwrap().port())
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let (mut fleets, mut stops) = (Vec::new(), Vec::new());
+        for (i, listener) in listeners.into_iter().enumerate() {
+            let listen = listener.local_addr().unwrap().to_string();
+            let config = FleetConfig::parse(&peers, &name(i), &listen, Some(copies)).unwrap();
+            let node = &mut d.nodes[i];
+            let keys = node.shared.peer_keys(&config.own, &config.names()).unwrap();
+            let fleet = Fleet::with_keys(config, keys, PUBLIC_URL, timing()).unwrap();
+            node.server.deploys().join_fleet(fleet.clone());
+            // The routers read the fleet as they are made.
+            node.app = app(&[&node.server]);
+            let peer_app = Router::new()
+                .nest_service(PROD.path, node.server.mcp_router())
+                .merge(fleet.routes());
+            let stop = CancellationToken::new();
+            tokio::spawn(fleet.clone().serve(
+                listener,
+                peer_app,
+                vec![PROD.path.to_string()],
+                stop.clone(),
+            ));
+            fleets.push(fleet);
+            stops.push(stop);
+        }
+        Self { d, fleets, stops }
+    }
+
+    /// The index of the node named `node`.
+    fn index(&self, node: &str) -> usize {
+        (0..NODES).find(|&i| name(i) == node).expect("a node")
+    }
+
+    /// The index of `session`'s home, and the other nodes.
+    fn home_of(&self, session: &Session) -> (usize, Vec<usize>) {
+        let ranked = self.fleets[0].ranked(&session.sid);
+        let home = self.index(&ranked[0]);
+        (home, (0..NODES).filter(|&i| i != home).collect())
+    }
+
+    /// A JSON-RPC call to the MCP endpoint, as a client sends it to `node`.
+    async fn rpc(&self, node: usize, session: &Session, message: Value) -> Response {
+        let request = Request::post(PROD.path)
+            .header(header::HOST, HOST)
+            .header(header::AUTHORIZATION, format!("Bearer {}", session.token))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .body(Body::from(message.to_string()))
+            .unwrap();
+        self.d.send(node, request).await
+    }
+
+    /// `icp_deploy_upload` on `node`: the ticket.
+    async fn mint(&self, node: usize, session: &Session) -> String {
+        let call = json!({ "name": "icp_deploy_upload", "arguments": {} });
+        let message = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": call });
+        let answer = json(self.rpc(node, session, message).await).await;
+        answer["result"]["structuredContent"]["ticket"].as_str().expect("a ticket").to_string()
+    }
+
+    /// The `PUT` of `body` on `ticket`, to `node`.
+    async fn put(&self, node: usize, ticket: &str, body: Vec<u8>) -> Response {
+        let request = Request::put(format!("{}{}", PROD.path, crate::deploy::UPLOAD_PATH))
+            .header(imcp2_core::deploy::TICKET_HEADER, ticket)
+            .body(Body::from(body))
+            .unwrap();
+        self.d.send(node, request).await
+    }
+
+    /// `icp_deploy` of `upload_id` on `node`: the text of its result.
+    async fn deploy(&self, node: usize, session: &Session, upload_id: &str) -> String {
+        let call = json!({
+            "name": "icp_deploy",
+            "arguments": { "bundle_upload": upload_id, "environment": "ic" },
+        });
+        let message = json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": call });
+        let answer = text(self.rpc(node, session, message).await).await;
+        result_of(&answer)
+    }
+
+    /// The uploads each node holds, in node order.
+    fn held(&self) -> Vec<usize> {
+        self.d.nodes.iter().map(|n| n.server.deploys().gauges().2.uploads).collect()
+    }
+
+    /// The deploys running on each node, in node order.
+    fn running(&self) -> Vec<usize> {
+        self.d.nodes.iter().map(|n| n.server.deploys().gauges().0).collect()
+    }
+
+    /// Wait until `node` runs `count` deploys.
+    async fn until_running(&self, node: usize, count: usize, what: &str) {
+        let started = std::time::Instant::now();
+        while self.running()[node] != count {
+            assert!(started.elapsed() < Duration::from_secs(20), "{what}: {:?}", self.running());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Stop node `i`'s peer listener: the other nodes can no longer reach it.
+    async fn cut_off(&self, i: usize) {
+        self.stops[i].cancel();
+        // Until the accept loop has seen it and dropped the listener.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    /// A deploy of `upload_id` sent to `node`, as a request: its answer
+    /// streams.
+    fn deploy_request(&self, session: &Session, upload_id: &str) -> Request<Body> {
+        let call = json!({
+            "name": "icp_deploy",
+            "arguments": { "bundle_upload": upload_id, "environment": "ic" },
+        });
+        let message = json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": call });
+        Request::post(PROD.path)
+            .header(header::HOST, HOST)
+            .header(header::AUTHORIZATION, format!("Bearer {}", session.token))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .body(Body::from(message.to_string()))
+            .unwrap()
+    }
+
+    /// A bundle uploaded for `session` through `via`: its id.
+    async fn uploaded(&self, via: usize, session: &Session) -> String {
+        let ticket = self.mint(via, session).await;
+        let resp = self.put(via, &ticket, bundle()).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        json(resp).await["upload_id"].as_str().expect("an upload id").to_string()
+    }
+}
+
+/// An IC endpoint that takes connections and never answers: a deploy waits
+/// there, at the first thing it asks of the network, until it is stopped.
+fn silent_ic() -> (std::net::TcpListener, String) {
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", silent.local_addr().unwrap());
+    (silent, url)
+}
+
+/// The result of a tool call answered as JSON or as an event stream.
+fn result_of(answer: &str) -> String {
+    let data = answer
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .map(str::trim)
+        .find(|data| data.contains("\"result\""))
+        .unwrap_or(answer);
+    let message: Value = serde_json::from_str(data).unwrap_or(Value::Null);
+    message["result"].to_string()
+}
+
+/// The smallest bundle: a manifest with no canisters.
+fn bundle() -> Vec<u8> {
+    let manifest = b"canisters: []\n";
+    let mut archive =
+        tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+    let mut header = tar::Header::new_gnu();
+    header.set_size(manifest.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    archive.append_data(&mut header, "icp.yaml", &manifest[..]).unwrap();
+    archive.into_inner().unwrap().finish().unwrap()
+}
+
+// Adding a node moves only the sessions it now ranks first for; the others
+// keep their home.
+#[test]
+fn a_new_node_takes_only_the_sessions_it_ranks_first() {
+    let fleet_of = |n: usize| {
+        let peers = (0..n).map(|i| format!("{}=https://h{i}:1", name(i))).collect::<Vec<_>>();
+        FleetConfig::parse(&peers.join(","), &name(0), "127.0.0.1:1", None).unwrap()
+    };
+    let rank = |config: &FleetConfig, sid: &str| {
+        let keys = crate::shared::PeerKeys::new(
+            &crate::shared::test_vectors::keys(),
+            &config.own,
+            &config.names(),
+            Arc::new(|| None),
+        )
+        .unwrap();
+        Fleet::with_keys(config.clone(), keys, PUBLIC_URL, timing()).unwrap().ranked(sid)
+    };
+    let (three, four) = (fleet_of(3), fleet_of(4));
+    let mut moved = 0;
+    for i in 0..200 {
+        let sid = format!("sess-{i}");
+        let (before, after) = (rank(&three, &sid)[0].clone(), rank(&four, &sid)[0].clone());
+        if before != after {
+            assert_eq!(after, name(3), "{sid} moved, to the new node only");
+            moved += 1;
+        }
+    }
+    assert!((25..=80).contains(&moved), "about a quarter moved: {moved}");
+}
+
+// A deploy's three hops, each sent to a node other than the session's home,
+// all end on the home: the ticket and the upload id name it, the bundle is
+// stored there alone, and the deploy takes it there.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_hop_of_a_deploy_lands_on_the_sessions_home() {
+    let f = Fleets::new("1").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let (x, y, z) = (others[0], others[1], others[2]);
+
+    let ticket = f.mint(x, &session).await;
+    assert!(ticket.starts_with(&format!("{}.", name(home))), "{ticket}");
+
+    let resp = f.put(y, &ticket, bundle()).await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let upload_id = json(resp).await["upload_id"].as_str().expect("an upload id").to_string();
+    assert!(upload_id.starts_with(&format!("{}.", name(home))), "{upload_id}");
+    let mut held = vec![0; NODES];
+    held[home] = 1;
+    assert_eq!(f.held(), held, "the bundle is stored at the home alone");
+
+    let result = f.deploy(z, &session, &upload_id).await;
+    assert!(!result.contains("no upload"), "the deploy found the upload: {result}");
+    assert_eq!(f.held(), vec![0; NODES], "the deploy took it at the home");
+    eprintln!("deploy result: {result}");
+}
+
+// A cancellation sent to a node that does not run the deploy goes to every
+// node, and stops it at the home, which runs it for a client of another.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancellation_reaches_the_node_running_the_deploy() {
+    let (_silent, ic_url) = silent_ic();
+    let f = Fleets::calling("1", Some(ic_url)).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let upload_id = f.uploaded(others[0], &session).await;
+
+    let running = f.d.send(others[0], f.deploy_request(&session, &upload_id));
+    let running = tokio::spawn(async move { text(running.await).await });
+    f.until_running(home, 1, "the deploy runs at the home").await;
+
+    let cancel = json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": { "requestId": 7, "reason": "the user changed their mind" },
+    });
+    let resp = f.rpc(others[1], &session, cancel).await;
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let answer = tokio::time::timeout(Duration::from_secs(20), running)
+        .await
+        .expect("the deploy answered")
+        .unwrap();
+    assert!(result_of(&answer).contains("interrupted"), "{answer}");
+    f.until_running(home, 0, "the deploy ended").await;
+}
+
+// A client that leaves a forwarded deploy stops it: dropping the answer at
+// the node it reached drops the stream to the home, whose deploy sees its
+// client gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_leaving_a_forwarded_deploy_stops_it_at_the_home() {
+    let (_silent, ic_url) = silent_ic();
+    let f = Fleets::calling("1", Some(ic_url)).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let upload_id = f.uploaded(others[0], &session).await;
+
+    let answer = f.d.send(others[1], f.deploy_request(&session, &upload_id)).await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    f.until_running(home, 1, "the deploy runs at the home").await;
+    drop(answer);
+    f.until_running(home, 0, "the deploy stopped when its client left").await;
+}
+
+// With the home cut off, a mint goes to the next node in the session's
+// ranking; a PUT on a ticket of the home is refused with "upload again", and
+// a deploy of an upload it holds says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_home_that_is_down_is_passed_over() {
+    let f = Fleets::new("1").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let ticket = f.mint(others[0], &session).await;
+    let upload_id = f.uploaded(others[0], &session).await;
+    let next = f.fleets[0].ranked(&session.sid)[1].clone();
+
+    f.cut_off(home).await;
+    let resp = f.put(others[0], &ticket, bundle()).await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(text(resp).await.contains("call icp_deploy_upload for a new ticket"));
+
+    let result = f.deploy(others[0], &session, &upload_id).await;
+    assert!(
+        result.contains("is unavailable") && result.contains("upload the bundle again"),
+        "{result}"
+    );
+
+    let ticket = f.mint(others[0], &session).await;
+    assert!(ticket.starts_with(&format!("{next}.")), "the next home mints: {ticket}");
+}
+
+// A request that came over the peer channel is served where it lands, and
+// only the deploy hops are: anything else is refused there.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_peer_listener_serves_the_deploy_hops_alone() {
+    let f = Fleets::new("1").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} });
+    let request = Request::post("/")
+        .header(header::AUTHORIZATION, format!("Bearer {}", session.token))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .body(())
+        .unwrap();
+    let (parts, ()) = request.into_parts();
+    let resp = f.fleets[0]
+        .forward(&name(1), Route::Mint, &parts, PROD.path, Body::from(list.to_string()))
+        .await
+        .expect("node-1 answers");
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    let (parts, ()) =
+        Request::get("/.well-known/oauth-authorization-server").body(()).unwrap().into_parts();
+    let resp = f.fleets[0].forward(&name(1), Route::Mint, &parts, "", Body::empty()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "nothing else is served to peers");
+}

@@ -1,0 +1,147 @@
+//! The peer listener: TLS keyed by the keyring, HTTP/2 with keep-alive pings,
+//! and in front of the app a guard that names the calling node, refuses a
+//! retired kid, sets the public `Host`, and lets through the deploy hops and
+//! the fleet's own routes alone (`docs/scoping-shared-deploys.md` §5.6).
+
+use std::sync::Arc;
+
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::{Extension, Router};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::service::TowerToHyperService;
+use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
+use tokio_util::sync::CancellationToken;
+
+use super::{Fleet, PeerIdentity, PEER_PATH_PREFIX};
+use crate::deploy::UPLOAD_PATH;
+use crate::shared::peer_tls::ALPN_H2;
+
+/// What the guard checks requests against.
+struct Guard {
+    fleet: Arc<Fleet>,
+    /// The MCP mounts served (`/mcp`, `/mcp-beta`, or `""` for the root).
+    mounts: Vec<String>,
+    host: HeaderValue,
+}
+
+impl Guard {
+    fn allows(&self, method: &Method, path: &str) -> bool {
+        if path.starts_with(PEER_PATH_PREFIX) {
+            return true;
+        }
+        self.mounts.iter().any(|mount| {
+            let endpoint = *method == Method::POST
+                && (path == mount || path.strip_prefix(mount.as_str()) == Some("/"));
+            let upload =
+                *method == Method::PUT && path.strip_prefix(mount.as_str()) == Some(UPLOAD_PATH);
+            endpoint || upload
+        })
+    }
+}
+
+async fn guard(State(guard): State<Arc<Guard>>, mut request: Request, next: Next) -> Response {
+    let Some(caller) = request.extensions().get::<PeerIdentity>().cloned() else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    // A connection outlives the key checks it was made under: a kid retired
+    // since is refused here, request by request.
+    if !guard.fleet.keys.still_accepted(caller.kid) {
+        tracing::warn!(peer = %caller.name, kid = caller.kid, "peer request under a retired kid");
+        return (StatusCode::FORBIDDEN, "the peer key's kid is retired").into_response();
+    }
+    if !guard.allows(request.method(), request.uri().path()) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    // The transport checks the Host against the public URL's: a forward is
+    // addressed to the peer, and comes from a node of the fleet, so the
+    // public host is put back.
+    request.headers_mut().insert(header::HOST, guard.host.clone());
+    next.run(request).await
+}
+
+/// Serve `app` to the fleet's nodes on `listener` until `stop`.
+pub(super) async fn serve(
+    fleet: Arc<Fleet>,
+    listener: TcpListener,
+    app: Router,
+    mounts: Vec<String>,
+    stop: CancellationToken,
+) {
+    let acceptor = match fleet.keys.server_config() {
+        Ok(config) => TlsAcceptor::from(config),
+        Err(e) => {
+            tracing::error!(error = %e, "the peer listener's TLS configuration was refused");
+            return;
+        }
+    };
+    let host = HeaderValue::from_str(&fleet.public_host)
+        .unwrap_or_else(|_| HeaderValue::from_static("localhost"));
+    let guard = Arc::new(Guard { fleet: fleet.clone(), mounts, host });
+    let app = app.layer(axum::middleware::from_fn_with_state(guard, self::guard));
+    loop {
+        let (tcp, from) = tokio::select! {
+            _ = stop.cancelled() => break,
+            accepted = listener.accept() => match accepted {
+                Ok(accepted) => accepted,
+                Err(e) => {
+                    tracing::warn!(error = %e, "peer listener accept failed");
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    continue;
+                }
+            },
+        };
+        let (fleet, acceptor, app, stop) =
+            (fleet.clone(), acceptor.clone(), app.clone(), stop.clone());
+        tokio::spawn(async move {
+            let _ = tcp.set_nodelay(true);
+            let tls = match tokio::time::timeout(fleet.timing.connect, acceptor.accept(tcp)).await {
+                Ok(Ok(tls)) => tls,
+                Ok(Err(e)) => {
+                    tracing::warn!(%from, error = %e, "peer handshake refused");
+                    fleet.count_failure("handshake_in");
+                    return;
+                }
+                Err(_) => {
+                    tracing::warn!(%from, "peer handshake timed out");
+                    fleet.count_failure("handshake_in");
+                    return;
+                }
+            };
+            let (_, connection) = tls.get_ref();
+            if connection.alpn_protocol() != Some(ALPN_H2) {
+                return;
+            }
+            let Some((name, kid)) = connection
+                .peer_certificates()
+                .and_then(|keys| keys.first())
+                .and_then(|spki| fleet.keys.identify(spki.as_ref()))
+            else {
+                return;
+            };
+            let service =
+                TowerToHyperService::new(app.layer(Extension(PeerIdentity { name, kid })));
+            let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+            builder
+                .timer(TokioTimer::new())
+                .keep_alive_interval(fleet.timing.keepalive)
+                .keep_alive_timeout(fleet.timing.keepalive_timeout);
+            let connection = builder.serve_connection(TokioIo::new(tls), service);
+            tokio::pin!(connection);
+            tokio::select! {
+                result = connection.as_mut() => {
+                    if let Err(e) = result {
+                        tracing::debug!(%from, error = %e, "peer connection closed");
+                    }
+                }
+                _ = stop.cancelled() => {
+                    connection.as_mut().graceful_shutdown();
+                    let _ = connection.await;
+                }
+            }
+        });
+    }
+}

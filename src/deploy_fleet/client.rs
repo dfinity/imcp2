@@ -1,0 +1,175 @@
+//! The client side of the peer channel: one HTTP/2 connection per peer, over
+//! TLS keyed by the keyring ([`crate::shared::PeerKeys`]), opened when first
+//! needed and again whenever it has closed or the peer's key is no longer
+//! accepted.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use hyper::body::Incoming;
+use hyper::client::conn::http2::SendRequest;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use rustls::pki_types::ServerName;
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+
+use super::config::Peer;
+use super::Timing;
+use crate::shared::peer_tls::ALPN_H2;
+use crate::shared::PeerKeys;
+
+/// Why a request did not reach a peer, or got no answer from it. Any of these
+/// marks the peer down for a while.
+#[derive(Debug)]
+pub(crate) enum PeerError {
+    /// No TCP connection within the connect timeout, or refused.
+    Connect(String),
+    /// The TLS handshake failed or timed out: another keyring, an unknown
+    /// name, a retired kid, or no key checks yet on either side.
+    Handshake(String),
+    /// The connection broke, or no response head came in time.
+    Connection(String),
+}
+
+impl PeerError {
+    /// A short, fixed name, for metrics.
+    pub(crate) fn reason(&self) -> &'static str {
+        match self {
+            Self::Connect(_) => "connect",
+            Self::Handshake(_) => "handshake",
+            Self::Connection(_) => "connection",
+        }
+    }
+}
+
+impl std::fmt::Display for PeerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Connect(why) => write!(f, "could not connect: {why}"),
+            Self::Handshake(why) => write!(f, "the TLS handshake failed: {why}"),
+            Self::Connection(why) => write!(f, "the connection failed: {why}"),
+        }
+    }
+}
+
+/// An open connection to a peer, and the kid its key was accepted under.
+struct Open {
+    sender: SendRequest<Body>,
+    kid: u8,
+}
+
+/// The client of one peer.
+pub(crate) struct PeerClient {
+    peer: Peer,
+    server_name: ServerName<'static>,
+    connector: TlsConnector,
+    open: tokio::sync::Mutex<Option<Open>>,
+}
+
+impl PeerClient {
+    pub(crate) fn new(peer: Peer, keys: &PeerKeys) -> Result<Self, rustls::Error> {
+        let config = keys.client_config(&peer.name)?;
+        // The name only goes in the SNI: the server is checked by its key.
+        let server_name = ServerName::try_from(peer.host.clone())
+            .unwrap_or_else(|_| ServerName::try_from("peer.invalid").expect("a DNS name"));
+        Ok(Self {
+            peer,
+            server_name,
+            connector: TlsConnector::from(config),
+            open: tokio::sync::Mutex::new(None),
+        })
+    }
+
+    /// The `https://host:port` this peer is reached at, for request URIs.
+    pub(crate) fn origin(&self) -> String {
+        match self.peer.host.parse::<std::net::Ipv6Addr>() {
+            Ok(ip) => format!("https://[{ip}]:{}", self.peer.port),
+            Err(_) => format!("https://{}:{}", self.peer.host, self.peer.port),
+        }
+    }
+
+    /// Send `request` (its URI carrying this peer's origin) and wait for the
+    /// response head, at most `head` when given.
+    pub(crate) async fn send(
+        &self,
+        keys: &PeerKeys,
+        timing: &Timing,
+        request: axum::http::Request<Body>,
+        head: Option<Duration>,
+    ) -> Result<axum::http::Response<Incoming>, PeerError> {
+        let mut sender = self.sender(keys, timing).await?;
+        let response = sender.send_request(request);
+        let response = match head {
+            Some(head) => tokio::time::timeout(head, response).await.map_err(|_| {
+                PeerError::Connection(format!("no response within {}s", head.as_secs()))
+            })?,
+            None => response.await,
+        };
+        response.map_err(|e| PeerError::Connection(e.to_string()))
+    }
+
+    /// A sender on an open connection: the one there is, if it is still
+    /// open and its peer's key still accepted, or a new one.
+    async fn sender(
+        &self,
+        keys: &PeerKeys,
+        timing: &Timing,
+    ) -> Result<SendRequest<Body>, PeerError> {
+        let mut open = self.open.lock().await;
+        if let Some(Open { sender, kid }) = open.as_mut() {
+            if !sender.is_closed() && keys.still_accepted(*kid) && sender.ready().await.is_ok() {
+                return Ok(sender.clone());
+            }
+        }
+        *open = None;
+        let connected = self.connect(keys, timing).await?;
+        let sender = connected.sender.clone();
+        *open = Some(connected);
+        Ok(sender)
+    }
+
+    async fn connect(&self, keys: &PeerKeys, timing: &Timing) -> Result<Open, PeerError> {
+        let address = (self.peer.host.as_str(), self.peer.port);
+        let tcp = tokio::time::timeout(timing.connect, TcpStream::connect(address))
+            .await
+            .map_err(|_| PeerError::Connect("timed out".into()))?
+            .map_err(|e| PeerError::Connect(e.to_string()))?;
+        let _ = tcp.set_nodelay(true);
+        let tls = tokio::time::timeout(
+            timing.connect,
+            self.connector.connect(self.server_name.clone(), tcp),
+        )
+        .await
+        .map_err(|_| PeerError::Handshake("timed out".into()))?
+        .map_err(|e| PeerError::Handshake(e.to_string()))?;
+        let (_, connection) = tls.get_ref();
+        if connection.alpn_protocol() != Some(ALPN_H2) {
+            return Err(PeerError::Handshake("the peer did not agree to HTTP/2".into()));
+        }
+        let kid = connection
+            .peer_certificates()
+            .and_then(|keys_seen| keys_seen.first())
+            .and_then(|spki| keys.identify(spki.as_ref()))
+            .map(|(_, kid)| kid)
+            .ok_or_else(|| PeerError::Handshake("the peer's key is not accepted".into()))?;
+        let (sender, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+            .timer(TokioTimer::new())
+            .keep_alive_interval(timing.keepalive)
+            .keep_alive_timeout(timing.keepalive_timeout)
+            .keep_alive_while_idle(true)
+            .handshake(TokioIo::new(tls))
+            .await
+            .map_err(|e| PeerError::Handshake(e.to_string()))?;
+        let name = self.peer.name.clone();
+        tokio::spawn(async move {
+            if let Err(e) = connection.await {
+                tracing::debug!(peer = %name, error = %e, "peer connection closed");
+            }
+        });
+        Ok(Open { sender, kid })
+    }
+}
+
+/// Every peer's client, by name.
+pub(crate) type Clients = std::collections::HashMap<String, Arc<PeerClient>>;
