@@ -91,8 +91,9 @@ const NANOS_PER_SEC: u64 = 1_000_000_000;
 /// `up` needs an update-path call (an update or a replicated read) answered
 /// within this long, or within the configured `replicated_interval` plus
 /// [`UP_UPDATE_MARGIN`] if that is longer. The replicated fetch runs every
-/// 300 s at the latest by default, so a healthy node always has one; a frozen
-/// canister (queries only) drops `up` within this.
+/// 300 s at the latest by default, so a healthy node always has one; a canister
+/// whose update path alone fails (queries still answer) drops `up` within this.
+/// A frozen one rejects queries too, and drops it within [`UP_QUERY_WINDOW`].
 pub(super) const UP_UPDATE_WINDOW: Duration = Duration::from_secs(360);
 /// What `up` allows the periodic replicated fetch beyond its interval (its
 /// own duration, a retry): with a longer `replicated_interval` than the
@@ -1227,12 +1228,12 @@ mod tests {
         assert_eq!(status_reads(), 2, "900 s after it");
     }
 
-    // An hour's backward step at the moment the canister freezes (queries
-    // still answer, every update is rejected) does not hold `up` at 1 for the
-    // hour: it drops 360 s after the last update answered, as without the
-    // step, while the node stays ready.
+    // An hour's backward step at the moment the canister's update path fails
+    // (queries still answer, every update is rejected) does not hold `up` at
+    // 1 for the hour: it drops 360 s after the last update answered, as
+    // without the step, while the node stays ready.
     #[tokio::test]
-    async fn a_backward_clock_step_does_not_hide_a_frozen_canister() {
+    async fn a_backward_clock_step_does_not_hide_a_failing_update_path() {
         let cluster = TestCluster::new(1);
         let (a, back) = stepped_node(&cluster);
         let inner = a.shared.inner();
@@ -1242,7 +1243,7 @@ mod tests {
         assert!(a.shared.status().up);
 
         back.store(u64::try_from(HOUR.as_nanos()).unwrap(), Ordering::SeqCst);
-        cluster.canister.set_frozen(true);
+        cluster.canister.set_updates_rejected(true);
         cluster.clock.advance(Duration::from_secs(300));
         inner.round().await;
         let status = a.shared.status();
@@ -2186,8 +2187,10 @@ mod tests {
         assert_eq!(cluster.canister.calls(method::TOUCH_SESSIONS, CallMode::Update), 1);
     }
 
-    // A frozen canister still answers queries: `up` drops once no update has
-    // answered for 360 s, while the node stays ready.
+    // A frozen canister rejects every call, queries included: `up` drops once
+    // no query has answered for `UP_QUERY_WINDOW`, while the node stays ready.
+    // (An update path that fails while queries answer drops `up` after 360 s:
+    // see `a_backward_clock_step_does_not_hide_a_failing_update_path`.)
     #[tokio::test]
     async fn a_frozen_canister_is_not_up_but_the_node_stays_ready() {
         let cluster = TestCluster::new(1);
@@ -2199,14 +2202,19 @@ mod tests {
         assert!(a.shared.status().up);
 
         cluster.canister.set_frozen(true);
-        cluster.clock.advance(Duration::from_secs(300));
+        cluster.clock.advance(Duration::from_secs(20));
         inner.round().await;
-        assert!(a.shared.status().up, "the last update answered 300 s ago");
-        cluster.clock.advance(Duration::from_secs(61));
+        assert!(a.shared.status().up, "the last query answered 20 s ago");
+        cluster.clock.advance(UP_QUERY_WINDOW);
         inner.round().await;
         let status = a.shared.status();
-        assert!(!status.up && status.ready);
-        assert_eq!(status.last_query_ok_s_ago, Some(0));
+        assert!(!status.up && status.ready, "{status:?}");
+        assert_eq!(status.last_query_ok_s_ago, Some(20 + UP_QUERY_WINDOW.as_secs()));
+
+        cluster.canister.set_frozen(false);
+        cluster.clock.advance(Duration::from_secs(60));
+        inner.round().await;
+        assert!(a.shared.status().up);
 
         cluster.canister.set_frozen(false);
         cluster.clock.advance(Duration::from_secs(60));

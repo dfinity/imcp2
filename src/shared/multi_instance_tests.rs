@@ -1938,13 +1938,14 @@ async fn a_questions_only_grant_is_read_only_on_every_node() {
     }
 }
 
-// A frozen canister (out of cycles) still answers queries but rejects every
-// update. Sign-ins in flight get 503 at redeem and at the token step (the
-// cookie stays for the retry); every session is still served, a mirrored one
-// from the mirror and an unmirrored one through a free query. Unfrozen, the
-// interrupted sign-ins complete.
+// A frozen canister (out of cycles) rejects every call, queries included.
+// Sign-ins in flight get 503 at redeem and at the token step (the cookie
+// stays for the retry); a mirrored session is still served everywhere, from
+// the mirror, and one a node has never seen is 503 there, with no call that
+// could answer. Unfrozen, the interrupted sign-ins complete and every session
+// is served again.
 #[tokio::test]
-async fn a_frozen_canister_still_serves_every_session() {
+async fn a_frozen_canister_serves_the_mirrored_sessions_alone() {
     let d = Deployment::started(Spec::default()).await;
     let mirrored = d.sign_in(A, B, C).await;
     for node in &d.nodes {
@@ -1957,10 +1958,8 @@ async fn a_frozen_canister_still_serves_every_session() {
     let link = d.authorize(A, &client, &mut browser).await;
 
     d.canister.set_frozen(true);
-    d.canister.reset_counters();
     d.assert_served_everywhere(&mirrored.token, "a mirrored session").await;
-    d.assert_served_everywhere(&unmirrored.token, "an unmirrored session").await;
-    assert_eq!(d.canister.calls(method::GET_SESSIONS, CallMode::Replicated), 0, "by query");
+    assert_retry_later(&d.mcp_on(&PROD, D, &unmirrored.token).await, "a session D never saw");
     let resp = d.redeem(B, &mut browser, &link, &d.consent(&link)).await;
     assert_retry_later(&resp, "redeem");
     assert!(browser.cookie("mcp_connect").is_some());
@@ -1971,6 +1970,7 @@ async fn a_frozen_canister_still_serves_every_session() {
     }
 
     d.canister.set_frozen(false);
+    d.assert_served_everywhere(&unmirrored.token, "the session D never saw").await;
     let code = code_from(&client, d.redeem(C, &mut browser, &link, &d.consent(&link)).await).await;
     let token = access_token(d.token(D, &client, &code).await).await;
     d.assert_served_everywhere(&token, "the interrupted sign-in").await;

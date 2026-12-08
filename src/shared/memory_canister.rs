@@ -82,8 +82,11 @@
 //! - [`set_down`](MemoryCanister::set_down): every call fails with a transport
 //!   error, unexecuted (an outage; a stopped canister really answers with a
 //!   reject, which `fail_next` can stage);
-//! - [`set_frozen`](MemoryCanister::set_frozen): updates and replicated reads
-//!   are rejected unexecuted; queries still answer;
+//! - [`set_frozen`](MemoryCanister::set_frozen): every call is rejected
+//!   unexecuted, queries included, as the IC rejects calls to a canister out
+//!   of cycles (IC0207, `CanisterOutOfCycles`);
+//! - [`set_updates_rejected`](MemoryCanister::set_updates_rejected): updates
+//!   and replicated reads are rejected unexecuted; queries still answer;
 //! - [`fail_next`](MemoryCanister::fail_next): the next `n` matching calls fail
 //!   with the given error, unexecuted;
 //! - [`drop_next_response`](MemoryCanister::drop_next_response): the call
@@ -304,10 +307,18 @@ impl MemoryCanister {
         lock(&self.shared.faults).down = down;
     }
 
-    /// While `frozen`, updates and replicated reads are rejected, unexecuted;
-    /// queries still answer.
+    /// While `frozen` (out of cycles), every call is rejected, unexecuted,
+    /// queries included: the IC answers a frozen canister's queries with
+    /// `CanisterOutOfCycles` too.
     pub(crate) fn set_frozen(&self, frozen: bool) {
         lock(&self.shared.faults).frozen = frozen;
+    }
+
+    /// While `rejected`, updates and replicated reads are rejected,
+    /// unexecuted; queries still answer: an update path that fails while
+    /// queries work.
+    pub(crate) fn set_updates_rejected(&self, rejected: bool) {
+        lock(&self.shared.faults).updates_rejected = rejected;
     }
 
     /// The next `n` calls to `method` (any, if `None`) in `mode` (any, if
@@ -536,6 +547,7 @@ fn stopped() -> CallError {
 struct Faults {
     down: bool,
     frozen: bool,
+    updates_rejected: bool,
     fail_next: Vec<FailRule>,
     /// `(method, remaining)`.
     lost_responses: Vec<(&'static str, u32)>,
@@ -602,8 +614,10 @@ impl Faults {
     fn admit(&mut self, method: &'static str, mode: CallMode) -> Admission {
         let verdict = if self.down {
             Err(CallError::Transport("injected: the canister is unreachable".into()))
-        } else if self.frozen && mode != CallMode::Query {
-            Err(CallError::Reject("injected: the canister is frozen; only queries answer".into()))
+        } else if self.frozen {
+            Err(CallError::Reject("injected: CanisterOutOfCycles: the canister is frozen".into()))
+        } else if self.updates_rejected && mode != CallMode::Query {
+            Err(CallError::Reject("injected: updates are rejected; queries answer".into()))
         } else if let Some(err) = self.take_failure(method, mode) {
             Err(err)
         } else {
@@ -1024,8 +1038,13 @@ mod tests {
         canister.set_frozen(true);
         assert!(reject(&put(&a, &clock, 1).await.unwrap_err()));
         assert!(reject(&lookup(&a, 1, ReadMode::Replicated).await.unwrap_err()));
-        assert_eq!(lookup(&a, 1, ReadMode::Query).await, Ok(Lookup::Absent), "queries answer");
+        assert!(reject(&lookup(&a, 1, ReadMode::Query).await.unwrap_err()), "queries too");
         canister.set_frozen(false);
+        canister.set_updates_rejected(true);
+        assert!(reject(&put(&a, &clock, 1).await.unwrap_err()));
+        assert!(reject(&lookup(&a, 1, ReadMode::Replicated).await.unwrap_err()));
+        assert_eq!(lookup(&a, 1, ReadMode::Query).await, Ok(Lookup::Absent), "queries answer");
+        canister.set_updates_rejected(false);
         assert_eq!(canister.status().sessions, 0);
 
         // Rules match by method and mode, count down, and queue up.

@@ -57,13 +57,14 @@ async fn redeem(node: &TestNode) -> Result<(), PutFailure> {
     node.shared.put_session(arg).await.map(drop)
 }
 
-// Canister down (unreachable), or stopped (every call rejected, an upgrade
-// window): authorize seals, redeem and token are 503 after their retries
-// (the token step within its 8 s), a mirrored session is served, one that
-// is not is 503, and the node stays ready (only `up` drops).
+// Canister down (unreachable), stopped (every call rejected, an upgrade
+// window), or frozen (out of cycles: every call rejected, queries included):
+// authorize seals, redeem and token are 503 after their retries (the token
+// step within its 8 s), a mirrored session is served, one that is not is
+// 503, and the node stays ready (only `up` drops, within 31 s).
 #[tokio::test]
-async fn canister_down_or_stopped() {
-    for stopped in [false, true] {
+async fn canister_down_stopped_or_frozen() {
+    for (stopped, frozen) in [(false, false), (true, false), (true, true)] {
         let cluster = TestCluster::new(2);
         cluster.start().await;
         let (a, b) = (cluster.node(0), cluster.node(1));
@@ -71,7 +72,9 @@ async fn canister_down_or_stopped() {
         b.shared.inner().poll_once().await.unwrap();
         let unmirrored = grant(a, HOUR).await;
         let pending = put(a, HOUR).await;
-        if stopped {
+        if frozen {
+            cluster.canister.set_frozen(true);
+        } else if stopped {
             let stop = CallError::Reject("CanisterReject: canister is stopped".into());
             cluster.canister.fail_next(None, None, u32::MAX, stop);
         } else {
@@ -95,40 +98,6 @@ async fn canister_down_or_stopped() {
         cluster.canister.clear_faults();
         assert!(is_ready(&mcp(b, &unmirrored.token).await));
     }
-}
-
-// Canister frozen: queries still answer, updates are rejected. Authorize
-// seals; redeem and token are 503; mirrored sessions are served, and
-// unmirrored ones too, through a free query; `up` drops within 6 minutes
-// while the node stays ready.
-#[tokio::test]
-async fn canister_frozen() {
-    let cluster = TestCluster::new(2);
-    cluster.start().await;
-    let (a, b) = (cluster.node(0), cluster.node(1));
-    let mirrored = grant(a, HOUR).await;
-    b.shared.inner().poll_once().await.unwrap();
-    let unmirrored = grant(a, HOUR).await;
-    let pending = put(a, HOUR).await;
-    cluster.canister.set_frozen(true);
-    cluster.canister.reset_counters();
-
-    assert!(authorize(b).is_ok());
-    assert_eq!(redeem(b).await, Err(PutFailure::Unavailable("reject")));
-    assert_eq!(exchange_token(b, &pending).await, Err(ExchangeUnavailable { reason: "reject" }));
-    let paid = cluster.canister.paid_calls();
-    assert!(is_ready(&mcp(b, &mirrored.token).await));
-    assert!(is_ready(&mcp(b, &unmirrored.token).await));
-    assert_eq!(cluster.canister.paid_calls(), paid, "served by a free query");
-
-    let inner = b.shared.inner();
-    cluster.clock.advance(Duration::from_secs(300));
-    inner.poll_once().await.unwrap();
-    assert!(b.shared.status().up);
-    cluster.clock.advance(Duration::from_secs(61));
-    inner.poll_once().await.unwrap();
-    let status = b.shared.status();
-    assert!(!status.up && status.ready && !status.identity_refused);
 }
 
 // A node the canister does not authorize, from the start: it never has a
