@@ -11,7 +11,7 @@
 //! | Id | Structure | Contents |
 //! |---|---|---|
 //! | 0 | cell | [`StoredConfig`] |
-//! | 1 | cell | [`Header`]: schema, feed head, epoch, restore watermark, idle floor, counters, the history's canister |
+//! | 1 | cell | [`Header`]: schema, feed head, epoch, restore watermark, idle floor, counters, the history's canister, the consume fence |
 //! | 2 | map | record key → [`Rec`] (a live session or its tombstone) |
 //! | 3 | map | `seq` → record key: the change feed, consumed records and tombstones only |
 //! | 4 | map | [`TimeKey`] `grant_exp ‖ key` of every live record |
@@ -521,6 +521,11 @@ pub(crate) struct Header {
     /// before the first probe, and in a header written before this field was
     /// appended (an older module ignores it, and drops it when it writes).
     pub history_canister: Option<Principal>,
+    /// IC time (seconds) of the last detected restore: an unconsumed record
+    /// created in an earlier second is never consumed (`State::consume_code`).
+    /// 0 when none was detected, and in a header written before this field was
+    /// appended.
+    pub consume_fence_at: u64,
 }
 
 impl Default for Header {
@@ -537,6 +542,7 @@ impl Default for Header {
             last_purge_at: 0,
             counters: Counters::default(),
             history_canister: None,
+            consume_fence_at: 0,
         }
     }
 }
@@ -544,7 +550,7 @@ impl Default for Header {
 impl Header {
     fn encode(&self) -> Vec<u8> {
         let c = &self.counters;
-        let mut w = Writer::new(4 + 6 * 8 + 9 * 8 + 1 + 2 + 29);
+        let mut w = Writer::new(4 + 6 * 8 + 9 * 8 + 1 + 2 + 29 + 8);
         w.u32(self.schema);
         w.u64(self.head);
         w.u64(self.epoch);
@@ -566,6 +572,7 @@ impl Header {
             w.u64(v);
         }
         w.opt(self.history_canister.as_ref(), |w, p| w.bytes(p.as_slice()));
+        w.u64(self.consume_fence_at);
         w.finish()
     }
 
@@ -591,6 +598,7 @@ impl Header {
                 restores_detected: r.u64()?,
             },
             history_canister: r.appended(|r| r.opt(|r| r.principal()))?.flatten(),
+            consume_fence_at: r.appended(|r| r.u64())?.unwrap_or(0),
         })
     }
 }
@@ -1000,6 +1008,7 @@ mod tests {
                 restores_detected: 15,
             },
             history_canister: Some(Principal::from_slice(&[16; 10])),
+            consume_fence_at: 17,
         });
         round_trip(Header::default());
         round_trip(StoredConfig(Config::default()));
@@ -1088,15 +1097,28 @@ mod tests {
     }
 
     /// A header written before `history_canister` was appended (or by an
-    /// older module after a rollback) ends at the counters: it reads as `None`.
+    /// older module after a rollback) ends at the counters: it reads as `None`,
+    /// and with no consume fence. One written before `consume_fence_at` was
+    /// appended reads with none.
     #[test]
-    fn a_header_from_before_the_history_canister_reads_as_none() {
-        let header =
-            Header { history_canister: Some(Principal::from_slice(&[7; 10])), ..Header::default() };
+    fn a_header_from_before_the_appended_fields_reads_without_them() {
+        let header = Header {
+            history_canister: Some(Principal::from_slice(&[7; 10])),
+            consume_fence_at: 8,
+            ..Header::default()
+        };
         let bytes = header.clone().into_bytes();
-        let appended = 1 + 2 + 10;
-        let older = &bytes[..bytes.len() - appended];
-        assert_eq!(Header::decode(older), Ok(Header { history_canister: None, ..header }));
+        let fence = 8;
+        let without_fence = &bytes[..bytes.len() - fence];
+        assert_eq!(
+            Header::decode(without_fence),
+            Ok(Header { consume_fence_at: 0, ..header.clone() })
+        );
+        let older = &bytes[..bytes.len() - fence - (1 + 2 + 10)];
+        assert_eq!(
+            Header::decode(older),
+            Ok(Header { history_canister: None, consume_fence_at: 0, ..header })
+        );
     }
 
     #[test]

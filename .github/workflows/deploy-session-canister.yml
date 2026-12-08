@@ -29,16 +29,18 @@
 #         refused (Err). Once icp has submitted the call, the IC executes it
 #         whatever becomes of the run, so a run that reached that step
 #         without a final Outcome row (cancelled, timed out, failed, its
-#         runner lost; the script marks the call "submitted", and records its
-#         whole argument, before it sends it) is treated like a failed call:
-#         compare its intent with get_status / get_key_checks before
-#         repeating it. The config, key check and retirement calls are
-#         idempotent; admin_purge_sessions is not: once its job is done, the
-#         same filter starts a new purge,
-#         which also removes the matching sessions created since. Look for
-#         the filter in get_status's purge_job first (running, or done with
-#         a started_at after the run began), and treat repeating a completed
-#         purge as a new destructive call.
+#         runner lost; the script marks the call "submitted" before it sends
+#         it) is treated like a failed call: compare its intent with
+#         get_status / get_key_checks before repeating it. The intent, the
+#         whole argument included, is recorded by "Record the request": GitHub
+#         keeps a step's summary only once the step ends, so the call's own
+#         step, which a lost runner never ends, cannot be relied on for it.
+#         The config, key check and retirement calls are idempotent;
+#         admin_purge_sessions is not: once its job is done, the same filter
+#         starts a new purge, which also removes the matching sessions
+#         created since. Look for the filter in get_status's purge_job first
+#         (running, or done with a started_at after the run began), and treat
+#         repeating a completed purge as a new destructive call.
 #         The script refuses, before calling, an argument that names a field
 #         the interface does not declare, or holds more values than the
 #         method takes: Candid would drop them unseen. The interface is the
@@ -349,6 +351,7 @@ jobs:
           # The environment's variable (see the header).
           CANISTER_ID: ${{ vars.SESSION_CANISTER_ID }}
           METHOD: ${{ inputs.method }}
+          ARGUMENT: ${{ inputs.argument }}
           TAG: ${{ needs.release.outputs.tag }}
           COMMIT: ${{ needs.release.outputs.commit }}
           SHA256: ${{ needs.release.outputs.sha256 }}
@@ -373,6 +376,20 @@ jobs:
             echo "| Run | $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID (attempt $GITHUB_RUN_ATTEMPT), ref \`$GITHUB_REF_NAME\` |"
             echo "| Started (UTC) | $(date -u +%Y-%m-%dT%H:%M:%SZ) |"
             echo
+            # The whole argument, here rather than in the "Admin call" step:
+            # GitHub reads a step's summary when the step ends, so one written
+            # there would be lost with a runner lost during the call, which
+            # the IC executes anyway (and the run's title may cut it short).
+            # Fenced like the script's blocks (scripts/deploy-session-canister.sh,
+            # fence_for): longer than every run of backticks in it, so no line
+            # of it can close the block and pass for rows of this record.
+            if [ "$MODE" = admin ]; then
+              longest="$({ printf '%s\n' "$ARGUMENT" | LC_ALL=C grep -aoE '`+' || true; } |
+                awk '{ if (length > n) n = length } END { print n + 0 }')"
+              fence='```'
+              while ((${#fence} <= longest)); do fence+='`'; done
+              printf 'Argument:\n\n%s\n%s\n%s\n\n' "$fence" "$ARGUMENT" "$fence"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       # The only step that sees the secret. The import's output is kept back

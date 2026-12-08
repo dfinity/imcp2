@@ -377,6 +377,18 @@ impl<M: Memory + Clone> State<M> {
     /// fixed once it happened, so a slow retry from any node gets the same
     /// record (and so the same token), and another exchange is told the code
     /// was used rather than that it expired.
+    ///
+    /// An unconsumed record created before the last detected restore, in an
+    /// earlier second, is refused as `CodeExpired` whatever its window says
+    /// (`Header::consume_fence_at`). A snapshot taken before its exchange and
+    /// loaded after it brings the record back unconsumed, and consuming it
+    /// again would record a second consumption time, and so mint a second
+    /// token, for an exchange the client already completed (the node's cache
+    /// of that answer can be gone, or on another node). The canister cannot
+    /// tell such a record from one never exchanged, so neither is consumed
+    /// any more: the sign-in starts again, as one the load lost does. That
+    /// takes the detection: between the load and the probe that sees it, the
+    /// record is consumed as any other (see [`State::check_restore`]).
     pub fn consume_code(&mut self, env: &Env, arg: ConsumeCodeArg) -> ConsumeCodeResult {
         if !self.admits(Access::Authorized, env) {
             return Err(ConsumeCodeError::of(ConsumeCodeErrorCase::Unauthorized));
@@ -403,7 +415,9 @@ impl<M: Memory + Clone> State<M> {
                 Err(ConsumeCodeError::of(ConsumeCodeErrorCase::AlreadyConsumed))
             };
         }
-        if now > live.created.saturating_add(CONSUME_WINDOW) {
+        if now > live.created.saturating_add(CONSUME_WINDOW)
+            || live.created < self.header.get().consume_fence_at
+        {
             return Err(ConsumeCodeError::of(ConsumeCodeErrorCase::CodeExpired));
         }
 
@@ -823,7 +837,16 @@ impl<M: Memory + Clone> State<M> {
     ///   difference: they also take an answer of a lower epoch for a replica
     ///   still serving the state before a load;
     /// * the idle floor rises to now, since activity recorded after the
-    ///   snapshot was lost and the restored `last_active_at` values are stale.
+    ///   snapshot was lost and the restored `last_active_at` values are stale;
+    /// * the consume fence rises to now: no unconsumed record created in an
+    ///   earlier second is consumed any more ([`State::consume_code`]), since
+    ///   the load may have undone its exchange. Every record the load brought
+    ///   back is among them: it was created before the snapshot, and the
+    ///   snapshot, the exchange the load undid, the load and the probe's round
+    ///   trip do not fit in one second. A sign-in begun in the second of the
+    ///   detection is not; one begun between the load and its detection is,
+    ///   and starts again. A renaming, or anything else taken for a load (see
+    ///   [`State::observe_history`]), costs the sign-ins in flight the same.
     ///
     /// In the wasm the counter passed here is always the watermark itself, so
     /// this finds nothing; the timer's history probe applies a load it finds
@@ -843,6 +866,7 @@ impl<M: Memory + Clone> State<M> {
         self.update_header(|h| {
             h.epoch = h.epoch.saturating_add(1).max(fresh);
             h.idle_floor_at = h.idle_floor_at.max(now);
+            h.consume_fence_at = h.consume_fence_at.max(now);
             h.counters.restores_detected += 1;
             h.version_watermark = env.canister_version;
         });

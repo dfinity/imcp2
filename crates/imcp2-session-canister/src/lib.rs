@@ -54,9 +54,10 @@
 //! IC increments it on every executed message), so every timer run first reads
 //! the canister's own history from the management canister (`canister_info`)
 //! and hands it to `State::observe_history`: a snapshot load among the
-//! changes it has not examined yet moves the epoch on (backends resync) and
-//! raises the idle floor, and so does a history of another canister than the
-//! one the state counted (a snapshot taken there, loaded here). A load is
+//! changes it has not examined yet moves the epoch on (backends resync),
+//! raises the idle floor and refuses the codes of sign-ins begun before it
+//! (`State::consume_code`), and so does a history of another canister than
+//! the one the state counted (a snapshot taken there, loaded here). A load is
 //! noticed by the next timer run, and an upgrade in between does not hide it.
 //! But a load restores the heap, where
 //! the timer library keeps its schedule, without the system timer it set, and

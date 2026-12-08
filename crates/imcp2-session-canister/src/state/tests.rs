@@ -1666,6 +1666,51 @@ fn in_the_wasm_a_snapshot_load_is_detected_by_the_next_probe() {
     assert_eq!(w.epoch(), epoch_at(w.0.now, 5));
 }
 
+/// A snapshot taken before a code's exchange and loaded after it brings the
+/// record back unconsumed: exchanged again, it would get a second consumption
+/// time, and so a second token, for an exchange the client already completed.
+/// Once a probe has detected the load, a record created in an earlier second is
+/// refused as expired whatever its window, under the first exchange's id or
+/// any other, and stays unconsumed; a sign-in begun in the second of the
+/// detection, or later, is not affected. Between the load and its detection
+/// nothing can tell, and an exchange goes through as before.
+#[test]
+fn in_the_wasm_a_code_from_before_a_detected_load_is_not_consumed_again() {
+    let mut w = Wasm::install();
+    w.probe(2, "ci");
+    let (early, late) = (key(1, 1), key(1, 2));
+    w.0.put(&early);
+    w.0.put(&late);
+    let snapshot = w.0.snapshot();
+    w.0.advance(10);
+    assert_eq!(w.0.consume(&early).consumed_at, Some(T0 + 10));
+    assert_eq!(w.0.consume(&late).consumed_at, Some(T0 + 10));
+    w.0.advance(20);
+
+    w.load(&snapshot);
+    assert_eq!((w.0.live(&early).consumed, w.0.live(&late).consumed), (None, None));
+    // Before the probe: consumed again, at a new time.
+    let again = w.0.consume(&early);
+    assert_eq!(again.consumed_at, Some(T0 + 30));
+
+    w.probe(3, "cil");
+    assert_eq!(w.0.header().consume_fence_at, T0 + 30);
+    for id in [exchange(1), exchange(2)] {
+        assert_eq!(
+            w.0.try_consume(consume_arg(&late, id)),
+            Err(ConsumeCodeError::of(ConsumeCodeErrorCase::CodeExpired))
+        );
+    }
+    assert_eq!(w.0.live(&late).consumed, None);
+    // What was consumed since the load keeps its answer.
+    assert_eq!(w.0.try_consume(consume_arg(&early, exchange(1))), Ok(again));
+    // Sign-ins begun at the detection or after it.
+    assert_eq!(w.0.open(&key(1, 3)).consumed_at, Some(T0 + 30));
+    w.0.advance(1);
+    assert_eq!(w.0.open(&key(1, 4)).consumed_at, Some(T0 + 31));
+    w.0.check_invariants();
+}
+
 /// A header written before the canister recorded whose history it counts
 /// names no canister, and the counts decide. A canister's change count never
 /// falls, so a probe showing fewer changes than the watermark reads another

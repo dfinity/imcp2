@@ -24,9 +24,11 @@
 #   on a typed Err. Refuses an argument that the installed module's own
 #   interface (its candid:service) would partly drop. Given the digest, refuses
 #   unless that is the installed module, so the record says exactly which
-#   interface the call went to. The record marks the call submitted, with its
-#   whole argument, before icp sends it, and adds its outcome once icp returns:
-#   a run that dies in between still shows the call.
+#   interface the call went to. The record marks the call submitted before icp
+#   sends it, and adds its outcome once icp returns. It does not hold the
+#   argument: GitHub reads a step's summary only when the step ends, so a
+#   runner lost during the call loses both rows, and the workflow records the
+#   whole argument in an earlier step instead.
 #
 # Both modes refuse unless the identity controls the canister, and append what
 # they did to $GITHUB_STEP_SUMMARY when it is set: in the workflow, an admin
@@ -104,11 +106,26 @@ summary() {
   printf '%s\n' "$@" >>"$GITHUB_STEP_SUMMARY"
 }
 
-# A fenced block of verbatim text in the summary. Four backticks, so that a
-# Candid value would have to contain four in a row to end it early.
+# The fence of a Markdown code block around its argument: longer than every
+# run of backticks in it, and at least three. A closing fence needs at least
+# as many backticks as the opening one, so no line of the text can end the
+# block early (a Candid comment, say, can hold any line), and what follows it
+# cannot render as rows of the record. (-a in the C locale: bytes that are not
+# text would otherwise have grep report a binary match instead of the runs.)
+fence_for() {
+  local longest fence='```'
+  longest="$({ printf '%s\n' "$1" | LC_ALL=C grep -aoE '`+' || true; } |
+    awk '{ if (length > n) n = length } END { print n + 0 }')"
+  while ((${#fence} <= longest)); do fence+='`'; done
+  printf '%s' "$fence"
+}
+
+# A fenced block of verbatim text in the summary (see fence_for).
 summary_block() {
   [[ -n "${GITHUB_STEP_SUMMARY:-}" ]] || return 0
-  printf '%s\n\n````\n%s\n````\n\n' "$1" "$2" >>"$GITHUB_STEP_SUMMARY"
+  local fence
+  fence="$(fence_for "$2")"
+  printf '%s\n\n%s\n%s\n%s\n\n' "$1" "$fence" "$2" "$fence" >>"$GITHUB_STEP_SUMMARY"
 }
 
 # Prints text that did not come from this script (the operator's argument, the
@@ -354,18 +371,20 @@ cmd_admin() {
   echo "calling $method on $CANISTER_ID (module $installed) as $me with:"
   print_verbatim "$arg"
 
-  # Recorded before the call, the argument in full (the run's title may cut it
-  # short): once icp has submitted the call, the IC executes it whatever
-  # becomes of this run (cancelled, timed out, its runner lost), so a summary
-  # that ends here says the call, as given, may have taken effect. The
-  # runbook's journal replay inspects such a run, as it does a failed call.
+  # Marked before the call: once icp has submitted it, the IC executes it
+  # whatever becomes of this run (cancelled, timed out, its runner lost), so a
+  # summary that ends here says the call may have taken effect. The runbook's
+  # journal replay inspects such a run, as it does a failed call. GitHub reads
+  # this step's summary only when the step ends, so a lost runner takes this
+  # row with it; the argument in full is therefore recorded by the workflow,
+  # in a step that ends before this one starts (the run's title may cut it
+  # short), and is not repeated here.
   summary "### Admin call \`$method\`" "" \
     "| | |" "|---|---|" \
     "| Canister | \`$CANISTER_ID\` |" \
     "| Installed module | \`$installed\` |" \
     "| Controller acting | \`$me\` |" \
     "| Outcome | submitted; if no later outcome row follows, inspect |" ""
-  summary_block "Argument:" "$arg"
 
   # icp's own messages can quote the argument too: printed verbatim below.
   local err
