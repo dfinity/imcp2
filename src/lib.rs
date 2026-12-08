@@ -154,6 +154,7 @@ mod auth;
 mod body_limit;
 mod branding;
 pub mod deploy;
+pub mod deploy_fleet;
 // Docs live in the module itself (`//!` in src/metrics.rs): an outer doc
 // comment here would resolve its intra-doc links in *this* scope rather than
 // the module's, silently breaking the links to `Registry` and `MatchedPath`.

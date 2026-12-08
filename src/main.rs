@@ -111,10 +111,19 @@ Shared sessions (several imcp2 processes behind a load balancer that is not stic
   With sharing on, GET /ready/shared answers 200 or 503 (for choosing MCP upstreams only),
   and /version has a \"shared\" block.
 
+Deploy fleet (with sharing on: routes each session's deploy to one node, and copies uploads):
+  IMCP2_DEPLOY_PEERS              every node's peer listener, name=https://host:port,...,
+                                  this node included; names [a-z0-9-], the same on every node
+  IMCP2_DEPLOY_SELF               this node's name in that list
+  IMCP2_DEPLOY_PEER_LISTEN        the address this node's peer listener binds (e.g. 0.0.0.0:8443)
+  IMCP2_DEPLOY_UPLOAD_COPIES      nodes holding each upload, the home included (default 3; 1..=255)
+  The first three are set together or not at all. The peer channel is mutual TLS keyed by
+  the keyring: nothing more to provision.
+
 shared-config-check runs exactly the checks a start runs on the IMCP2_SHARED_* variables
 before it binds, reading the keyring and the identity PEM, then stops: no network call. It
-prints the canister id, this node's principal and the keyring's kids and fingerprints, and
-exits 0; a configuration a start would refuse exits 1 with the same `Error:` line (it names
+prints the canister id, this node's principal, the keyring's kids and fingerprints, and the
+deploy fleet with this node's peer-key fingerprint per kid, and exits 0; a configuration a start would refuse exits 1 with the same `Error:` line (it names
 the variable, never a key). With sharing off it says so and exits 0. Run it after changing
 the configuration or its files, and before restarting onto them.
 
@@ -1450,6 +1459,10 @@ mod tests {
             "IMCP2_SHARED_MIRROR_CAP",
             "IMCP2_SHARED_ADOPTED_CAP",
             "IMCP2_SHARED_POLL_MS",
+            "IMCP2_DEPLOY_PEERS",
+            "IMCP2_DEPLOY_SELF",
+            "IMCP2_DEPLOY_PEER_LISTEN",
+            "IMCP2_DEPLOY_UPLOAD_COPIES",
             "shared-config-check",
             "shared-key-check",
             "/ready/shared",
