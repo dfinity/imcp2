@@ -66,6 +66,17 @@
 //!     user can write to, a bundle could be swapped for another tree between
 //!     its upload and its deploy.
 //!
+//! **Copies.** In a fleet of nodes (the `imcp2` server's deploy fleet), the
+//! node that receives an upload — its home — streams the archive to a few
+//! others as it arrives, and each receives it here as a *copy*
+//! ([`Uploads::receive_copy`]): extracted and held like any upload, but not
+//! deployable until the home commits it ([`Uploads::commit`]), and then only
+//! as the server decides from what the holders say of it
+//! ([`Uploads::copy_view`], [`Uploads::state_of`], [`Uploads::note`]). A store
+//! says when it hands an upload with copies to a deploy and when that deploy
+//! ends ([`UploadEvents`]), and remembers what became of each upload it took
+//! for as long as a copy of it may live elsewhere.
+//!
 //! A bundle that lapses or is replaced is removed off the lock the store's
 //! state is under, on a thread that may block: removing a tree is as slow as
 //! the tree is large, and every session's calls wait on that lock. Its bytes
@@ -76,7 +87,7 @@
 //! the moment that takes.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
@@ -112,6 +123,9 @@ pub const UPLOAD_TIME: Duration = Duration::from_secs(10 * 60);
 /// The request header a `PUT` presents its ticket in — a header rather than
 /// the path, so the ticket stays out of a proxy's access log.
 pub const TICKET_HEADER: &str = "x-deploy-upload-ticket";
+/// How long a copy waits for its home to commit it before it is removed: the
+/// home commits within seconds of the archive's end, or never.
+pub const PENDING_COPY_TTL: Duration = Duration::from_secs(60);
 
 /// The store: a directory of extracted bundles and the tickets and uploads
 /// outstanding. Cheap to clone; one per directory, shared by every endpoint
@@ -141,6 +155,9 @@ struct Inner {
     /// it (`<name>.<hex>`), for a node that gets the `PUT` to know where the
     /// ticket lives. See [`Uploads::name_node`].
     node: std::sync::OnceLock<String>,
+    /// Told when an upload with copies is taken for a deploy, and when that
+    /// deploy ends. See [`Uploads::observed_by`].
+    events: std::sync::OnceLock<Arc<dyn UploadEvents>>,
 }
 
 impl Inner {
@@ -159,6 +176,23 @@ struct State {
     receiving: HashSet<String>,
     /// What counts against the budget: see the module docs.
     bytes: u64,
+    /// What became of the uploads with copies this store handed to a deploy,
+    /// or heard were deployed: kept while a copy may live elsewhere, for a
+    /// holder that asks ([`Uploads::state_of`]).
+    taken: HashMap<String, Taken>,
+}
+
+/// What became of an upload taken for a deploy here, or deployed elsewhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Taken {
+    /// Its deploy runs here.
+    Running,
+    /// Its deploy ended, on a node that was not stopping: the upload is used
+    /// up. Remembered until `until`.
+    Done { until: Instant },
+    /// Its deploy was cut short by this node stopping: its copies may deploy
+    /// it. Remembered until `until`.
+    HandedBack { until: Instant },
 }
 
 struct Ticket {
@@ -171,6 +205,119 @@ struct Upload {
     dir: PathBuf,
     bytes: u64,
     expires: Instant,
+    /// The nodes that hold this upload, in rank order (its home first), when
+    /// it has copies on other nodes; empty otherwise.
+    holders: Vec<String>,
+    /// A copy its home has not committed yet: nothing deploys it.
+    pending: bool,
+    /// The holder whose deploy of it runs, as its `taken` said.
+    pinned_by: Option<String>,
+    /// The holders that handed it back as they stopped.
+    gone: BTreeSet<String>,
+    /// This node handed it back, stopping.
+    handed_back: bool,
+}
+
+impl Upload {
+    fn new(session: String, dir: PathBuf, bytes: u64, expires: Instant) -> Self {
+        Self {
+            session,
+            dir,
+            bytes,
+            expires,
+            holders: Vec::new(),
+            pending: false,
+            pinned_by: None,
+            gone: BTreeSet::new(),
+            handed_back: false,
+        }
+    }
+}
+
+/// What a holder of an upload says of it, to the other holders: whether it
+/// holds it, runs its deploy, or has seen it used up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HolderState {
+    /// A copy received and not yet committed by its home.
+    Pending,
+    /// Held, waiting for a deploy.
+    Held,
+    /// Its deploy runs on this node.
+    Running,
+    /// Held, while another holder's deploy of it runs.
+    RunningElsewhere,
+    /// Deployed: used up.
+    Done,
+    /// This node handed it back as it stopped.
+    HandedBack,
+    /// Not known here: never held, or held by a process that has gone.
+    Unknown,
+}
+
+impl HolderState {
+    /// The state's name on the wire.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Held => "held",
+            Self::Running => "running",
+            Self::RunningElsewhere => "running_elsewhere",
+            Self::Done => "done",
+            Self::HandedBack => "handed_back",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// The state a [`Self::label`] names.
+    pub fn from_label(label: &str) -> Option<Self> {
+        [
+            Self::Pending,
+            Self::Held,
+            Self::Running,
+            Self::RunningElsewhere,
+            Self::Done,
+            Self::HandedBack,
+            Self::Unknown,
+        ]
+        .into_iter()
+        .find(|state| state.label() == label)
+    }
+}
+
+/// What a holder tells the others of an upload they all hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HolderMessage {
+    /// Its deploy runs at the sender (sent again while it runs).
+    Taken,
+    /// Its deploy ended at the sender: the upload is used up.
+    Done,
+    /// The sender stopped: the upload, or the deploy its stop cut short, is
+    /// the other holders' to deploy.
+    HandedBack,
+}
+
+/// A copy as its holder sees it, for the server to decide whether to deploy
+/// it: [`Uploads::copy_view`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyView {
+    /// The holders, in rank order.
+    pub holders: Vec<String>,
+    /// Not committed yet.
+    pub pending: bool,
+    /// The holder running its deploy, as its `taken` said.
+    pub pinned_by: Option<String>,
+    /// The holders that handed it back.
+    pub gone: BTreeSet<String>,
+}
+
+/// What a store says of the uploads with copies it hands to a deploy: the
+/// server tells the other holders. Called off the store's lock.
+pub trait UploadEvents: Send + Sync {
+    /// The upload `key`, held by `holders`, was taken for a deploy here.
+    fn taken(&self, key: &str, holders: &[String]);
+    /// The deploy of `key` ended: cut short by this node stopping when
+    /// `by_stop`, and otherwise in any way that uses the upload up.
+    fn ended(&self, key: &str, holders: &[String], by_stop: bool);
 }
 
 /// A ticket just minted, and how long it is good for.
@@ -286,6 +433,9 @@ pub struct TakenUpload {
     bytes: u64,
     charged: u64,
     store: Arc<Inner>,
+    /// The upload's key, and its holders when it has copies elsewhere.
+    key: String,
+    holders: Vec<String>,
 }
 
 impl TakenUpload {
@@ -308,6 +458,17 @@ impl std::fmt::Debug for TakenUpload {
 
 impl Drop for TakenUpload {
     fn drop(&mut self) {
+        // An upload with copies elsewhere: what became of it is remembered,
+        // for the holders that ask, and they are told.
+        if self.holders.len() > 1 {
+            let by_stop = self.store.stopping.is_cancelled();
+            let until = Instant::now() + UPLOAD_TTL;
+            let taken = if by_stop { Taken::HandedBack { until } } else { Taken::Done { until } };
+            self.store.state().taken.insert(self.key.clone(), taken);
+            if let Some(events) = self.store.events.get() {
+                events.ended(&self.key, &self.holders, by_stop);
+            }
+        }
         // Gone already when the deploy moved it in, which is the usual case:
         // there is only the room to give back.
         if self.dir.symlink_metadata().is_err() {
@@ -339,6 +500,8 @@ struct Receiving {
     dir: PathBuf,
     reserved: u64,
     finished: bool,
+    /// For a copy, its holders: it is held pending until committed.
+    copy_of: Option<Vec<String>>,
 }
 
 impl Receiving {
@@ -348,15 +511,16 @@ impl Receiving {
         let mut state = self.store.state();
         state.receiving.remove(&self.session);
         state.bytes = state.bytes.saturating_sub(self.reserved) + bytes;
-        state.uploads.insert(
-            upload_id.to_string(),
-            Upload {
-                session: self.session.clone(),
-                dir: self.dir.clone(),
-                bytes,
-                expires: Instant::now() + UPLOAD_TTL,
-            },
-        );
+        let mut upload = Upload::new(self.session.clone(), self.dir.clone(), bytes, Instant::now());
+        match self.copy_of.take() {
+            Some(holders) => {
+                upload.holders = holders;
+                upload.pending = true;
+                upload.expires += PENDING_COPY_TTL;
+            }
+            None => upload.expires += UPLOAD_TTL,
+        }
+        state.uploads.insert(upload_id.to_string(), upload);
         self.finished = true;
     }
 }
@@ -460,8 +624,20 @@ impl Uploads {
                 lease: std::sync::OnceLock::new(),
                 stopping: CancellationToken::new(),
                 node: std::sync::OnceLock::new(),
+                events: std::sync::OnceLock::new(),
             }),
         }
+    }
+
+    /// Whether [`Self::stop`] has been called: the server is stopping.
+    pub fn is_stopping(&self) -> bool {
+        self.inner.stopping.is_cancelled()
+    }
+
+    /// Tell `events` of the uploads with copies this store hands to a deploy
+    /// and of their deploys ending. The first word stands.
+    pub fn observed_by(&self, events: Arc<dyn UploadEvents>) {
+        let _ = self.inner.events.set(events);
     }
 
     /// Name this node, in a fleet of nodes that route each other's deploy
@@ -582,8 +758,36 @@ impl Uploads {
         declared_len: Option<u64>,
         body: impl AsyncRead + Unpin + Send + 'static,
     ) -> Result<Received, ReceiveError> {
-        let limits = self.inner.limits;
-        let upload_id = random_token();
+        self.receive_keyed(ticket, &random_token(), declared_len, body).await
+    }
+
+    /// A fresh upload key: what [`Self::receive`] names an upload by, for a
+    /// server that must know it before the body arrives (to name the copies
+    /// it makes of it, [`Self::receive_keyed`]).
+    pub fn new_key() -> String {
+        random_token()
+    }
+
+    /// The session `ticket` was minted for, if it is good: for a server to
+    /// look at before it spends the ticket on a [`Self::receive_keyed`].
+    pub fn ticket_session(&self, ticket: &str) -> Option<String> {
+        let now = Instant::now();
+        self.inner
+            .state()
+            .tickets
+            .get(ticket)
+            .filter(|t| t.expires > now)
+            .map(|t| t.session.clone())
+    }
+
+    /// [`Self::receive`], the upload keyed `upload_key` ([`Self::new_key`]).
+    pub async fn receive_keyed(
+        &self,
+        ticket: &str,
+        upload_key: &str,
+        declared_len: Option<u64>,
+        body: impl AsyncRead + Unpin + Send + 'static,
+    ) -> Result<Received, ReceiveError> {
         // A ticket the store never minted is refused before anything else is
         // looked at: the route is outside the bearer gate, and a sweep is
         // work over every ticket and upload under the lock every session's
@@ -592,14 +796,84 @@ impl Uploads {
             tracing::info!("upload refused: no such ticket (spent, expired or unknown)");
             return Err(ReceiveError::UnknownTicket);
         }
+        self.arrive(Arrival::Ticket(ticket), upload_key, declared_len, body).await
+    }
+
+    /// Receive a copy of the upload `upload_key` of `session`, which its home
+    /// is streaming to this node and the others of `holders` (in rank order,
+    /// the home first) as it arrives: received as an upload is — the same
+    /// limits, the same budget, the session's earlier bundle here giving way
+    /// — but held *pending*, deployable by nothing, until the home commits it
+    /// ([`Self::commit`]), and removed after [`PENDING_COPY_TTL`] if it does
+    /// not.
+    pub async fn receive_copy(
+        &self,
+        upload_key: &str,
+        session: &str,
+        holders: Vec<String>,
+        declared_len: Option<u64>,
+        body: impl AsyncRead + Unpin + Send + 'static,
+    ) -> Result<Received, ReceiveError> {
+        if !is_key(upload_key) {
+            return Err(ReceiveError::Body("not an upload key".into()));
+        }
+        let arrival = Arrival::Copy { session, holders };
+        self.arrive(arrival, upload_key, declared_len, body).await
+    }
+
+    /// Whether a copy for `session` would be let in now, by what a
+    /// [`Self::receive_copy`] checks before it reads a byte: for a home
+    /// choosing the nodes to copy an upload to.
+    pub fn would_take_copy(&self, session: &str) -> Result<(), ReceiveError> {
+        self.locked(|state, lapsed| {
+            if self.inner.stopping.is_cancelled() {
+                return Err(ReceiveError::Stopping);
+            }
+            if state.receiving.contains(session) {
+                return Err(ReceiveError::Busy);
+            }
+            let giving_way: u64 =
+                state.uploads.values().filter(|u| u.session == session).map(|u| u.bytes).sum();
+            let lapsing: u64 = lapsed.iter().map(|l| l.bytes).sum();
+            let held = state.bytes.saturating_sub(giving_way).saturating_sub(lapsing);
+            if held + self.inner.limits.extracted_bytes > self.inner.max_total_bytes {
+                return Err(ReceiveError::Full);
+            }
+            Ok(())
+        })
+    }
+
+    async fn arrive(
+        &self,
+        arrival: Arrival<'_>,
+        upload_key: &str,
+        declared_len: Option<u64>,
+        body: impl AsyncRead + Unpin + Send + 'static,
+    ) -> Result<Received, ReceiveError> {
+        let limits = self.inner.limits;
+        let upload_id = upload_key.to_string();
         let (receiving, making_way) = self.locked(|state, lapsed| {
             if self.inner.stopping.is_cancelled() {
                 tracing::info!("upload refused: the server is stopping");
                 return Err(ReceiveError::Stopping);
             }
-            let Some(Ticket { session, .. }) = state.tickets.remove(ticket) else {
-                tracing::info!("upload refused: no such ticket (spent, expired or unknown)");
-                return Err(ReceiveError::UnknownTicket);
+            let (session, copy_of) = match &arrival {
+                Arrival::Ticket(ticket) => {
+                    let Some(Ticket { session, .. }) = state.tickets.remove(*ticket) else {
+                        tracing::info!(
+                            "upload refused: no such ticket (spent, expired or unknown)"
+                        );
+                        return Err(ReceiveError::UnknownTicket);
+                    };
+                    (session, None)
+                }
+                Arrival::Copy { session, holders } => {
+                    if state.uploads.contains_key(&upload_id) {
+                        tracing::warn!(session, upload_id, "copy refused: held already");
+                        return Err(ReceiveError::Busy);
+                    }
+                    (session.to_string(), Some(holders.clone()))
+                }
             };
             if declared_len.is_some_and(|len| len > limits.archive_bytes) {
                 let max = limits.archive_bytes;
@@ -644,6 +918,7 @@ impl Uploads {
                 dir: self.inner.dir.join(&upload_id),
                 reserved,
                 finished: false,
+                copy_of,
             };
             Ok((receiving, making_way))
         })?;
@@ -718,8 +993,11 @@ impl Uploads {
     pub async fn take(&self, upload_id: &str, session: &str) -> Result<TakenUpload, TakeError> {
         let upload_id = upload_key(upload_id);
         let (taken, making_way) = self.locked(|state, lapsed| {
-            let Some(bytes) =
-                state.uploads.get(upload_id).filter(|u| u.session == session).map(|u| u.bytes)
+            let Some(bytes) = state
+                .uploads
+                .get(upload_id)
+                .filter(|u| u.session == session && !u.pending)
+                .map(|u| u.bytes)
             else {
                 tracing::info!(session, upload_id, "no such upload for the session");
                 return Err(TakeError::NoSuchUpload);
@@ -736,15 +1014,164 @@ impl Uploads {
             state.bytes += charged - bytes;
             tracing::info!(session, upload_id, "upload taken by a deploy");
             let upload = state.uploads.remove(upload_id).expect("looked up above, under the lock");
-            let taken = TakenUpload { dir: upload.dir, bytes, charged, store: self.inner.clone() };
+            if upload.holders.len() > 1 {
+                state.taken.insert(upload_id.to_string(), Taken::Running);
+            }
+            let taken = TakenUpload {
+                dir: upload.dir,
+                bytes,
+                charged,
+                store: self.inner.clone(),
+                key: upload_id.to_string(),
+                holders: upload.holders,
+            };
             Ok((taken, std::mem::take(lapsed)))
         })?;
+        if taken.holders.len() > 1 {
+            if let Some(events) = self.inner.events.get() {
+                events.taken(&taken.key, &taken.holders);
+            }
+        }
         if !making_way.is_empty() {
             // Dropped where it runs, or with the closure if it never does.
             let _ = tokio::task::spawn_blocking(move || drop(making_way)).await;
         }
         Ok(taken)
     }
+}
+
+impl Uploads {
+    /// Commit the copy `key`: its home has seen it arrive whole, the same as
+    /// its own, and names its final `holders`. From now on it is held like an
+    /// upload, for [`UPLOAD_TTL`]. False when there is no such pending copy.
+    pub fn commit(&self, key: &str, holders: Vec<String>) -> bool {
+        self.locked(|state, _| match state.uploads.get_mut(key) {
+            Some(upload) if upload.pending => {
+                upload.pending = false;
+                upload.holders = holders;
+                upload.expires = Instant::now() + UPLOAD_TTL;
+                true
+            }
+            _ => false,
+        })
+    }
+
+    /// Name the holders of the upload `key` received here, in rank order
+    /// (this node first): it has copies on the others.
+    pub fn set_holders(&self, key: &str, holders: Vec<String>) {
+        self.locked(|state, _| {
+            if let Some(upload) = state.uploads.get_mut(upload_key(key)) {
+                upload.holders = holders;
+            }
+        });
+    }
+
+    /// The upload `key` of `session` as a holder sees it, if this store
+    /// holds it and it has copies.
+    pub fn copy_view(&self, key: &str, session: &str) -> Option<CopyView> {
+        self.locked(|state, _| {
+            let upload = state.uploads.get(upload_key(key))?;
+            (upload.session == session && upload.holders.len() > 1).then(|| CopyView {
+                holders: upload.holders.clone(),
+                pending: upload.pending,
+                pinned_by: upload.pinned_by.clone(),
+                gone: upload.gone.clone(),
+            })
+        })
+    }
+
+    /// What this store says of the upload `key` to another of its holders.
+    pub fn state_of(&self, key: &str) -> HolderState {
+        let key = upload_key(key);
+        self.locked(|state, _| {
+            if let Some(upload) = state.uploads.get(key) {
+                return if upload.pending {
+                    HolderState::Pending
+                } else if upload.handed_back {
+                    HolderState::HandedBack
+                } else if upload.pinned_by.as_ref().is_some_and(|by| !upload.gone.contains(by)) {
+                    HolderState::RunningElsewhere
+                } else {
+                    HolderState::Held
+                };
+            }
+            match state.taken.get(key) {
+                Some(Taken::Running) => HolderState::Running,
+                Some(Taken::Done { .. }) => HolderState::Done,
+                Some(Taken::HandedBack { .. }) => HolderState::HandedBack,
+                None => HolderState::Unknown,
+            }
+        })
+    }
+
+    /// Take in what the holder `from` says of the upload `key`, if this store
+    /// holds it and `from` is one of its holders: a `taken` pins it (the copy
+    /// waits on that deploy, and lapses [`UPLOAD_TTL`] after the last one), a
+    /// `done` removes it, a `handed back` counts `from` gone (and keeps the
+    /// copy [`UPLOAD_TTL`] more).
+    pub fn note(&self, key: &str, from: &str, message: HolderMessage) {
+        let key = upload_key(key);
+        self.locked(|state, leaving| {
+            let Some(upload) = state.uploads.get_mut(key) else { return };
+            if upload.pending || !upload.holders.iter().any(|h| h == from) {
+                return;
+            }
+            let later = Instant::now() + UPLOAD_TTL;
+            match message {
+                HolderMessage::Taken => {
+                    upload.pinned_by = Some(from.to_string());
+                    upload.gone.remove(from);
+                    upload.expires = later;
+                }
+                HolderMessage::HandedBack => {
+                    upload.gone.insert(from.to_string());
+                    upload.expires = upload.expires.max(later);
+                }
+                HolderMessage::Done => {
+                    leaving.extend(remove_upload(&self.inner, state, key));
+                    state.taken.insert(key.to_string(), Taken::Done { until: later });
+                }
+            }
+        });
+    }
+
+    /// Stop holding the upload `key`: a holder above this one says it was
+    /// deployed.
+    pub fn discard(&self, key: &str) {
+        let key = upload_key(key);
+        self.locked(|state, leaving| {
+            leaving.extend(remove_upload(&self.inner, state, key));
+            state.taken.insert(key.to_string(), Taken::Done { until: Instant::now() + UPLOAD_TTL });
+        });
+    }
+
+    /// Hand back every upload with copies waiting here, as this node stops:
+    /// each is marked so (what [`Self::state_of`] answers), and returned with
+    /// its holders, for the server to tell them.
+    pub fn hand_back_waiting(&self) -> Vec<(String, Vec<String>)> {
+        self.locked(|state, _| {
+            state
+                .uploads
+                .iter_mut()
+                .filter(|(_, u)| !u.pending && u.holders.len() > 1)
+                .map(|(key, u)| {
+                    u.handed_back = true;
+                    (key.clone(), u.holders.clone())
+                })
+                .collect()
+        })
+    }
+}
+
+/// How an upload arrives: on a ticket, or as a copy from its home.
+enum Arrival<'a> {
+    Ticket(&'a str),
+    Copy { session: &'a str, holders: Vec<String> },
+}
+
+/// Whether `key` is an upload's key: 256 bits in lowercase hex.
+fn is_key(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// A request body as the extractor reads it: a blocking reader over an
@@ -802,6 +1229,10 @@ impl<R: AsyncRead + Unpin> std::io::Read for Arriving<R> {
 fn sweep(store: &Arc<Inner>, state: &mut State, leaving: &mut Vec<Leaving>) {
     let now = Instant::now();
     state.tickets.retain(|_, t| t.expires > now);
+    state.taken.retain(|_, taken| match taken {
+        Taken::Running => true,
+        Taken::Done { until } | Taken::HandedBack { until } => *until > now,
+    });
     let expired: Vec<String> =
         state.uploads.iter().filter(|(_, u)| u.expires <= now).map(|(id, _)| id.clone()).collect();
     leaving.extend(expired.iter().filter_map(|id| remove_upload(store, state, id)));
@@ -953,6 +1384,144 @@ pub(crate) mod tests {
     ) -> Result<Received, ReceiveError> {
         let t = uploads.mint(session).await;
         uploads.receive(&t.ticket, Some(body.len() as u64), std::io::Cursor::new(body)).await
+    }
+
+    /// The events a store reports, in order.
+    #[derive(Default)]
+    struct Told(Mutex<Vec<String>>);
+
+    impl UploadEvents for Told {
+        fn taken(&self, key: &str, holders: &[String]) {
+            self.0.lock().unwrap().push(format!("taken {} {}", &key[..4], holders.join(",")));
+        }
+        fn ended(&self, key: &str, holders: &[String], by_stop: bool) {
+            let how = if by_stop { "handed back" } else { "done" };
+            self.0.lock().unwrap().push(format!("{how} {} {}", &key[..4], holders.join(",")));
+        }
+    }
+
+    fn holders() -> Vec<String> {
+        ["a", "b", "c"].map(String::from).to_vec()
+    }
+
+    /// A copy of `key` for session `s`, received whole.
+    async fn copy(uploads: &Uploads, key: &str) -> Received {
+        let body = bundle(10);
+        let len = Some(body.len() as u64);
+        uploads.receive_copy(key, "s", holders(), len, std::io::Cursor::new(body)).await.unwrap()
+    }
+
+    // A copy is held pending, deployable by nothing, until its home commits
+    // it; then it is held like any upload, with its holders.
+    #[tokio::test]
+    async fn a_copy_is_deployable_only_once_committed() {
+        let (_dir, uploads) = store(limits(1 << 20, 1 << 20));
+        let key = Uploads::new_key();
+        let received = copy(&uploads, &key).await;
+        assert_eq!(received.upload_id, key);
+        assert_eq!(uploads.state_of(&key), HolderState::Pending);
+        assert!(matches!(uploads.take(&key, "s").await, Err(TakeError::NoSuchUpload)));
+        assert!(!uploads.commit("f".repeat(64).as_str(), holders()), "no such copy");
+        assert!(uploads.commit(&key, holders()));
+        assert!(!uploads.commit(&key, holders()), "committed once");
+        assert_eq!(uploads.state_of(&key), HolderState::Held);
+        let view = uploads.copy_view(&format!("a.b.c.{key}"), "s").expect("a copy");
+        assert_eq!((view.holders, view.pending, view.pinned_by), (holders(), false, None));
+        assert!(uploads.copy_view(&key, "t").is_none(), "another session's");
+        assert!(uploads.take(&format!("b.{key}"), "s").await.is_ok());
+
+        let refused = uploads.receive_copy("not-a-key", "s", holders(), None, &b""[..]).await;
+        assert!(matches!(refused, Err(ReceiveError::Body(_))));
+    }
+
+    // What the other holders say of a copy: a `taken` pins it to that
+    // deploy, a `handed back` counts its sender gone, a `done` removes it;
+    // only a holder is listened to.
+    #[tokio::test]
+    async fn the_holders_messages_pin_free_and_remove_a_copy() {
+        let (_dir, uploads) = store(limits(1 << 20, 1 << 20));
+        let key = Uploads::new_key();
+        copy(&uploads, &key).await;
+        uploads.note(&key, "a", HolderMessage::Taken);
+        assert_eq!(uploads.state_of(&key), HolderState::Pending, "a pending copy hears nothing");
+        uploads.commit(&key, holders());
+
+        uploads.note(&key, "z", HolderMessage::Taken);
+        assert_eq!(uploads.state_of(&key), HolderState::Held, "z is no holder");
+        uploads.note(&key, "a", HolderMessage::Taken);
+        assert_eq!(uploads.state_of(&key), HolderState::RunningElsewhere);
+        assert_eq!(uploads.copy_view(&key, "s").unwrap().pinned_by.as_deref(), Some("a"));
+        uploads.note(&key, "a", HolderMessage::HandedBack);
+        assert_eq!(uploads.state_of(&key), HolderState::Held, "its runner handed it back");
+        assert!(uploads.copy_view(&key, "s").unwrap().gone.contains("a"));
+        uploads.note(&key, "a", HolderMessage::Done);
+        assert_eq!(uploads.state_of(&key), HolderState::Done);
+        holds(&uploads, 0).await;
+
+        let other = Uploads::new_key();
+        copy(&uploads, &other).await;
+        uploads.commit(&other, holders());
+        uploads.discard(&other);
+        assert_eq!(uploads.state_of(&other), HolderState::Done);
+        assert_eq!(uploads.state_of(&Uploads::new_key()), HolderState::Unknown);
+    }
+
+    // An upload with copies, taken for a deploy, is said to be and
+    // remembered as running; its deploy ending is said too, as done or, the
+    // node stopping, as handed back. Waiting uploads are handed back at a
+    // stop. An upload without copies is nobody's business.
+    #[tokio::test]
+    async fn a_store_tells_of_the_deploys_of_uploads_with_copies() {
+        let (_dir, uploads) = store(limits(1 << 20, 1 << 20));
+        let told = Arc::new(Told::default());
+        uploads.observed_by(told.clone());
+
+        let alone = put(&uploads, "s", bundle(10)).await.unwrap();
+        drop(uploads.take(&alone.upload_id, "s").await.unwrap());
+        assert!(told.0.lock().unwrap().is_empty());
+        assert_eq!(uploads.state_of(&alone.upload_id), HolderState::Unknown);
+
+        let received = put(&uploads, "s", bundle(10)).await.unwrap();
+        let key = received.upload_id;
+        uploads.set_holders(&key, holders());
+        let taken = uploads.take(&key, "s").await.unwrap();
+        assert_eq!(uploads.state_of(&key), HolderState::Running);
+        drop(taken);
+        assert_eq!(uploads.state_of(&key), HolderState::Done);
+
+        let waiting = put(&uploads, "t", bundle(10)).await.unwrap().upload_id;
+        uploads.set_holders(&waiting, holders());
+        let running = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
+        uploads.set_holders(&running, holders());
+        let taken = uploads.take(&running, "s").await.unwrap();
+        uploads.stop();
+        assert_eq!(uploads.hand_back_waiting(), vec![(waiting.clone(), holders())]);
+        assert_eq!(uploads.state_of(&waiting), HolderState::HandedBack);
+        drop(taken);
+        assert_eq!(uploads.state_of(&running), HolderState::HandedBack);
+        assert_eq!(
+            *told.0.lock().unwrap(),
+            [
+                format!("taken {} a,b,c", &key[..4]),
+                format!("done {} a,b,c", &key[..4]),
+                format!("taken {} a,b,c", &running[..4]),
+                format!("handed back {} a,b,c", &running[..4]),
+            ]
+        );
+    }
+
+    // A home asks before it copies: a store that is stopping, is receiving
+    // for the session, or has no room says no.
+    #[tokio::test]
+    async fn a_store_says_whether_it_would_take_a_copy() {
+        let (_dir, uploads) = store(limits(1 << 20, 1 << 20));
+        assert_eq!(uploads.would_take_copy("s"), Ok(()));
+        let full = Uploads::with_budget(_dir.path().join("full"), limits(1 << 20, 1 << 20), 1);
+        put(&full, "t", bundle(10)).await.unwrap();
+        assert_eq!(full.would_take_copy("s"), Err(ReceiveError::Full));
+        assert_eq!(full.would_take_copy("t"), Ok(()), "its own bundle gives way");
+        uploads.stop();
+        assert_eq!(uploads.would_take_copy("s"), Err(ReceiveError::Stopping));
     }
 
     // In a fleet, tickets name the node that minted them, and an upload id
@@ -1368,6 +1937,7 @@ pub(crate) mod tests {
                 lease: std::sync::OnceLock::new(),
                 stopping: CancellationToken::new(),
                 node: std::sync::OnceLock::new(),
+                events: std::sync::OnceLock::new(),
             }),
         }
     }

@@ -11,6 +11,8 @@ use axum::http::{header, Request, StatusCode};
 use axum::response::Response;
 use serde_json::{json, Value};
 
+use imcp2_core::deploy::{upload_key, HolderState};
+
 use super::*;
 use crate::shared::multi_instance_tests::{
     app, json, text, Deployment, Session, Spec, HOST, NODES, PROD, PUBLIC_URL,
@@ -29,6 +31,11 @@ fn timing() -> Timing {
         keepalive: Duration::from_secs(1),
         keepalive_timeout: Duration::from_secs(1),
         head: Duration::from_secs(10),
+        fence: Duration::from_secs(60),
+        probe: Duration::from_millis(200),
+        commit_wait: Duration::from_secs(10),
+        refresh: Duration::from_secs(60),
+        copy_buffer: 8 * 1024 * 1024,
     }
 }
 
@@ -38,6 +45,10 @@ struct Fleets {
     fleets: Vec<Arc<Fleet>>,
     /// Each node's peer listener stops with its token.
     stops: Vec<CancellationToken>,
+    /// The fleet's settings, for a node that joins again.
+    peers: String,
+    timing: Timing,
+    copies: String,
 }
 
 impl Fleets {
@@ -48,7 +59,12 @@ impl Fleets {
 
     /// [`Self::new`], the servers calling the IC at `ic_url` when given.
     async fn calling(copies: &str, ic_url: Option<String>) -> Self {
-        let mut d = Deployment::started(Spec { ic_url, ..Spec::default() }).await;
+        Self::with(copies, ic_url, timing()).await
+    }
+
+    /// [`Self::calling`], every fleet working by `timing`.
+    async fn with(copies: &str, ic_url: Option<String>, timing: Timing) -> Self {
+        let d = Deployment::started(Spec { ic_url, ..Spec::default() }).await;
         let mut listeners = Vec::new();
         for _ in 0..NODES {
             listeners.push(TcpListener::bind("127.0.0.1:0").await.expect("a port"));
@@ -61,30 +77,50 @@ impl Fleets {
             })
             .collect::<Vec<_>>()
             .join(",");
-        let (mut fleets, mut stops) = (Vec::new(), Vec::new());
+        let mut f =
+            Self { d, fleets: Vec::new(), stops: Vec::new(), peers, timing, copies: copies.into() };
         for (i, listener) in listeners.into_iter().enumerate() {
-            let listen = listener.local_addr().unwrap().to_string();
-            let config = FleetConfig::parse(&peers, &name(i), &listen, Some(copies)).unwrap();
-            let node = &mut d.nodes[i];
-            let keys = node.shared.peer_keys(&config.own, &config.names()).unwrap();
-            let fleet = Fleet::with_keys(config, keys, PUBLIC_URL, timing()).unwrap();
-            node.server.deploys().join_fleet(fleet.clone());
-            // The routers read the fleet as they are made.
-            node.app = app(&[&node.server]);
-            let peer_app = Router::new()
-                .nest_service(PROD.path, node.server.mcp_router())
-                .merge(fleet.routes());
-            let stop = CancellationToken::new();
-            tokio::spawn(fleet.clone().serve(
-                listener,
-                peer_app,
-                vec![PROD.path.to_string()],
-                stop.clone(),
-            ));
-            fleets.push(fleet);
-            stops.push(stop);
+            let (fleet, stop) = f.join(i, listener);
+            f.fleets.push(fleet);
+            f.stops.push(stop);
         }
-        Self { d, fleets, stops }
+        f
+    }
+
+    /// Node `i` joins the fleet and serves its peers on `listener`.
+    fn join(&mut self, i: usize, listener: TcpListener) -> (Arc<Fleet>, CancellationToken) {
+        let listen = listener.local_addr().unwrap().to_string();
+        let config =
+            FleetConfig::parse(&self.peers, &name(i), &listen, Some(&self.copies)).unwrap();
+        let node = &mut self.d.nodes[i];
+        let keys = node.shared.peer_keys(&config.own, &config.names()).unwrap();
+        let fleet = Fleet::with_keys(config, keys, PUBLIC_URL, self.timing.clone()).unwrap();
+        node.server.deploys().join_fleet(fleet.clone());
+        // The routers read the fleet as they are made.
+        node.app = app(&[&node.server]);
+        let peer_app =
+            Router::new().nest_service(PROD.path, node.server.mcp_router()).merge(fleet.routes());
+        let stop = CancellationToken::new();
+        tokio::spawn(fleet.clone().serve(
+            listener,
+            peer_app,
+            vec![PROD.path.to_string()],
+            stop.clone(),
+        ));
+        (fleet, stop)
+    }
+
+    /// Restart node `i`: its process goes, with everything it held, and a
+    /// new one starts at the same address and joins the fleet.
+    async fn restart(&mut self, i: usize) {
+        let address = self.fleets[i].config().listen;
+        self.cut_off(i).await;
+        self.d.restart(i);
+        self.d.nodes[i].start().await;
+        let listener = TcpListener::bind(address).await.expect("the same address");
+        let (fleet, stop) = self.join(i, listener);
+        self.fleets[i] = fleet;
+        self.stops[i] = stop;
     }
 
     /// The index of the node named `node`.
@@ -184,10 +220,29 @@ impl Fleets {
 
     /// A bundle uploaded for `session` through `via`: its id.
     async fn uploaded(&self, via: usize, session: &Session) -> String {
+        self.upload(via, session).await["upload_id"].as_str().expect("an upload id").to_string()
+    }
+
+    /// A bundle uploaded for `session` through `via`: the answer.
+    async fn upload(&self, via: usize, session: &Session) -> Value {
         let ticket = self.mint(via, session).await;
         let resp = self.put(via, &ticket, bundle()).await;
         assert_eq!(resp.status(), StatusCode::CREATED);
-        json(resp).await["upload_id"].as_str().expect("an upload id").to_string()
+        json(resp).await
+    }
+
+    /// `session`'s nodes by rank, as indices.
+    fn ranking(&self, session: &Session) -> Vec<usize> {
+        self.fleets[0].ranked(&session.sid).iter().map(|n| self.index(n)).collect()
+    }
+
+    /// Wait until each node holds what `held` says.
+    async fn until_held(&self, held: &[usize], what: &str) {
+        let started = std::time::Instant::now();
+        while self.held() != held {
+            assert!(started.elapsed() < Duration::from_secs(20), "{what}: {:?}", self.held());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }
 
@@ -379,4 +434,170 @@ async fn the_peer_listener_serves_the_deploy_hops_alone() {
         Request::get("/.well-known/oauth-authorization-server").body(()).unwrap().into_parts();
     let resp = f.fleets[0].forward(&name(1), Route::Mint, &parts, "", Body::empty()).await.unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND, "nothing else is served to peers");
+}
+
+// ---- Copies ----------------------------------------------------------------
+
+/// What each node holds, by node index, given the indices holding one.
+fn holding(nodes: &[usize]) -> Vec<usize> {
+    (0..NODES).map(|i| usize::from(nodes.contains(&i))).collect()
+}
+
+// An upload is copied, as it arrives, to the next nodes in its session's
+// ranking: the id names the holders in rank order, and each holds it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_is_copied_to_the_next_nodes_in_its_ranking() {
+    let f = Fleets::new("3").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let answer = f.upload(rank[3], &session).await;
+    let upload_id = answer["upload_id"].as_str().unwrap();
+    let named = rank[..3].iter().map(|&i| name(i)).collect::<Vec<_>>().join(".");
+    assert!(upload_id.starts_with(&format!("{named}.")), "{upload_id}");
+    assert_eq!(answer["copies"], 3);
+    assert_eq!(f.held(), holding(&rank[..3]));
+}
+
+// With nodes down, the copies go to the next that are up, as many as there
+// are: never refused for want of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn fewer_nodes_up_make_fewer_copies() {
+    let f = Fleets::new("3").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    f.cut_off(rank[1]).await;
+    f.cut_off(rank[2]).await;
+    let answer = f.upload(rank[0], &session).await;
+    assert_eq!(answer["copies"], 2, "{answer}");
+    let upload_id = answer["upload_id"].as_str().unwrap();
+    assert!(upload_id.starts_with(&format!("{}.{}.", name(rank[0]), name(rank[3]))), "{upload_id}");
+    assert_eq!(f.held(), holding(&[rank[0], rank[3]]));
+}
+
+// A copy that falls behind the client is cut off rather than slowing the
+// upload: here every copy, with no room to fall behind in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_that_falls_behind_is_cut_off() {
+    let f = Fleets::with("3", None, Timing { copy_buffer: 1, ..timing() }).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let answer = f.upload(rank[1], &session).await;
+    assert_eq!(answer["copies"], 1, "{answer}");
+    assert_eq!(f.held(), holding(&rank[..1]), "the home alone holds it");
+    // The cut-off copies were never committed.
+    for &i in &rank[1..3] {
+        let key = upload_key(answer["upload_id"].as_str().unwrap()).to_string();
+        let state = f.d.nodes[i].server.deploys().fleet().unwrap().store().unwrap().state_of(&key);
+        assert!(matches!(state, HolderState::Unknown), "{state:?}");
+    }
+}
+
+// A deploy at the home uses the upload up everywhere: the home tells the
+// others `done`, they drop their copies, and the id deploys nowhere again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deploy_at_the_home_removes_the_copies() {
+    let f = Fleets::new("3").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let upload_id = f.uploaded(rank[3], &session).await;
+    let result = f.deploy(rank[3], &session, &upload_id).await;
+    assert!(result.contains("mcp_prepare_delegation"), "it ran: {result}");
+    f.until_held(&[0; NODES], "the copies are dropped").await;
+    let again = f.deploy(rank[3], &session, &upload_id).await;
+    assert!(again.contains("no longer held anywhere"), "{again}");
+}
+
+// A home that stops hands back the uploads waiting there: the next deploy
+// runs from the first copy at once, whose `done` then drops the rest.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopping_home_hands_back_and_a_copy_deploys() {
+    let f = Fleets::new("3").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let upload_id = f.uploaded(rank[3], &session).await;
+
+    f.d.nodes[rank[0]].server.deploys().stop();
+    f.fleets[rank[0]].flush(Duration::from_secs(5)).await;
+    let result = f.deploy(rank[3], &session, &upload_id).await;
+    assert!(result.contains("mcp_prepare_delegation"), "it ran: {result}");
+    f.until_held(&[0; NODES], "the first copy deployed, and the rest dropped").await;
+}
+
+// A home cut off from the fleet is waited out: until it has been
+// unreachable for the fence, the copies refuse (the client is told when to
+// retry); after, the first copy deploys.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_waits_out_the_fence_for_a_home_cut_off() {
+    let fence = Duration::from_secs(2);
+    let f = Fleets::with("3", None, Timing { fence, ..timing() }).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let upload_id = f.uploaded(rank[3], &session).await;
+
+    f.cut_off(rank[0]).await;
+    let refused = f.deploy(rank[3], &session, &upload_id).await;
+    assert!(refused.contains("retry in"), "{refused}");
+    assert_eq!(f.held(), holding(&rank[..3]), "nothing deployed");
+
+    tokio::time::sleep(fence + Duration::from_millis(500)).await;
+    let result = f.deploy(rank[3], &session, &upload_id).await;
+    assert!(result.contains("mcp_prepare_delegation"), "the first copy ran: {result}");
+    f.until_held(&holding(&rank[..1]), "the second copy dropped").await;
+}
+
+// A home that restarted knows nothing of the upload: the first copy deploys
+// at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_home_lets_the_first_copy_deploy() {
+    let mut f = Fleets::new("3").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let upload_id = f.uploaded(rank[3], &session).await;
+
+    f.restart(rank[0]).await;
+    assert_eq!(f.held(), holding(&rank[1..3]), "the home's upload went with its process");
+    let result = f.deploy(rank[3], &session, &upload_id).await;
+    assert!(result.contains("mcp_prepare_delegation"), "the first copy ran: {result}");
+    f.until_held(&[0; NODES], "the second copy dropped").await;
+}
+
+// The order of an id is the client's to edit, but a copy keeps the order its
+// home gave it: with the home up, the deploy runs there, whatever the id says.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reordered_id_still_deploys_at_the_home() {
+    let f = Fleets::new("3").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let upload_id = f.uploaded(rank[3], &session).await;
+    let key = upload_key(&upload_id);
+    let reordered = format!("{}.{}.{}.{key}", name(rank[2]), name(rank[1]), name(rank[0]));
+    let result = f.deploy(rank[3], &session, &reordered).await;
+    assert!(result.contains("mcp_prepare_delegation"), "it ran: {result}");
+    let home = f.d.nodes[rank[0]].server.deploys().fleet().unwrap().store().unwrap().state_of(key);
+    assert_eq!(home, HolderState::Done, "at the home");
+    f.until_held(&[0; NODES], "the copies dropped").await;
+}
+
+// A home stopping in the middle of a deploy hands it back once the deploy
+// has ended: a retry with the same id runs from a copy, with no new upload.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deploy_cut_short_by_its_home_stopping_is_retried_from_a_copy() {
+    let (_silent, ic_url) = silent_ic();
+    let f = Fleets::calling("3", Some(ic_url)).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let upload_id = f.uploaded(rank[3], &session).await;
+
+    let running = f.d.send(rank[3], f.deploy_request(&session, &upload_id));
+    let running = tokio::spawn(async move { text(running.await).await });
+    f.until_running(rank[0], 1, "the deploy runs at the home").await;
+    f.d.nodes[rank[0]].server.deploys().stop();
+    let answer = tokio::time::timeout(Duration::from_secs(30), running).await.unwrap().unwrap();
+    assert!(result_of(&answer).contains("interrupted"), "{answer}");
+    f.fleets[rank[0]].flush(Duration::from_secs(5)).await;
+
+    let retry = f.d.send(rank[3], f.deploy_request(&session, &upload_id));
+    let retry = tokio::spawn(async move { text(retry.await).await });
+    f.until_running(rank[1], 1, "the retry runs at the first copy").await;
+    retry.abort();
 }

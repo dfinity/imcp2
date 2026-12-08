@@ -258,7 +258,7 @@ pub(crate) struct Node {
 impl Node {
     /// The startup the sync loop does first: the key checks, then the full
     /// replicated fetch of the change feed.
-    async fn start(&self) {
+    pub(crate) async fn start(&self) {
         let engine = self.shared.inner();
         engine.fetch_key_checks().await.expect("startup: the key checks");
         engine.replicated_fetch().await.expect("startup: the replicated fetch");
@@ -391,7 +391,7 @@ impl Deployment {
     /// Restart node `i`: its server shuts down, its process goes with
     /// everything it held in memory, and a new one starts on the same
     /// identity and keyring, with nothing (not started either).
-    fn restart(&mut self, i: usize) {
+    pub(crate) fn restart(&mut self, i: usize) {
         self.restart_with(i, self.nodes[i].keys.clone());
     }
 

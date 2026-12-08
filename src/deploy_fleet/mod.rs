@@ -23,6 +23,7 @@
 
 mod client;
 mod config;
+pub(crate) mod copies;
 mod health;
 mod listener;
 pub(crate) mod metrics;
@@ -100,6 +101,19 @@ pub(crate) struct Timing {
     /// How long a forwarded mint, deploy or cancellation may wait for its
     /// response head. (An upload's comes only once the body has arrived.)
     pub(crate) head: Duration,
+    /// How long a holder above must have been unreachable before a copy below
+    /// it is deployed (`docs/scoping-shared-deploys.md` §7.4): the keepalive,
+    /// the deploy stop grace, and a margin.
+    pub(crate) fence: Duration,
+    /// How often a failing peer is probed.
+    pub(crate) probe: Duration,
+    /// How long a home waits, past its own extraction, for its copies.
+    pub(crate) commit_wait: Duration,
+    /// How often a running deploy says `taken` to the other holders.
+    pub(crate) refresh: Duration,
+    /// How far a copy may fall behind the client, in bytes, before it is
+    /// cut off: a copy never slows the upload.
+    pub(crate) copy_buffer: usize,
 }
 
 impl Default for Timing {
@@ -110,6 +124,11 @@ impl Default for Timing {
             keepalive: Duration::from_secs(10),
             keepalive_timeout: Duration::from_secs(10),
             head: Duration::from_secs(15),
+            fence: Duration::from_secs(60),
+            probe: Duration::from_secs(10),
+            commit_wait: Duration::from_secs(10),
+            refresh: Duration::from_secs(60),
+            copy_buffer: 8 * 1024 * 1024,
         }
     }
 }
@@ -168,6 +187,15 @@ pub struct Fleet {
     pub(crate) public_host: String,
     pub(crate) timing: Timing,
     metrics: OnceLock<FleetMetrics>,
+    /// The process's upload store, once the fleet is joined: its copies are
+    /// received there, and what its uploads' holders say is noted there.
+    uploads: OnceLock<imcp2_core::deploy::Uploads>,
+    /// The `taken` repeated for each deploy with copies running here, by key.
+    refreshing: std::sync::Mutex<HashMap<String, CancellationToken>>,
+    /// The messages to other holders still being sent, for [`Self::flush`].
+    sending: copies::Sending,
+    /// Whether the waiting uploads have been handed back (at the stop).
+    handed_back: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for Fleet {
@@ -216,6 +244,10 @@ impl Fleet {
             public_host,
             timing,
             metrics: OnceLock::new(),
+            uploads: OnceLock::new(),
+            refreshing: std::sync::Mutex::default(),
+            sending: copies::Sending::default(),
+            handed_back: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -288,21 +320,49 @@ impl Fleet {
         mount: &str,
         body: Body,
     ) -> Result<Response, PeerError> {
-        let Some(client) = self.clients.get(to) else {
-            return Err(PeerError::Connect(format!("`{to}` is not a peer")));
-        };
         let path = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
-        let uri = format!("{}{mount}{path}", client.origin());
+        let uri = format!("{mount}{path}");
         let mut request = axum::http::Request::builder().method(parts.method.clone()).uri(uri);
         let headers = request.headers_mut().expect("a request under construction");
         copy_headers(&parts.headers, headers, &FORWARDED_HEADERS);
         let request = request.body(body).map_err(|e| PeerError::Connection(e.to_string()))?;
         let head = (route != Route::Upload).then_some(self.timing.head);
+        match self.send(to, request, head).await {
+            Ok(response) => {
+                let refused = response.status() == StatusCode::MISDIRECTED_REQUEST;
+                self.count_forward(route, if refused { "refused" } else { "answered" });
+                Ok(response)
+            }
+            Err(e) => {
+                tracing::warn!(peer = to, route = route.label(), error = %e, "forward failed");
+                self.count_forward(route, "unreachable");
+                Err(e)
+            }
+        }
+    }
+
+    /// Send `request` (its URI a path alone) to node `to`, waiting at most
+    /// `head` for the response head when given; the peer's health follows.
+    pub(crate) async fn send(
+        &self,
+        to: &str,
+        request: axum::http::Request<Body>,
+        head: Option<Duration>,
+    ) -> Result<Response, PeerError> {
+        let Some(client) = self.clients.get(to) else {
+            return Err(PeerError::Connect(format!("`{to}` is not a peer")));
+        };
+        let (mut parts, body) = request.into_parts();
+        if parts.uri.authority().is_none() {
+            let path = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+            parts.uri = format!("{}{path}", client.origin())
+                .parse()
+                .map_err(|e: axum::http::uri::InvalidUri| PeerError::Connection(e.to_string()))?;
+        }
+        let request = axum::http::Request::from_parts(parts, body);
         match client.send(&self.keys, &self.timing, request, head).await {
             Ok(response) => {
                 self.health.succeeded(to);
-                let refused = response.status() == StatusCode::MISDIRECTED_REQUEST;
-                self.count_forward(route, if refused { "refused" } else { "answered" });
                 let (mut parts, body) = response.into_parts();
                 for name in &HOP_BY_HOP {
                     parts.headers.remove(name);
@@ -310,9 +370,7 @@ impl Fleet {
                 Ok(Response::from_parts(parts, Body::new(body)))
             }
             Err(e) => {
-                tracing::warn!(peer = to, route = route.label(), error = %e, "forward failed");
                 self.health.failed(to);
-                self.count_forward(route, "unreachable");
                 self.count_failure(e.reason());
                 Err(e)
             }
@@ -344,9 +402,12 @@ impl Fleet {
         }
     }
 
-    /// The fleet's own routes on the peer listener: `GET /peer/v1/health`.
-    pub fn routes(&self) -> Router {
-        Router::new().route(&format!("{PEER_PATH_PREFIX}health"), get(|| async { StatusCode::OK }))
+    /// The fleet's own routes on the peer listener: `GET /peer/v1/health`,
+    /// and the copies' (`/peer/v1/replicas/…`, see [`copies`]).
+    pub fn routes(self: &Arc<Self>) -> Router {
+        Router::new()
+            .route(&format!("{PEER_PATH_PREFIX}health"), get(|| async { StatusCode::OK }))
+            .merge(copies::routes(self.clone()))
     }
 
     /// Serve `app` to the fleet's nodes on `listener` until `stop`: the peer
@@ -359,7 +420,31 @@ impl Fleet {
         mounts: Vec<String>,
         stop: CancellationToken,
     ) {
+        self.spawn_prober(stop.clone());
         listener::serve(self, listener, app, mounts, stop).await;
+    }
+
+    /// Probe the peers that are failing, every [`Timing::probe`], until
+    /// `stop`: one that answers is up again, and one that does not has its
+    /// failure kept current, which the fence reads.
+    fn spawn_prober(self: &Arc<Self>, stop: CancellationToken) {
+        let fleet = Arc::downgrade(self);
+        let every = self.timing.probe;
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => return,
+                    _ = tokio::time::sleep(every) => {}
+                }
+                let Some(fleet) = fleet.upgrade() else { return };
+                for name in fleet.health.failing() {
+                    let probe = axum::http::Request::get(format!("{PEER_PATH_PREFIX}health"))
+                        .body(Body::empty())
+                        .expect("a probe");
+                    let _ = fleet.send(&name, probe, Some(fleet.timing.connect)).await;
+                }
+            }
+        });
     }
 
     /// Count forwards and peer failures in `metrics` from now on.

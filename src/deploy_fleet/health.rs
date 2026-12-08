@@ -53,14 +53,12 @@ impl Health {
 
     /// For how long `name` has failed without a success between, if it is
     /// failing.
-    #[allow(dead_code)] // The fence (copies of each upload) reads it.
     pub(crate) fn failing_for(&self, name: &str) -> Option<Duration> {
         let since = self.peers().get(name)?.failing_since?;
         Some(since.elapsed())
     }
 
     /// The peers failing now, by name.
-    #[allow(dead_code)] // The fence (copies of each upload) reads it.
     pub(crate) fn failing(&self) -> Vec<String> {
         self.peers()
             .iter()

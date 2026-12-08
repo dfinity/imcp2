@@ -1,0 +1,667 @@
+//! Copies of each upload (`docs/scoping-shared-deploys.md` §7): the home
+//! streams the archive to the next nodes in the session's ranking as it
+//! arrives, commits the copies that arrived the same as its own, and names
+//! them in the upload id; a copy deploys only once every holder above it is
+//! gone.
+//!
+//! The holders tell each other what becomes of the upload: `taken` while a
+//! deploy of it runs (pinning the copies to that run), `done` when that run
+//! ended on a node not stopping (the upload is used up), `handed back` when a
+//! node stops (its waiting uploads, and the deploys its stop cut short, are
+//! the others' to deploy). A holder below deploys its copy only when each
+//! holder above it has handed it back, answers that it knows nothing of it
+//! (it restarted), or has been unreachable for [`super::Timing::fence`]: long
+//! enough that a home cut off from the network while running the deploy has
+//! seen its client go (keep-alive) and stopped it (the deploy stop grace).
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+use axum::body::{Body, Bytes};
+use axum::extract::{Path, Request, State};
+use axum::http::{header, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{post, put};
+use axum::{Extension, Json, Router};
+use futures_util::{StreamExt, TryStreamExt};
+use imcp2_core::deploy::{
+    upload_key, HolderMessage, HolderState, ReceiveError, Received, UploadEvents, Uploads,
+    UPLOAD_TTL,
+};
+use serde::{Deserialize, Serialize};
+use sha2_010::{Digest as _, Sha256};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::CancellationToken;
+
+use super::{Fleet, PeerIdentity, PEER_PATH_PREFIX};
+
+/// The headers of a copy's `PUT`: the session it is bound to, and its
+/// holders in rank order.
+const SESSION_HEADER: &str = "x-imcp2-session";
+const HOLDERS_HEADER: &str = "x-imcp2-holders";
+/// The longest pause between two attempts at telling a holder.
+const MAX_RETRY_PAUSE: Duration = Duration::from_secs(30);
+
+/// What a copy answers the home with once its archive has arrived: what it
+/// received, for the home to compare with its own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Receipt {
+    sha256: String,
+    bytes: u64,
+    archive_bytes: u64,
+}
+
+/// What a home asks a node before it copies an upload there.
+#[derive(Serialize, Deserialize)]
+struct Offer {
+    session: String,
+}
+
+/// What a home commits a copy with: the final holders.
+#[derive(Serialize, Deserialize)]
+struct Commit {
+    holders: Vec<String>,
+}
+
+/// What a holder tells, or answers, of an upload.
+#[derive(Serialize, Deserialize)]
+struct Said {
+    state: String,
+}
+
+/// Whether a node deploys an upload it is asked to, from what it holds and
+/// what the holders above it say.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// Deploy it here.
+    Serve,
+    /// Not held here: another holder may.
+    NotHere,
+    /// Held here, but not this node's to deploy now: why, for the client.
+    Refuse(String),
+}
+
+/// The messages to other holders still in flight, for [`Fleet::flush`].
+#[derive(Default)]
+pub(crate) struct Sending {
+    count: AtomicUsize,
+    idle: Notify,
+}
+
+/// What a home learns of an upload it copied: its id, the holders, and what
+/// it received itself.
+pub(crate) struct CopiedUpload {
+    pub(crate) upload_id: String,
+    pub(crate) copies: usize,
+    pub(crate) received: Received,
+}
+
+/// The store's events, told to the other holders. Holds the fleet weakly:
+/// the store lives in the fleet.
+struct Events(Weak<Fleet>);
+
+impl UploadEvents for Events {
+    fn taken(&self, key: &str, holders: &[String]) {
+        if let Some(fleet) = self.0.upgrade() {
+            fleet.on_taken(key, holders);
+        }
+    }
+
+    fn ended(&self, key: &str, holders: &[String], by_stop: bool) {
+        if let Some(fleet) = self.0.upgrade() {
+            fleet.on_ended(key, holders, by_stop);
+        }
+    }
+}
+
+impl Fleet {
+    /// Receive copies into `uploads`, and tell the other holders of what
+    /// becomes of the uploads it holds with copies.
+    pub(crate) fn attach(self: &Arc<Self>, uploads: Uploads) {
+        uploads.observed_by(Arc::new(Events(Arc::downgrade(self))));
+        let _ = self.uploads.set(uploads);
+    }
+
+    pub(crate) fn store(&self) -> Option<&Uploads> {
+        self.uploads.get()
+    }
+
+    /// How many nodes hold each upload in effect: 1 when copies are off.
+    pub(crate) fn copies(&self) -> usize {
+        self.config.copies_in_effect()
+    }
+
+    // ---- The home's side ----
+
+    /// The nodes to copy an upload of `sid` to: the next ones in its ranking,
+    /// not marked down, that say they would take it, up to the copies wanted.
+    async fn place(&self, key: &str, sid: &str) -> Vec<String> {
+        let wanted = self.copies().saturating_sub(1);
+        let mut placed = Vec::new();
+        for name in self.ranked(sid) {
+            if placed.len() == wanted {
+                break;
+            }
+            if name == self.own() || self.is_down(&name) {
+                continue;
+            }
+            let offer = json_request(
+                Method::POST,
+                &replica_path(key, "/offer"),
+                &Offer { session: sid.to_string() },
+            );
+            match self.send(&name, offer, Some(self.timing.head)).await {
+                Ok(response) if response.status() == StatusCode::OK => placed.push(name),
+                Ok(response) => {
+                    tracing::info!(peer = %name, status = %response.status(), "copy offer refused");
+                    self.count_replica("refused");
+                }
+                Err(_) => self.count_replica("failed"),
+            }
+        }
+        placed
+    }
+
+    /// Receive an upload on `ticket` (of session `sid`) here, its home, and
+    /// copy it to the next nodes as it arrives: those whose copy arrives the
+    /// same as this node's are committed, and the id names them after this
+    /// node. A copy that falls behind, fails or differs is left out; the
+    /// upload never waits on one past its own end and [`super::Timing::commit_wait`].
+    pub(crate) async fn receive_with_copies(
+        self: &Arc<Self>,
+        ticket: &str,
+        sid: &str,
+        declared: Option<u64>,
+        body: Body,
+    ) -> Result<CopiedUpload, ReceiveError> {
+        let uploads = self.store().expect("a fleet with copies is attached").clone();
+        let key = Uploads::new_key();
+        let targets = self.place(&key, sid).await;
+        let mut holders = vec![self.own().to_string()];
+        holders.extend(targets.iter().cloned());
+
+        // Each copy's PUT, streaming what the tap below sends it.
+        let mut feeds = Vec::new();
+        let mut answers = Vec::new();
+        for target in &targets {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Chunk>();
+            let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|chunk| (chunk.map(|(bytes, _permit)| bytes), rx))
+            }));
+            let mut request = axum::http::Request::put(replica_path(&key, ""))
+                .header(SESSION_HEADER, sid)
+                .header(HOLDERS_HEADER, holders.join(","));
+            if let Some(declared) = declared {
+                request = request.header(header::CONTENT_LENGTH, declared);
+            }
+            let request = request.body(body).expect("a copy request");
+            let (fleet, target) = (self.clone(), target.clone());
+            answers.push(tokio::spawn(async move {
+                let response = fleet.send(&target, request, None).await.ok()?;
+                if response.status() != StatusCode::OK {
+                    tracing::info!(peer = %target, status = %response.status(), "copy refused");
+                    return None;
+                }
+                let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await.ok()?;
+                serde_json::from_slice::<Receipt>(&bytes).ok()
+            }));
+            feeds.push(Some(Feed { tx, room: Arc::new(Semaphore::new(self.timing.copy_buffer)) }));
+        }
+
+        // The body, tapped: hashed, and each chunk passed on to every copy
+        // that keeps up.
+        let tap = Arc::new(Mutex::new(Tap { hash: Sha256::new(), feeds, cut: 0 }));
+        let tapping = tap.clone();
+        let stream = body.into_data_stream().map(move |item| {
+            lock(&tapping).pass(&item);
+            item.map_err(std::io::Error::other)
+        });
+        let reader = tokio_util::io::StreamReader::new(stream);
+        let received = uploads.receive_keyed(ticket, &key, declared, reader).await;
+        // The copies' bodies end here, whatever the extraction left unread.
+        let (hash, cut) = {
+            let mut tap = lock(&tap);
+            tap.feeds.clear();
+            (hex::encode(std::mem::take(&mut tap.hash).finalize()), tap.cut)
+        };
+        for _ in 0..cut {
+            self.count_replica("cut_off");
+        }
+        let received = received?;
+
+        // The copies that arrived as this node's did, within the wait.
+        let mut matched = Vec::new();
+        let deadline = tokio::time::Instant::now() + self.timing.commit_wait;
+        for (target, answer) in targets.iter().zip(answers) {
+            let receipt = tokio::time::timeout_at(deadline, answer).await.ok().and_then(|r| r.ok());
+            let expected = Receipt {
+                sha256: hash.clone(),
+                bytes: received.bytes,
+                archive_bytes: received.archive_bytes,
+            };
+            match receipt.flatten() {
+                Some(receipt) if receipt == expected => matched.push(target.clone()),
+                Some(_) => {
+                    tracing::warn!(peer = %target, "a copy arrived different: left out");
+                    self.count_replica("mismatched");
+                }
+                None => self.count_replica("failed"),
+            }
+        }
+        let mut final_holders = vec![self.own().to_string()];
+        final_holders.extend(matched.iter().cloned());
+        let commit = Commit { holders: final_holders.clone() };
+        let commits = matched.iter().map(|target| {
+            let request = json_request(Method::POST, &replica_path(&key, "/commit"), &commit);
+            let fleet = self.clone();
+            let target = target.clone();
+            async move {
+                let committed = matches!(
+                    fleet.send(&target, request, Some(fleet.timing.head)).await,
+                    Ok(response) if response.status() == StatusCode::OK
+                );
+                committed.then_some(target)
+            }
+        });
+        let committed: Vec<String> =
+            futures_util::future::join_all(commits).await.into_iter().flatten().collect();
+        for _ in &committed {
+            self.count_replica("committed");
+        }
+        let holders: Vec<String> = std::iter::once(self.own().to_string())
+            .chain(matched.into_iter().filter(|t| committed.contains(t)))
+            .collect();
+        if holders.len() > 1 {
+            uploads.set_holders(&key, holders.clone());
+        }
+        self.count_copies(holders.len());
+        let upload_id = format!("{}.{key}", holders.join("."));
+        Ok(CopiedUpload { upload_id, copies: holders.len(), received })
+    }
+
+    // ---- Deciding to deploy ----
+
+    /// Whether this node deploys the upload `upload_id` of `sid` now. A node
+    /// that is stopping deploys nothing (the next holder will); an upload
+    /// without copies, or the home's own, is deployed unless another holder
+    /// runs it; a copy only once every holder above it is gone.
+    pub(crate) async fn verdict(&self, upload_id: &str, sid: &str) -> Verdict {
+        let Some(uploads) = self.store() else { return Verdict::Serve };
+        let key = upload_key(upload_id);
+        let state = uploads.state_of(key);
+        if matches!(state, HolderState::Unknown | HolderState::Done | HolderState::Running) {
+            return Verdict::NotHere;
+        }
+        if uploads.is_stopping() {
+            self.count_failover("stopping");
+            return Verdict::Refuse(format!("{} is stopping", self.own()));
+        }
+        let Some(view) = uploads.copy_view(key, sid) else {
+            // Held without copies (or another session's, which the deploy
+            // itself refuses).
+            return Verdict::Serve;
+        };
+        if view.pending {
+            return Verdict::NotHere;
+        }
+        if let Some(runner) = view.pinned_by.as_ref().filter(|by| !view.gone.contains(*by)) {
+            self.count_failover("held_above");
+            return Verdict::Refuse(format!(
+                "its deploy is running on {runner}; retry in {} seconds",
+                self.timing.fence.as_secs()
+            ));
+        }
+        let rank = view.holders.iter().position(|h| h == self.own()).unwrap_or(0);
+        for above in &view.holders[..rank] {
+            if view.gone.contains(above) {
+                continue;
+            }
+            let ask = axum::http::Request::get(replica_path(key, ""))
+                .body(Body::empty())
+                .expect("a state request");
+            let said = match self.send(above, ask, Some(self.timing.head)).await {
+                Ok(response) if response.status() == StatusCode::OK => {
+                    let bytes = axum::body::to_bytes(response.into_body(), 4096).await;
+                    bytes
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<Said>(&b).ok())
+                        .and_then(|said| HolderState::from_label(&said.state))
+                }
+                _ => None,
+            };
+            match said {
+                Some(HolderState::Unknown | HolderState::HandedBack) => continue,
+                Some(HolderState::Done) => {
+                    uploads.discard(key);
+                    self.count_failover("used_up");
+                    return Verdict::Refuse("it was deployed already".into());
+                }
+                Some(_) => {
+                    self.count_failover("held_above");
+                    return Verdict::Refuse(format!(
+                        "{above} holds it; retry in {} seconds",
+                        self.timing.fence.as_secs()
+                    ));
+                }
+                None => {
+                    let failing = self.health.failing_for(above).unwrap_or_default();
+                    if failing < self.timing.fence {
+                        self.count_failover("waiting");
+                        let wait = (self.timing.fence - failing).as_secs().max(1);
+                        return Verdict::Refuse(format!(
+                            "{above}, which holds it, is unreachable; retry in {wait} seconds"
+                        ));
+                    }
+                }
+            }
+        }
+        if rank > 0 {
+            self.count_failover("served");
+            tracing::info!(upload = key, rank, "deploying a copy: the holders above are gone");
+        }
+        Verdict::Serve
+    }
+
+    // ---- Telling the other holders ----
+
+    fn on_taken(self: &Arc<Self>, key: &str, holders: &[String]) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        let stop = CancellationToken::new();
+        if let Some(old) = lock(&self.refreshing).insert(key.to_string(), stop.clone()) {
+            old.cancel();
+        }
+        let (fleet, key, holders) = (self.clone(), key.to_string(), holders.to_vec());
+        runtime.spawn(async move {
+            loop {
+                fleet.tell(&key, &holders, HolderMessage::Taken);
+                tokio::select! {
+                    _ = stop.cancelled() => return,
+                    _ = tokio::time::sleep(fleet.timing.refresh) => {}
+                }
+            }
+        });
+    }
+
+    fn on_ended(self: &Arc<Self>, key: &str, holders: &[String], by_stop: bool) {
+        if let Some(refreshing) = lock(&self.refreshing).remove(key) {
+            refreshing.cancel();
+        }
+        let message = if by_stop { HolderMessage::HandedBack } else { HolderMessage::Done };
+        self.tell(key, holders, message);
+    }
+
+    /// Hand back every upload with copies waiting here, as the node stops.
+    /// Once: a second stop has nothing more to say.
+    pub(crate) fn hand_back(self: &Arc<Self>) {
+        if self.handed_back.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Some(uploads) = self.store() else { return };
+        for (key, holders) in uploads.hand_back_waiting() {
+            self.tell(&key, &holders, HolderMessage::HandedBack);
+        }
+    }
+
+    /// Tell every other holder of `key` the `message`: a `taken` once (it is
+    /// repeated while the deploy runs), the others again with growing pauses
+    /// until each holder has taken it or [`UPLOAD_TTL`] has passed.
+    fn tell(self: &Arc<Self>, key: &str, holders: &[String], message: HolderMessage) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        let label = match message {
+            HolderMessage::Taken => "taken",
+            HolderMessage::Done => "done",
+            HolderMessage::HandedBack => "handed_back",
+        };
+        for holder in holders.iter().filter(|h| *h != self.own()) {
+            let (fleet, holder, key) = (self.clone(), holder.clone(), key.to_string());
+            fleet.sending.count.fetch_add(1, Ordering::SeqCst);
+            runtime.spawn(async move {
+                let until = Instant::now() + UPLOAD_TTL;
+                let mut pause = Duration::from_secs(1);
+                loop {
+                    let said = Said { state: label.to_string() };
+                    let request = json_request(Method::POST, &replica_path(&key, "/state"), &said);
+                    let delivered = matches!(
+                        fleet.send(&holder, request, Some(fleet.timing.head)).await,
+                        Ok(response) if response.status().is_success()
+                    );
+                    if delivered || label == "taken" || Instant::now() + pause > until {
+                        break;
+                    }
+                    tokio::time::sleep(pause).await;
+                    pause = (pause * 2).min(MAX_RETRY_PAUSE);
+                }
+                if fleet.sending.count.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    fleet.sending.idle.notify_waiters();
+                }
+            });
+        }
+    }
+
+    /// Wait, at most `within`, for the messages to other holders still being
+    /// sent: as the node stops, so that its hand-backs go out.
+    pub async fn flush(&self, within: Duration) {
+        let idle = async {
+            loop {
+                let notified = self.sending.idle.notified();
+                if self.sending.count.load(Ordering::SeqCst) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        let _ = tokio::time::timeout(within, idle).await;
+    }
+
+    fn count_replica(&self, outcome: &str) {
+        if let Some(metrics) = self.metrics.get() {
+            metrics.replica(outcome);
+        }
+    }
+
+    fn count_copies(&self, holders: usize) {
+        if let Some(metrics) = self.metrics.get() {
+            metrics.copies(holders);
+        }
+    }
+
+    fn count_failover(&self, outcome: &str) {
+        if let Some(metrics) = self.metrics.get() {
+            metrics.failover(outcome);
+        }
+    }
+}
+
+/// A chunk on its way to a copy, holding its room in the copy's buffer.
+type Chunk = Result<(Bytes, OwnedSemaphorePermit), std::io::Error>;
+
+/// One copy's feed: its channel, and the room left in its buffer.
+struct Feed {
+    tx: tokio::sync::mpsc::UnboundedSender<Chunk>,
+    room: Arc<Semaphore>,
+}
+
+/// The tap on a home's upload body.
+struct Tap {
+    hash: Sha256,
+    feeds: Vec<Option<Feed>>,
+    /// The copies cut off for falling behind.
+    cut: usize,
+}
+
+impl Tap {
+    /// Hash `item` and pass it on to every copy that keeps up. A copy whose
+    /// buffer is full is cut off, its body ended in an error.
+    fn pass(&mut self, item: &Result<Bytes, axum::Error>) {
+        let bytes = match item {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                for feed in self.feeds.iter_mut().filter_map(Option::take) {
+                    let _ = feed.tx.send(Err(std::io::Error::other(e.to_string())));
+                }
+                return;
+            }
+        };
+        self.hash.update(bytes);
+        for slot in &mut self.feeds {
+            let Some(feed) = slot else { continue };
+            let room = u32::try_from(bytes.len()).ok();
+            match room.and_then(|n| feed.room.clone().try_acquire_many_owned(n).ok()) {
+                Some(permit) => {
+                    if feed.tx.send(Ok((bytes.clone(), permit))).is_err() {
+                        *slot = None;
+                    }
+                }
+                None => {
+                    let _ = feed.tx.send(Err(std::io::Error::other("cut off: fell behind")));
+                    *slot = None;
+                    self.cut += 1;
+                }
+            }
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `/peer/v1/replicas/<key><rest>`.
+fn replica_path(key: &str, rest: &str) -> String {
+    format!("{PEER_PATH_PREFIX}replicas/{key}{rest}")
+}
+
+fn json_request<T: Serialize>(method: Method, path: &str, body: &T) -> axum::http::Request<Body> {
+    axum::http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(serde_json::to_vec(body).expect("JSON")))
+        .expect("a request")
+}
+
+// ---- The copies' routes, on the peer listener ----
+
+/// `/peer/v1/replicas/{key}`: receive a copy (`PUT`), say what this node
+/// holds of it (`GET`), take an offer, a commit, and what a holder says.
+pub(crate) fn routes(fleet: Arc<Fleet>) -> Router {
+    let base = format!("{PEER_PATH_PREFIX}replicas/{{key}}");
+    Router::new()
+        .route(&base, put(receive_copy).get(state_of))
+        .route(&format!("{base}/offer"), post(offer))
+        .route(&format!("{base}/commit"), post(commit))
+        .route(&format!("{base}/state"), post(note))
+        .with_state(fleet)
+}
+
+/// The status a refused copy answers with, as the upload route would.
+fn refused(e: &ReceiveError) -> Response {
+    let status = match e {
+        ReceiveError::Full => StatusCode::INSUFFICIENT_STORAGE,
+        ReceiveError::Stopping => StatusCode::SERVICE_UNAVAILABLE,
+        ReceiveError::Busy => StatusCode::CONFLICT,
+        ReceiveError::TooLarge(_) | ReceiveError::ExtractsTooLarge(_) => {
+            StatusCode::PAYLOAD_TOO_LARGE
+        }
+        ReceiveError::NotABundle(_) | ReceiveError::PluginNotAllowed(_) => {
+            StatusCode::UNPROCESSABLE_ENTITY
+        }
+        ReceiveError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        ReceiveError::UnknownTicket | ReceiveError::Body(_) => StatusCode::BAD_REQUEST,
+    };
+    (status, e.to_string()).into_response()
+}
+
+async fn offer(State(fleet): State<Arc<Fleet>>, Json(offer): Json<Offer>) -> Response {
+    let Some(uploads) = fleet.store() else { return StatusCode::NOT_FOUND.into_response() };
+    match uploads.would_take_copy(&offer.session) {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(e) => refused(&e),
+    }
+}
+
+async fn receive_copy(
+    State(fleet): State<Arc<Fleet>>,
+    Path(key): Path<String>,
+    request: Request,
+) -> Response {
+    let Some(uploads) = fleet.store().cloned() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let (session, holders, declared) = {
+        let text = |name: &str| {
+            request.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string)
+        };
+        let declared: Option<u64> =
+            text(header::CONTENT_LENGTH.as_str()).and_then(|v| v.trim().parse().ok());
+        (text(SESSION_HEADER), text(HOLDERS_HEADER), declared)
+    };
+    let (Some(session), Some(holders)) = (session, holders) else {
+        return (StatusCode::BAD_REQUEST, "a copy names its session and holders").into_response();
+    };
+    let holders: Vec<String> = holders.split(',').map(str::to_string).collect();
+    if !holders.iter().all(|h| fleet.is_node(h)) || !holders.iter().any(|h| h == fleet.own()) {
+        return (StatusCode::BAD_REQUEST, "the holders are not this fleet's").into_response();
+    }
+    let hash = Arc::new(Mutex::new(Sha256::new()));
+    let hashing = hash.clone();
+    let stream = request.into_body().into_data_stream().map(move |item| {
+        if let Ok(bytes) = &item {
+            lock(&hashing).update(bytes);
+        }
+        item.map_err(std::io::Error::other)
+    });
+    let reader = tokio_util::io::StreamReader::new(stream.into_stream());
+    match uploads.receive_copy(&key, &session, holders, declared, reader).await {
+        Ok(received) => {
+            let sha256 = hex::encode(std::mem::take(&mut *lock(&hash)).finalize());
+            let receipt =
+                Receipt { sha256, bytes: received.bytes, archive_bytes: received.archive_bytes };
+            Json(receipt).into_response()
+        }
+        Err(e) => refused(&e),
+    }
+}
+
+async fn commit(
+    State(fleet): State<Arc<Fleet>>,
+    Path(key): Path<String>,
+    Json(commit): Json<Commit>,
+) -> Response {
+    let Some(uploads) = fleet.store() else { return StatusCode::NOT_FOUND.into_response() };
+    if uploads.commit(&key, commit.holders) {
+        StatusCode::OK.into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
+}
+
+async fn state_of(State(fleet): State<Arc<Fleet>>, Path(key): Path<String>) -> Response {
+    let state = fleet.store().map_or(HolderState::Unknown, |uploads| uploads.state_of(&key));
+    Json(Said { state: state.label().to_string() }).into_response()
+}
+
+async fn note(
+    State(fleet): State<Arc<Fleet>>,
+    Path(key): Path<String>,
+    Extension(from): Extension<PeerIdentity>,
+    Json(said): Json<Said>,
+) -> Response {
+    let Some(uploads) = fleet.store() else { return StatusCode::NOT_FOUND.into_response() };
+    let message = match said.state.as_str() {
+        "taken" => HolderMessage::Taken,
+        "done" => HolderMessage::Done,
+        "handed_back" => HolderMessage::HandedBack,
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    uploads.note(&key, &from.name, message);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// The holders an upload id names before its random part.
+pub(crate) fn holders_of(upload_id: &str) -> Vec<&str> {
+    let mut names: Vec<&str> = upload_id.trim().split('.').collect();
+    names.pop();
+    names
+}

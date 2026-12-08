@@ -926,6 +926,11 @@ async fn serve(started_at: u64) -> anyhow::Result<()> {
     if !deploys_ended {
         tracing::warn!("a deploy had not ended when the server stopped waiting for it");
     }
+    // The hand-backs and the other messages to the fleet's holders go out
+    // before the peer listener closes.
+    if let Some(fleet) = &fleet {
+        fleet.flush(FLEET_FLUSH_TIMEOUT).await;
+    }
     peer_stop.cancel();
     // Detaching the servers stops the engine's sync loop.
     prod.shutdown();
@@ -935,6 +940,9 @@ async fn serve(started_at: u64) -> anyhow::Result<()> {
     serve_result?;
     Ok(())
 }
+
+/// How long the shutdown waits for the messages to the fleet's other holders.
+const FLEET_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// How long the shutdown waits for the shared-session activity reports.
 const SHARED_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);

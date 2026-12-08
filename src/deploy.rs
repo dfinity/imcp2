@@ -105,8 +105,8 @@ use axum::{
 };
 use futures_util::{StreamExt, TryStreamExt};
 use imcp2_core::deploy::{
-    ClientGone, DeploySlots, IcDeployTools, ReceiveError, Uploads, WithDeploy, DEPLOY_TOOL,
-    TICKET_HEADER, UPLOAD_TOOL,
+    ClientGone, DeploySlots, IcDeployTools, ReceiveError, Received, Uploads, WithDeploy,
+    DEPLOY_TOOL, TICKET_HEADER, UPLOAD_TOOL,
 };
 use rmcp::transport::{
     streamable_http_server::{session::local::LocalSessionManager, tower::StreamableHttpService},
@@ -358,6 +358,7 @@ impl Deploys {
     /// shares it, as it shares this state.
     pub fn join_fleet(&self, fleet: Arc<Fleet>) {
         self.uploads.name_node(fleet.own());
+        fleet.attach(self.uploads.clone());
         let _ = self.fleet.set(fleet);
     }
 
@@ -424,6 +425,10 @@ impl Deploys {
     pub fn stop(&self) {
         self.stopping.cancel();
         self.uploads.stop();
+        // In a fleet, the uploads waiting here are the other holders' now.
+        if let Some(fleet) = self.fleet() {
+            fleet.hand_back();
+        }
     }
 
     /// Start the periodic sweep that keeps the deploy directory bounded on
@@ -661,8 +666,26 @@ async fn dispatch(State(mcp): State<Arc<DeployMcp>>, request: Request) -> Respon
     if let (false, Some(fleet), Some(sid)) = (from_peer, &mcp.fleet, &session) {
         match &hop {
             Hop::Mint => return mint_at_home(&mcp, fleet, sid, parts, bytes).await,
-            Hop::Deploy(Some(id)) => return deploy_at_holder(&mcp, fleet, id, parts, bytes).await,
+            Hop::Deploy(Some(id)) => {
+                return deploy_at_holder(&mcp, fleet, sid, id, parts, bytes).await;
+            }
             _ => {}
+        }
+    }
+    // A deploy a peer sends here is this node's to run only if the fence
+    // says so; otherwise it answers 421, and the peer tries the next holder.
+    if let (true, Some(fleet), Some(sid), Hop::Deploy(Some(id))) =
+        (from_peer, &mcp.fleet, &session, &hop)
+    {
+        match fleet.verdict(id, sid).await {
+            deploy_fleet::copies::Verdict::Serve => {}
+            deploy_fleet::copies::Verdict::NotHere => {
+                let why = format!("{} does not hold this upload", fleet.own());
+                return (StatusCode::GONE, why).into_response();
+            }
+            deploy_fleet::copies::Verdict::Refuse(why) => {
+                return (StatusCode::MISDIRECTED_REQUEST, why).into_response();
+            }
         }
     }
     serve_here(&mcp, parts, bytes, matches!(hop, Hop::Deploy(_)), session).await
@@ -690,35 +713,53 @@ async fn mint_at_home(
 }
 
 /// Run a deploy where its upload is: at the nodes the id names, in order, up
-/// ones first. A node that cannot be reached, or answers that the upload is
-/// not its to deploy (421), passes it to the next; when none takes it, the
-/// call answers why.
+/// ones first. A node that cannot be reached, does not hold the upload
+/// (410), or holds it but may not deploy it now (421, with why) passes it to
+/// the next; when none takes it, the call answers why.
 async fn deploy_at_holder(
     mcp: &DeployMcp,
     fleet: &Arc<Fleet>,
+    sid: &str,
     upload_id: &str,
     parts: axum::http::request::Parts,
     bytes: axum::body::Bytes,
 ) -> Response {
-    let mut names: Vec<&str> = upload_id.trim().split('.').collect();
-    names.pop();
-    let holders = fleet.in_order(&names);
+    let holders = fleet.in_order(&deploy_fleet::copies::holders_of(upload_id));
+    let session = Some(sid.to_string());
     if holders.is_empty() {
-        let session = parts.extensions.get::<auth::AuthedSession>().map(|s| s.session_id.clone());
         return serve_here(mcp, parts, bytes, true, session).await;
     }
-    let mut why = String::new();
-    for name in &holders {
+    // Said when no holder takes it: what the last one that holds it said,
+    // or that none holds it any more.
+    let mut why = "this upload is no longer held anywhere: it was deployed already, or it \
+                   expired"
+        .to_string();
+    for (i, name) in holders.iter().enumerate() {
         if name == fleet.own() {
-            let session =
-                parts.extensions.get::<auth::AuthedSession>().map(|s| s.session_id.clone());
-            return serve_here(mcp, parts, bytes, true, session).await;
+            let last = i + 1 == holders.len();
+            match fleet.verdict(upload_id, sid).await {
+                deploy_fleet::copies::Verdict::Serve => {
+                    return serve_here(mcp, parts, bytes, true, session).await;
+                }
+                // The deploy itself says there is no such upload.
+                deploy_fleet::copies::Verdict::NotHere if last => {
+                    return serve_here(mcp, parts, bytes, true, session).await;
+                }
+                deploy_fleet::copies::Verdict::NotHere => continue,
+                deploy_fleet::copies::Verdict::Refuse(reason) => {
+                    why = reason;
+                    continue;
+                }
+            }
         }
         let body = Body::from(bytes.clone());
         match fleet.forward(name, Route::Deploy, &parts, &mcp.mcp_path, body).await {
+            // Held there, and not that node's to deploy now: why.
             Ok(response) if response.status() == StatusCode::MISDIRECTED_REQUEST => {
                 why = refusal_of(response).await;
             }
+            // Not held there.
+            Ok(response) if response.status() == StatusCode::GONE => {}
             Ok(response) => return response,
             Err(_) => why = format!("the node holding this upload ({name}) is unavailable"),
         }
@@ -876,6 +917,17 @@ struct Uploaded {
     bytes: u64,
     archive_bytes: u64,
     expires_in_secs: u64,
+    /// In a fleet holding copies: how many nodes hold the upload, this one
+    /// included.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    copies: Option<usize>,
+}
+
+/// How an upload's body is received: here alone, or here and copied to the
+/// next nodes as it arrives.
+enum Arrival<R> {
+    Here(R),
+    Copied(Arc<Fleet>, String, Body),
 }
 
 /// Counts an upload as a body that never arrived if it is dropped before
@@ -943,17 +995,41 @@ async fn upload(State(mcp): State<Arc<DeployMcp>>, request: Request) -> Response
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok());
-    let reader = tokio_util::io::StreamReader::new(
-        request.into_body().into_data_stream().map_err(std::io::Error::other),
-    );
+    // In a fleet holding copies, a bundle whose ticket is good is copied to
+    // the next nodes as it arrives.
+    let copying = mcp
+        .fleet
+        .as_ref()
+        .filter(|fleet| fleet.copies() > 1)
+        .and_then(|fleet| Some((fleet.clone(), mcp.uploads.ticket_session(&ticket)?)));
+    let reader = match copying {
+        Some((fleet, sid)) => Arrival::Copied(fleet, sid, request.into_body()),
+        None => Arrival::Here(tokio_util::io::StreamReader::new(
+            request.into_body().into_data_stream().map_err(std::io::Error::other),
+        )),
+    };
     // A request abandoned mid-body never returns from the receive: its
     // future is dropped where it waits. That is a body that did not arrive,
     // and is counted as one, by the guard, unless the receive answers.
     let abandoned = Abandoned(Some(mcp.metrics.clone()));
-    let received = mcp.uploads.receive(&ticket, declared, reader).await;
+    let received = match reader {
+        Arrival::Copied(fleet, sid, body) => {
+            fleet.receive_with_copies(&ticket, &sid, declared, body).await.map(|copied| {
+                let id = copied.upload_id;
+                (Received { upload_id: id, ..copied.received }, Some(copied.copies))
+            })
+        }
+        Arrival::Here(reader) => mcp.uploads.receive(&ticket, declared, reader).await.map(|r| {
+            let id = match &mcp.fleet {
+                Some(fleet) => format!("{}.{}", fleet.own(), r.upload_id),
+                None => r.upload_id,
+            };
+            (Received { upload_id: id, ..r }, None)
+        }),
+    };
     abandoned.answered();
     count(match &received {
-        Ok(received) => {
+        Ok((received, _)) => {
             Upload::Accepted { archive_bytes: received.archive_bytes, bytes: received.bytes }
         }
         Err(ReceiveError::UnknownTicket) => Upload::BadTicket,
@@ -968,16 +1044,14 @@ async fn upload(State(mcp): State<Arc<DeployMcp>>, request: Request) -> Response
         Err(ReceiveError::Stopping) => Upload::Stopping,
     });
     match received {
-        Ok(received) => (
+        Ok((received, copies)) => (
             StatusCode::CREATED,
             Json(Uploaded {
-                upload_id: match &mcp.fleet {
-                    Some(fleet) => format!("{}.{}", fleet.own(), received.upload_id),
-                    None => received.upload_id,
-                },
+                upload_id: received.upload_id,
                 bytes: received.bytes,
                 archive_bytes: received.archive_bytes,
                 expires_in_secs: received.expires_in.as_secs(),
+                copies,
             }),
         )
             .into_response(),
