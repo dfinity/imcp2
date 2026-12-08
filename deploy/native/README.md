@@ -535,6 +535,14 @@ What else to know on the host:
   liveness check: a node stays ready through a canister outage on purpose.
 - **Stopping** waits at most 5 s after the drain to send pending activity reports
   to the canister, inside `TimeoutStopSec=30`.
+- **A deploy fleet needs more nodes than this host.** To make it one node of a
+  fleet (runbook 6.5), add the `IMCP2_DEPLOY_PEERS`, `IMCP2_DEPLOY_SELF` and
+  `IMCP2_DEPLOY_PEER_LISTEN` lines in another file of `imcp2.service.d/`, add them
+  to the check command above, and open the peer port to the other nodes directly,
+  not through Caddy: the peer listener terminates its own TLS, keyed by the
+  keyring. A stopping node then also spends up to 3 s, once its deploys have ended
+  (25 s at most), handing their uploads back to the copies: that fills most of
+  `TimeoutStopSec=30`, so raise it if the drain itself runs long.
 
 ### The session canister
 

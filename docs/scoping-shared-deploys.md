@@ -1,8 +1,10 @@
 # Shared deploys: one node per session's deploy, copies of its upload, an authenticated channel
 
-**Status: design, not implemented.** It follows the shared-sessions stack (#235, #290, #291,
-#244; design record `docs/scoping-shared-sessions.md`). Nothing here changes the session
-canister or its interface.
+**Status: implemented** (`src/deploy_fleet`, `src/shared/peer_tls.rs`, and the copies in
+`crates/imcp2-core/src/deploy/uploads.rs`). It follows the shared-sessions stack (#235, #290,
+#291, #244; design record `docs/scoping-shared-sessions.md`). Nothing here changes the session
+canister or its interface. Where the code settled a detail differently from the first draft,
+this document says what the code does.
 
 ## 1. The problem
 
@@ -212,8 +214,10 @@ seed(kid, name) = HKDF-SHA256(ikm = K[kid], info = "imcp2/peer-tls/v1\0" ‖ nam
   (`src/shared/test_vectors.rs`).
 - **Encodings.** The private key goes to rustls as PKCS#8 v1, the fixed 16-byte Ed25519 prefix
   plus the seed. The public key goes as the 44-byte Ed25519 `SubjectPublicKeyInfo`.
-- **Dependencies.** `hkdf` and `ed25519-dalek` are already in the tree. Both crypto providers in
-  the lock file (ring, aws-lc-rs) sign and verify Ed25519 in TLS 1.3.
+- **The keys themselves.** rustls loads the PKCS#8 through its aws-lc-rs provider
+  (`any_eddsa_type`), and the signing key gives its own SPKI. No other Ed25519 crate is used.
+  The provider is named in the code, not left to rustls: the `e2e` build also compiles ring, and
+  with two providers rustls picks none.
 
 Since every node holds the keyring, every node can compute every peer's public key. The peers list
 needs no pins, and adding a node is a list change only.
@@ -228,6 +232,12 @@ TLS 1.3 only, raw public keys on both sides, client authentication required.
 - **The server** (the peer listener) presents `seed(kid_s, self)`. It accepts a client key only if
   it equals `pub(kid, name)` for some configured name and some kid it holds that is not retired.
   The matching name is the caller's verified identity, logged and counted.
+- **Before the key checks are first fetched,** a node has no sealing kid and knows no
+  retirements: it neither presents a key nor accepts one, exactly as it seals nothing then. A
+  forward to it fails, the node is marked down, and its hops are served elsewhere.
+- **No resumption.** TLS session resumption would skip the verifiers, so it is off on both
+  sides; and since a connection outlives the key checks it was made under, the peer listener
+  re-checks the caller's kid on every request.
 
 The candidate set is small (a few kids times a few names), so checking means comparing against
 precomputed keys. They are recomputed when the key checks change.
@@ -263,14 +273,17 @@ Keys follow the keyring's kids:
 
 - **A separate listener** at `IMCP2_DEPLOY_PEER_LISTEN`, serving TLS as in §5.3. It is not the
   public MCP listener, which stays behind Caddy or ic-gateway with WebPKI certificates.
-- **It exposes only the four deploy hops** of §4.4, on the same paths, and the copy endpoints of
-  §7 (`/peer/v1/replicas/…`), which the public listener does not serve. A request there is served
-  locally and **never forwarded again**: that is the loop guard, so no marker header is needed. A
-  node that will not serve one answers 421 (§7.4) instead.
+- **It exposes only the four deploy hops** of §4.4, on the same paths, and the fleet's own
+  routes (`/peer/v1/health`, and the copy endpoints of §7, `/peer/v1/replicas/…`), which the
+  public listener does not serve. A request there is served locally and **never forwarded
+  again**: that is the loop guard, so no marker header is needed. Any other JSON-RPC message
+  gets 403. A deploy the node does not hold gets 410, and one it holds but may not deploy now
+  gets 421 with the reason (§7.4).
+- **`Host`.** The transport checks the `Host` (or HTTP/2 `:authority`) against the public URL,
+  and a forward is addressed to the peer, so the listener puts the public host back.
 - **Keepalive.** Both sides of a peer connection send HTTP/2 pings every 10 s, and close the
   connection after 10 s without an answer. So a node cut off from the peer that forwarded a
   request to it sees that request's client go within 20 s. The fence of §7.4 counts on that.
-- **`X-Forwarded-For` is trusted only on this listener,** for logs and metrics.
 - **Authorization is unchanged.** The home still checks the forwarded bearer, or the ticket,
   itself. The peer channel authenticates the node, never the user.
 - A firewall that admits only the peers' addresses is good practice, but the handshake does not
@@ -280,27 +293,34 @@ Keys follow the keyring's kids:
 
 - **Request.**
   - Same method and path; the headers that matter (`Authorization`, `x-deploy-upload-ticket`,
-    `Content-Type`, `Accept`, the MCP protocol headers), plus `X-Forwarded-For`.
+    `Content-Type`, `Content-Length`, `Accept`, `User-Agent`, the MCP protocol headers). The
+    calling node is known by its key, so no `X-Forwarded-For` is added.
   - Hop-by-hop headers are dropped.
 - **Bodies.**
   - Hop 2's archive is streamed through as it arrives, never buffered.
   - `dispatch` already holds the tool call bodies, within the 4 MiB MCP cap. So hop 3 can be sent
-    to one holder after another (§7.4): a holder that will not deploy the upload answers 421
-    before it streams anything, and the next one is tried. Holders marked down are tried last.
+    to one holder after another (§7.4): a holder that does not hold the upload (410), or may not
+    deploy it now (421), answers before it streams anything, and the next one is tried. Holders
+    marked down are tried last.
 - **Response.**
   - Streamed back as it comes, the SSE deploy progress included.
   - If the client goes away, the downstream body is dropped, which drops the upstream connection.
     The home's `cancel_on_drop` (`src/deploy.rs:679`) then fires `ClientGone`
     (`deploy/mod.rs:126`) exactly as for a local client.
-- **Client.** reqwest 0.13 (already a dependency) with a preconfigured rustls `ClientConfig`:
-  - the raw-public-key resolver;
-  - the verifier of §5.3;
-  - one pooled client per peer.
+- **Client.** hyper's HTTP/2 client, over tokio-rustls with the configuration of §5.3, one
+  connection per peer, opened again when it closes or the peer's kid is no longer accepted.
+  Not reqwest: its HTTP/2 feature would switch the IC client to HTTP/2 as well. HTTP/2 is
+  enabled in hyper alone, so the public listener (`axum::serve`, through hyper-util) stays on
+  HTTP/1.1.
 - **Timeouts.**
-  - Connecting, TLS included, must finish within 2 s.
-  - On hop 2, the stream is cut after the upload's own idle limit (`UPLOAD_IDLE`, 30 s).
+  - The TCP connect, then the TLS handshake, must each finish within 2 s.
+  - A forwarded mint, deploy or cancellation waits at most 15 s for its response head; an
+    upload's head comes once its body has arrived, bounded by the upload's own limits
+    (`UPLOAD_IDLE`, 30 s idle; `UPLOAD_TIME`, 10 min in all).
   - Otherwise a forward runs as long as the request it carries: a deploy is bounded by its own
     stop logic, not by the proxy.
+- **A node marked down** is probed every 10 s (`GET /peer/v1/health`) until it answers, which
+  keeps the fence's measure of how long it has been unreachable current.
 - **Shutdown.** A forwarding node that is stopping lets its forwarded streams finish within the
   existing grace, as it does for its own deploys.
 
@@ -321,7 +341,8 @@ is also kept on up to two more nodes, and its deploy can run from any of them.
 `IMCP2_DEPLOY_UPLOAD_COPIES` (default 3) is how many nodes hold an upload, the home included.
 
 - The copies go to the next peers in the session's rendezvous order (§4.2) that are up and take
-  them. A peer that is full, stopping or unreachable is passed over for the next.
+  them: each is offered the copy first (`POST /peer/v1/replicas/<key>/offer`), and one that is
+  full, stopping, receiving for the session or unreachable is passed over for the next.
 - So when the home goes down, `home(sid)` usually moves to the first copy's node (unless that
   peer was passed over). New tickets and the deploy from the copy then land on the same node.
 - **Copies are best effort.** With fewer peers up, or fewer with room, an upload gets fewer
@@ -380,8 +401,9 @@ uploaded the bundle again.
 
 **Routing.** On hop 3 the forwarding node sends `icp_deploy` to the holders in the id's order
 (§6):
-- A holder that will not deploy the upload answers **421 Misdirected Request** with its reason,
-  before it streams anything, and the next one is tried.
+- A holder that does not hold the upload answers **410 Gone**, and one that holds it but will
+  not deploy it now answers **421 Misdirected Request** with its reason, before it streams
+  anything; either way the next one is tried.
 - When none takes it, the client gets the last reason: "retry in N seconds", or "no such upload;
   upload again".
 
@@ -457,7 +479,7 @@ is up. Each one cancels only a request of that session that its own `InFlight` h
 
 | Situation | Effect | Answer to the client |
 |---|---|---|
-| A peer refuses the connection, times out, or fails the handshake (wrong keyring, unknown name, kid drift) | Marked down for 30 s, counted in `imcp2_deploy_peer_handshake_failures_total{peer,reason}`; `home()` skips it | Hop 1 goes to the next home. Hop 2 to that peer: 503 "the node holding your ticket is unavailable; call icp_deploy_upload again". Hop 3 goes to the next holder (§7.4) |
+| A peer refuses the connection, times out, or fails the handshake (wrong keyring, unknown name, kid drift) | Marked down for 30 s, counted in `imcp2_deploy_peer_failures_total{reason}`; `home()` skips it | Hop 1 goes to the next home. Hop 2 to that peer: 503 "the node holding your ticket is unavailable; call icp_deploy_upload again". Hop 3 goes to the next holder (§7.4) |
 | A hop names a node not in the peers list (list changed) | | 410 "upload again" |
 | The home crashes or restarts | Uploads arriving there are lost (the start removes leftover uploads). Waiting uploads and interrupted deploys survive on their copies | An arriving upload is sent again; hop 3, or the retry of an interrupted deploy, runs from a copy (§7.6) |
 | A peer making a copy falls 8 MiB behind the client, or fails | Cut off; the upload goes on with one copy fewer | none: the id lists fewer holders |
@@ -487,30 +509,25 @@ The later hardening for both needs no change now:
   (runbook 4.1–4.2). Each node needs its name, the peers list and an open peer port.
 - **`imcp2 shared-config-check`** (`src/shared_setup.rs`) also validates the peers settings:
   - the names, the URLs (https only), this node in the list, the listen address;
-  - the number of copies: at least 1, and a warning when it exceeds the number of peers;
+  - the number of copies, 1 to 255, and what is in effect when it exceeds the number of nodes;
   - it prints this node's peer-key fingerprint per kid, so an operator can match what a peer
     reports.
-- **Metrics:**
-  - `imcp2_deploy_forwarded_total{route,outcome}`;
-  - `imcp2_deploy_forward_seconds{route}` (time to the response head);
-  - `imcp2_deploy_peer_handshake_failures_total{peer,reason}`;
-  - `imcp2_deploy_peer_up{peer}`;
+- **Metrics** (`src/deploy_fleet/metrics.rs`). Peer names come from configuration, so they are
+  not labels; the logs name the peer.
+  - `imcp2_deploy_forwarded_total{route,outcome}`: `mint`, `upload`, `deploy`, `cancel`, by
+    `answered`, `refused` (421) or `unreachable`;
+  - `imcp2_deploy_peer_failures_total{reason}`: `connect`, `handshake`, `connection`, and
+    `handshake_in` (refused on this node's listener);
+  - `imcp2_deploy_peers_up`;
   - `imcp2_deploy_upload_copies`, a histogram of the holders each upload got;
-  - `imcp2_deploy_replica_total{outcome}`: copies committed, cut off, mismatched, lapsed;
-  - `imcp2_deploy_failover_total{reason}`: deploys run from a copy, by why the holders above
-    were gone, and refusals while the fence waits.
-- **Runbook additions:**
-  - "Peer down": firewall, port, keyring and name checks;
-  - "Adding or removing a node": update every node's list; sessions move as in §4.2;
-  - "Rolling restarts": restart one node at a time, and wait for it to be up before the next.
-    Every upload then keeps a holder, and deploys interrupted by a restart can be retried from a
-    copy;
-  - budget sizing with copies (§7.7);
-  - the emergency rotation notes that it also re-keys the peer channel.
-- **Docs to update with the code:**
-  - README's "Deploying a project bundle" (which today says caps are per state directory);
-  - `deploy/native/README.md`;
-  - the shared-sessions design record §13, an item pointing here.
+  - `imcp2_deploy_replica_total{outcome}`: copies `committed`, `refused` (the offer),
+    `cut_off`, `mismatched`, `failed`;
+  - `imcp2_deploy_failover_total{outcome}`: `served` (a copy deployed), and the refusals
+    `waiting` (the fence), `held_above`, `used_up`, `stopping`.
+- **Runbook:** section 6.5 (settings, checking, adding or removing a node, rolling restarts,
+  room, a peer down, deploys waiting on the fence), and a line in the emergency rotation (4.6):
+  it re-keys the peer channel too.
+- **Docs:** the README's "Deploys across several processes", and `deploy/native/README.md`.
 
 ## 10. ic-gateway wiring
 
@@ -533,54 +550,49 @@ These are independent of routing, and needed for the sizes in question either wa
   copies add (copies − 1) more, from the home. That stays inside the provider's network when the
   nodes share a region.
 
-## 12. Code it would touch
+## 12. Code
 
 | Where | What |
 |---|---|
-| `src/deploy.rs` | The routing hooks in `dispatch` and `upload`; the peer router (the four hops and the copy endpoints only); trying hop 3 on each holder on 421; cancellations sent to every peer |
-| `src/deploy_forward.rs` (new) | The peers list, `home()`, health, the streaming proxy, metrics |
-| `src/deploy_replicas.rs` (new) | Placing copies, streaming the archive to them, commit, the holders' messages, the fence |
-| `src/shared/peer_tls.rs` (new) | Key derivation, the PKCS#8 and SPKI encodings, the rustls client and server configs, the verifiers |
-| `crates/imcp2-core/src/deploy/uploads.rs` | The id prefix; the archive's hash; receiving a copy without a ticket, pending until commit; holder states, pins and what each holder remembers of the uploads it took |
-| `src/main.rs`, `src/lib.rs`, `src/shared_setup.rs` | Settings, the peer listener and its keepalive, the config check |
-| `src/shared/test_vectors.rs` | The derivation's vectors |
+| `src/deploy.rs` | The routing in `dispatch` (mint to the home, deploy to the holders in order, cancellations to every node) and in `upload` (by the ticket's node; copies at the home); the deploy calls in flight, now the process's; joining a fleet and handing back at a stop |
+| `src/deploy_fleet/mod.rs` | `Fleet`: the peers, the rendezvous ranking, health, the forwarding and the prober |
+| `src/deploy_fleet/client.rs`, `listener.rs` | The peer channel's client (one HTTP/2 connection per peer) and listener (TLS, HTTP/2 keep-alive, the guard) |
+| `src/deploy_fleet/copies.rs` | Placing copies, the tap that streams the archive to them, commit, the fence, the holders' messages, the copy endpoints |
+| `src/deploy_fleet/config.rs`, `health.rs`, `metrics.rs` | The settings, the peers' health, the series |
+| `src/shared/peer_tls.rs`, `src/shared/keys.rs` | The key derivation, the PKCS#8 and SPKI, the rustls configurations and verifiers |
+| `crates/imcp2-core/src/deploy/uploads.rs` | Tickets that name their node; ids read by their random part; receiving a copy without a ticket, pending until commit; holder states, pins, and what each holder remembers of the uploads it took; the events |
+| `src/main.rs`, `src/shared_setup.rs`, `src/metrics.rs` | The settings, the config check, the peer listener and the shutdown, the series' registration |
 
-## 13. Test plan
+## 13. Tests
 
-- **Unit tests:**
-  - the derivation against fixed vectors;
-  - the PKCS#8 and SPKI encodings;
-  - `home()` is stable, and moves only one node's sessions when a peer is added or removed;
-  - parsing of the peers settings.
-- **Handshake tests** (rustls in memory):
-  - two named peers connect;
-  - a client key outside the list is refused, and so is a server key for another name;
-  - a node with a different keyring fails;
-  - two nodes on different kids mid-rotation connect;
-  - a retired kid's key is refused.
-- **Multi-node tests** (three servers, each with a real peer listener on `127.0.0.1:0`):
-  - mint, upload, deploy and cancel each sent to a different node end on the home, and the deploy
-    streams its progress back through the proxy (deploy pipeline on the existing test doubles);
-  - a client dropping the forwarded stream stops the deploy;
-  - with copies set to 1, the home down gives 503 "upload again" on hop 3, and a new mint goes to
-    the next home;
-  - a request on the peer listener is not forwarded again;
-  - an unknown or edited id prefix gives 403 or 410.
-- **Copies** (the same three servers):
-  - an upload gets three holders, and its id names them in rank order;
-  - a peer that is slow by 8 MiB is cut off, and the upload succeeds with two holders;
-  - a copy whose hash differs is left out of the id, and removed after 60 s;
-  - with one peer up, the upload succeeds with fewer copies, and the metric says so;
-  - the home stopped after an upload: the deploy runs from the first copy at once;
-  - the home stopped during a deploy: it hands the upload back, and a retry runs from a copy
-    without a new upload;
-  - the home killed during a deploy and restarted: it answers `unknown`, and a retry runs from a
-    copy;
-  - the home unreachable but alive: the next holder refuses until 60 s have passed;
-  - an id with its holders reordered: the copy refuses to deploy while the home holds the upload;
-  - `done` removes the copies, and a second deploy of the same id is refused everywhere;
-  - a cancellation reaches the node running a deploy from a copy;
-  - copies set to 1 behaves as routing alone.
+- **Unit tests:** the derivation against independent vectors (Python's `hmac` for the seed, the
+  `cryptography` package for the public key); the fingerprints; the settings
+  (`deploy_fleet::config`, `shared_setup`); the peers' health; rendezvous stability (adding a
+  node moves only the sessions it now ranks first); the store's copies, holder states,
+  messages, events and hand-back (`uploads.rs`).
+- **Handshake tests** (`peer_tls.rs`, rustls over an in-memory duplex): two named peers
+  connect and learn each other's names; a server answering as another node, a client key
+  outside the list, and either end on another keyring are refused; nodes on different kids
+  mid-rotation connect, and a retired kid is refused; a node without key checks takes no part.
+- **Multi-node tests** (`src/deploy_fleet/tests.rs`: four servers on the memory canister, each
+  with a real peer listener on `127.0.0.1:0`; client requests reach a node in process, the
+  forwards cross real TLS):
+  - mint, upload and deploy, each sent to a node other than the home, all end on the home;
+  - a cancellation sent to another node reaches the node running the deploy;
+  - a client leaving a forwarded deploy stops it at the home;
+  - with copies set to 1, a home cut off: a `PUT` on its ticket answers 503, a deploy of its
+    upload says to upload again, and a new mint goes to the next node;
+  - the peer listener serves the deploy hops alone;
+  - an upload gets three holders, named in rank order; fewer when nodes are down;
+  - a copy that falls behind is cut off;
+  - a deploy at the home removes the copies, and the id deploys nowhere again;
+  - a stopping home hands back, and a copy deploys at once;
+  - a home cut off is waited out for the fence (shortened in the test), then a copy deploys;
+  - a restarted home lets the first copy deploy;
+  - a reordered id still deploys at the home;
+  - a deploy cut short by its home stopping is retried from a copy.
+- **Not covered by a test:** a copy that arrives different (nothing in process makes one), and
+  the keep-alive timing on a real partition.
 - **The existing suites stay green with the settings unset** (no behaviour change).
 
 ## 14. Open questions

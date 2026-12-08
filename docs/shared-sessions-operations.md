@@ -91,6 +91,10 @@ or an owner can settle: a measurement, an ownership decision, a threshold.
 | `IMCP2_SHARED_MIRROR_CAP` | Records in this node's mirror, across all namespaces, about 300 B each. Over the cap, the soonest-expiring records are evicted, and an evicted record is read through on its next use. 1000 to 5 000 000. | 500 000 (about 150 MB) |
 | `IMCP2_SHARED_ADOPTED_CAP` | Sessions one server (`/mcp`, `/mcp-beta`) keeps opened. At the cap a session idle for 15 minutes makes room; a cache full of active sessions answers 503 at `/oauth/token`, and on `/mcp` for sessions not yet adopted. 100 to 500 000. | 50 000 per server |
 | `IMCP2_SHARED_POLL_MS` | Interval of the feed poll (a free query). 100 to 30 000. | 1000 |
+| `IMCP2_DEPLOY_PEERS` | The deploy fleet ([6.5](#65-deploy-fleet)): every node's peer listener, `name=https://host:port,…`, this node included. Names are `[a-z0-9-]{1,32}` and the same on every node. | unset: no fleet |
+| `IMCP2_DEPLOY_SELF` | This node's name in that list. | with the peers |
+| `IMCP2_DEPLOY_PEER_LISTEN` | The address this node's peer listener binds, such as `0.0.0.0:8443`. | with the peers |
+| `IMCP2_DEPLOY_UPLOAD_COPIES` | How many nodes hold each upload, the home included, 1 to 255; 1 keeps no copies. | 3 |
 
 **At startup:**
 
@@ -674,6 +678,8 @@ nothing.
      `retired_kid`). That is a poll (1 s) seeing the key-checks version move, the replicated
      fetch's debounce (at most 30 s after the previous one), then `get_key_checks` (an update).
    - Clients sign in again, under kid n.
+   - The deploy peer channel ([6.5](#65-deploy-fleet)) refuses kid k's keys in the same time,
+     on new connections and on each request of an open one: it re-keys with no further step.
    <!-- TODO(reconcile): staging measurement. The ~35 s is derived from the sync loop's timings; measure it on staging. -->
 4. **Purge kid k's records:** `admin_purge_sessions` with this argument (every filter field is
    required, Appendix B):
@@ -956,6 +962,42 @@ from `get_status` first.
   instructions (measured in PocketIC), so the default 2000 is about 0.8 B a run, and the maximum
   20 000 about 8 B, under the 40 B a message may use.
 - **Raise the batch** if the purge backlog keeps growing ([8.9](#89-purge-backlog)).
+
+### 6.5 Deploy fleet
+
+With several nodes serving one origin, the deploy fleet routes each session's deploy hops to its
+home node and copies each upload to the next nodes, so that a deploy works whichever node each
+request reaches and outlives its home (design: `docs/scoping-shared-deploys.md`).
+
+- **Settings ([2.1](#21-environment-variables-of-the-imcp2-binary)).** Every node lists every
+  node, itself included, under the same names, names itself, and binds its peer listener. Open
+  that port to the other nodes. The handshake does not rely on a firewall, but one that admits
+  only the nodes' addresses is good practice. The channel is keyed by the keyring: nothing more
+  to provision.
+- **Checking.** `imcp2 shared-config-check` prints the fleet and this node's peer-key
+  fingerprint under each kid. Every node derives every node's key, so a node whose printed
+  fingerprints differ from what another node's check prints for the same name and kid holds
+  another keyring.
+- **Adding or removing a node.** Update every node's list, then restart the nodes one at a time.
+  A session moves only if the new node ranks first for it. While the lists differ, a hop may
+  reach a node that does not hold its state, and the client is told to upload again.
+- **Rolling restarts.** Restart one node at a time, and wait for it to be up (ready) before the
+  next. A stopping node hands back the uploads waiting on it at once, and each deploy its stop
+  cut short once that deploy has ended, so a retry runs from a copy with no new upload. With 3
+  copies, every upload keeps a holder through the whole roll.
+- **Room.** Each node holds copies of other nodes' uploads: size `MCP_DEPLOY_MAX_STORED_BYTES`
+  for about `IMCP2_DEPLOY_UPLOAD_COPIES` times one node's own. A full node is passed over for
+  copies (`imcp2_deploy_replica_total{outcome="refused"}`); an upload is never refused for want
+  of them (`imcp2_deploy_upload_copies` shows how many each got).
+- **A peer down.** `imcp2_deploy_peers_up` drops, and `imcp2_deploy_peer_failures_total` counts
+  by reason: `connect` (the process or the port), `handshake` (another keyring, a name not in
+  the list, a retired kid, or no key checks fetched yet on either side), `handshake_in` (the
+  same, seen by this node's listener). A node that fails is passed over for 30 s and probed
+  every 10 s.
+- **Deploys waiting on the fence.** A copy is deployed only once every holder above it has
+  handed the upload back, restarted, or been unreachable for 60 s. Until then the client is told
+  when to retry, and `imcp2_deploy_failover_total{outcome="waiting"}` counts it; `served`
+  counts the deploys run from a copy.
 
 ## 7. Canister upgrades and rollback
 
