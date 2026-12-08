@@ -242,9 +242,12 @@ records it, and a snapshot load can be followed by a replay ([8.10](#810-disaste
   <!-- TODO(reconcile): ownership decision. Name the durable place for journal entries (design record, 13 item 12). -->
 - If you ever call an `admin_*` method by hand, record it in the incident notes as a journal entry.
 - **The argument is checked before the call** against the method's parameter types in the
-  release's `.did` (`scripts/check-admin-argument.py`). A field or tag they do not declare, at any
-  depth and quoted or not, is refused (`authorised`, `namspace`, or a field nested in the wrong
-  record), and so is an argument the check cannot parse. Candid would drop such a field unseen, so
+  installed module's own interface (its `candid:service` metadata, which the release's `.did` must
+  equal; `scripts/check-admin-argument.py`). A field or tag they do not declare, at any depth and
+  quoted or not, is refused (`authorised`, `namspace`, or a field nested in the wrong record), and
+  so are an argument the check cannot parse, a value past the method's parameters, and a type
+  annotation other than a primitive type (`: record {}` or `: reserved` would drop what they
+  annotate). Candid would drop such a field unseen, so
   `admin_update_config(record { authorised = … })` would succeed as the empty patch and change
   nothing. Such a run's *Outcome* reads `refused before the call`, with the reason; it changed
   nothing. Calling by hand, run the same check first (`python3 scripts/check-admin-argument.py
@@ -1406,7 +1409,7 @@ Steps:
    - Record this install in the incident notes as an admin-journal entry (2.3).
 4. **Check that the first run probed the history:** `get_status` shows the new `epoch` (step 6).
    - That run's history probe sees the `load_snapshot` change. It sets
-     `epoch = max(epoch + 1, change count)` and `idle_floor_at = now`, and adds 1 to
+     `epoch = max(epoch + 1, now_ns + change count)` and `idle_floor_at = now`, and adds 1 to
      `restores_detected`.
    - A run whose probe fails skips the idle purge (nothing is judged idle on the snapshot's
      stale activity times), and the next run, within `purge_interval_secs`, probes again.
@@ -1446,7 +1449,8 @@ Steps:
      `restore check: the canister history shows a snapshot load; epoch <a> -> <b>, idle floor raised to now`;
    - `get_status` shows the new `epoch` and `counters.restores_detected`.
 7. **Check every node** (within about 30 s, its next replicated fetch):
-   - `imcp2_shared_epoch` (and `/version` `shared.epoch`) equals the new epoch;
+   - `/version` `shared.epoch` equals the new epoch, and `imcp2_shared_epoch` does too, to about
+     ±256: epochs are nanosecond-sized after a load, and Prometheus stores values as float64;
    - `imcp2_shared_resyncs_total{reason="epoch"}` went up by 1, and the log says `the session
      canister's epoch changed (a snapshot load); rebuilding the mirror`. A node (re)started during
      the restore, whose first replicated page already carried the new epoch, had no epoch to

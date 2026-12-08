@@ -502,7 +502,9 @@ expired.
   vanishes unseen, and so does a field nested in the wrong record. The deploy script therefore
   checks an admin argument against the method's own parameter types before calling
   (`scripts/check-admin-argument.py`, a Candid-aware walk of the argument): an undeclared field or
-  tag at any depth, quoted or not, is refused, and so is an argument it cannot parse.
+  tag at any depth, quoted or not, is refused, and so is an argument it cannot parse, one with a
+  value past the method's parameters, or one with a type annotation other than a primitive type
+  (`: record {}` or `: reserved` would make Candid drop what they annotate).
 - **One job at a time.** Starting another while one runs is refused with `PurgeInProgress` (code
   30).
 - The timer works through it from a cursor (4.6), and the first step runs right away.
@@ -733,25 +735,27 @@ tell a rewound state from a quiet one either. In the wasm, `Env::canister_versio
 (creation, code deployment, **snapshot load**, controllers change, and others) and their total
 count, and none of it is part of a snapshot.
 
-- **Watermark.** `Header.version_watermark` holds how many history changes have been examined.
-  `HISTORY_UNSEEN` (0) at install means none yet, since `init` cannot query the history
-  synchronously.
+- **Watermark.** `Header.version_watermark` holds how many history changes have been examined,
+  and `Header.history_canister` whose history they were: the canister that ran the probe
+  (`canister_self`), which a snapshot load does not change. `HISTORY_UNSEEN` (0) at install means
+  none yet, since `init` cannot query the history synchronously; a header from before
+  `history_canister` existed names none, and the next probe names it.
 - **Probe.** Every `purge_run` first calls `canister_info` on itself for the last 20 changes
   (`HISTORY_WINDOW`, the most the IC guarantees to keep; `probe_history`). The reply is decoded
   generically (`History::from_candid`, over `IDLArgs`), so a change kind the IC adds later cannot
   break the probe. A failed probe (the call fails, or the reply does not decode) changes no state,
   and it skips the idle phase of that run (4.6); the next run retries.
 - **Examination** (`State::observe_history`):
-  - a count equal to the watermark changes nothing;
+  - **another canister's history counts as a load, whatever the counts.** The state was moved here
+    by a snapshot taken on another canister, or by a renaming in a canister migration (which then
+    costs one resync). The restore below runs with this history's count as the counter, and the
+    watermark and `history_canister` restart here. Comparing counts alone would miss an import
+    whose count happens to equal the watermark;
+  - on the same canister, a count equal to the watermark changes nothing;
   - **a count behind the watermark counts as a load** (`History::loaded_since`). Under one canister
-    id the count never falls, so the state now runs on another canister's history: it was moved
-    there by a snapshot loaded from another canister, or by a renaming in a canister migration onto
-    an id with fewer changes (the renamed canister continues that id's count). `check_restore`
-    runs as below, with that lower count as the counter: the epoch still moves on, every node
-    resyncs, and the watermark restarts at the lower count. Were it ignored, every later load there
-    would pass unseen until the count passed the old watermark. A reply overtaken by a later
-    probe's (purge runs can overlap), with a change between the two, counts as a load too, at the
-    price of one needless resync;
+    id the count never falls, so this is a header that names no canister yet and a state moved
+    from another canister's history, or a reply overtaken by a later probe's (purge runs can
+    overlap) with a change between the two, at the price of one needless resync;
   - an unseen watermark counts a load only after the code's latest install or reinstall
     (`History::loaded_since_install`): earlier changes belong to previous installs. A fresh install
     starts there, but so does every snapshot taken before the first probe succeeded, and loading
@@ -760,10 +764,16 @@ count, and none of it is part of a snapshot.
     (`History::loaded_since`), `check_restore` runs with the change count as the counter;
   - otherwise (upgrades, controllers changes) the watermark just moves past them, so they cost no
     resync.
-- **`check_restore`** sets:
-  - `epoch = max(epoch + 1, counter)`. The count is not in the snapshot and, under one canister id,
-    only grows, so loading the same snapshot twice still yields a new epoch, which a node that
-    synced the first one would otherwise never notice;
+- **`check_restore`** (`State::restored`) sets:
+  - `epoch = max(epoch + 1, now_ns + counter)`. IC time is not part of a snapshot and only grows
+    on a canister, so every load gets an epoch above the last one the nodes saw: loading the same
+    snapshot twice, on this canister or another, still yields a higher epoch, which a node that
+    synced the first one would otherwise never notice (a node resyncs on a changed epoch, and
+    `resolve.rs` takes a lower one as older). Different canisters' clocks are not tied by the
+    interface spec, but the IC keeps every subnet close to real time, and moving a state to
+    another canister takes longer than the skew between them. The counter separates two loads
+    detected at the same instant (the in-process double's clock can stand still). Epochs are thus
+    nanosecond-sized, about 1.8 × 10¹⁸;
   - `idle_floor_at = max(floor, now)`;
   - `restores_detected += 1`;
   - the watermark to the counter.
@@ -789,8 +799,9 @@ count, and none of it is part of a snapshot.
   remains is a load of a snapshot taken within the window (about three minutes at the 60 s
   default), whose rewound activity is at most that old.
 - **On a replica.** PocketIC 15 supports snapshots, and `a_snapshot_load_moves_the_epoch_and_a_node_resyncs`
-  (11) runs the whole path on the wasm: one load on a fresh canister moved the epoch from 0 to 3
-  (its change count), `restores_detected` to 1, and the idle floor to the load time.
+  (11) runs the whole path on the wasm: one load on a fresh canister moved the epoch from 0 to the
+  load's IC time plus its change count, `restores_detected` to 1, and the idle floor to the load
+  time.
 - **In-process double.** `MemoryCanister` (`src/shared/memory_canister.rs`) follows the same
   convention: every message carries the state's own watermark, so none detects anything.
   `MemoryCanister::load_snapshot` rewinds the memory (and with it the watermark) and marks a load
@@ -809,7 +820,7 @@ is **no `pre_upgrade`** and upgrade cost does not grow with the number of sessio
 | Id | Structure | Contents |
 |---|---|---|
 | 0 | cell | `StoredConfig` |
-| 1 | cell | `Header`: schema, feed head, epoch, restore watermark, idle floor, key-checks version, last purge, counters |
+| 1 | cell | `Header`: schema, feed head, epoch, restore watermark and the history's canister, idle floor, key-checks version, last purge, counters |
 | 2 | map | record key → `Rec`: `Live{seq, op_id, code_lock, consumed{by, at}, created, grant_exp, last_active, opened_by, sealed}` or `Tomb{seq, deleted_at, grant_exp, reason}` |
 | 3 | map | `seq` → key: the feed (consumed records and tombstones only) |
 | 4 | map | `grant_exp ‖ key` of every live record |
