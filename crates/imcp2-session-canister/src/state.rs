@@ -125,8 +125,9 @@ impl Env {
 /// The outcome of one purge timer step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PurgeStep {
-    /// The batch budget ran out while removals were still due: the caller
-    /// should run another step right away instead of waiting for the interval.
+    /// The batch budget ran out (all of it, or the routine phases' share while
+    /// an admin purge runs) while removals were still due: the caller should
+    /// run another step right away instead of waiting for the interval.
     pub more: bool,
     /// Budget units spent: records removed, tombstoned, collected, or scanned
     /// by an admin purge.
@@ -788,10 +789,15 @@ impl<M: Memory + Clone> State<M> {
             self.purge_idle(env, &mut left);
         }
         self.collect_tombstones(now, &mut left);
+        // The routine phases may have run out of their share with removals
+        // still due while the admin purge then finishes on fewer units than it
+        // was given: the units left over do not mean nothing is due.
+        let routine_exhausted = left == 0;
         left += reserved;
         self.advance_purge_job(env, &mut left);
         self.update_header(|h| h.last_purge_at = now);
-        PurgeStep { more: left == 0 && self.has_due_work(now), processed: budget - left }
+        let more = (routine_exhausted || left == 0) && self.has_due_work(now);
+        PurgeStep { more, processed: budget - left }
     }
 
     /// Detects a snapshot load. The watermark is the restore counter
@@ -799,26 +805,43 @@ impl<M: Memory + Clone> State<M> {
     /// detection saw; any other value means the stable state was rewound.
     /// Then:
     ///
-    /// * the epoch moves to `max(epoch + 1, counter)`, which backends take as
-    ///   "discard your mirror and resync". The counter is not part of the
-    ///   snapshot and only grows, so this keeps epochs unique even when the
-    ///   same snapshot is loaded twice: a plain `epoch + 1` would hand out the
-    ///   epoch of the first load again, and a backend that already synced it
-    ///   would never notice the second;
+    /// * the epoch moves to `max(epoch + 1, now_ns + counter)`, which backends
+    ///   take as "discard your mirror and resync". The epoch is part of the
+    ///   snapshot, so a load rewinds it: counted from it alone, loading one
+    ///   snapshot twice would hand out the epoch of the first load again, and
+    ///   a backend that already synced it would never notice the second. IC
+    ///   time is not part of a snapshot and only grows on a canister. The
+    ///   interface spec leaves different canisters' times unrelated, but the IC
+    ///   keeps every subnet's close to real time, and moving a state to
+    ///   another canister (loading a snapshot taken on one of its subnet, or
+    ///   one downloaded and uploaded across subnets) takes longer than the
+    ///   skew between them. So IC time puts the new epoch above every one
+    ///   handed out before, on this canister or the one the state came from.
+    ///   The counter, which grows with every load under one canister id, keeps
+    ///   two loads detected at the same time apart (an in-process double's
+    ///   clock can stand still). Backends need the order, not just a
+    ///   difference: they also take an answer of a lower epoch for a replica
+    ///   still serving the state before a load;
     /// * the idle floor rises to now, since activity recorded after the
     ///   snapshot was lost and the restored `last_active_at` values are stale.
     ///
     /// In the wasm the counter passed here is always the watermark itself, so
-    /// this finds nothing; the timer's history probe calls it with the
-    /// history's change count when that shows a load
+    /// this finds nothing; the timer's history probe applies a load it finds
+    /// with the history's change count as the counter
     /// (`State::observe_history`).
     pub fn check_restore(&mut self, env: &Env) {
-        if self.header.get().version_watermark == env.canister_version {
-            return;
+        if self.header.get().version_watermark != env.canister_version {
+            self.restored(env);
         }
+    }
+
+    /// Applies a detected restore (see [`State::check_restore`]); the
+    /// watermark becomes `env.canister_version`.
+    fn restored(&mut self, env: &Env) {
         let now = env.now();
+        let fresh = env.now_ns.saturating_add(env.canister_version);
         self.update_header(|h| {
-            h.epoch = h.epoch.saturating_add(1).max(env.canister_version);
+            h.epoch = h.epoch.saturating_add(1).max(fresh);
             h.idle_floor_at = h.idle_floor_at.max(now);
             h.counters.restores_detected += 1;
             h.version_watermark = env.canister_version;
@@ -842,45 +865,59 @@ impl<M: Memory + Clone> State<M> {
         self.header.get().version_watermark
     }
 
-    /// Applies a probe of the canister history (`history.rs`), the wasm's
-    /// restore signal. Changes past the watermark are examined once: if one
-    /// of them loaded a snapshot (or some are out of view), the restore check
-    /// runs with the history's change count as the counter; otherwise the
-    /// watermark just moves past them (upgrades, controller changes).
+    /// Applies a probe of the history of `canister` (`canister_self`, read by
+    /// `history.rs`), the wasm's restore signal. Changes past the watermark
+    /// are examined once: if one of them loaded a snapshot (or some are out
+    /// of view), the restore is applied with the history's change count as
+    /// the counter ([`State::check_restore`]); otherwise the watermark just
+    /// moves past them (upgrades, controller changes).
     ///
     /// A watermark of [`HISTORY_UNSEEN`] means the history was never examined:
     /// a fresh install, which cannot query it synchronously, or the state of a
     /// snapshot taken before the first probe succeeded, loaded since. For it a
     /// load counts only after the code's latest install
     /// ([`History::loaded_since_install`]); earlier changes belong to previous
-    /// installs. A probe that shows exactly the watermark changes nothing.
+    /// installs.
+    ///
+    /// The watermark counts the changes of one canister's history, the one
+    /// the header names (`history_canister`). A probe of another canister's
+    /// history means a snapshot load brought this state from there (a load
+    /// restores the header with the rest; nothing else moves a state between
+    /// canisters), and its count says nothing about that load: it may even
+    /// equal the watermark. So it counts as a load, whatever the counts, and
+    /// the watermark restarts at this history's count, under this canister. A
+    /// renaming of the canister (the last step of a canister migration)
+    /// changes the id the probe reads as well, and is taken for a load the
+    /// same way: one resync for a migration. A header that names no canister
+    /// (written before it recorded one) is taken to be this canister's, and
+    /// the counts decide, as they did then; the probe then names it. Under the
+    /// same canister a probe that shows exactly the watermark finds nothing.
     ///
     /// One that shows fewer changes than the watermark is not the history the
-    /// watermark counts. Under one canister id the count never falls (a
-    /// renaming, in a canister migration, hands the renamed canister the count
-    /// of the id it takes), so the state now runs on another canister's
-    /// history, moved there by a snapshot load from another canister. That
-    /// counts as a load ([`History::loaded_since`]) and the watermark restarts
-    /// at the new count; ignored, it would hide every later load on that
-    /// canister until its count passed the old one. A reply overtaken by a
-    /// later probe's, with a change of the history between them, would count
-    /// too (two probes in flight, their replies reordered): the price is one
-    /// resync.
-    pub(crate) fn observe_history(&mut self, env: &Env, history: &History) {
-        let seen = self.restore_watermark();
-        if history.total_changes == seen {
-            return;
-        }
-        let loaded = if seen == HISTORY_UNSEEN {
+    /// watermark counts either: under one canister id the count never falls
+    /// (a renaming hands the renamed canister the count of the id it takes).
+    /// That counts as a load too ([`History::loaded_since`]). A reply
+    /// overtaken by a later probe's, with a change of the history between
+    /// them, would count as well (two probes in flight, their replies
+    /// reordered): the price is one resync.
+    pub(crate) fn observe_history(&mut self, env: &Env, canister: Principal, history: &History) {
+        let header = self.header.get();
+        let seen = header.version_watermark;
+        let own = header.history_canister.is_none_or(|counted| counted == canister);
+        let loaded = if own && history.total_changes == seen {
+            false
+        } else if seen == HISTORY_UNSEEN {
             history.loaded_since_install()
         } else {
-            history.loaded_since(seen)
+            !own || history.loaded_since(seen)
         };
         if loaded {
-            self.check_restore(&Env { canister_version: history.total_changes, ..env.clone() });
-        } else {
-            self.update_header(|h| h.version_watermark = history.total_changes);
+            self.restored(&Env { canister_version: history.total_changes, ..env.clone() });
         }
+        self.update_header(|h| {
+            h.version_watermark = history.total_changes;
+            h.history_canister = Some(canister);
+        });
     }
 
     /// Whether `inspect_message` should accept an ingress message to `name`

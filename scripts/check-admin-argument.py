@@ -11,7 +11,15 @@ vanishes unseen, and the call succeeds without doing what it says. This walks th
 argument against the method's parameter types and lists every record field and
 variant tag the types do not declare, with where it is, and every value past the
 method's parameters, which Candid drops too. Quoted (`"name" = …`, unescaped by
-Candid's rules) and numeric (hashed) labels count too.
+Candid's rules) and numeric (hashed) labels count too. It also lists every type
+annotation other than a primitive one (`5 : nat64`): Candid applies it before the
+method's types, keeping only what its own type declares
+(`(record { authorized = … } : record {})` sends the empty record), or nothing
+(`: reserved`).
+
+Messages quote the argument only on one line (escaped otherwise), but the
+caller should still print them as untrusted text: in a GitHub Actions log, a
+line that starts with `::` is a workflow command.
 
 Exit status: 0 when every label is declared and no value is surplus; 1 otherwise
 (the problems listed on stderr); 2 when the interface or the argument cannot be
@@ -117,13 +125,14 @@ def candid_text(body):
         elif char in SIMPLE_ESCAPES:
             out += SIMPLE_ESCAPES[char].encode()
         else:
-            raise ParseError(f"unknown escape \\{char} in a string")
+            escape = "\\" + char
+            raise ParseError(f"unknown escape {escape!r} in a string")
         pos = m.end()
     out += body[pos:].encode()
     try:
         return out.decode("utf-8")
     except UnicodeDecodeError:
-        raise ParseError(f"string \"{body}\" is not UTF-8 once unescaped") from None
+        raise ParseError(f"the string {body!r} is not UTF-8 once unescaped") from None
 
 
 def label_of(kind, text):
@@ -231,11 +240,18 @@ def parse_interface(text):
 # --- The argument ----------------------------------------------------------------
 
 
+def parse_annotation(t, value):
+    """`value : type`, the type kept with the value as written, for check()."""
+    start = t.i
+    ty = parse_type(t)
+    return ("annotated", value, ty, " ".join(text for _, text in t.toks[start:t.i]))
+
+
 def parse_value(t):
     if t.accept("("):
         value = parse_value(t)
         if t.accept(":"):
-            parse_type(t)
+            value = parse_annotation(t, value)
         t.expect(")")
         return value
     kind, text = t.next()
@@ -284,7 +300,7 @@ def parse_value(t):
     else:
         raise ParseError(f"not a value: {text!r}")
     if t.accept(":"):
-        parse_type(t)
+        value = parse_annotation(t, value)
     return value
 
 
@@ -331,7 +347,23 @@ def shown(label):
     return label
 
 
+# The annotations that only pick a primitive value's type (`5 : nat64`). Any
+# other is applied before the method's types and can drop what it annotates:
+# Candid keeps only the fields a record type declares, turns anything into
+# `reserved` (which an `opt` parameter then takes as null), and the type names
+# of the interface are not in scope (icp refuses those anyway).
+PRIMITIVE_ANNOTATIONS = PRIMITIVES - {"reserved"}
+
+
 def check(env, value, ty, path, problems, type_name=None):
+    while value[0] == "annotated":
+        _, value, note, text = value
+        if note[0] != "prim" or note[1] not in PRIMITIVE_ANNOTATIONS:
+            problems.append(
+                f"{path} is annotated `: {shown(text)}`, which Candid applies first, keeping only "
+                "what that type declares; write the value without it (icp types it with the "
+                "interface)"
+            )
     if ty[0] == "ref":
         type_name = ty[1]
     ty = resolve(env, ty)

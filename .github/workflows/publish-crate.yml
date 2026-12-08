@@ -111,14 +111,17 @@ jobs:
       # A tag that disagrees with the manifests publishes a version under a name
       # nobody can check out — and crates.io cannot take it back. Read the versions
       # from cargo itself rather than grepping the manifests, so the check reads the
-      # same field `cargo publish` will. The three workspace crates release in
-      # lockstep: one tag, one version (imcp2 depends on imcp2-core "=version"
-      # semantics via the workspace pin, so a skew would not resolve anyway), and
-      # imcp2-local's version is what dist matches this same tag against.
+      # same field `cargo publish` will. The workspace crates release in lockstep:
+      # one tag, one version (imcp2 depends on imcp2-core "=version" semantics via
+      # the workspace pin, so a skew would not resolve anyway), and imcp2-local's
+      # version is what dist matches this same tag against. The session crates
+      # are not published (`publish = false`), but the release carries the
+      # canister module, which reports imcp2-session-canister's version, so they
+      # are held to the tag too.
       - name: Check the tag matches every Cargo.toml version
         run: |
           tag="${GITHUB_REF_NAME#v}"
-          for pkg in imcp2-core imcp2 imcp2-local; do
+          for pkg in imcp2-core imcp2-session-api imcp2 imcp2-local imcp2-session-canister; do
             manifest="$(cargo metadata --format-version 1 --no-deps |
               jq -er --arg pkg "$pkg" '.packages[] | select(.name == $pkg) | .version')"
             echo "tag=$tag $pkg=$manifest"

@@ -11,7 +11,7 @@
 //! | Id | Structure | Contents |
 //! |---|---|---|
 //! | 0 | cell | [`StoredConfig`] |
-//! | 1 | cell | [`Header`]: schema, feed head, epoch, restore watermark, idle floor, counters |
+//! | 1 | cell | [`Header`]: schema, feed head, epoch, restore watermark, idle floor, counters, the history's canister |
 //! | 2 | map | record key → [`Rec`] (a live session or its tombstone) |
 //! | 3 | map | `seq` → record key: the change feed, consumed records and tombstones only |
 //! | 4 | map | [`TimeKey`] `grant_exp ‖ key` of every live record |
@@ -505,7 +505,8 @@ pub(crate) struct Header {
     pub epoch: u64,
     /// The restore counter this state last knew (`Env::canister_version`); a
     /// different one means the state was rewound. In the wasm: how many
-    /// canister history changes the restore probe has examined (`history.rs`).
+    /// changes of `history_canister`'s history the restore probe has examined
+    /// (`history.rs`).
     pub version_watermark: u64,
     /// The floor under every `last_active_at` (see
     /// `imcp2_session_api::idle_deadline`).
@@ -513,6 +514,13 @@ pub(crate) struct Header {
     pub key_checks_version: u64,
     pub last_purge_at: u64,
     pub counters: Counters,
+    /// In the wasm: the canister whose history `version_watermark` counts,
+    /// the one the last applied probe read (`State::observe_history`). A
+    /// snapshot loaded onto another canister brings it along, which is how
+    /// the probe there tells that the history is not the one counted. `None`
+    /// before the first probe, and in a header written before this field was
+    /// appended (an older module ignores it, and drops it when it writes).
+    pub history_canister: Option<Principal>,
 }
 
 impl Default for Header {
@@ -528,6 +536,7 @@ impl Default for Header {
             key_checks_version: 0,
             last_purge_at: 0,
             counters: Counters::default(),
+            history_canister: None,
         }
     }
 }
@@ -535,7 +544,7 @@ impl Default for Header {
 impl Header {
     fn encode(&self) -> Vec<u8> {
         let c = &self.counters;
-        let mut w = Writer::new(4 + 6 * 8 + 9 * 8);
+        let mut w = Writer::new(4 + 6 * 8 + 9 * 8 + 1 + 2 + 29);
         w.u32(self.schema);
         w.u64(self.head);
         w.u64(self.epoch);
@@ -556,6 +565,7 @@ impl Header {
         ] {
             w.u64(v);
         }
+        w.opt(self.history_canister.as_ref(), |w, p| w.bytes(p.as_slice()));
         w.finish()
     }
 
@@ -580,6 +590,7 @@ impl Header {
                 tombstones_collected: r.u64()?,
                 restores_detected: r.u64()?,
             },
+            history_canister: r.appended(|r| r.opt(|r| r.principal()))?.flatten(),
         })
     }
 }
@@ -905,6 +916,16 @@ impl<'a> Reader<'a> {
             Ok(None)
         }
     }
+
+    /// A field appended to a layout after values were written without it:
+    /// `None` when nothing is left to read.
+    fn appended<T>(&mut self, read: impl FnOnce(&mut Self) -> Decoded<T>) -> Decoded<Option<T>> {
+        if self.rest.is_empty() {
+            Ok(None)
+        } else {
+            read(self).map(Some)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -978,7 +999,9 @@ mod tests {
                 tombstones_collected: 14,
                 restores_detected: 15,
             },
+            history_canister: Some(Principal::from_slice(&[16; 10])),
         });
+        round_trip(Header::default());
         round_trip(StoredConfig(Config::default()));
         round_trip(StoredConfig(Config {
             authorized: vec![Principal::from_slice(&[1; 29]), Principal::from_slice(&[2])],
@@ -1062,6 +1085,18 @@ mod tests {
         let mut bytes = Rec::Live(live(10, true)).into_bytes();
         bytes.push(0xFF);
         assert_eq!(Rec::decode(&bytes), Ok(Rec::Live(live(10, true))));
+    }
+
+    /// A header written before `history_canister` was appended (or by an
+    /// older module after a rollback) ends at the counters: it reads as `None`.
+    #[test]
+    fn a_header_from_before_the_history_canister_reads_as_none() {
+        let header =
+            Header { history_canister: Some(Principal::from_slice(&[7; 10])), ..Header::default() };
+        let bytes = header.clone().into_bytes();
+        let appended = 1 + 2 + 10;
+        let older = &bytes[..bytes.len() - appended];
+        assert_eq!(Header::decode(older), Ok(Header { history_canister: None, ..header }));
     }
 
     #[test]

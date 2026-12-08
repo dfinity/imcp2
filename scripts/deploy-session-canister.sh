@@ -11,11 +11,13 @@
 #   then asserts the installed module hash and smoke-tests get_status (and,
 #   given the commit, that get_status reports it). Nothing is done when the
 #   module is already installed, so a re-run cannot overwrite the snapshot of
-#   the previous version with one of the current. A failure after the stop
-#   starts the canister again on whatever module it then runs (a failed
-#   upgrade leaves the previous one), so a failed deploy does not leave every
-#   backend without its store. Never installs into an empty canister: the
-#   first install, with its Init argument, is the runbook's.
+#   the previous version with one of the current. Refuses, before the stop, a
+#   canister with more than one snapshot (which one to replace is not its
+#   call). A failure after the stop starts the canister again on whatever
+#   module it then runs (a failed upgrade leaves the previous one), so a
+#   failed deploy does not leave every backend without its store. Never
+#   installs into an empty canister: the first install, with its Init
+#   argument, is the runbook's.
 #
 # admin <method> <candid argument> [<sha256 of the installed module>]
 #   Calls one admin_* method with the argument and prints the result, failing
@@ -56,6 +58,11 @@ die() {
   exit 1
 }
 
+# Its argument, shell-quoted onto one line, for a message: a value from the
+# caller that has not been validated yet may hold a newline, and in a GitHub
+# Actions log a line that starts with `::` is a workflow command.
+quoted() { printf '%q' "$1"; }
+
 usage() {
   die "usage: $0 deploy <module.wasm.gz> <sha256> [<git commit>] | admin <method> <candid argument> [<sha256>]"
 }
@@ -63,7 +70,7 @@ usage() {
 : "${CANISTER_ID:?set CANISTER_ID to the session canister id}"
 # A canister id is a 10-byte principal: five base32 groups, the last of three.
 [[ "$CANISTER_ID" =~ ^[a-z2-7]{5}(-[a-z2-7]{5}){3}-[a-z2-7]{3}$ ]] ||
-  die "CANISTER_ID '$CANISTER_ID' is not a canister id"
+  die "CANISTER_ID $(quoted "$CANISTER_ID") is not a canister id"
 command -v "$ICP" >/dev/null || die "icp not found (set ICP)"
 command -v jq >/dev/null || die "jq not found"
 command -v python3 >/dev/null || die "python3 not found (it checks admin arguments)"
@@ -185,8 +192,8 @@ cmd_deploy() {
   local wasm="$1" want commit="${3:-}" got before snapshots count created snapshot_id
   want="$(tr '[:upper:]' '[:lower:]' <<<"$2")"
 
-  [[ "$want" =~ ^[0-9a-f]{64}$ ]] || die "the expected digest is not a sha256: '$2'"
-  [[ -z "$commit" || "$commit" =~ ^[0-9a-f]{40}$ ]] || die "not a commit id: '$commit'"
+  [[ "$want" =~ ^[0-9a-f]{64}$ ]] || die "the expected digest is not a sha256: $(quoted "$2")"
+  [[ -z "$commit" || "$commit" =~ ^[0-9a-f]{40}$ ]] || die "not a commit id: $(quoted "$commit")"
   [[ -f "$wasm" ]] || die "no such module: $wasm"
   got="$(sha256 "$wasm")"
   [[ "$got" == "$want" ]] || die "$wasm has sha256 $got, expected $want"
@@ -219,6 +226,23 @@ cmd_deploy() {
     return 0
   fi
 
+  # Keep exactly one deploy snapshot: replace it, or take the first. More than
+  # one means someone took one by hand (a DR snapshot, say), and which to
+  # overwrite is not this script's call. Decided before the stop, which a
+  # refusal then never costs: listing needs the canister in no particular
+  # state, only taking the snapshot needs it stopped. (Should the listed one
+  # vanish meanwhile, replacing it fails after the stop, and the canister is
+  # started again as for any failure there.)
+  # (JSON: icp's --quiet listing still prints the human-readable one too.)
+  snapshots="$(icp_canister snapshot list "$CANISTER_ID" --json | jq -r '.snapshots[].snapshot_id')" ||
+    die "could not list the snapshots"
+  count="$(grep -cE '^[0-9a-f]+$' <<<"$snapshots" || true)"
+  if [[ "$count" -gt 1 ]]; then
+    icp_canister snapshot list "$CANISTER_ID" >&2 || true
+    summary "| Outcome | refused before the stop: $count snapshots, where this deploy replaces one |" ""
+    die "$CANISTER_ID has $count snapshots; delete the ones no longer needed (icp canister snapshot delete) so that one is left for this deploy to replace"
+  fi
+
   # From here on, a failure must not leave the canister stopped. Armed before
   # the stop itself: a stop that fails after the IC accepted it (a timeout, a
   # dropped connection) can leave the canister Stopping or Stopped, and a
@@ -233,26 +257,12 @@ cmd_deploy() {
   trap 'restart_after_failure $?' EXIT
   icp_canister stop "$CANISTER_ID"
 
-  # Keep exactly one deploy snapshot: replace it, or take the first. More than
-  # one means someone took one by hand (a DR snapshot, say), and which to
-  # overwrite is not this script's call.
-  # (JSON: icp's --quiet listing still prints the human-readable one too.)
-  snapshots="$(icp_canister snapshot list "$CANISTER_ID" --json | jq -r '.snapshots[].snapshot_id')" ||
-    die "could not list the snapshots"
-  count="$(grep -cE '^[0-9a-f]+$' <<<"$snapshots" || true)"
-  case "$count" in
-    0)
-      created="$(icp_canister snapshot create "$CANISTER_ID" --json)"
-      ;;
-    1)
-      echo "replacing snapshot $snapshots"
-      created="$(icp_canister snapshot create "$CANISTER_ID" --replace "$snapshots" --json)"
-      ;;
-    *)
-      icp_canister snapshot list "$CANISTER_ID" >&2 || true
-      die "$CANISTER_ID has $count snapshots; delete the ones no longer needed (icp canister snapshot delete) so that one is left for this deploy to replace"
-      ;;
-  esac
+  if [[ "$count" -eq 0 ]]; then
+    created="$(icp_canister snapshot create "$CANISTER_ID" --json)"
+  else
+    echo "replacing snapshot $snapshots"
+    created="$(icp_canister snapshot create "$CANISTER_ID" --replace "$snapshots" --json)"
+  fi
   snapshot_id="$(jq -r '.snapshot_id // empty' <<<"$created")"
   [[ "$snapshot_id" =~ ^[0-9a-f]+$ ]] || die "unexpected output from icp canister snapshot create: $created"
   echo "snapshot $snapshot_id taken"
@@ -291,7 +301,7 @@ cmd_admin() {
   local method="$1" arg="$2" expect="${3:-}" out rc compact outcome
   case " $ADMIN_METHODS " in
     *" $method "*) ;;
-    *) die "'$method' is not one of: $ADMIN_METHODS" ;;
+    *) die "$(quoted "$method") is not one of: $ADMIN_METHODS" ;;
   esac
   [[ -n "${arg//[[:space:]]/}" ]] || die "the argument is empty; even admin_update_config takes one: (record {})"
 
@@ -307,7 +317,7 @@ cmd_admin() {
     die "cannot read the interface of $CANISTER_ID (candid:service)"
   # icp prints the section with a newline after it; $(<) drops trailing ones.
   if [[ -n "${SESSION_CANISTER_DID:-}" && "$(<"$SESSION_CANISTER_DID")" != "$(<"$did")" ]]; then
-    diff -u "$SESSION_CANISTER_DID" "$did" | head -n 40 >&2 || true
+    print_verbatim "$(diff -u "$SESSION_CANISTER_DID" "$did" | head -n 40)" >&2 || true
     summary "### Admin call \`$method\`" "" \
       "| | |" "|---|---|" \
       "| Canister | \`$CANISTER_ID\` |" \
@@ -321,14 +331,16 @@ cmd_admin() {
   # wrong record, or a second record would vanish unseen and the call succeed
   # without doing what it says. check-admin-argument.py walks the argument
   # against this method's parameter types and lists every label they do not
-  # declare and every surplus value; one it cannot parse is refused too.
+  # declare and every surplus value; one it cannot parse is refused too. Its
+  # messages quote the argument, so they are printed as verbatim text.
   problems="$(python3 -I "$SCRIPT_DIR/check-admin-argument.py" "$did" "$method" "$arg" 2>&1)" || {
     summary "### Admin call \`$method\`" "" \
       "| | |" "|---|---|" \
       "| Canister | \`$CANISTER_ID\` |" \
       "| Outcome | refused before the call: the argument does not match the interface |" ""
     summary_block "Why:" "$problems"
-    die "$method: the argument does not match the interface, so nothing was called:"$'\n'"$problems"
+    print_verbatim "$problems" >&2
+    die "$method: the argument does not match the interface (above), so nothing was called"
   }
 
   read_info
@@ -336,7 +348,7 @@ cmd_admin() {
   if [[ -n "$expect" ]]; then
     expect="$(tr '[:upper:]' '[:lower:]' <<<"$expect")"
     [[ "$installed" == "$expect" ]] ||
-      die "$CANISTER_ID runs module $installed, not $expect: name the release that is deployed"
+      die "$CANISTER_ID runs module $installed, not $(quoted "$expect"): name the release that is deployed"
   fi
 
   echo "calling $method on $CANISTER_ID (module $installed) as $me with:"
@@ -355,10 +367,14 @@ cmd_admin() {
     "| Outcome | submitted; if no later outcome row follows, inspect |" ""
   summary_block "Argument:" "$arg"
 
+  # icp's own messages can quote the argument too: printed verbatim below.
+  local err
+  err="$(mktemp)"
   set +e
-  out="$(icp_canister call "$CANISTER_ID" "$method" "$arg" --output candid ${candid_args[@]+"${candid_args[@]}"} </dev/null)"
+  out="$(icp_canister call "$CANISTER_ID" "$method" "$arg" --output candid ${candid_args[@]+"${candid_args[@]}"} </dev/null 2>"$err")"
   rc=$?
   set -e
+  [[ ! -s "$err" ]] || print_verbatim "$(<"$err")" >&2
   compact="$(tr -d '[:space:]' <<<"$out")"
   if [[ $rc -ne 0 ]]; then
     outcome="call failed (icp exit $rc; see the log)"

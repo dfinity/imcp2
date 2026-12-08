@@ -1423,22 +1423,28 @@ fn a_snapshot_load_moves_the_epoch_and_raises_the_floor() {
     // The first update detects it.
     fx.touch(vec![]).unwrap();
     let h = fx.header();
-    assert_eq!(h.epoch, 2, "max(0 + 1, canister version 2)");
+    assert_eq!(h.epoch, epoch_at(fx.now, 2), "max(0 + 1, now_ns + canister version 2)");
     assert_eq!((h.idle_floor_at, h.version_watermark), (fx.now, 2));
     assert_eq!(h.counters.restores_detected, 1);
+    let first = h.epoch;
     fx.touch(vec![]).unwrap();
-    assert_eq!(fx.header().epoch, 2, "detected once");
+    assert_eq!(fx.header().epoch, first, "detected once");
     // Positions keep growing past what backends saw before the load.
     let c = fx.open(&key(1, 3));
     assert!(c.seq > b.seq);
 
-    // The same snapshot loaded again gets an epoch of its own.
+    // The same snapshot loaded again gets an epoch of its own, above the
+    // first, and so does a third load at the same moment.
     fx.advance(HOUR);
     fx.version += 5;
     fx.restore(&snapshot);
     fx.purge();
-    assert_eq!(fx.header().epoch, 8);
+    let second = fx.header().epoch;
+    assert_eq!(second, epoch_at(fx.now, 8));
     assert_eq!(fx.header().counters.restores_detected, 1, "the snapshot's counters, plus one");
+    fx.restore(&snapshot);
+    fx.purge();
+    assert!(first < second && second < fx.header().epoch, "{first} < {second} < {:?}", fx.header());
 }
 
 /// An update run against a fixture, ignoring its answer.
@@ -1503,7 +1509,7 @@ fn every_update_and_timer_step_runs_the_restore_check() {
         let mut fx = Fx::new();
         fx.version += 1;
         update(&mut fx);
-        assert_eq!(fx.header().epoch, 2, "{name}");
+        assert_eq!(fx.header().epoch, epoch_at(fx.now, 2), "{name}");
     }
 }
 
@@ -1526,6 +1532,17 @@ fn after_a_restore_nothing_is_idle_until_a_full_span_past_the_new_floor() {
     fx.now = floor + MIN_IDLE_SPAN;
     fx.purge();
     assert!(matches!(fx.lookup(&a.key), Lookup::Deleted(t) if t.reason == REASON_IDLE));
+}
+
+/// Canister `n`'s id: whose history a [`Wasm::probe_on`] reads.
+fn canister(n: u8) -> Principal {
+    Principal::from_slice(&[0, 0, 0, 0, 0, 0, 0, n, 1, 1])
+}
+
+/// The epoch a restore detected at IC time `now` (seconds) with restore
+/// counter `counter` moves to, when the epoch before it is lower.
+fn epoch_at(now: u64, counter: u64) -> u64 {
+    now * NANOS_PER_SEC + counter
 }
 
 /// The wasm's convention: every message's restore counter is the state's own
@@ -1551,10 +1568,16 @@ impl Wasm {
         Env { canister_version: self.0.state.restore_watermark(), ..self.0.node_env() }
     }
 
-    /// A probe reply: `total` changes, the last `recent.len()` of them in view,
-    /// oldest first: `l` a snapshot load, `i` an install (or reinstall), any
-    /// other letter another change (`c` creation or controllers, `u` upgrade).
+    /// A probe reply on canister 1 (see [`Wasm::probe_on`]).
     fn probe(&mut self, total: u64, recent: &str) {
+        self.probe_on(canister(1), total, recent);
+    }
+
+    /// A probe reply on `canister`: `total` changes, the last `recent.len()`
+    /// of them in view, oldest first: `l` a snapshot load, `i` an install (or
+    /// reinstall), any other letter another change (`c` creation or
+    /// controllers, `u` upgrade).
+    fn probe_on(&mut self, canister: Principal, total: u64, recent: &str) {
         let env = self.env();
         let kind = |c| match c {
             'l' => ChangeKind::Load,
@@ -1562,7 +1585,7 @@ impl Wasm {
             _ => ChangeKind::Other,
         };
         let history = History { total_changes: total, recent: recent.chars().map(kind).collect() };
-        self.0.state.observe_history(&env, &history);
+        self.0.state.observe_history(&env, canister, &history);
         self.sync();
     }
 
@@ -1605,14 +1628,14 @@ fn in_the_wasm_only_a_snapshot_load_in_the_history_is_a_restore() {
     w.0.advance(HOUR);
     w.probe(7, "cliuclu");
     let h = w.0.header();
-    assert_eq!((h.epoch, h.version_watermark, h.idle_floor_at), (7, 7, w.0.now));
+    assert_eq!((h.epoch, h.version_watermark, h.idle_floor_at), (epoch_at(w.0.now, 7), 7, w.0.now));
     assert_eq!(h.counters.restores_detected, 1);
     // Seen once only.
     w.probe(7, "cliuclu");
-    assert_eq!(w.epoch(), 7);
+    assert_eq!(w.epoch(), epoch_at(w.0.now, 7));
     // More unexamined changes than the probe can see count as a load.
     w.probe(30, &"u".repeat(20));
-    assert_eq!((w.epoch(), w.0.state.restore_watermark()), (30, 30));
+    assert_eq!((w.epoch(), w.0.state.restore_watermark()), (epoch_at(w.0.now, 30), 30));
 }
 
 #[test]
@@ -1632,40 +1655,124 @@ fn in_the_wasm_a_snapshot_load_is_detected_by_the_next_probe() {
     w.0.state.touch_sessions(&env, vec![]).unwrap();
     assert_eq!(w.epoch(), 0, "a message alone cannot tell");
     w.probe(4, "cicl");
-    assert_eq!((w.epoch(), w.0.header().idle_floor_at), (4, w.0.now));
+    assert_eq!((w.epoch(), w.0.header().idle_floor_at), (epoch_at(w.0.now, 4), w.0.now));
     assert_eq!(w.0.lookup(&a.key), Lookup::Live(a));
     assert_eq!(w.0.lookup(&b.key), Lookup::Absent);
 
-    // The same snapshot again: a new epoch, as the history moved on.
+    // The same snapshot again, even at the same moment: a new epoch, as the
+    // history moved on.
     w.load(&snapshot);
     w.probe(5, "cicll");
-    assert_eq!(w.epoch(), 5);
+    assert_eq!(w.epoch(), epoch_at(w.0.now, 5));
 }
 
-/// A canister's change count never falls, so a probe showing fewer changes
-/// than the watermark reads another canister's history: the state was moved
-/// there by a snapshot load. That counts as a load, and the watermark restarts
-/// at that history's count, so its own later loads are detected too.
+/// A header written before the canister recorded whose history it counts
+/// names no canister, and the counts decide. A canister's change count never
+/// falls, so a probe showing fewer changes than the watermark reads another
+/// canister's history: the state was moved there by a snapshot load. That
+/// counts as a load, and the watermark restarts at that history's count,
+/// under that canister, so its own later loads are detected too.
 #[test]
 fn in_the_wasm_a_history_behind_the_watermark_counts_as_a_load() {
     let mut w = Wasm::install();
     w.probe(12, &format!("ci{}", "u".repeat(10)));
-    assert_eq!((w.epoch(), w.0.state.restore_watermark()), (0, 12));
+    w.0.state.update_header(|h| h.history_canister = None);
+    // Nothing new on the same history: the probe only names the canister.
+    w.probe(12, &format!("ci{}", "u".repeat(10)));
+    let h = w.0.header();
+    assert_eq!((h.epoch, h.version_watermark, h.history_canister), (0, 12, Some(canister(1))));
+    w.0.state.update_header(|h| h.history_canister = None);
 
     // Loaded onto a new canister: its creation, then the load.
     w.0.advance(HOUR);
-    w.probe(2, "cl");
+    w.probe_on(canister(2), 2, "cl");
     let h = w.0.header();
-    assert_eq!((h.epoch, h.version_watermark, h.idle_floor_at), (2, 2, w.0.now));
-    assert_eq!(h.counters.restores_detected, 1);
+    let first = epoch_at(w.0.now, 2);
+    assert_eq!((h.epoch, h.version_watermark, h.idle_floor_at), (first, 2, w.0.now));
+    assert_eq!((h.counters.restores_detected, h.history_canister), (1, Some(canister(2))));
 
     // Counted on from there: an upgrade is passed over, a later load is seen.
-    w.probe(3, "clu");
-    assert_eq!((w.epoch(), w.0.state.restore_watermark()), (2, 3));
+    w.probe_on(canister(2), 3, "clu");
+    assert_eq!((w.epoch(), w.0.state.restore_watermark()), (first, 3));
     w.0.advance(HOUR);
-    w.probe(4, "clul");
+    w.probe_on(canister(2), 4, "clul");
     let h = w.0.header();
-    assert_eq!((h.epoch, h.idle_floor_at, h.counters.restores_detected), (4, w.0.now, 2));
+    assert_eq!(
+        (h.epoch, h.idle_floor_at, h.counters.restores_detected),
+        (epoch_at(w.0.now, 4), w.0.now, 2)
+    );
+}
+
+/// The watermark counts the changes of the history the header names. A
+/// snapshot loaded onto another canister brings that header along, and the
+/// other canister's history may have as many changes once it holds the load:
+/// counts alone would find nothing new, and the run's step would then judge
+/// idleness on rewound activity with the snapshot's floor. The probe sees the
+/// history is another canister's, which only a load brings about, and counts
+/// it as one whatever the counts.
+#[test]
+fn in_the_wasm_a_snapshot_loaded_onto_another_canister_counts_whatever_the_counts() {
+    let mut w = Wasm::install();
+    w.probe(12, &format!("ci{}", "u".repeat(10)));
+    w.0.update_config(ConfigPatch { idle_timeout_secs: Some(DAY), ..patch() }).unwrap();
+    let active = w.0.open(&key(1, 1));
+    let snapshot = w.0.snapshot(); // 12 changes of canister 1's history
+    for _ in 0..5 {
+        w.0.advance(DAY - HOUR);
+        let now = w.0.now;
+        w.0.touch(vec![Touch { key: active.key.clone(), last_active_at: now }]).unwrap();
+    }
+    w.0.advance(HOUR);
+
+    // Loaded onto canister 2, whose history reaches 12 changes with the load.
+    w.load(&snapshot);
+    w.probe_on(canister(2), 12, &format!("c{}l", "u".repeat(10)));
+    let h = w.0.header();
+    assert_eq!((h.epoch, h.idle_floor_at), (epoch_at(w.0.now, 12), w.0.now));
+    assert_eq!((h.counters.restores_detected, h.history_canister), (1, Some(canister(2))));
+    assert_eq!(w.0.step(true).processed, 0);
+    assert!(matches!(w.0.lookup(&active.key), Lookup::Live(_)), "not purged on rewound activity");
+
+    // Counted on from there: nothing new is nothing, a later load is seen.
+    let first = w.epoch();
+    w.probe_on(canister(2), 12, &format!("c{}l", "u".repeat(10)));
+    assert_eq!(w.epoch(), first);
+    w.0.advance(HOUR);
+    w.probe_on(canister(2), 13, &format!("c{}ll", "u".repeat(10)));
+    assert_eq!((w.epoch(), w.0.header().counters.restores_detected), (epoch_at(w.0.now, 13), 2));
+}
+
+/// Backends resync when the epoch differs from the one they hold, and take an
+/// answer of a lower epoch for a replica still behind a load, so every detected
+/// load needs an epoch above every earlier one. The snapshot carries the epoch,
+/// so loading one snapshot twice must not hand out its successor twice, and
+/// the history's count cannot make up for it: another canister's count can be
+/// far below the epoch the snapshot's canister reached, and so can a count on
+/// the canister such a snapshot moved to. Here a canister's epoch is ahead of
+/// its count (100 against 12); its snapshot goes to canister 2 twice, then a
+/// snapshot of canister 2 is loaded there twice at the same moment.
+#[test]
+fn in_the_wasm_every_load_of_one_snapshot_gets_a_higher_epoch_on_any_canister() {
+    let mut w = Wasm::install();
+    w.probe(12, &format!("ci{}", "u".repeat(10)));
+    w.0.state.update_header(|h| h.epoch = 100);
+    let snapshot = w.0.snapshot();
+    let mut epochs = vec![w.epoch()];
+
+    for count in [2, 3] {
+        w.0.advance(HOUR);
+        w.load(&snapshot);
+        w.probe_on(canister(2), count, &format!("c{}", "l".repeat(count as usize - 1)));
+        epochs.push(w.epoch());
+    }
+    let on_two = w.0.snapshot();
+    for count in [4, 5] {
+        w.load(&on_two);
+        w.probe_on(canister(2), count, &format!("c{}", "l".repeat(count as usize - 1)));
+        epochs.push(w.epoch());
+    }
+    assert!(epochs.windows(2).all(|pair| pair[0] < pair[1]), "{epochs:?}");
+    assert_eq!(w.0.header().counters.restores_detected, 2, "on_two's counters, plus one");
 }
 
 /// A snapshot taken before the first probe succeeded holds no watermark (it is
@@ -1685,7 +1792,7 @@ fn in_the_wasm_a_snapshot_from_before_the_first_probe_is_detected_when_loaded() 
     assert_eq!(w.0.state.restore_watermark(), HISTORY_UNSEEN);
     w.probe(3, "cil");
     let h = w.0.header();
-    assert_eq!((h.epoch, h.version_watermark, h.idle_floor_at), (3, 3, w.0.now));
+    assert_eq!((h.epoch, h.version_watermark, h.idle_floor_at), (epoch_at(w.0.now, 3), 3, w.0.now));
     assert_eq!(h.counters.restores_detected, 1);
     assert_eq!(w.0.lookup(&a.key), Lookup::Live(a));
     assert_eq!(w.0.lookup(&b.key), Lookup::Absent);
@@ -1693,7 +1800,7 @@ fn in_the_wasm_a_snapshot_from_before_the_first_probe_is_detected_when_loaded() 
     // With the install out of view, a load among the hidden changes is assumed.
     let mut w = Wasm::install();
     w.probe(30, &"u".repeat(20));
-    assert_eq!(w.epoch(), 30);
+    assert_eq!(w.epoch(), epoch_at(w.0.now, 30));
 }
 
 /// A snapshot load rewinds `last_active` and the idle floor, and in the wasm
@@ -1753,7 +1860,10 @@ fn in_the_wasm_a_failed_probe_skips_the_idle_purge_until_a_probe_sees_the_load()
     w.0.advance(60);
     w.probe(3, "cil");
     let h = w.0.header();
-    assert_eq!((h.epoch, h.idle_floor_at, h.counters.restores_detected), (3, w.0.now, 1));
+    assert_eq!(
+        (h.epoch, h.idle_floor_at, h.counters.restores_detected),
+        (epoch_at(w.0.now, 3), w.0.now, 1)
+    );
     assert_eq!(w.0.step(true), PurgeStep { more: false, processed: 0 });
     assert!(matches!(w.0.lookup(&active.key), Lookup::Live(_)));
     assert_eq!(w.0.header().counters.idle_purged, 0);
@@ -1995,6 +2105,28 @@ fn a_running_purge_refuses_the_sessions_it_would_remove() {
     let put = fx.state.put_session(&env, put_arg(&key(3, 1), grant, 1));
     assert!(refused(put));
     fx.put(&key(3, 2)); // node(1)'s
+}
+
+/// While an admin purge runs, the routine phases get half the budget. When
+/// they spend it with removals still due and the job then finishes on fewer
+/// units than it was given, the step still asks for another run at once: the
+/// units left over were the job's, not a sign that nothing is due.
+#[test]
+fn routine_removals_left_when_an_admin_purge_finishes_ask_for_another_run() {
+    let mut fx = Fx::with(ConfigPatch { purge_batch: Some(MIN_PURGE_BATCH), ..patch() });
+    for n in 0..150 {
+        fx.put(&key(1, n)); // never consumed: abandoned below
+    }
+    for n in 0..10 {
+        fx.open(&key(2, n));
+    }
+    fx.advance(ABANDON_AFTER);
+    fx.start_purge(PurgeFilter { namespace: Match::Is(ns(2)), ..PurgeFilter::default() }).unwrap();
+    // 50 abandoned (the routine share), then the job scans its 10 and is done.
+    assert_eq!(fx.purge(), PurgeStep { more: true, processed: 60 });
+    assert!(fx.status().purge_job.unwrap().done);
+    assert_eq!(fx.purge(), PurgeStep { more: false, processed: 100 });
+    assert_eq!(fx.status().counters.abandoned, 150);
 }
 
 /// Routine removals cannot take the whole budget while an admin purge runs:

@@ -55,8 +55,10 @@
 //! the canister's own history from the management canister (`canister_info`)
 //! and hands it to `State::observe_history`: a snapshot load among the
 //! changes it has not examined yet moves the epoch on (backends resync) and
-//! raises the idle floor. A load is noticed by the next timer run, and an
-//! upgrade in between does not hide it. But a load restores the heap, where
+//! raises the idle floor, and so does a history of another canister than the
+//! one the state counted (a snapshot taken there, loaded here). A load is
+//! noticed by the next timer run, and an upgrade in between does not hide it.
+//! But a load restores the heap, where
 //! the timer library keeps its schedule, without the system timer it set, and
 //! runs no hook: the next run comes when the system timer set before the load
 //! fires, which can be a pre-load purge interval away (up to an hour). So the
@@ -370,7 +372,10 @@ async fn purge_run() {
 /// logs one line; the caller then skips the idle purge for this run, and the
 /// next run probes again.
 async fn probe_history() -> bool {
-    let args = history::CanisterInfoArgs::probe(canister_self());
+    // The id cannot change while the call is out: a renaming needs the
+    // canister stopped, and a stopping canister first waits for its calls.
+    let me = canister_self();
+    let args = history::CanisterInfoArgs::probe(me);
     let reply = match Call::bounded_wait(Principal::management_canister(), history::CANISTER_INFO)
         .with_arg(args)
         .await
@@ -384,7 +389,7 @@ async fn probe_history() -> bool {
     match history::History::from_candid(&reply.into_bytes()) {
         Ok(history) => {
             let env = env();
-            with_state_mut(|s| s.observe_history(&env, &history));
+            with_state_mut(|s| s.observe_history(&env, me, &history));
             true
         }
         Err(e) => {

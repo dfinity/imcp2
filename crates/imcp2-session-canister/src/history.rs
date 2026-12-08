@@ -18,11 +18,13 @@
 //! lists the recent changes (creation, code deployment, **snapshot load**,
 //! controllers change, renaming) and their total count, and none of it is part
 //! of a snapshot. The state keeps, as its restore watermark, how many changes it
-//! has already examined; the purge timer probes the history and, when a change
-//! past the watermark is a snapshot load, runs the restore check
-//! ([`State::observe_history`](crate::State)). An upgrade or a controllers
-//! change is just examined and passed over, so neither costs the backends a
-//! resync, and a snapshot load followed by an upgrade is still caught.
+//! has already examined, and of which canister's history; the purge timer
+//! probes the history and, when a change past the watermark is a snapshot load,
+//! or the history is another canister's (a snapshot moved the state here), runs
+//! the restore check ([`State::observe_history`](crate::State)). An upgrade or
+//! a controllers change is just examined and passed over, so neither costs the
+//! backends a resync, and a snapshot load followed by an upgrade is still
+//! caught.
 //!
 //! A state that has never examined the history (a fresh install, or a snapshot
 //! taken before the first probe succeeded) has no watermark to count from: for
