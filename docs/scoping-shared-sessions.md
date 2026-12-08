@@ -226,7 +226,7 @@ payload = writer_ver u8 ‖ min_reader u8 ‖ fixed fields (big-endian) ‖ u16-
 |---|---|---|
 | `RecordPayload` | `sid_uuid`, `s_seed`, `grant_exp_ns`, `read_only` (0 unknown, 1 false, 2 true), `created_ns` | until grant expiry or purge |
 | `ConnectPayload` | `created_at_s`, `connect_secret`, `client_hash`, `challenge` (optional 32-byte S256 digest), `redirect_uri`, `client_state` | 600 s ± `CLOCK_SKEW` |
-| `CodePayload` | `sid_uuid`, `issued_at_s`, `client_hash`, `challenge`, `code_id`, `code_proof` | `CODE_TTL` (120 s) ± `CLOCK_SKEW`; single use |
+| `CodePayload` | `sid_uuid`, `issued_at_s` (the record's `created_at`), `client_hash`, `challenge`, `code_id`, `code_proof` | `CODE_TTL` (120 s) ± `CLOCK_SKEW` from the record's creation; single use |
 | `TokenPayload` | `sid_uuid`, `grant_exp_ns`, `consumed_at_s`, `at_bind` | until the record's grant expiry, and only while the record exists |
 
 - **PKCE** travels as the raw 32-byte SHA-256 digest of an S256 challenge, not its 43-character
@@ -593,9 +593,11 @@ session to make room for a new one at a cap.
 
 Compile-time assertions (`const _` in `rules.rs`) pin the relations between the timings:
 
-- `CODE_TTL + CLOCK_SKEW + 15 < CONSUME_WINDOW < ABANDON_AFTER < MIN_IDLE_TIMEOUT`: a code a node
-  still honours is consumable, its record outlives the window, and every sign-in is over before
-  anything could call it idle.
+- `CODE_TTL + 2 × CLOCK_SKEW + 30 ≤ CONSUME_WINDOW < ABANDON_AFTER < MIN_IDLE_TIMEOUT`: a code a
+  node still honours is consumable, with half a minute left for the consume to land (every code
+  is stamped with its record's `created_at`, so its life counts from there, whichever node issued
+  or checks it); its record outlives the window; and every sign-in is over before anything could
+  call it idle.
 - `touch_granularity(MIN_IDLE_TIMEOUT) + IDLE_SLACK < MIN_IDLE_TIMEOUT`.
 - `!touches_effective(DEFAULT_IDLE_TIMEOUT)` and `touches_effective(7 d)`.
 - `MAX_GRANT + CLOCK_SKEW ≤ MAX_GRANT_ACCEPTED`, and `CLOCK_SKEW < TOMBSTONE_GRACE`.
@@ -1602,7 +1604,10 @@ label (`no_sealing_kid`, `identity_refused`, `kid_drift`, `capacity_exceeded`, `
    a second redeem's II call returns a later expiry, but the record keeps the first. A full session
    cache does not fail the redeem (the token step adopts it again); a session found deleted
    meanwhile is "no longer available".
-10. Seal the code with its `code_proof`, mark the claim minted, return the redirect, and clear the
+10. Seal the code with its `code_proof`, stamped with the record's `created_at` (canister clock)
+    rather than this node's clock, so a code issued again by a redeem replayed on another node
+    expires with the first, inside `CONSUME_WINDOW`; a replay too late for any code to be
+    exchanged is refused as expired. Mark the claim minted, return the redirect, and clear the
     cookie (it holds the connect secret; the legacy flow does not clear it).
 
 **`token`** (after the resource check)
@@ -2022,7 +2027,7 @@ replica, `a_stopped_canister_leaves_a_node_unavailable_not_broken` checks the fi
     in the multi-instance suite);
   - a clock stepped back an hour: on a node with a `SteppedClock` (`sync.rs`), the loop's schedule
     (`a_backward_clock_step_holds_the_loop_back_no_longer_than_its_periods`), `up`
-    (`a_backward_clock_step_does_not_hide_a_frozen_canister`) and a backoff
+    (`a_backward_clock_step_does_not_hide_a_failing_update_path`) and a backoff
     (`a_backward_clock_step_does_not_stretch_a_backoff`) run on the pacer; the wall-clock caches
     re-anchor (`a_backward_clock_step_holds_the_replicated_budget_for_one_interval`,
     `a_backward_clock_step_holds_an_entry_no_longer_than_its_ttl`);
