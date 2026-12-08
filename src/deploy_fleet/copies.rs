@@ -137,31 +137,51 @@ impl Fleet {
 
     /// The nodes to copy an upload of `sid` to: the next ones in its ranking,
     /// not marked down, that say they would take it, up to the copies wanted.
+    /// The client's body waits unread meanwhile, so every candidate is asked
+    /// at once, and all within one budget (two connect timeouts): a node
+    /// that has not answered by then gets no copy.
     async fn place(&self, key: &str, sid: &str) -> Vec<String> {
         let wanted = self.copies().saturating_sub(1);
-        let mut placed = Vec::new();
-        for name in self.ranked(sid) {
-            if placed.len() == wanted {
-                break;
-            }
-            if name == self.own() || self.is_down(&name) {
-                continue;
-            }
+        if wanted == 0 {
+            return Vec::new();
+        }
+        let candidates: Vec<String> = self
+            .ranked(sid)
+            .into_iter()
+            .filter(|name| name != self.own() && !self.is_down(name))
+            .collect();
+        let budget = self.timing.connect * 2;
+        let offers = candidates.iter().map(|name| async move {
             let offer = json_request(
                 Method::POST,
                 &replica_path(key, "/offer"),
                 &Offer { session: sid.to_string() },
             );
-            match self.send(&name, offer, Some(self.timing.head)).await {
-                Ok(response) if response.status() == StatusCode::OK => placed.push(name),
-                Ok(response) => {
+            match tokio::time::timeout(budget, self.send(name, offer, Some(budget))).await {
+                Ok(Ok(response)) if response.status() == StatusCode::OK => true,
+                Ok(Ok(response)) => {
                     tracing::info!(peer = %name, status = %response.status(), "copy offer refused");
                     self.count_replica("refused");
+                    false
                 }
-                Err(_) => self.count_replica("failed"),
+                Ok(Err(_)) => {
+                    self.count_replica("failed");
+                    false
+                }
+                Err(_) => {
+                    self.health.failed(name);
+                    self.count_replica("failed");
+                    false
+                }
             }
-        }
-        placed
+        });
+        let accepted = join_all(offers).await;
+        candidates
+            .into_iter()
+            .zip(accepted)
+            .filter_map(|(name, accepted)| accepted.then_some(name))
+            .take(wanted)
+            .collect()
     }
 
     /// Receive an upload on `ticket` (of session `sid`) here, its home, and
@@ -223,18 +243,32 @@ impl Fleet {
         }
 
         // The body, tapped: hashed, and each chunk passed on to every copy
-        // that keeps up.
+        // that keeps up. Whether it was read to its end is noted: a copy
+        // whose body this node ends early fails through no fault of its own.
         let tap = Arc::new(Mutex::new(Tap { hash: Sha256::new(), feeds, cut: 0 }));
         let tapping = tap.clone();
-        let stream = body.into_data_stream().map(move |item| {
-            lock(&tapping).pass(&item);
-            item.map_err(std::io::Error::other)
-        });
+        let read_whole = Arc::new(AtomicBool::new(false));
+        let ending = read_whole.clone();
+        let stream = body
+            .into_data_stream()
+            .map(move |item| {
+                lock(&tapping).pass(&item);
+                item.map_err(std::io::Error::other)
+            })
+            .chain(futures_util::stream::iter(std::iter::from_fn(move || {
+                ending.store(true, Ordering::SeqCst);
+                None::<Result<Bytes, std::io::Error>>
+            })));
         let reader = tokio_util::io::StreamReader::new(stream);
         let received = admitted.receive(reader).await;
         // The copies' bodies end here, whatever the extraction left unread.
         let (hash, cut) = {
             let mut tap = lock(&tap);
+            if !read_whole.load(Ordering::SeqCst) {
+                for feed in tap.feeds.iter().flatten() {
+                    feed.aborted.store(true, Ordering::SeqCst);
+                }
+            }
             tap.feeds.clear();
             (hex::encode(std::mem::take(&mut tap.hash).finalize()), tap.cut)
         };
@@ -273,14 +307,16 @@ impl Fleet {
         let mut final_holders = vec![self.own().to_string()];
         final_holders.extend(matched.iter().cloned());
         let commit = Commit { holders: final_holders.clone() };
+        // Within the same deadline: a commit not confirmed by then leaves
+        // its copy out, and withdrawn below.
         let commits = matched.iter().map(|target| {
             let request = json_request(Method::POST, &replica_path(&key, "/commit"), &commit);
             let fleet = self.clone();
             let target = target.clone();
             async move {
                 let committed = matches!(
-                    fleet.send(&target, request, Some(fleet.timing.head)).await,
-                    Ok(response) if response.status() == StatusCode::OK
+                    tokio::time::timeout_at(deadline, fleet.send(&target, request, None)).await,
+                    Ok(Ok(response)) if response.status() == StatusCode::OK
                 );
                 committed.then_some(target)
             }
@@ -320,7 +356,9 @@ impl Fleet {
         let Some(uploads) = self.store() else { return Verdict::Serve };
         let key = upload_key(upload_id);
         let state = uploads.state_of(key);
-        if matches!(state, HolderState::Unknown | HolderState::Done | HolderState::Running) {
+        // Not held here, or handed back to the other holders: theirs to run.
+        let gone = [HolderState::Unknown, HolderState::Done, HolderState::Running];
+        if gone.contains(&state) || state == HolderState::HandedBack {
             return Verdict::NotHere;
         }
         if uploads.is_stopping() {
@@ -398,17 +436,27 @@ impl Fleet {
     async fn ask_state(&self, holder: &str, key: &str, wait: Duration) -> Option<HolderState> {
         let ask =
             axum::http::Request::get(replica_path(key, "")).body(Body::empty()).expect("a request");
-        let response = match tokio::time::timeout(wait, self.send(holder, ask, Some(wait))).await {
-            Ok(Ok(response)) if response.status() == StatusCode::OK => response,
-            Ok(_) => return None,
-            Err(_) => {
-                self.health.failed(holder);
-                return None;
+        // The whole answer, body included, within `wait`.
+        let asking = async {
+            let response = self.send(holder, ask, Some(wait)).await.ok()?;
+            if response.status() != StatusCode::OK {
+                return Some(None);
             }
+            let Ok(bytes) = axum::body::to_bytes(response.into_body(), 4096).await else {
+                return None;
+            };
+            let said = serde_json::from_slice::<Said>(&bytes).ok();
+            Some(said.and_then(|said| HolderState::from_label(&said.state)))
         };
-        let bytes = axum::body::to_bytes(response.into_body(), 4096).await.ok()?;
-        let said = serde_json::from_slice::<Said>(&bytes).ok()?;
-        HolderState::from_label(&said.state)
+        match tokio::time::timeout(wait, asking).await {
+            Ok(Some(said)) => said,
+            // No answer: the request failed (held against the holder by
+            // `send`), its body broke off, or the time ran out.
+            Ok(None) | Err(_) => {
+                self.health.failed(holder);
+                None
+            }
+        }
     }
 
     // ---- Telling the other holders ----

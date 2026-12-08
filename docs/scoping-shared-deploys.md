@@ -322,9 +322,11 @@ Keys follow the keyring's kids:
 - **A node marked down** is probed every 10 s (`GET /peer/v1/health`) until it answers, which
   keeps the fence's measure of how long it has been unreachable current.
 - **Shutdown.** A forwarding node that is stopping stops the deploys it relays as it stops its
-  own: it sends each one's node a cancellation, which interrupts the deploy as a stop does, and
-  the answer, naming the canisters it created, still comes back through the stream within the
-  existing grace. A node's peer listener, stopping, lets the streams it carries finish (bounded)
+  own: it sends each one's node a cancellation marked as a stop (`x-imcp2-relay-stopping`), which
+  interrupts the deploy as a stop does and hands its upload back to the copies when it ends,
+  rather than using it up, so a retry runs from a copy. The answer, naming the canisters it
+  created, still comes back through the stream within the existing grace. A stopping node mints
+  no ticket, for itself or a peer: the mint goes to the next node. A node's peer listener, stopping, lets the streams it carries finish (bounded)
   before the MCP services behind it are shut down.
 
 ## 7. Copies of each upload
@@ -344,8 +346,10 @@ is also kept on up to two more nodes, and its deploy can run from any of them.
 `IMCP2_DEPLOY_UPLOAD_COPIES` (default 3) is how many nodes hold an upload, the home included.
 
 - The copies go to the next peers in the session's rendezvous order (§4.2) that are up and take
-  them: each is offered the copy first (`POST /peer/v1/replicas/<key>/offer`), and one that is
-  full, stopping, receiving for the session or unreachable is passed over for the next.
+  them: every peer not marked down is offered the copy at once (`POST
+  /peer/v1/replicas/<key>/offer`), within one budget of two connect timeouts while the client's
+  body waits unread, and the first in rank order that say yes get it. One that is full,
+  stopping, receiving for the session or slow to answer is passed over.
 - So when the home goes down, `home(sid)` usually moves to the first copy's node (unless that
   peer was passed over). New tickets and the deploy from the copy then land on the same node.
 - **Copies are best effort.** With fewer peers up, or fewer with room, an upload gets fewer
@@ -364,14 +368,18 @@ The home makes them while the archive arrives (hop 2):
    - extracted as it arrives, within the same limits, its plugins vetted;
    - charged to that node's budget (`MCP_DEPLOY_MAX_STORED_BYTES`);
    - bound to the same session (uploads are bound to the `sid`, `deploy/mod.rs:795`), and
-     replacing the session's earlier bundle on that node, as on the home.
+     replacing the session's earlier bundle on that node, as on the home. A replaced upload with
+     copies is over, as a deployed one is: each node it is replaced on remembers it as `done`
+     and tells its holders, so a copy the new upload missed is dropped rather than deployed.
    - The copy is *pending*: nothing deploys it yet.
 3. Each peer gets an 8 MiB buffer. A peer that falls that far behind the client is cut off, so a
    copy never slows the upload.
 4. Both ends hash the archive (sha256) as it passes; nothing hashes it today.
 5. Once its own extraction is done, the home waits up to 10 s for the peers' answers. It commits
    each copy whose hash and size match its own (`POST /peer/v1/replicas/<hex>/commit`, with the
-   final list of holders), and then answers the client.
+   final list of holders), within the same 10 s, and then answers the client. Every copy left
+   out, one whose commit was not confirmed in time among them, is withdrawn (`DELETE
+   /peer/v1/replicas/<hex>`).
 6. A pending copy that is not committed within 60 s is removed.
 
 The upload id names the holders that committed, in rank order, home first (§4.3). Every node names

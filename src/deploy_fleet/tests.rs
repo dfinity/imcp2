@@ -664,6 +664,8 @@ async fn a_stopping_node_mints_no_ticket_for_its_peers() {
     f.d.nodes[rank[0]].server.deploys().stop();
     let ticket = f.mint(rank[2], &session).await;
     assert!(ticket.starts_with(&format!("{}.", name(rank[1]))), "{ticket}");
+    let ticket = f.mint(rank[0], &session).await;
+    assert!(ticket.starts_with(&format!("{}.", name(rank[1]))), "nor for itself: {ticket}");
 }
 
 // An upload its home refuses (here, on a ticket already spent) asks no node
@@ -757,4 +759,55 @@ fn the_fleet_reads_the_public_url_as_the_servers_do() {
     .unwrap();
     let fleet = Fleet::with_keys(config, keys, "MCP.example.com:8443/mcp", timing()).unwrap();
     assert_eq!(fleet.public_host, "mcp.example.com:8443");
+}
+
+// A relaying node that stops passes the stop on as a stop, not as the
+// client's cancellation: the deploy is interrupted, and its upload handed
+// back to its copies, so a retry with the same id runs from one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_stopping_hands_the_upload_back_for_a_retry() {
+    let (_silent, ic_url) = silent_ic();
+    let f = Fleets::calling("3", Some(ic_url)).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let upload_id = f.uploaded(rank[3], &session).await;
+    let key = upload_key(&upload_id).to_string();
+
+    let running = f.d.send(rank[3], f.deploy_request(&session, &upload_id));
+    let running = tokio::spawn(async move { text(running.await).await });
+    f.until_running(rank[0], 1, "the deploy runs at the home").await;
+    f.d.nodes[rank[3]].server.deploys().stop();
+    let answer = tokio::time::timeout(Duration::from_secs(20), running)
+        .await
+        .expect("the deploy answered")
+        .unwrap();
+    assert!(result_of(&answer).contains("interrupted"), "{answer}");
+    assert_eq!(f.state_on(rank[0], &key), HolderState::HandedBack);
+    f.fleets[rank[0]].flush(Duration::from_secs(5)).await;
+
+    let retry = f.d.send(rank[2], f.deploy_request(&session, &upload_id));
+    let retry = tokio::spawn(async move { text(retry.await).await });
+    f.until_running(rank[1], 1, "the retry runs at the first copy").await;
+    retry.abort();
+}
+
+// An upload whose client body fails on its way to the node holding the
+// ticket is not held against that node: it is not marked down.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_body_failing_on_a_forwarded_upload_marks_no_peer_down() {
+    let f = Fleets::new("1").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let ticket = f.mint(others[0], &session).await;
+    let chunks: Vec<Result<axum::body::Bytes, std::io::Error>> = vec![
+        Ok(axum::body::Bytes::from(bundle()[..8].to_vec())),
+        Err(std::io::Error::other("the client went away")),
+    ];
+    let request = Request::put(format!("{}{}", PROD.path, crate::deploy::UPLOAD_PATH))
+        .header(imcp2_core::deploy::TICKET_HEADER, &ticket)
+        .body(Body::from_stream(futures_util::stream::iter(chunks)))
+        .unwrap();
+    let resp = f.d.send(others[0], request).await;
+    assert_ne!(resp.status(), StatusCode::CREATED);
+    assert!(!f.fleets[others[0]].is_down(&name(home)), "the home is not at fault");
 }

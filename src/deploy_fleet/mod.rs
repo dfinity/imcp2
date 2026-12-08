@@ -324,14 +324,34 @@ impl Fleet {
         mount: &str,
         body: Body,
     ) -> Result<Response, PeerError> {
+        self.forward_with(to, route, parts, mount, body, &[], || true).await
+    }
+
+    /// [`Self::forward`], with `extra` headers set on the forward, and a
+    /// failure held against the peer only if `blame` says so when it comes
+    /// (see [`Self::send_judged`]): the client's own body failing is not.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn forward_with(
+        &self,
+        to: &str,
+        route: Route,
+        parts: &request::Parts,
+        mount: &str,
+        body: Body,
+        extra: &[(HeaderName, axum::http::HeaderValue)],
+        blame: impl FnOnce() -> bool,
+    ) -> Result<Response, PeerError> {
         let path = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
         let uri = format!("{mount}{path}");
         let mut request = axum::http::Request::builder().method(parts.method.clone()).uri(uri);
         let headers = request.headers_mut().expect("a request under construction");
         copy_headers(&parts.headers, headers, &FORWARDED_HEADERS);
+        for (name, value) in extra {
+            headers.insert(name.clone(), value.clone());
+        }
         let request = request.body(body).map_err(|e| PeerError::Connection(e.to_string()))?;
         let head = (route != Route::Upload).then_some(self.timing.head);
-        match self.send(to, request, head).await {
+        match self.send_judged(to, request, head, blame).await {
             Ok(response) => {
                 let refused = response.status() == StatusCode::MISDIRECTED_REQUEST;
                 self.count_forward(route, if refused { "refused" } else { "answered" });

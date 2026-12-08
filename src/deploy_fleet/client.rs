@@ -93,7 +93,9 @@ impl PeerClient {
     }
 
     /// Send `request` (its URI carrying this peer's origin) and wait for the
-    /// response head, at most `head` when given.
+    /// response head, at most `head` when given: the wait for the
+    /// connection (and for another request opening it) included, so that
+    /// hops queued behind a peer that does not answer fail over in time.
     pub(crate) async fn send(
         &self,
         keys: &PeerKeys,
@@ -101,15 +103,16 @@ impl PeerClient {
         request: axum::http::Request<Body>,
         head: Option<Duration>,
     ) -> Result<axum::http::Response<Incoming>, PeerError> {
-        let mut sender = self.sender(keys, timing).await?;
-        let response = sender.send_request(request);
-        let response = match head {
-            Some(head) => tokio::time::timeout(head, response).await.map_err(|_| {
+        let attempt = async {
+            let mut sender = self.sender(keys, timing).await?;
+            sender.send_request(request).await.map_err(|e| PeerError::Connection(e.to_string()))
+        };
+        match head {
+            Some(head) => tokio::time::timeout(head, attempt).await.map_err(|_| {
                 PeerError::Connection(format!("no response within {}s", head.as_secs()))
             })?,
-            None => response.await,
-        };
-        response.map_err(|e| PeerError::Connection(e.to_string()))
+            None => attempt.await,
+        }
     }
 
     /// A sender on an open connection: the one there is, if it is still

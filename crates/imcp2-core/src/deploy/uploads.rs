@@ -180,6 +180,9 @@ struct State {
     /// or heard were deployed: kept while a copy may live elsewhere, for a
     /// holder that asks ([`Uploads::state_of`]).
     taken: HashMap<String, Taken>,
+    /// The uploads whose running deploy is to be handed back, not used up,
+    /// when it ends ([`Uploads::hand_back_when_ended`]).
+    handing_back: HashSet<String>,
 }
 
 /// What became of an upload taken for a deploy here, or deployed elsewhere.
@@ -461,10 +464,16 @@ impl Drop for TakenUpload {
         // An upload with copies elsewhere: what became of it is remembered,
         // for the holders that ask, and they are told.
         if self.holders.len() > 1 {
-            let by_stop = self.store.stopping.is_cancelled();
-            let until = Instant::now() + UPLOAD_TTL;
-            let taken = if by_stop { Taken::HandedBack { until } } else { Taken::Done { until } };
-            self.store.state().taken.insert(self.key.clone(), taken);
+            let by_stop = {
+                let mut state = self.store.state();
+                let by_stop =
+                    state.handing_back.remove(&self.key) || self.store.stopping.is_cancelled();
+                let until = Instant::now() + UPLOAD_TTL;
+                let taken =
+                    if by_stop { Taken::HandedBack { until } } else { Taken::Done { until } };
+                state.taken.insert(self.key.clone(), taken);
+                by_stop
+            };
             if let Some(events) = self.store.events.get() {
                 events.ended(&self.key, &self.holders, by_stop);
             }
@@ -870,6 +879,7 @@ impl Uploads {
     ) -> Result<Admitted, ReceiveError> {
         let limits = self.inner.limits;
         let upload_id = upload_key.to_string();
+        let mut superseded = Vec::new();
         let (receiving, making_way) = self.locked(|state, lapsed| {
             if self.inner.stopping.is_cancelled() {
                 tracing::info!("upload refused: the server is stopping");
@@ -926,6 +936,17 @@ impl Uploads {
                 return Err(ReceiveError::Full);
             }
             let mut making_way = std::mem::take(lapsed);
+            // A replaced upload with copies elsewhere is over, as a deployed
+            // one is: remembered so, for its holders that ask, and they are
+            // told, so that no copy of it deploys the superseded bundle.
+            for id in &replaced {
+                let holders = state.uploads.get(id).map(|u| u.holders.clone()).unwrap_or_default();
+                if holders.len() > 1 {
+                    let until = Instant::now() + UPLOAD_TTL;
+                    state.taken.insert(id.clone(), Taken::Done { until });
+                    superseded.push((id.clone(), holders));
+                }
+            }
             making_way
                 .extend(replaced.iter().filter_map(|id| remove_upload(&self.inner, state, id)));
             state.bytes += reserved;
@@ -940,6 +961,11 @@ impl Uploads {
             };
             Ok((receiving, MakingWay(making_way)))
         })?;
+        if let Some(events) = self.inner.events.get() {
+            for (key, holders) in &superseded {
+                events.ended(key, holders, false);
+            }
+        }
         Ok(Admitted { uploads: self.clone(), upload_id, receiving, making_way })
     }
 }
@@ -1211,6 +1237,22 @@ impl Uploads {
             }
             leaving.extend(remove_upload(&self.inner, state, key));
             true
+        })
+    }
+
+    /// Hand the upload `upload_id` back, rather than use it up, when the
+    /// deploy running it here ends: that deploy is being interrupted for a
+    /// reason that is not the client's (the node relaying it is stopping), so
+    /// its copies may deploy it again, as after this node's own stop. False
+    /// when no deploy of it runs here.
+    pub fn hand_back_when_ended(&self, upload_id: &str) -> bool {
+        let key = upload_key(upload_id);
+        self.locked(|state, _| {
+            let running = matches!(state.taken.get(key), Some(Taken::Running));
+            if running {
+                state.handing_back.insert(key.to_string());
+            }
+            running
         })
     }
 
@@ -1629,6 +1671,36 @@ pub(crate) mod tests {
                 format!("done {} a,b,c", &key[..4]),
                 format!("taken {} a,b,c", &running[..4]),
                 format!("handed back {} a,b,c", &running[..4]),
+            ]
+        );
+    }
+
+    // An upload with copies that a newer one of its session replaces is
+    // over, as a deployed one is: remembered as done, and its holders are
+    // told, so that no copy of it deploys the superseded bundle. A running
+    // deploy marked to be handed back (its relay stopping) ends handed back.
+    #[tokio::test]
+    async fn a_replaced_upload_is_over_and_a_relay_stop_hands_back() {
+        let (_dir, uploads) = store(limits(1 << 20, 1 << 20));
+        let told = Arc::new(Told::default());
+        uploads.observed_by(told.clone());
+        let first = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
+        uploads.set_holders(&first, holders());
+        let second = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
+        assert_eq!(uploads.state_of(&first), HolderState::Done);
+        assert_eq!(*told.0.lock().unwrap(), [format!("done {} a,b,c", &first[..4])]);
+
+        uploads.set_holders(&second, holders());
+        assert!(!uploads.hand_back_when_ended(&second), "no deploy of it runs yet");
+        let taken = uploads.take(&second, "s").await.unwrap();
+        assert!(uploads.hand_back_when_ended(&format!("a.b.c.{second}")));
+        drop(taken);
+        assert_eq!(uploads.state_of(&second), HolderState::HandedBack);
+        assert_eq!(
+            told.0.lock().unwrap()[1..],
+            [
+                format!("taken {} a,b,c", &second[..4]),
+                format!("handed back {} a,b,c", &second[..4])
             ]
         );
     }
