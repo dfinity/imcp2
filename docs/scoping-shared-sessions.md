@@ -424,7 +424,8 @@ a refused caller writes nothing at all.
 3. Already consumed: the same `exchange_id` → `Ok(record)`; another → `AlreadyConsumed`. **No
    window applies here.** The outcome of an exchange is fixed once it happened, so a slow retry from
    any node gets the same record, and so the same token.
-4. `now > created + CONSUME_WINDOW` (300 s, canister clock) → `CodeExpired`.
+4. `now > created + CONSUME_WINDOW` (300 s, canister clock), or the record was created before the
+   consume fence a detected snapshot load raised (`created < consume_fence_at`) → `CodeExpired`.
 5. Consume: assign the next feed position, record `consumed_by = exchange_id` and `consumed_at =
    now`, set `last_active = now` (the exchange is the session's first use, and the time its tokens
    carry, so a node that has not reported the session yet judges its age as the canister does,
@@ -775,6 +776,8 @@ count, and none of it is part of a snapshot.
     detected at the same instant (the in-process double's clock can stand still). Epochs are thus
     nanosecond-sized, about 1.8 × 10¹⁸;
   - `idle_floor_at = max(floor, now)`;
+  - `consume_fence_at = max(fence, now)`: an unconsumed record created before it is no longer
+    consumed (its code may have been exchanged in the state the load rewound);
   - `restores_detected += 1`;
   - the watermark to the counter.
 
@@ -820,7 +823,7 @@ is **no `pre_upgrade`** and upgrade cost does not grow with the number of sessio
 | Id | Structure | Contents |
 |---|---|---|
 | 0 | cell | `StoredConfig` |
-| 1 | cell | `Header`: schema, feed head, epoch, restore watermark and the history's canister, idle floor, key-checks version, last purge, counters |
+| 1 | cell | `Header`: schema, feed head, epoch, restore watermark and the history's canister, idle floor, consume fence, key-checks version, last purge, counters |
 | 2 | map | record key → `Rec`: `Live{seq, op_id, code_lock, consumed{by, at}, created, grant_exp, last_active, opened_by, sealed}` or `Tomb{seq, deleted_at, grant_exp, reason}` |
 | 3 | map | `seq` → key: the feed (consumed records and tombstones only) |
 | 4 | map | `grant_exp ‖ key` of every live record |
@@ -1772,11 +1775,15 @@ runs the planned one across four servers (11).
      valid, so this is hygiene only. A code consumed after the snapshot is unconsumed again.
      Usually that is moot: by the time a load is done, its 300 s consume window and the node's
      120 s code lifetime have passed. A snapshot taken minutes before the load leaves a window,
-     though: a client holding the code and its PKCE verifier can exchange it again while it is
-     valid, and an exchange the node's cache no longer answers records a new consumption time, so
-     it mints a second, different token for the same session (the first, from before the load,
-     is valid as well). Only that client can do it, and both tokens are bound to the session the
-     load kept.
+     though, until the load is detected: a client holding the code and its PKCE verifier can
+     exchange it again while it is valid, and an exchange the node's cache no longer answers
+     records a new consumption time, so it mints a second, different token for the same session.
+     Only that client can do it, and the token is bound to the session the load kept. Once the
+     load is detected, the consume fence refuses every record created before it (`CodeExpired`,
+     "code expired" to the client): the record stays unconsumed and is abandoned, a token minted
+     from it before the load gets 401, and the client signs in again. With the runbook's in-place
+     upgrade the load is detected within the first rounds after the start, and a sign-in begun
+     between the load and its detection restarts once.
    - **No active user is idle-purged.** A timer run idle-purges only after a successful probe, the
      first of which raises the floor, and the floor gives every session a full timeout. Eviction
      at a cap waits for a recent probe, and the snapshot's own is too old for that, unless the
