@@ -101,7 +101,7 @@ These were settled before the design.
 
 | # | Decision | Why | As built |
 |---|---|---|---|
-| D1 | **Granted sessions are canister records.** The sealed record (`RecordPayload`: sid, S, grant expiry, access level) is stored once at redeem and never rewritten. Every node mirrors the consumed records through the change feed, treats its mirror as the existence authority, decrypts a record on first use, and reads through on a miss. | The put/get-and-sync model asked for. S exists only sealed (canister and mirrors) or in a node's RAM. | Canister: `State::put_session` is create-only. Mirror: `Mirror` (6.2). Sync loop: `sync.rs` (6.3). |
+| D1 | **Granted sessions are canister records.** The sealed record (`RecordPayload`: sid, S, grant expiry, access level) is stored once at redeem and never rewritten. Every node mirrors the consumed records through the change feed, opening each to check it, treats its mirror as the existence authority, keeps a session's S from its first use there, and reads through on a miss. | The put/get-and-sync model asked for. S exists only sealed (canister and mirrors) or in a node's RAM. | Canister: `State::put_session` is create-only. Mirror: `Mirror` (6.2). Sync loop: `sync.rs` (6.3). |
 | D2 | **Self-contained credentials.** The cookie, code and token are sealed. The code and the token are bound to S (`code_proof`, `at_bind`), so the deployment key alone cannot forge a usable one. The DCR `client_id` is self-describing and unsealed. | Register and authorize, both unauthenticated, make no canister call. The short hops have no replication lag. | `seal`, `codec`, `dcr` (3). |
 | D3 | **Two awaited updates per sign-in.** `put_session` at redeem fails closed: no code is issued without a durable record. `consume_code` at `/oauth/token` gives single use through consensus, checks the code proof and returns the record. A record enters the feed only when its code is consumed. | Only single use and durability need consensus. Abandoned sign-ins never reach a mirror. | Canister: `State::put_session`, `State::consume_code`. Flow: `shared_flow::redeem`, `shared_flow::token` (7). |
 | D4 | **Queries are hints.** A query answer (from `get_sessions_non_replicated` or `list_changes_non_replicated`) can add an AEAD-valid, consumed record to a mirror, but **never removes anything**, and never revives a key whose deletion the node has read from an update (its final tombstone refuses the record): a stale replica can delay a deletion until the next replicated read, never undo it. Only replicated reads (`get_sessions` and `list_changes`, update calls) delete, move the cursor, start a resync, or justify a 401. | A query answer comes from one replica and is not certified. A sealed record cannot be forged; a tombstone or an absence can. | `Mirror::upsert` refuses a record under a final tombstone; only `Mirror::apply_final_tombstone` deletes. `Inner::poll_once` only adds; `Inner::replicated_fetch` alone deletes (6.3). |
@@ -742,8 +742,16 @@ count, and none of it is part of a snapshot.
   break the probe. A failed probe (the call fails, or the reply does not decode) changes no state,
   and it skips the idle phase of that run (4.6); the next run retries.
 - **Examination** (`State::observe_history`):
-  - a count not ahead of the watermark changes nothing (an overtaken reply, or a renaming that
-    reset the count);
+  - a count equal to the watermark changes nothing;
+  - **a count behind the watermark counts as a load** (`History::loaded_since`). Under one canister
+    id the count never falls, so the state now runs on another canister's history: it was moved
+    there by a snapshot loaded from another canister, or by a renaming in a canister migration onto
+    an id with fewer changes (the renamed canister continues that id's count). `check_restore`
+    runs as below, with that lower count as the counter: the epoch still moves on, every node
+    resyncs, and the watermark restarts at the lower count. Were it ignored, every later load there
+    would pass unseen until the count passed the old watermark. A reply overtaken by a later
+    probe's (purge runs can overlap), with a change between the two, counts as a load too, at the
+    price of one needless resync;
   - an unseen watermark counts a load only after the code's latest install or reinstall
     (`History::loaded_since_install`): earlier changes belong to previous installs. A fresh install
     starts there, but so does every snapshot taken before the first probe succeeded, and loading
@@ -753,9 +761,9 @@ count, and none of it is part of a snapshot.
   - otherwise (upgrades, controllers changes) the watermark just moves past them, so they cost no
     resync.
 - **`check_restore`** sets:
-  - `epoch = max(epoch + 1, counter)`. The count is not in the snapshot and only grows, so loading
-    the same snapshot twice still yields a new epoch, which a node that synced the first one would
-    otherwise never notice;
+  - `epoch = max(epoch + 1, counter)`. The count is not in the snapshot and, under one canister id,
+    only grows, so loading the same snapshot twice still yields a new epoch, which a node that
+    synced the first one would otherwise never notice;
   - `idle_floor_at = max(floor, now)`;
   - `restores_detected += 1`;
   - the watermark to the counter.
@@ -1047,8 +1055,14 @@ Rules the mirror enforces:
   writes through `Mirror::upsert_since`, `Mirror::apply_final_tombstone_since` or
   `Mirror::negative_insert_since`, which refuse the write if a resync ran meanwhile. Such an answer
   may describe the state a snapshot load discarded, and no later replicated page would correct it.
-- **No plaintext secret.** S is opened only when a session is used, so a memory dump of a node that
-  never served a session yields nothing without the keyring. `Debug` prints lengths only.
+- **No plaintext secret in an entry.** It holds S sealed, and its `VerifiedClaims` keep `at_bind`,
+  a one-way HKDF of S. S is decrypted, into a buffer zeroized on drop, whenever a record is checked:
+  by the sync loop for every `Live` it mirrors, whichever server the session belongs to
+  (`Inner::mirror_live`), and on the request path (redeem, token exchange, resolution: 7, 6.4).
+  Only adoption keeps S, in that server's `Identities`, until the grant expires, a tombstone
+  removes it, the cache evicts it at its cap, or the process ends. A memory dump of a node
+  therefore holds the adopted sessions' S, any S caught mid-check, and the keyring, which opens
+  every mirrored record (9.2). `Debug` prints lengths only.
 - **`SingleFlight`.** Concurrent requests for one key share one canister call. It is
   cancellation-safe: a waiter takes over from a dropped leader, and the last caller out removes the
   flight.
@@ -1694,12 +1708,16 @@ old kid stays readable while every node still holds that kid, and records live a
 **Emergency, kid k leaked:**
 
 1. `admin_set_key_check` with kid n's line.
-2. Deploy `n:Kn,k:Kk` and confirm Verified.
+2. Deploy `n:Kn` ahead of the current keyring, k and any other kid still in use included
+   (`3:K3,2:K2,1:K1` when kid 2 leaks during a planned rotation), and confirm Verified. A kid
+   dropped before its retirement turns its values into 503s (`missing_key`).
 3. `admin_retire_kid(record { kid = k })`. Within about 35 s (a poll, the debounced replicated
    fetch, then `get_key_checks`; 6.3), every node answers 401 to every kid-k value (`retired_kid`),
    and clients re-authorize under kid n.
 4. `admin_purge_sessions{kid = k}` tombstones the kid-k records (envelope byte 2).
-5. Deploy `n:Kn`.
+5. Deploy the keyring without k: `n:Kn`, and any kid still in use that did not leak.
+
+A key that leaked with a host leaked its whole keyring: steps 3 to 5 then apply to every kid in it.
 
 **Residual:** any S already extracted stays valid at II until its grant expires.
 

@@ -51,8 +51,9 @@ or an owner can settle: a measurement, an ownership decision, a threshold.
   `kid:base64` entries. The canister never sees inside a record. It publishes one **key check**
   per kid, and a node seals only under a kid whose check matches its own key (`Verified`).
 - **Each node has its own identity** (a PEM), which must be on the canister's allow-list
-  (`authorized`, at most 32 principals). Only controllers can call the `admin_*` methods. Nodes
-  cannot delete anything.
+  (`authorized`, at most 32 principals). Only controllers can call the `admin_*` methods. A node
+  cannot ask for a deletion, but once the idle timeout is lowered, its `put_session` at a capacity
+  cap can evict an idle session, whichever node opened it (6.2). So can a stolen identity (8.6).
 - **Trouble answers 503, not 401.** An outage, replication lag, key drift or a newer format gets
   `503` with `Retry-After: 5`: at `/mcp` the body `{"error":"temporarily_unavailable"}` and no
   `WWW-Authenticate`, so MCP clients retry rather than sign in again. Only an authoritative fact
@@ -620,9 +621,14 @@ nothing.
 - "Every node" below then means the nodes you trust (with a single host, rebuild it before step
   2). The host rejoins only rebuilt from a clean image, with a new identity (8.6, step 4) and the
   keyring of that moment.
+- **The host held the whole keyring,** so every kid in it leaked, not just one: treat each of them
+  as kid `k` in steps 3 to 5.
 
 1. **Publish kid n's check:** `admin_set_key_check` with kid n's line, as is (4.3).
-2. **Deploy `n:Kn,k:Kk`** to every node, and confirm `verified` on kid n everywhere (4.4).
+2. **Deploy `n:Kn` ahead of the current keyring** to every node, kid k and every other kid it holds
+   included: `n:Kn,k:Kk`, or `3:K3,2:K2,1:K1` if kid 2 leaks while 4.5 waits out kid 1. Confirm
+   `verified` on kid n everywhere (4.4). A node that drops a kid before it is retired answers 503
+   (`missing_key`) to every value still sealed under it, instead of serving it.
 3. **Retire kid k:** `admin_retire_kid` with `(record { kid = k : nat8 })`.
    - Within about 35 s, every node answers 401 to every value sealed under kid k (reason
      `retired_kid`). That is a poll (1 s) seeing the key-checks version move, the replicated
@@ -638,8 +644,12 @@ nothing.
              created_to = variant { Any } })
    ```
 
-   This tombstones every record sealed under kid k.
-5. **Deploy `n:Kn`.**
+   This tombstones every record sealed under kid k. With several leaked kids, purge them one at a
+   time: a purge started while another runs is refused (`PurgeInProgress`), so wait for
+   `purge_job.done` in `get_status` before the next.
+5. **Deploy the keyring without kid k:** `n:Kn`, followed by any kid still in use that did not
+   leak. In step 2's example that is `3:K3,1:K1`, and kid 1 leaves when its 31 days are up, as in
+   4.5, step 4: deploy `3:K3`, then retire kid 1.
 
 **Residual risk:** a session key S already extracted with the leaked key stays valid at Internet
 Identity until its grant expires (at most 30 days). imcp2 cannot revoke it.
@@ -716,13 +726,16 @@ With several nodes:
   by the install. Each file is one JSON object keyed by client id:
 
   ```sh
-  jq -s 'add' node-a.json node-b.json > oauth-clients.json
+  jq -s 'add' node-a.json node-b.json > oauth-clients.json || rm -f oauth-clients.json
   # On every node: imcp2 reads the file at start. A restart signs no one out now.
   sudo systemctl stop imcp2
   sudo install -m 600 -o ec2-user -g ec2-user oauth-clients.json /var/lib/imcp2/oauth-clients.json
   sudo systemctl start imcp2
   ```
 
+  - **A failed merge leaves no file,** so the install fails and the node starts again on the file
+    it had. An empty one would start it with no legacy clients (`could not parse …; starting with
+    no clients`).
   - **The 10 000 cap** applies when a client registers, by evicting the least recently used. With
     sharing on, nothing registers into the file, so the union is kept whole.
   - **Staging has one host,** so there is nothing to merge there.
@@ -1049,9 +1062,9 @@ themselves. Their logs say `fetching the session feed failed` (warn) meanwhile; 
 **Fix either one** by topping up. Anyone can, no controller needed:
 
 ```sh
-icp canister top-up <CANISTER_ID> --amount 20t -n ic   # from your cycles ledger balance
-icp cycles mint --cycles 20t -n ic                      # first, to mint that balance from ICP
-icp canister status <CANISTER_ID> -n ic                 # as a controller: the new Cycles
+icp cycles balance -n ic        # below 20 T? first: icp cycles mint --cycles 20t -n ic (from ICP)
+icp canister top-up <CANISTER_ID> --amount 20t -n ic   # from that cycles ledger balance
+icp canister status <CANISTER_ID> -n ic                # as a controller: the new Cycles
 ```
 
 A frozen canister unfreezes once its balance is back above the threshold. Nodes see `up` return
@@ -1345,18 +1358,29 @@ Steps:
 3. **Load it, and set the allow-list before the canister runs anything.** Upgrade the stopped,
    restored canister in place to the module it now runs, with an `Upgrade` patch for
    `authorized`. That replaces the snapshot's allow-list before the first message, and re-arms the
-   purge timer with a run scheduled at once, which a load alone does not:
+   purge timer with a run scheduled at once, which a load alone does not. Both blocks run in a
+   fail-fast subshell (`set -e`): the first command that fails ends it, so nothing after it runs,
+   even when pasted whole. First stop and load:
 
    ```sh
-   icp canister stop <CANISTER_ID> -n ic
-   icp canister snapshot restore <CANISTER_ID> <SNAPSHOT_ID> -n ic
-   icp canister status <CANISTER_ID> -n ic --public   # Module hash: the snapshot's release
-   # That release's module, checked against its digest and against the hash above:
-   gh release download <TAG> --repo dfinity/imcp2 --pattern 'imcp2-session-canister.wasm.gz*'
-   sha256sum --check imcp2-session-canister.wasm.gz.sha256
-   icp canister install <CANISTER_ID> -n ic --mode upgrade --wasm imcp2-session-canister.wasm.gz \
-     --args '(variant { Upgrade = opt record { authorized = opt vec { <ALLOW_LIST> } } })'
-   icp canister start <CANISTER_ID> -n ic
+   ( set -e
+     icp canister stop <CANISTER_ID> -n ic
+     icp canister snapshot restore <CANISTER_ID> <SNAPSHOT_ID> -n ic
+     icp canister status <CANISTER_ID> -n ic --public )
+   ```
+
+   Go on only if it printed the status, and its *Module hash* is the one step 1 noted (*Module
+   before*). Then fetch that release's module, check its digest, upgrade, and only then start,
+   never with the snapshot's allow-list:
+
+   ```sh
+   ( set -e
+     gh release download <TAG> --repo dfinity/imcp2 --pattern 'imcp2-session-canister.wasm.gz*' \
+       --clobber
+     sha256sum --check imcp2-session-canister.wasm.gz.sha256
+     icp canister install <CANISTER_ID> -n ic --mode upgrade --wasm imcp2-session-canister.wasm.gz \
+       --args '(variant { Upgrade = opt record { authorized = opt vec { <ALLOW_LIST> } } })'
+     icp canister start <CANISTER_ID> -n ic )
    ```
 
    - **`<ALLOW_LIST>`:** the list the latest entry since `T_snap` that set `authorized` sent (step
@@ -1374,10 +1398,11 @@ Steps:
        matters is the end: restore the list only once every revocation purge is `done` (step 5).
      - Without revocations, the plain list is enough.
    - **`install_code` may be rate limited** right after the restore (`Canister … is rate limited
-     because it executed too many instructions in the previous install_code messages`): retry
-     after a few minutes, with the canister still stopped. Rehearsed on a local icp network: icp
-     runs the upgrade although the module is the same, `post_upgrade` applies the patch before
-     the start, and the first run after the start detects the load.
+     because it executed too many instructions in the previous install_code messages`). The
+     subshell then ends before the start, so the canister stays stopped: run the second block
+     again after a few minutes (`--clobber` lets it download again). Rehearsed on a local icp
+     network: icp runs the upgrade although the module is the same, `post_upgrade` applies the
+     patch before the start, and the first run after the start detects the load.
    - Record this install in the incident notes as an admin-journal entry (2.3).
 4. **Check that the first run probed the history:** `get_status` shows the new `epoch` (step 6).
    - That run's history probe sees the `load_snapshot` change. It sets
