@@ -92,7 +92,7 @@ type ConsumeCodeErrorCase = variant {
   BadProof;                     // the record stays unconsumed
   NotFound;
   Deleted;
-  CodeExpired;                  // past the consume window
+  CodeExpired;                  // past the consume window, or stored before a detected snapshot load
 };
 type ConsumeCodeError = record { err_code : nat64; err_case : opt ConsumeCodeErrorCase; err_str : text };
 type ConsumeCodeResult = variant { Ok : SessionRecord; Err : ConsumeCodeError };

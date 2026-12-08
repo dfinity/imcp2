@@ -38,7 +38,9 @@ pub mod error_code {
     /// `consume_code`: no record has this key (never stored, abandoned, or
     /// expired).
     pub const NOT_FOUND: u64 = 22;
-    /// `consume_code`: the record is past its consume window.
+    /// `consume_code`: the record is past its consume window, or was stored
+    /// before the last snapshot load the canister detected (its code may have
+    /// been exchanged already, in the state the load rewound).
     pub const CODE_EXPIRED: u64 = 23;
     /// `admin_purge_sessions`: another purge job is still running.
     /// `put_session`: the running purge job's filter matches the new session,

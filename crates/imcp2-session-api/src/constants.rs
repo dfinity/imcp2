@@ -91,7 +91,8 @@ pub const CODE_TTL: u64 = 120;
 pub const CLOCK_SKEW: u64 = 60;
 
 /// `consume_code` is refused after `created_at + CONSUME_WINDOW` (canister
-/// clock). It must outlast any code a backend still accepts. A backend accepts
+/// clock), and for a record stored before the last snapshot load the canister
+/// detected. The window must outlast any code a backend still accepts. A backend accepts
 /// a code until [`CODE_TTL`] past its record's `created_at` by its own clock,
 /// with [`CLOCK_SKEW`] of tolerance, and that clock may itself lag IC time by
 /// [`CLOCK_SKEW`]: the last consume starts by `created_at + CODE_TTL + 2 ×
