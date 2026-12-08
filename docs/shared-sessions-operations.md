@@ -103,8 +103,8 @@ or an owner can settle: a measurement, an ownership decision, a threshold.
   would print. With `IMCP2_SHARED_CANISTER_ID` unset it says so and exits 0; any argument but
   `--help` (or `-h`) exits 2.
   The staging deploy runs it with the new binary before installing anything (5.2). On a host, as
-  root, with the files the drop-in names, and from a root-owned copy of the binary (2.2, *Running
-  the binary as root*):
+  root, with the files the drop-in names, and from a root-owned copy of the binary, which exists
+  only if it matched the last deploy's digest (2.2, *Running the binary as root*):
 
   ```sh
   sudo env -i IMCP2_SHARED_CANISTER_ID=<CANISTER_ID> \
@@ -163,16 +163,21 @@ Environment=IMCP2_SHARED_KEYS_FILE=%d/keys IMCP2_SHARED_IDENTITY_PEM_FILE=%d/ide
   the deploy user, which is also the user the internet-facing service runs as: a compromised
   service could replace it, and root would then run its code with the keys readable. So root runs
   only a root-owned copy whose digest is the one the last deploy logged
-  (`>> shipping binary (sha256 …)`, in that run's log):
+  (`>> shipping binary (sha256 …)`, in that run's log), `<DIGEST>` below:
 
   ```sh
   sudo install -m 700 -o root -g root /opt/imcp2/imcp2 /root/imcp2
-  sudo sha256sum /root/imcp2      # must equal the digest the last deploy logged; else stop
+  echo '<DIGEST>  /root/imcp2' | sudo sha256sum --check --strict || sudo rm -f /root/imcp2
   ```
 
-  Taking the copy first and checking it after closes the window: whatever was swapped in before
-  the copy fails the digest. Remove it afterwards with `sudo rm /root/imcp2`, or leave it for the
-  next check (the next deploy changes the digest, so copy and check again then).
+  The comparison is the gate. `sha256sum` prints `/root/imcp2: OK`; on any other digest it prints
+  `FAILED` and the copy is removed, so every command of this runbook that runs `/root/imcp2` fails
+  (`No such file or directory`) instead of running it, even when pasted in one block with these two
+  lines. Then stop, and find out why: a deploy you did not count (use its digest), or a replaced
+  binary, which means a compromised service ([8.6](#86-stolen-node-identity)). Taking the copy first
+  and checking it after closes the window: whatever was swapped in before the copy fails the digest.
+  Remove it afterwards with `sudo rm /root/imcp2`, or leave it for the next check (the next deploy
+  changes the digest, so copy and check again then).
 - **The credentials are read when the service starts.** After changing either file, check it with
   the command of 2.1, and restart only if that passes (a restart onto a bad file is an exit loop):
 
@@ -484,7 +489,7 @@ sudo install -m 600 -o root -g root keys.txt /etc/imcp2/keys
 sudo install -m 600 -o root -g root node-<NAME>.pem /etc/imcp2/identity.pem   # identity: once per node
 shred -u keys.txt node-<NAME>.pem
 sudo install -m 700 -o root -g root /opt/imcp2/imcp2 /root/imcp2
-sudo sha256sum /root/imcp2                 # the digest the last deploy logged (2.2)
+echo '<DIGEST>  /root/imcp2' | sudo sha256sum --check --strict || sudo rm -f /root/imcp2   # 2.2
 sudo env -i IMCP2_SHARED_CANISTER_ID=<CANISTER_ID> \
   IMCP2_SHARED_KEYS_FILE=/etc/imcp2/keys \
   IMCP2_SHARED_IDENTITY_PEM_FILE=/etc/imcp2/identity.pem \
@@ -493,6 +498,9 @@ sudo env -i IMCP2_SHARED_CANISTER_ID=<CANISTER_ID> \
 curl -s http://127.0.0.1:8000/metrics | grep '^imcp2_shared_key_info'
 ```
 
+- **The digest line** is the gate of 2.2: `<DIGEST>` is the one the last deploy logged. On a
+  mismatch it removes the copy, so the check cannot run, imcp2 is not restarted, and root runs
+  nothing the service user could have swapped in. Stop there (2.2).
 - **The check** prints the node's principal and the keyring's kids and fingerprints, or exits 1
   with the `Error:` line a start would print (2.1). Fix the file before restarting: the credentials
   are read at start, and a restart onto a bad one is an exit loop.
@@ -507,10 +515,13 @@ curl -s http://127.0.0.1:8000/metrics | grep '^imcp2_shared_key_info'
 ### 4.3 Publish the key check
 
 The key check of a kid is `HKDF-SHA256(key, info = "imcp2/keycheck/v1")`, first 16 bytes. It is
-public: it reveals nothing about the key. Print it on a host that holds the keyring, with the
-root-owned copy of the binary (2.2, *Running the binary as root*):
+public: it reveals nothing about the key. Print it on a host that holds the keyring, with a
+root-owned copy of the binary checked against the last deploy's digest (2.2, *Running the binary
+as root*); on a mismatch the copy is removed and the last line runs nothing:
 
 ```sh
+sudo install -m 700 -o root -g root /opt/imcp2/imcp2 /root/imcp2
+echo '<DIGEST>  /root/imcp2' | sudo sha256sum --check --strict || sudo rm -f /root/imcp2   # 2.2
 sudo env IMCP2_SHARED_KEYS_FILE=/etc/imcp2/keys /root/imcp2 shared-key-check
 ```
 
@@ -600,6 +611,16 @@ record lives longer than 31 days.
 
 Use this when kid `k` has leaked. Pick a new, never-used kid `n` with a fresh key `Kn` (4.1).
 
+**If the key leaked with a host,** isolate that host before step 1. Whoever controls it gets every
+credential deployed to it later, `Kn` included, and a new node identity on the same host changes
+nothing.
+
+- Take it out of the load balancer, and shut it down or cut it off the network.
+- Remove its identity from the allow-list ([8.6](#86-stolen-node-identity), step 1).
+- "Every node" below then means the nodes you trust (with a single host, rebuild it before step
+  2). The host rejoins only rebuilt from a clean image, with a new identity (8.6, step 4) and the
+  keyring of that moment.
+
 1. **Publish kid n's check:** `admin_set_key_check` with kid n's line, as is (4.3).
 2. **Deploy `n:Kn,k:Kk`** to every node, and confirm `verified` on kid n everywhere (4.4).
 3. **Retire kid k:** `admin_retire_kid` with `(record { kid = k : nat8 })`.
@@ -623,8 +644,8 @@ Use this when kid `k` has leaked. Pick a new, never-used kid `n` with a fresh ke
 **Residual risk:** a session key S already extracted with the leaked key stays valid at Internet
 Identity until its grant expires (at most 30 days). imcp2 cannot revoke it.
 
-If the key leaked with a host, the node's identity leaked too: also follow
-[8.6](#86-stolen-node-identity).
+If the key leaked with a host, the node's identity leaked too: also follow the rest of
+[8.6](#86-stolen-node-identity) (its step 1 is done above).
 
 ## 5. Enabling, disabling and rolling back imcp2
 
@@ -707,6 +728,18 @@ With several nodes:
   - **Staging has one host,** so there is nothing to merge there.
 
 ### 5.3 Disable
+
+**With several nodes, change the load balancer first.** With sharing off, a node keeps its
+sign-ins in its own memory again, as before sharing: a connect, code, token or session it issued,
+and a client that registers with it (in its own `oauth-clients.json`), work on that node only. And
+it no longer routes `/ready/shared` (404, [9.3](#93-readyshared)). Before step 1:
+
+- send every hop of a client (`/oauth/register` through `/mcp`) to the same node: restore
+  affinity on the OAuth and MCP routes, or route them to a single upstream;
+- replace the `/ready/shared` upstream check of 5.2 with the one you used before sharing. Left in
+  place, it marks every node down once the redeploy turns sharing off.
+
+Staging has one host, so neither applies there.
 
 1. Delete (or empty) the `IMCP2_SHARED_CANISTER_ID` variable of `staging`.
 2. Redeploy as in 5.2. `deploy.sh` runs no `shared-config-check` (there is nothing to check),
@@ -918,11 +951,21 @@ never gain cases.
 
 **Deploy the previous release** with the workflow (deploy mode, the previous tag). It installs the
 previous module with `--mode upgrade`, and stable layouts are append-only, so the older code reads
-the newer state.
+the newer state. Two kinds of release cannot be rolled back that way; roll forward with a fix
+instead:
 
-- **Exception: a release that migrated the stable schema.** The older module refuses memory of a
-  schema it does not know. The upgrade fails, and the canister is started again on the newer
-  module. Roll forward with a fix instead.
+- **A release that added to the interface.** Before an upgrade, icp checks that the new module's
+  interface (its `candid:service`) is a subtype of the installed one's. The interface only grows
+  (7.1), so going back fails that check whenever the installed release added a method or a variant
+  case to an argument: `Method <name> is only in the expected type`, say. The workflow runs icp with
+  no terminal and no `--yes`, so icp refuses rather than asks. Compare the two releases'
+  `imcp2_session.did` before dispatching. Do not force it with `--yes` by hand: calls to what the
+  older module lacks would then fail.
+- **A release that migrated the stable schema.** The older module refuses memory of a schema it
+  does not know, and the upgrade fails.
+- **Either way the run fails after the stop and the snapshot:** the canister is started again on
+  the newer module, and the deploy snapshot now holds the state of that moment, on the newer
+  module, in place of the one taken before the last upgrade (8.10, *Which snapshot*).
 - **Never load a snapshot to roll back code.** A load rewinds the data too:
   - sessions created since the snapshot are lost;
   - admin changes made since the snapshot are undone.
@@ -947,8 +990,7 @@ What clients see, per condition:
 
 | Condition | register, authorize | redeem | token | `/mcp`, mirrored | `/mcp`, not mirrored |
 |---|---|---|---|---|---|
-| Canister stopped or down (upgrade windows too) | ok | "retry" | 503 (within 8 s) | ok | 503 |
-| Canister frozen (queries still work) | ok | "retry" | 503 | ok | ok via query; `up` = 0 within 6 min |
+| Canister stopped, frozen or down (upgrade windows too) | ok | "retry" | 503 (within 8 s) | ok | 503 |
 | Node not allow-listed, or started while the canister was down | authorize redirects with `temporarily_unavailable` | 503 | 503 | 503 | 503; not ready, so the load balancer skips it |
 | Wrong key on this node (`Mismatch` for one kid) | sealed under another verified kid; with none, authorize redirects with `temporarily_unavailable` | ok under another verified kid, else 503 | a code under the mismatched kid: 503; others ok | a token under the mismatched kid: 503 (`kid_drift`), never 401; others ok | the same |
 | Adopted-session cache full of active sessions | ok | ok | 503 | 503 if not adopted | 503 |
@@ -957,7 +999,8 @@ What clients see, per condition:
 
 Each row is a test in the code (`src/shared/failure_matrix.rs`, and the multi-instance suite
 through the real routers); the stopped canister was also checked against the real canister in
-PocketIC. "retry" and "couldn't save" are what the sign-in page shows: "Sign-in is briefly
+PocketIC. A frozen canister is in the first row: the IC rejects its queries as well as its updates
+(8.2). "retry" and "couldn't save" are what the sign-in page shows: "Sign-in is briefly
 unavailable…" before anything was spent, "We couldn't save your sign-in just now…" after.
 
 ### 8.1 Canister stopped or unreachable
@@ -981,6 +1024,7 @@ Also check whether a deploy run is in progress: it stops the canister on purpose
 **Fix:**
 
 - **Stopped outside a deploy:** `icp canister start <CANISTER_ID> -n ic`.
+- **Running, with `reject` outcomes on every node:** it may be frozen (8.2).
 - **Running but unreachable from every node:** suspect the subnet or the boundary nodes.
 - **Down on one node only:** see 8.3.
 
@@ -991,9 +1035,13 @@ themselves. Their logs say `fetching the session feed failed` (warn) meanwhile; 
 
 **Frozen:** the balance fell below the freezing threshold.
 
-- Updates fail and queries still work.
-- `imcp2_shared_up` drops to 0 within 6 minutes.
-- Sign-ins fail at redeem and token; `/mcp` keeps working through queries.
+- The IC rejects every call to it, queries included (`CanisterOutOfCycles`, IC0207: "unable to
+  process query calls because it's frozen"), so the nodes see what a stopped canister shows them
+  (8.1).
+- `imcp2_shared_up` drops to 0 within about 30 s, when the last query that answered is 30 s old;
+  the nodes stay ready.
+- Sign-ins fail at redeem and token; `/mcp` serves mirrored sessions, and answers 503 for the
+  others.
 - `icp canister status` shows the balance (*Cycles*) and the threshold.
 
 **Low cycles:** `max(imcp2_shared_canister_cycles)` is below 3 T.
@@ -1137,7 +1185,11 @@ small positive value is normal.
 It cannot consume other users' codes (it lacks their code proof), and it cannot read any session
 key (it lacks the keyring).
 
-**If the host itself was compromised,** the keyring leaked too: do [8.7](#87-leaked-key) as well.
+**If the host itself was compromised,** isolate it first: take it out of the load balancer, and
+shut it down or cut it off the network. Whoever controls it has the keyring too, and would get
+every credential deployed to it from now on. So after step 1, do [8.7](#87-leaked-key) as well,
+on the trusted nodes only (4.6 says how), and give step 4's identity to a rebuilt host, never to
+this one as it is.
 
 **Scope it** from `get_status` `callers`: per principal, `opened`, `consumed`, `last_seen_at`.
 
@@ -1160,6 +1212,7 @@ key (it lacks the keyring).
 3. **Check the cycle balance** (`icp canister status <CANISTER_ID> -n ic`, *Cycles*), and top it
    up if the flood drained it (8.2).
 4. **Give the node a new identity** (3.2): install the PEM (4.2), restart, and check `ready`.
+   After a host compromise, that is a host rebuilt from a clean image, with the rotated keyring.
 5. **If the keyring may leak later,** treat the records as copied. The emergency rotation (4.6)
    ends every session sealed under the current key in imcp2, but it does not revoke anything at
    Internet Identity: a copied record opened with a key that leaks later yields its session key S,
@@ -1216,8 +1269,8 @@ use it to roll back code (7.2).
   signs in again.
 - **Sessions purged or evicted after the snapshot come back** until they are purged again. A
   purge that revoked sessions (a stolen identity's, 8.6, or a leaked key's, 4.6) is undone too, so
-  step 5 replays it at once. For the rest their II grants were still valid, so this is hygiene
-  only.
+  step 5 replays it at once; one still running at the snapshot is undone in part, until it resumes
+  and finishes (step 2). For the rest their II grants were still valid, so this is hygiene only.
 - **Admin changes made after the snapshot are undone** until you replay them (steps 5 and 8).
 - **A key rotation finished after the snapshot drains every node** until its key checks and
   retirements are replayed (step 5). The load restores the snapshot's key list, in which a kid
@@ -1274,6 +1327,14 @@ Steps:
      canister refused the call), and runs `refused before the call` (2.3). They changed nothing.
    - **Skip** the `admin_update_config(record {})` runs of this procedure (step 4).
    - **Add** any admin call made by hand since `T_snap`.
+   - **Count a revocation purge still running at `T_snap`,** though its run started before. A
+     deploy takes its snapshot without waiting for `purge_job.done`, so the snapshot can hold a
+     job part-way: the load brings back the sessions it removed after `T_snap`, until the job,
+     which resumes from where the snapshot left it, reaches them again. One job runs at a time,
+     so only the last `admin_purge_sessions` run before `T_snap` that answered `Ok` can be such a
+     job, and the journal does not say when it finished. If it is a revocation purge, count it as
+     a revocation since `T_snap` for step 3, unless you saw it `done` before the snapshot was
+     taken. It needs no replay: step 5 waits for it.
    - **Split them:** step 5 replays the `admin_set_key_check` and `admin_retire_kid` entries and
      the **revocation purges** (`admin_purge_sessions` by `opened_by` for a stolen identity, 8.6, or
      by `kid` for a leaked key, 4.6); step 3 sets the allow-list; step 8 replays everything else
@@ -1301,7 +1362,8 @@ Steps:
    - **`<ALLOW_LIST>`:** the list the latest entry since `T_snap` that set `authorized` sent (step
      2), else the current one.
    - **Fence instead** when step 2 found revocations since `T_snap` (a removed identity, a
-     revocation purge, a retirement): give `authorized = opt vec {}`.
+     revocation purge, one running at `T_snap` included, a retirement): give
+     `authorized = opt vec {}`.
      - No node can then read anything from the canister, so none can learn a session the load
        brought back. Their mirrors still hold the tombstones of the revocations made before the
        load, so a revoked token keeps getting 401.
@@ -1329,11 +1391,13 @@ Steps:
      before the load fires.
 5. **Replay the key checks, retirements and revocation purges right away,** before the checks
    below: the `admin_set_key_check` and `admin_retire_kid` entries of step 2, oldest first, with
-   the same argument, and `tag` = the release now installed. They are idempotent. Then start the
-   revocation purges step 2 picked, one at a time (wait for `purge_job.done` in `get_status`
-   before the next). If step 3 fenced the canister, restore the allow-list last, once they are
-   done: `admin_update_config` with `(record { authorized = opt vec { … } })` and the list step 3
-   would have used (Appendix B).
+   the same argument, and `tag` = the release now installed. They are idempotent. A purge job the
+   snapshot held part-way resumes by itself (`get_status` shows `purge_job` with a `started_at`
+   before `T_snap` and `done = false`), and refuses a new purge with `PurgeInProgress` until it
+   is `done`: wait for it first. Then start the revocation purges step 2 picked, one at a time
+   (wait for `purge_job.done` in `get_status` before the next). If step 3 fenced the canister,
+   restore the allow-list last, once they are done: `admin_update_config` with
+   `(record { authorized = opt vec { … } })` and the list step 3 would have used (Appendix B).
    - **Until then, a key rotation finished since `T_snap` takes every node down.** The restored
      key list is the snapshot's, so a kid published since is `unpublished` in it. A node that
      holds no kid the snapshot verified has no sealing kid (4.1): at its next replicated fetch,

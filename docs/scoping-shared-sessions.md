@@ -1384,10 +1384,12 @@ can matter:
 - **`up`** (`Inner::up`) means an update-path call (any call but the two query twins) was answered
   within 360 s (`UP_UPDATE_WINDOW`, or `replicated_interval` + 60 s if that is longer), a query
   within 30 s (`UP_QUERY_WINDOW`, or two `poll_interval`s if that is longer), and a sealing kid
-  exists. This catches a frozen canister, whose queries still answer. It is reported as a metric
-  and in `/version`. The answers are stamped, and these windows measured, on the monotonic
-  `Pacer` (6.3), so a node whose clock steps back still drops `up` within its window of a canister
-  that stopped answering, and a stale answer never reads as new.
+  exists. A frozen canister rejects queries too (`CanisterOutOfCycles`), so the query window drops
+  `up` within 30 s, as for a stopped one; the update window catches a canister whose queries answer
+  while its updates do not. It is reported as a metric and in `/version`. The answers are stamped,
+  and these windows measured, on the monotonic `Pacer` (6.3), so a node whose clock steps back still
+  drops `up` within its window of a canister that stopped answering, and a stale answer never reads
+  as new.
 - **`ready()` is node-local** (`Inner::ready`): the initial replicated fetch completed since start,
   a Verified sealing kid exists, and the canister does not refuse this node's identity.
   - **A refusal needs both paths** (`Health::refused`): a query answered `Unauthorized` and the
@@ -1929,8 +1931,7 @@ replica, `a_stopped_canister_leaves_a_node_unavailable_not_broken` checks the fi
 
 | Condition | register / authorize | redeem | token | `/mcp`, mirrored | `/mcp`, not mirrored |
 |---|---|---|---|---|---|
-| Canister down or stopped (upgrade windows included) | ok | "retry" | 503 within 8 s | ok | 503 |
-| Canister frozen (queries still answer) | ok | "retry" | 503 | ok | ok through a query; `up = 0` within 6 min |
+| Canister down, stopped or frozen (upgrade windows included; a frozen canister rejects queries too) | ok | "retry" | 503 within 8 s | ok | 503 |
 | Node not authorized, or a fresh start while the canister is down | authorize → `temporarily_unavailable` | 503 | 503 | 503 | 503; not ready, so the load balancer skips the node |
 | Wrong key on this node (`Mismatch` for one kid) | seals under another Verified kid, else authorize → `temporarily_unavailable` | ok under another Verified kid, else 503 | a code under the mismatched kid: 503; others ok | a token under the mismatched kid: 503 (`kid_drift`), never 401; others ok | the same |
 | Lying query replica | | | | removals delayed up to 5 min; nothing removed early | positives AEAD- and binding-checked; negatives replicated |

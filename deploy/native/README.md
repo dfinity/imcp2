@@ -489,16 +489,22 @@ What else to know on the host:
   it runs and is not ready. A deploy checks both files before it restarts
   anything (above), but a file changed by hand is read only at the next start,
   so check it before restarting. As root, run only a root-owned copy whose digest
-  is the one the last deploy logged (runbook 2.2, *Running the binary as root*):
+  is `<digest>`, the one the last deploy logged in its `>> shipping binary` line
+  (runbook 2.2, *Running the binary as root*):
 
   ```sh
   sudo install -m 700 -o root -g root /opt/imcp2/imcp2 /root/imcp2
-  sudo sha256sum /root/imcp2          # must equal the last deploy's digest
+  echo '<digest>  /root/imcp2' | sudo sha256sum --check --strict || sudo rm -f /root/imcp2
   sudo env -i IMCP2_SHARED_CANISTER_ID=<canister id> \
     IMCP2_SHARED_KEYS_FILE=/etc/imcp2/keys \
     IMCP2_SHARED_IDENTITY_PEM_FILE=/etc/imcp2/identity.pem \
     /root/imcp2 shared-config-check && sudo systemctl restart imcp2
   ```
+
+  The comparison is the gate: on any other digest `sha256sum` prints `FAILED`
+  and the copy is removed, so the check fails (`No such file or directory`)
+  instead of running a binary the service user may have swapped in, and imcp2 is
+  not restarted. Stop there, and find out what replaced the binary.
 
 - **The check covers what the drop-in sets.** A setting you add in another file
   of `imcp2.service.d/` is not passed to it: add the variable to the command
@@ -507,7 +513,9 @@ What else to know on the host:
   Candid argument `admin_set_key_check` takes, with the fingerprint in a comment):
 
   ```sh
-  sudo env IMCP2_SHARED_KEYS_FILE=/etc/imcp2/keys /root/imcp2 shared-key-check   # checked copy
+  sudo install -m 700 -o root -g root /opt/imcp2/imcp2 /root/imcp2
+  echo '<digest>  /root/imcp2' | sudo sha256sum --check --strict || sudo rm -f /root/imcp2
+  sudo env IMCP2_SHARED_KEYS_FILE=/etc/imcp2/keys /root/imcp2 shared-key-check
   ```
 
 - **`/ready/shared` is public** through Caddy, like `/version` (one bit, and
