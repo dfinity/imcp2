@@ -102,21 +102,22 @@ issuing a time-limited, scope-limited authorization for that key to act as
 you. The Service uses the session key with Internet Identity to obtain, for
 each application you interact with, a further short-lived authorization and
 per-application key (the connection material described in section 1), and
-those per-application keys are what actually sign your requests.
-<!-- NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions. Proposed sentence qualifying "the Service's key never leaves the Service" above. -->
-**[NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions]** Where the Service runs
-several servers that share sign-ins, the session signing key also leaves the
-server that generated it, but only encrypted, with a key that only we hold
-(on the Service's servers, with a protected master copy) and that the canister
-never receives: it is stored in an Internet Computer canister we
-operate, so that any of those servers can serve your session (see "Session
-and authorization data" in section 1). All of
+those per-application keys are what actually sign your requests. All of
 these are signing credentials the Service generated itself, so it is worth
 being precise about their limits: none of them is your Internet Identity
 key, none can be used to sign in as you anywhere else, and revoking the
 connection stops them in the two steps described in section 7. Separately,
 your AI assistant holds an OAuth access token that lets it reach the
 Service; that token's lifetime is capped by the same authorization.
+
+<!-- NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions. Proposed paragraph qualifying "the Service's key never leaves the Service" above. -->
+**[NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions]** Where the Service runs
+several servers that share sign-ins, the session signing key also leaves the
+server that generated it, but only encrypted, with a key that only we hold
+(on the Service's servers, with a protected master copy) and that the canister
+never receives: it is stored in an Internet Computer canister we
+operate, so that any of those servers can serve your session (see "Session
+and authorization data" in section 1).
 
 On the Internet Identity consent screen you make two explicit choices: how
 long the connection lasts (from 10 minutes up to 30 days), and its access

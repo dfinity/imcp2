@@ -1475,8 +1475,11 @@ can matter:
 - The canister gauges come from `get_status` (an update) and are the same on every node:
   aggregate them with `max()`.
 - In shared mode, `imcp2_live_sessions` and `imcp2_active_sessions` count the sessions **adopted on
-  this node** (`src/metrics.rs`, "Sessions shared across processes"). The deployment's count is
-  `max by (ii_instance) (imcp2_shared_canister_sessions)`.
+  this node** (`src/metrics.rs`, "Sessions shared across processes"). No deduplicated
+  deployment-wide count of live or active sessions exists. The nearest is the canister's count of
+  stored records, `max by (ii_instance) (imcp2_shared_canister_sessions)`, which also counts
+  sign-ins not yet exchanged for a token and records whose II grant has ended, until the grant
+  expires or a purge removes them (runbook 9.1).
 
 ### 6.10 Configuration
 
@@ -2188,10 +2191,15 @@ principal icp reports.
   - `deploy-candidate.yml`'s `session-canister` job builds them from the tagged commit, and
     `publish` attaches them to the `rc-X.Y.Z-N` prerelease, so a canister can be staged before
     promotion. A module that does not build holds the prerelease back, and with it the promotion.
+  - `publish-crate.yml` promotes a candidate only once its prerelease carries all four beside the
+    binary, the module's bytes match their checksum, and the module rebuilds from the tag to the
+    same digest; otherwise no crate is published.
   - `imcp2-session-canister-assets.yml`, a dist `post-announce-jobs` custom job
     (`dist-workspace.toml`, wired into `v-release.yml`), rebuilds them for the `vX.Y.Z` release and
     attaches nothing unless the module equals the one the `rc-X.Y.Z-N` prerelease on the same
-    commit carries (no such prerelease is only a warning).
+    commit carries, its bytes checked against its checksum. No such prerelease fails the job too,
+    attaching nothing: complete the candidate's upload (re-run its publish job), then re-run the
+    assets job.
 - **`deploy-session-canister.yml`** (`workflow_dispatch`: `tag`, `target` staging or prod, `mode`
   deploy or admin, `method`, `argument`), in two jobs:
   - `release` has no environment and a read-only token. It checks the inputs, reads the release's
