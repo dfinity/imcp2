@@ -159,6 +159,7 @@ jobs:
       # no staged module to check the release's against, and
       # deploy-session-canister.yml could not deploy the candidate.
       - name: Check the tag promotes a deployed candidate
+        id: candidate
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -186,6 +187,39 @@ jobs:
             exit 1
           fi
           echo "promotes ${deployed}, whose staging deploy succeeded"
+          echo "rc=${deployed}" >> "$GITHUB_OUTPUT"
+
+      # The candidate's module itself, before anything irreversible: its bytes
+      # against its own checksum, and a reproducible rebuild from this commit
+      # (scripts/build-session-canister-docker.sh) against both.
+      # imcp2-session-canister-assets.yml compares them again when it attaches
+      # the module to the release; checked here too, a module that fails stops
+      # the crates from being published at all, so a release never reaches
+      # crates.io without the canister its candidate staged.
+      - name: Check the candidate's session canister
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RC: ${{ steps.candidate.outputs.rc }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/candidate"
+          gh release download "$RC" --dir "$dir" \
+            --pattern imcp2-session-canister.wasm.gz \
+            --pattern imcp2-session-canister.wasm.gz.sha256
+          ( cd "$dir" && sha256sum --check --strict imcp2-session-canister.wasm.gz.sha256 ) || {
+            echo "::error::the module $RC published does not match its own checksum; nothing is published" >&2
+            exit 1
+          }
+          staged="$(cut -d' ' -f1 "$dir/imcp2-session-canister.wasm.gz.sha256")"
+          # GIT_SHA defaults to the checkout's HEAD: the tagged commit.
+          scripts/build-session-canister-docker.sh "$RUNNER_TEMP/rebuilt"
+          built="$(cut -d' ' -f1 "$RUNNER_TEMP/rebuilt/imcp2-session-canister.wasm.gz.sha256")"
+          if [ "$built" != "$staged" ]; then
+            echo "::error::this commit rebuilds the session canister to $built, but $RC published $staged; nothing is published" >&2
+            exit 1
+          fi
+          echo "the module $RC published ($staged) rebuilds from this commit"
 
       # ci.yml runs on pull requests and on pushes to main; a tag can point at any
       # commit, so re-run the suite against the exact revision about to become an
