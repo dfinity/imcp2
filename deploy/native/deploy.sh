@@ -179,7 +179,11 @@ trap cleanup EXIT
 # their own, so the run checks that the lock's connection still stands
 # (need_lock) before each step that changes the host, and stops if it has
 # dropped: another deploy may hold the lock by then. Keep-alives let a
-# connection that dies silently be noticed within half a minute.
+# connection that dies silently be noticed within half a minute. Only
+# installers that know of the lock take it: a deploy of a release from before
+# it (a rollback through deploy-candidate.yml runs the release's own
+# installer) does not, so keep manual deploys off the host while one runs.
+# That workflow's own runs are serialized by its concurrency group.
 lock_dir="$(mktemp -d)"
 mkfifo "$lock_dir/stdin"
 $LOCK_SSH "flock -w 900 $REMOTE_DIR/.deploy.lock sh -c 'echo held; exec cat >/dev/null'" \
