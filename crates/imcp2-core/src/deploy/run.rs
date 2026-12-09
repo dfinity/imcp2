@@ -575,6 +575,10 @@ pub async fn deploy_bundle(
         }
     };
     let seeded = std::mem::take(&mut outcome.canister_ids);
+    // Kept before the mapping is rebuilt: a canister that came in with the
+    // request is as much "already somewhere" as one this run bought, and the
+    // cycles error has to account for both.
+    let seeded_count = seeded.len();
     outcome.canister_ids = ids_for_a_retry(seeded, stored.clone(), &outcome.created);
     if let Some(deploy_principal) = short_of_cycles {
         let to_create = still_to_create(&outcome.canisters, &outcome.canister_ids);
@@ -583,6 +587,7 @@ pub async fn deploy_bundle(
             params.cycles,
             to_create,
             params.subnet,
+            seeded_count,
             outcome.created.len(),
         ));
     }
@@ -768,6 +773,7 @@ fn insufficient_cycles(
     cycles: u128,
     to_create: usize,
     subnet: Option<Principal>,
+    seeded: usize,
     created: usize,
 ) -> String {
     // A run that failed creating a canister has at least that one to create.
@@ -780,36 +786,59 @@ fn insufficient_cycles(
     // out of. So the agent must not relay a payment request before checking
     // that the app was meant for the public network at all — paying would
     // buy canisters in the wrong place, and the deploy would then report
-    // success. Which of the two mistakes it is follows from `subnet`.
+    // success. Which mistake it is follows from `subnet` and from whether
+    // anything was already mapped: with no `subnet` the deploy takes the
+    // subnet of the first canister in the mapping, and only falls through to
+    // a random public subnet when there is no mapping to take one from.
     let heading = match subnet {
-        None => "A Cloud Engine creates its canisters free and can never raise this error, and \
-                 this deploy named no `subnet`, so it was creating on a random public subnet at \
-                 the user's expense: if this app was meant for an engine, do not ask the user to \
-                 pay — deploy again with the engine's subnet id as `subnet`."
+        None if seeded == 0 => "A Cloud Engine creates its canisters free and can never raise \
+                                this error. This deploy named no `subnet` and had no mapped \
+                                canister to take one from, so it was creating on a random public \
+                                subnet at the user's expense."
+            .to_string(),
+        None => "A Cloud Engine creates its canisters free and can never raise this error. This \
+                 deploy named no `subnet`, so it was creating on the subnet of the canisters \
+                 already in the mapping it was given."
             .to_string(),
         Some(subnet) => format!(
             "A Cloud Engine creates its canisters free and can never raise this error, and this \
              deploy named subnet {subnet}, where creating costs cycles, so that subnet is not an \
-             engine: if this app was meant for one, do not ask the user to pay — that subnet id \
-             is wrong."
+             engine."
         ),
     };
-    // Canisters bought before the failure are already on the wrong subnet.
-    // Correcting `subnet` and deploying again from the returned mapping
-    // creates the rest on the engine and upgrades these where they stand,
-    // which splits one app across two subnets and reports `deployed`.
-    let split = match created {
-        0 => String::new(),
-        n => {
-            let (were, these) =
-                if n == 1 { ("canister was", "it") } else { ("canisters were", "they") };
-            format!(
-                " {n} {were} created, and paid for, before this failure, on the subnet this \
-                 deploy was using: correcting `subnet` and deploying again would create the rest \
-                 elsewhere and leave {these} where {these} are, splitting the app across subnets, \
-                 so tell the user what exists and where, and settle it with them first."
-            )
-        }
+    // What to do about it, which turns on whether any canister exists yet.
+    // With none, retargeting is free. With some — whether this run bought
+    // them or they came in the mapping — correcting `subnet` and deploying
+    // again creates the rest on the engine and upgrades these where they
+    // stand, which splits one app across two subnets and reports `deployed`.
+    // Both branches are scoped to an engine-intended deploy: a deploy that
+    // really was meant for the public network needs none of this and should
+    // go straight to the payment instructions below.
+    let existing = seeded.saturating_add(created);
+    let placement = if existing == 0 {
+        " If this app was meant for a Cloud Engine, do not ask the user to pay: no canister \
+         exists yet, so deploy again with the engine's subnet id as `subnet` and nothing is left \
+         behind."
+            .to_string()
+    } else {
+        let exist =
+            if existing == 1 { "canister already exists" } else { "canisters already exist" };
+        let stay = if existing == 1 { "it stays where it is" } else { "they stay where they are" };
+        let bought = if created == 0 {
+            String::new()
+        } else if created == existing {
+            ", created and paid for by this run".to_string()
+        } else {
+            format!(", {created} of them created and paid for by this run")
+        };
+        format!(
+            " If this app was meant for a Cloud Engine, do not ask the user to pay, and do not \
+             simply correct `subnet` and deploy again: {existing} {exist} on the subnet this \
+             deploy was using{bought}, and a retargeted deploy would create the rest on the \
+             engine while {stay}, splitting the app across subnets. Check every canister in the \
+             mapping, tell the user what exists and where, and settle it with them before \
+             deploying again."
+        )
     };
     let in_parts = if usd > CYCLEPAY_MAX_USD {
         format!(
@@ -822,9 +851,9 @@ fn insufficient_cycles(
     format!(
         "NOT ENOUGH CYCLES: the deploy could not create canister(s) because your Internet \
          Identity does not have enough cycles. Each new canister is funded with {cycles} cycles \
-         from that identity's cycles balance. {heading} First, write the `canister_ids` returned \
+         from that identity's cycles balance. {heading}{placement} First, write the `canister_ids` returned \
          here back to the project now, whatever happens next: any canister already created is \
-         listed there and will not be created again.{split} Then, if this app was meant for the \
+         listed there and will not be created again. Then, if this app was meant for the \
          public Internet Computer, tell the user, in these words or close to \
          them: \"Your identity needs more cycles before this app can be deployed. The deployment \
          funds needed are estimated at ${USD_PER_CANISTER} per canister, ${CYCLEPAY_MIN_USD} at \
@@ -1994,7 +2023,7 @@ mod tests {
     #[test]
     fn running_out_of_cycles_names_the_principal_and_where_to_pay() {
         let deploy_principal = Principal::from_text("2vxsx-fae").unwrap();
-        let said = insufficient_cycles(deploy_principal, 2_000_000_000_000, 2, None, 0);
+        let said = insufficient_cycles(deploy_principal, 2_000_000_000_000, 2, None, 0, 0);
         assert!(said.starts_with("NOT ENOUGH CYCLES: "), "{said}");
         // The estimate, and the link with the principal and that amount.
         assert!(
@@ -2023,41 +2052,80 @@ mod tests {
     // was meant for an engine — paying would buy canisters in the wrong place
     // and the next deploy would report success. `subnet` says which mistake it
     // is, and canisters already bought make a retry worse, not better.
+    // This error proves the deploy was not creating on a Cloud Engine: an
+    // engine creates its canisters free and has no balance to exhaust. So the
+    // message has to stop the agent relaying a payment request for an app that
+    // was meant for an engine — paying would buy canisters in the wrong place
+    // and the next deploy would report success. Two things decide what it
+    // says: `subnet`, and whether any canister already exists, since the
+    // advice "deploy again with the engine's subnet" is safe only when none
+    // does. A canister that came in with the request counts as much as one
+    // this run bought.
     #[test]
     fn running_out_of_cycles_checks_the_deploy_was_not_meant_for_an_engine() {
         let deploy_principal = Principal::from_text("2vxsx-fae").unwrap();
-        let engine = Principal::from_text("2vxsx-fae").unwrap();
+        let other = Principal::from_text("2vxsx-fae").unwrap();
+        let said = |subnet, seeded, created| {
+            insufficient_cycles(deploy_principal, 2_000_000_000_000, 2, subnet, seeded, created)
+        };
 
-        // No subnet named: it was heading for a random public subnet.
-        let none = insufficient_cycles(deploy_principal, 2_000_000_000_000, 2, None, 0);
-        assert!(none.contains("named no `subnet`"), "{none}");
-        assert!(none.contains("random public subnet"), "{none}");
-        assert!(none.contains("do not ask the user to pay"), "{none}");
-        // The payment instruction is conditional, not the default.
-        assert!(none.contains("if this app was meant for the public Internet Computer"), "{none}");
+        // Nothing mapped and no subnet: the fall-through to a random public
+        // subnet, and retargeting leaves nothing behind.
+        let fresh = said(None, 0, 0);
+        assert!(fresh.contains("named no `subnet` and had no mapped canister"), "{fresh}");
+        assert!(fresh.contains("random public subnet"), "{fresh}");
+        assert!(fresh.contains("no canister exists yet"), "{fresh}");
+        assert!(fresh.contains("deploy again with the engine's subnet id"), "{fresh}");
+        assert!(!fresh.contains("splitting the app"), "{fresh}");
 
-        // A subnet was named and creating there still cost cycles, so that
-        // subnet is provably not an engine.
-        let some = insufficient_cycles(deploy_principal, 2_000_000_000_000, 2, Some(engine), 0);
-        assert!(some.contains(&format!("named subnet {engine}")), "{some}");
-        assert!(some.contains("that subnet id is wrong"), "{some}");
-        assert!(!some.contains("named no `subnet`"), "{some}");
+        // A subnet was named and creating there still cost cycles, so it is
+        // provably not an engine.
+        let named = said(Some(other), 0, 0);
+        assert!(named.contains(&format!("named subnet {other}")), "{named}");
+        assert!(named.contains("that subnet is not an engine"), "{named}");
+        assert!(!named.contains("random public subnet"), "{named}");
 
-        // Nothing created yet: no split to warn about.
-        assert!(!none.contains("splitting the app across subnets"), "{none}");
+        // Mapped canisters and no subnet: the subnet was INHERITED from them,
+        // not random, and retargeting would strand them.
+        let mapped = said(None, 1, 0);
+        assert!(mapped.contains("subnet of the canisters already in the mapping"), "{mapped}");
+        assert!(!mapped.contains("random public subnet"), "{mapped}");
+        assert!(mapped.contains("1 canister already exists"), "{mapped}");
+        assert!(mapped.contains("it stays where it is"), "{mapped}");
+        assert!(mapped.contains("splitting the app across subnets"), "{mapped}");
+        assert!(!mapped.contains("paid for by this run"), "{mapped}");
 
-        // Canisters already bought: a corrected retry would split the app.
-        let partial = insufficient_cycles(deploy_principal, 2_000_000_000_000, 2, None, 3);
-        assert!(partial.contains("3 canisters were created, and paid for"), "{partial}");
-        assert!(partial.contains("splitting the app across subnets"), "{partial}");
-        assert!(partial.contains("settle it with them first"), "{partial}");
-        let one = insufficient_cycles(deploy_principal, 2_000_000_000_000, 2, None, 1);
-        assert!(one.contains("1 canister was created"), "{one}");
+        // Bought by this run, all of them.
+        let bought = said(None, 0, 3);
+        assert!(bought.contains("3 canisters already exist"), "{bought}");
+        assert!(bought.contains("created and paid for by this run"), "{bought}");
+        assert!(bought.contains("they stay where they are"), "{bought}");
 
-        // Still one line, like every other form of this message.
-        for said in [&none, &some, &partial, &one] {
+        // Some mapped, some bought: the count is both, the attribution partial.
+        let both = said(None, 2, 1);
+        assert!(both.contains("3 canisters already exist"), "{both}");
+        assert!(both.contains("1 of them created and paid for by this run"), "{both}");
+
+        // Every form scopes its advice to an engine-intended deploy, so a
+        // deploy that really was meant for mainnet is not blocked by it, and
+        // keeps the payment paragraph conditional.
+        for said in [&fresh, &named, &mapped, &bought, &both] {
             assert!(said.starts_with("NOT ENOUGH CYCLES: "), "{said}");
+            assert!(said.contains("If this app was meant for a Cloud Engine"), "{said}");
+            assert!(
+                said.contains("if this app was meant for the public Internet Computer"),
+                "{said}"
+            );
             assert!(!said.contains('\n') && !said.contains("  "), "{said}");
+            // No singular/plural slips in the clause that counts canisters.
+            // (The opening sentence says "canister(s)" on purpose: it is
+            // written before the count is known.)
+            let (_, placement) = said
+                .split_once("If this app was meant for a Cloud Engine")
+                .expect("the engine clause");
+            let placement = placement.split("First, write").next().unwrap_or(placement);
+            assert!(!placement.contains("it are") && !placement.contains("they is"), "{said}");
+            assert!(!placement.contains("canister(s)"), "{said}");
         }
     }
 
@@ -2065,7 +2133,7 @@ mod tests {
     fn the_funds_asked_for_go_by_the_canisters_still_to_create() {
         let deploy_principal = Principal::from_text("2vxsx-fae").unwrap();
         let said = |to_create| {
-            insufficient_cycles(deploy_principal, 2_000_000_000_000, to_create, None, 0)
+            insufficient_cycles(deploy_principal, 2_000_000_000_000, to_create, None, 0, 0)
         };
         // One canister, and the run that failed creating one has no fewer:
         // the least asked for, which is more than one canister's estimate.

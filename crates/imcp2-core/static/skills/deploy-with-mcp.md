@@ -300,9 +300,21 @@ does not by itself enrol the deploy identity. The principal is stable across
 reconnects, so this is a one-time step per engine per user, done by the user
 in their console.
 
-You can check it without acting as that identity: the Engine Operator
-canister's `getRole` query takes the principal to check as an argument. Read
-the operator's Candid for the argument's shape.
+Get the principal before you do either of these, and get it the right way:
+
+```json
+{ "derivation_origin": "https://cli.id.ai" }
+```
+
+`get_app_principal` with that origin and the default account returns the
+principal that deploys. Do not use a session or login principal in its place
+— `auth_status` on the local server reports the signed-in session, which is a
+different principal at a different origin. Enrolling that one looks like it
+worked and leaves deploys unauthorised.
+
+You can then check enrolment without acting as that identity: the Engine
+Operator canister's `getRole` query takes the principal to check as an
+argument. Read the operator's Candid for the argument's shape.
 
 Holding a role lets the identity **create** canisters on the engine.
 Upgrading a canister that already exists is a separate matter: that needs

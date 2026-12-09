@@ -1249,6 +1249,9 @@ mod tests {
             "random public application subnet",
             "engine_operator_id",
             "cli.id.ai",
+            // How to obtain that principal: the obvious wrong answer is a
+            // session principal, which is a different one and enrols silently.
+            "get_app_principal",
         ] {
             assert!(body.contains(needle), "the skill must mention `{needle}`");
         }
