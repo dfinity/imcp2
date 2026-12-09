@@ -2230,6 +2230,33 @@ mod tests {
     }
 
     #[test]
+    fn tmp_render_every_form() {
+        let deploy_principal = Principal::from_text("2vxsx-fae").unwrap();
+        let other = Principal::from_text("aaaaa-aa").unwrap();
+        for to_create in [1usize, 2, 70] {
+            for subnet in [None, Some(other)] {
+                for seeded in [0usize, 1, 2] {
+                    for created in [0usize, 1, 2] {
+                        let said = insufficient_cycles(
+                            deploy_principal,
+                            2_000_000_000_000,
+                            to_create,
+                            subnet,
+                            seeded,
+                            created,
+                        );
+                        println!(
+                            "\n===== to_create={to_create} subnet={} seeded={seeded} created={created} =====",
+                            if subnet.is_some() { "Some" } else { "None" }
+                        );
+                        println!("{said}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn error_chains_read_outermost_first() {
         #[derive(Debug)]
         struct Outer(Inner);

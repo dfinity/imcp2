@@ -366,10 +366,15 @@ either way.
 ### When the bundle cannot be uploaded
 
 `icp_deploy` needs the bundle to reach the server: by path where the server
-reads your filesystem, by upload otherwise. Where the build environment has
-no outbound HTTPS to upload with, neither works, and the engine's own
-**operator `proxy`** is the way in — it relays management-canister calls, so
-you create and install through it instead of deploying a bundle.
+reads your filesystem, by upload otherwise. The two conditions are
+independent, so check the path route before giving up on the tool — a server
+on the same machine as the build reads `bundle_path` whatever the network
+allows, with no outbound HTTPS at all.
+
+Both routes fail together only on a server that cannot read your filesystem
+*and* cannot be reached with an upload. Only then is the engine's own
+**operator `proxy`** the way in — it relays management-canister calls, so you
+create and install through it instead of deploying a bundle.
 
 Three things to know before taking it:
 
@@ -406,9 +411,13 @@ operator's subnet-admin setup can still be finishing, and a canister creation
 that arrives then is explicitly rejected for that reason. Wait and retry when
 it is; do not treat it as a wrong `subnet`.
 
-None of this blocks the rest of the work. Build and bundle the project,
-settle the manifest, and get the deploy principal enrolled while the engine
-provisions. Only the deploy itself needs the operator.
+None of this blocks the rest of the work, as long as you keep *having* the
+deploy principal apart from *enrolling* it. Build and bundle the project,
+settle the manifest, and get the principal in hand — `get_app_principal`
+answers from the identity, not the engine, so it works throughout
+provisioning. Enrolling it does not: `enrollEngineDeveloper` is refused while
+`engine_operator_id` is `null`, so that step waits for the operator, as the
+deploy itself does.
 
 ## Common Pitfalls
 

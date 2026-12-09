@@ -1258,6 +1258,14 @@ mod tests {
             "operator-origin",
             "proxy",
             "picks at random",
+            // The proxy is the last resort, not the answer to any upload
+            // trouble: a server on the build's own machine takes the bundle
+            // by path however the network is locked down.
+            "check the path route before giving up",
+            // And having the deploy principal is not holding a role on the
+            // engine: one works throughout provisioning, the other is
+            // refused until the operator exists.
+            "`enrollEngineDeveloper` is refused while",
             "engine_operator_id",
             "cli.id.ai",
             // How to obtain that principal: the obvious wrong answer is a
