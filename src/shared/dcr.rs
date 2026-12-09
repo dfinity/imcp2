@@ -14,8 +14,13 @@
 //! allow-list), so it admits nothing open registration would not.
 //!
 //! Ids are decoded in BOTH modes, so clients keep working after sharing is
-//! turned off or a release rolled back; that is the one way an unconfigured
-//! server differs from one that predates shared sessions.
+//! turned off, or after a rollback to another release that decodes them (any
+//! from the one that added shared sessions on); that is the one way an
+//! unconfigured server differs from one that predates shared sessions. A
+//! rollback to a release from before them decodes no such id and holds no
+//! registration for it: those clients are refused at `/oauth/authorize` until
+//! they register again, which a client does when its id is refused, or a user
+//! does by removing the connector and adding it again.
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;

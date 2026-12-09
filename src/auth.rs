@@ -1804,11 +1804,13 @@ impl AuthStore {
         let Some(cimd_url) = cimd_client_id(client_id).filter(|_| self.cimd_enabled) else {
             // Decoded whether or not this node shares sessions, so a client
             // registered while sharing was on keeps working after it is turned
-            // off or a release is rolled back. It admits nothing open DCR would
-            // not: the id only says what the client would have registered, and
-            // `redirect_allowed` re-applies the hosted-redirect allow-list. Nothing
-            // is stored, so there is no registration to mark as used. An id that
-            // does not decode falls through to the store, which does not hold it.
+            // off, or a rollback to a release that decodes these ids (not one
+            // from before shared sessions: see `crate::shared::dcr`). It admits
+            // nothing open DCR would not: the id only says what the client would
+            // have registered, and `redirect_allowed` re-applies the
+            // hosted-redirect allow-list. Nothing is stored, so there is no
+            // registration to mark as used. An id that does not decode falls
+            // through to the store, which does not hold it.
             if let Some(redirect_uris) = crate::shared::dcr::decode_client_id(client_id) {
                 return if redirect_allowed(Some(&ClientReg::new(redirect_uris)), redirect_uri) {
                     ClientCheck::Allowed
