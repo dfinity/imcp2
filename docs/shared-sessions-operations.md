@@ -69,7 +69,7 @@ or an owner can settle: a measurement, an ownership decision, a threshold.
   - The canister detects it from its own history and bumps its `epoch`.
   - Every node then discards its mirror and resyncs.
   - Sessions created or signed in after the snapshot must sign in again, and so must sign-ins
-    under way when the load is detected.
+    under way when the load is detected whose code is not exchanged yet.
   - Admin changes made since the snapshot are replayed from the journal.
 - **With `IMCP2_SHARED_CANISTER_ID` unset, imcp2 behaves as before.** The one exception: it
   still accepts the `imcp2_dcr1.` client ids that shared mode issues.
@@ -1052,7 +1052,7 @@ What clients see, per condition:
 | Wrong key on this node (`Mismatch` for one kid) | sealed under another verified kid; with none, authorize redirects with `temporarily_unavailable` | ok under another verified kid, else 503 | a code under the mismatched kid: 503; others ok | a token under the mismatched kid: 503 (`kid_drift`), never 401; others ok | the same |
 | Adopted-session cache full of active sessions | ok | ok | 503 | 503 if not adopted | 503 |
 | Store at capacity, default idle timeout | ok | "couldn't save" (503) | ok | ok | ok |
-| Snapshot load | ok | ok | ok, but a code stored before the load was detected gets 400 `invalid_grant` ("code expired"), and that sign-in starts again | ok after the resync; a session the load lost, or brought back unconsumed (signed in after the snapshot), gets 401 and signs in again | same |
+| Snapshot load | ok | ok | ok, but a code whose record was stored before the load was detected and is still unconsumed gets 400 `invalid_grant` ("code expired"), and that sign-in starts again | ok after the resync; a session the load lost, or brought back unconsumed (signed in after the snapshot), gets 401 and signs in again | same |
 
 Each row is a test in the code (`src/shared/failure_matrix.rs`, and the multi-instance suite
 through the real routers); the stopped canister was also checked against the real canister in
@@ -1336,9 +1336,11 @@ use it to roll back code (7.2).
   signs in again. So do sessions signed in after it: the load brings their record back
   unconsumed, and no token is accepted for an unconsumed record.
 - **Sign-ins under way when the load is detected start again.** A code whose record was stored
-  before the detection is refused at the token endpoint (400 `invalid_grant`, "code expired"),
-  even one never exchanged: the canister cannot tell it from a code whose exchange the load undid
-  (design record 4.7).
+  before the detection and is still unconsumed is refused at the token endpoint (400
+  `invalid_grant`, "code expired"), even one never exchanged: the canister cannot tell it from a
+  code whose exchange the load undid (design record 4.7). A record the restored store holds
+  consumed answers a repeat of the same exchange as it did before; the fence applies only to
+  unconsumed ones.
 - **Sessions purged or evicted after the snapshot come back** until they are purged again. A
   purge that revoked sessions (a stolen identity's, 8.6, or a leaked key's, 4.6) is undone too, so
   step 5 replays it at once; one still running at the snapshot is undone in part, until it resumes

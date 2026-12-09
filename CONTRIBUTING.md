@@ -126,24 +126,28 @@ needs, which cargo does not fetch, are absent.
 
 Fetch the PocketIC server once. Its version must satisfy the `pocket-ic` crate
 the workspace pins (v15 today). CI pins the Linux x86-64 build below by its
-digest; on another platform, take the matching asset of the same release:
+digest; on another platform, take the matching asset of the same release. Each
+block runs in a fail-fast subshell, so nothing after a digest mismatch runs, even
+when pasted whole, and a download that fails its digest is removed:
 
 ```sh
-curl -fL -o pocket-ic.gz \
-  https://github.com/dfinity/pocketic/releases/download/15.0.0/pocket-ic-x86_64-linux.gz
-echo "972d592975bdd0f046b05b5414ed6f9a044c676ef912b8ac81d359dd4982b038  pocket-ic.gz" \
-  | sha256sum --check --strict
-gunzip pocket-ic.gz && chmod +x pocket-ic
+( set -e
+  curl -fL -o pocket-ic.gz \
+    https://github.com/dfinity/pocketic/releases/download/15.0.0/pocket-ic-x86_64-linux.gz
+  echo "972d592975bdd0f046b05b5414ed6f9a044c676ef912b8ac81d359dd4982b038  pocket-ic.gz" \
+    | sha256sum --check --strict
+  gunzip pocket-ic.gz && chmod +x pocket-ic ) || rm -f pocket-ic.gz
 ```
 
 The suites that sign in need Internet Identity's release wasm. CI pins this one
 (any recent release should do for the other suites, but this is the tested one):
 
 ```sh
-curl -fL -o internet_identity_backend.wasm.gz \
-  https://github.com/dfinity/internet-identity/releases/download/release-2026-07-17/internet_identity_backend.wasm.gz
-echo "37d293d20330ca7c18328530f57bb33deb1670e13aa1a4b6d052ba4490a70382  internet_identity_backend.wasm.gz" \
-  | sha256sum --check --strict
+( set -e
+  curl -fL -o internet_identity_backend.wasm.gz \
+    https://github.com/dfinity/internet-identity/releases/download/release-2026-07-17/internet_identity_backend.wasm.gz
+  echo "37d293d20330ca7c18328530f57bb33deb1670e13aa1a4b6d052ba4490a70382  internet_identity_backend.wasm.gz" \
+    | sha256sum --check --strict ) || rm -f internet_identity_backend.wasm.gz
 ```
 
 (`shasum -a 256 -c` instead of `sha256sum --check --strict` on macOS.)

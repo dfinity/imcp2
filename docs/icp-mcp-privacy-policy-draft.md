@@ -33,8 +33,8 @@
 > fronting layer logs and where, is operator knowledge this repository does
 > not hold — reconcile those sections with the operators and legal before
 > republishing.
-> a deployment can now run several servers that share sign-ins through an
-> Internet Computer canister the deployment operates
+> a deployment can now share sign-ins through an Internet Computer canister the
+> deployment operates, across several servers or for one
 > (`docs/scoping-shared-sessions.md`). With it enabled, an encrypted session
 > record (the session signing key, sealed under a key only the deployment's
 > operators hold, on its servers and in a protected master copy, and which the
@@ -111,12 +111,13 @@ your AI assistant holds an OAuth access token that lets it reach the
 Service; that token's lifetime is capped by the same authorization.
 
 <!-- NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions. Proposed paragraph qualifying "the Service's key never leaves the Service" above. -->
-**[NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions]** Where the Service runs
-several servers that share sign-ins, the session signing key also leaves the
-server that generated it, but only encrypted, with a key that only we hold
-(on the Service's servers, with a protected master copy) and that the canister
-never receives: it is stored in an Internet Computer canister we
-operate, so that any of those servers can serve your session (see "Session
+**[NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions]** Where the Service shares
+sign-ins through a canister ("shared sessions", whether it runs one server or
+several), the session signing key also leaves the server that generated it,
+but only encrypted, with a key that only we hold (on the Service's servers,
+with a protected master copy) and that the canister never receives: it is
+stored in an Internet Computer canister we operate, so that your session
+survives restarts and any of the Service's servers can serve it (see "Session
 and authorization data" in section 1).
 
 On the Internet Identity consent screen you make two explicit choices: how
@@ -168,9 +169,9 @@ for tracking. Legal basis: our legitimate interest in securing the sign-in,
 and it is strictly necessary for a function you requested.
 
 <!-- NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions. Proposed paragraph; the facts are in docs/scoping-shared-sessions.md, 9.1. -->
-**[NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions]** Where the Service runs
-several servers that share sign-ins ("shared sessions"), each session is also
-stored as an encrypted record in a canister (an application on the Internet
+**[NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions]** Where the Service shares
+sign-ins through a canister ("shared sessions", whether it runs one server or
+several), each session is also stored as an encrypted record in a canister (an application on the Internet
 Computer) that we operate for the Service. The record holds the session
 signing key with the session's identifier, its expiry, its access level and
 when it was created, encrypted with a key that only we hold, on the
