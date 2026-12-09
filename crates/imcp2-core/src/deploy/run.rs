@@ -872,18 +872,34 @@ fn insufficient_cycles(
              canisters is on it."
                 .to_string()
         };
+        // What can be said about money depends on how the subnet was chosen.
+        // With no `subnet` and nothing mapped the heading has already said
+        // this was a random public subnet at the user's expense, and hedging
+        // it here would contradict that one sentence later. Otherwise an
+        // engine may be involved, and then only what THIS RUN created can be
+        // spoken for: a mapping can carry canisters an earlier deploy bought
+        // on a public subnet, and a blanket "nothing was bought" would hide
+        // exactly the misroute this message exists to surface.
+        let billing = if subnet.is_none() && seeded == 0 {
+            " These were bought from the user's cycles balance, as the subnet above says."
+                .to_string()
+        } else {
+            " Whether the user was billed for them is not something this run can say: an \
+             engine's operator funds what it creates without touching the user's balance, and \
+             an operator short of its own funds raises this same error. If the subnet this \
+             deploy was using is the engine's, what THIS RUN created is on the engine and cost \
+             nothing, and the user settles it with the engine rather than paying. That covers \
+             this run's creations only — a canister that came in with the mapping may have been \
+             bought on a public subnet by an earlier deploy."
+                .to_string()
+        };
         format!(
             " If this app was meant for a Cloud Engine, do not ask the user to pay, and do not \
              simply correct `subnet` and deploy again: {existing} {exist}{bought}.{mapped} A \
              retargeted deploy creates the rest on the engine and upgrades each of these where \
              it stands, so any that is not already on the engine leaves the app split across \
              subnets. Check where each canister in the mapping actually is, tell the user what \
-             exists and where, and settle it with them before deploying again. Whether the user \
-             was billed for any of it is not something this run can say: an engine's operator funds the \
-             canisters it creates without touching the user's balance, and an operator short of \
-             its own funds raises this same error — so if the subnet this deploy was using is \
-             the engine's, nothing is misplaced and nothing was bought, and the user settles it \
-             with the engine rather than paying for canisters."
+             exists and where, and settle it with them before deploying again.{billing}"
         )
     };
     let in_parts = if usd > CYCLEPAY_MAX_USD {
@@ -2186,13 +2202,29 @@ mod tests {
         // Without one, though, the mapping is what supplied the subnet, and
         // the heading says so. Calling their placement unknown here would
         // contradict it, so these say the opposite of the case above.
-        // Every form that has canisters must leave the engine's own operator
-        // on the table: the heading asks which it was, and an agent handed
-        // only the misroute answer pays for canisters it already has free.
-        for existing in [&mapped, &bought, &both, &said(Some(other), 1, 2)] {
-            assert!(existing.contains("nothing is misplaced and nothing was bought"), "{existing}");
-            assert!(existing.contains("settles it with the engine"), "{existing}");
+        // Where an engine could be in play, the message must leave the
+        // engine's own operator on the table — the heading asks which it
+        // was, and an agent handed only the misroute answer pays for
+        // canisters it already has free — and must confine that assurance
+        // to what THIS RUN created, since a mapping can carry canisters an
+        // earlier deploy bought on a public subnet.
+        for maybe_engine in [&mapped, &both, &said(Some(other), 1, 2), &said(Some(other), 2, 0)] {
+            assert!(maybe_engine.contains("settles it with the engine"), "{maybe_engine}");
+            assert!(maybe_engine.contains("what THIS RUN created"), "{maybe_engine}");
+            assert!(
+                maybe_engine.contains("came in with the mapping may have been"),
+                "{maybe_engine}"
+            );
+            assert!(!maybe_engine.contains("nothing was bought"), "{maybe_engine}");
         }
+
+        // With no `subnet` and nothing mapped there is no engine to hedge
+        // about: the heading has just said this was a random public subnet
+        // at the user's expense, and the billing clause must agree with it
+        // rather than call the charge unknowable one sentence later.
+        assert!(bought.contains("bought from the user's cycles balance"), "{bought}");
+        assert!(!bought.contains("not something this run can say"), "{bought}");
+        assert!(!bought.contains("settles it with the engine"), "{bought}");
 
         for inherited in [&mapped, &both] {
             assert!(inherited.contains("was taken from that mapping"), "{inherited}");
