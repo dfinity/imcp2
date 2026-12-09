@@ -19,6 +19,8 @@ set -euo pipefail
 : "${ACME_EMAIL:?set ACME_EMAIL=email}"
 REMOTE_DIR="${REMOTE_DIR:-/opt/imcp2}"
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=20 $HOST"
+# The connection that holds the host's deploy lock (below), with keep-alives.
+LOCK_SSH="ssh -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 $HOST"
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "$here/../.." && pwd)"
@@ -173,10 +175,14 @@ trap cleanup EXIT
 # unshared). The lock is flock's, on the host, held by a remote command that
 # lives as long as this run keeps its stdin open: it is released when this run
 # exits, however it exits, or when its connection drops. A deploy that finds
-# it taken waits up to 15 minutes.
+# it taken waits up to 15 minutes. The other steps run over connections of
+# their own, so the run checks that the lock's connection still stands
+# (need_lock) before each step that changes the host, and stops if it has
+# dropped: another deploy may hold the lock by then. Keep-alives let a
+# connection that dies silently be noticed within half a minute.
 lock_dir="$(mktemp -d)"
 mkfifo "$lock_dir/stdin"
-$SSH "flock -w 900 $REMOTE_DIR/.deploy.lock sh -c 'echo held; exec cat >/dev/null'" \
+$LOCK_SSH "flock -w 900 $REMOTE_DIR/.deploy.lock sh -c 'echo held; exec cat >/dev/null'" \
   <"$lock_dir/stdin" >"$lock_dir/answer" &
 lock_pid=$!
 exec 9>"$lock_dir/stdin"
@@ -188,6 +194,12 @@ until grep -qx held "$lock_dir/answer" 2>/dev/null; do
   fi
   sleep 1
 done
+need_lock() {
+  if ! kill -0 "$lock_pid" 2>/dev/null; then
+    echo "ERROR: the connection holding the host's deploy lock dropped before: $1. Another deploy may hold the lock now; deploy again once it is done. The host keeps what this run had done up to here." >&2
+    exit 1
+  fi
+}
 
 # Only the binary: every asset the server serves (landing page, favicon,
 # privacy policy, support, terms, connect-error page, the skill:// bundle) is
@@ -217,6 +229,7 @@ case "$new_bin" in
   *) echo "ERROR: could not make a staging file in $REMOTE_DIR on $HOST (got '$new_bin')." >&2; exit 1 ;;
 esac
 staged="$new_bin"
+need_lock "shipping the binary"
 $SSH "cat > $new_bin && chmod 755 $new_bin" < "$repo_root/build-out/imcp2"
 # Status dashboard (Node tool): shipped as source — it has no build step.
 tar -C "$repo_root" -cf - monitoring | $SSH "tar -C $REMOTE_DIR -xf -"
@@ -286,6 +299,7 @@ fi
 # directory, so the unit never sees a half-written file, and the running
 # process keeps its own (now unlinked) copy until the restart below.
 echo ">> installing binary"
+need_lock "installing the binary"
 $SSH "mv -f $new_bin $REMOTE_DIR/imcp2"
 staged=""
 
@@ -342,6 +356,7 @@ for entry in $status_targets; do
 done
 unit_status="$(sed -e "s#__DOMAIN__#$DOMAIN#g" -e "s#__TARGETS__#$status_targets#g" -e "s#__TARGET_II__#$status_target_ii#g" -e "s#__ALLOWED_HOSTS__#$status_allowed#g" "$here/imcp-status.service")"
 
+need_lock "installing the units and the drop-in, and restarting"
 $SSH "sudo bash -s" <<EOF
 set -e
 # ca-certificates: rustls platform verifier reads the system trust store
