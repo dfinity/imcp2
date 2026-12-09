@@ -464,6 +464,11 @@ mod tests {
         // without the principal it signs as or how many deploys it runs.
         assert!(instructions.contains("DEPLOYING. `icp_deploy` deploys"), "{instructions}");
         assert!(instructions.contains("`bundle_path`"), "{instructions}");
+        // A Cloud Engine is reached by the same tool and differs only in
+        // `subnet`; a client that reads the instructions and nothing else
+        // still has to learn that from them.
+        assert!(instructions.contains("Cloud Engine"), "{instructions}");
+        assert!(instructions.contains("subnet id as `subnet`"), "{instructions}");
         for gone in ["no tool here", "exception", "cli.id.ai", "icp identity", "at a time"] {
             assert!(!instructions.contains(gone), "`{gone}` in: {instructions}");
         }

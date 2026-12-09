@@ -204,10 +204,28 @@ pub struct DeployBundleArgs {
     #[serde(default = "default_mode")]
     pub mode: String,
     /// Cycles to fund each canister this deploy creates, taken from the user's
-    /// cycles-ledger balance. Default 2 trillion.
+    /// cycles-ledger balance. Default 2 trillion. It is sent on a Cloud Engine
+    /// deploy too, but the engine funds the canisters itself, so raising or
+    /// lowering it does not change what the user pays there.
     #[serde(default)]
     pub cycles: Option<u64>,
-    /// Subnet to create canisters on. Default: picked by the network.
+    /// Subnet to create canisters on, as a subnet principal (not an
+    /// `engine-...` id). **This is how you deploy to a Cloud Engine**: pass the
+    /// engine's subnet id and the engine creates the canisters, free and
+    /// holding 0 cycles, instead of buying them from the user's cycles balance.
+    /// Pass it on every deploy of that app; it is required on the first.
+    /// Omitted, the subnet of a canister already in `canister_ids` is used (the
+    /// one whose name sorts first); when that is empty too, a subnet the
+    /// protocol picks AT RANDOM from its default list, buying each canister
+    /// from the user's balance — which the tool prices at roughly $4 a canister
+    /// when it has to ask them to top it up. Naming a public subnet instead is
+    /// billed exactly like omitting it and reports `deployed`; a principal that
+    /// names no subnet fails the deploy, and another engine's subnet reaches
+    /// that engine's operator, which refuses an identity it has no enrolment
+    /// for. It governs only the canisters a deploy CREATES: one already
+    /// in `canister_ids` is upgraded where it stands, so passing this later
+    /// does not move a misplaced app. `skill://deploy-with-mcp` has the Cloud
+    /// Engine procedure.
     #[serde(default)]
     pub subnet: Option<String>,
     /// Fail instead of creating any canister that does not exist yet.
@@ -701,7 +719,7 @@ impl IcDeployTools {
     }
 
     #[tool(
-        description = "Deploy an ICP app to the Internet Computer. The steps: (1) bundle the project in the user's environment with `icp project bundle --output <file>.tar.gz`; (2) upload that bundle via icp_deploy_upload; (3) save the `canister_ids` this tool returns, unchanged, into `.icp/data/mappings/<environment>.ids.json` file of the project. Skipping step 3 makes the next deploy create a new set of canisters instead of upgrading these. The call lasts as long as the deploy and reports each phase as it completes, as a progress notification (send a progressToken) and a log message; cancelling the call interrupts the deploy at its next step. Returns the status, the resulting canister-id mapping, and a log of each phase; on failure or interruption the mapping still holds every canister that was created, so write it back then too. If the deploy fails with NOT ENOUGH CYCLES, the error says what the funds needed are estimated at ($4 per canister still to be created, $5 at the least) and gives a CyclePay link, for the principal to fund and that amount, where the user can buy cycles by card: relay both to the user as given and do not retry until they say they have paid. The resource `skill://deploy-with-mcp` has the full guide.",
+        description = "Deploy an ICP app to the Internet Computer. The steps: (1) bundle the project in the user's environment with `icp project bundle --output <file>.tar.gz`; (2) upload that bundle via icp_deploy_upload; (3) save the `canister_ids` this tool returns, unchanged, into `.icp/data/mappings/<environment>.ids.json` file of the project. Skipping step 3 makes the next deploy create a new set of canisters instead of upgrading these. The call lasts as long as the deploy and reports each phase as it completes, as a progress notification (send a progressToken) and a log message; cancelling the call interrupts the deploy at its next step. Returns the status, the resulting canister-id mapping, and a log of each phase; on failure or interruption the mapping still holds every canister that was created, so write it back then too. This tool deploys either to a Cloud Engine or to the Internet Computer mainnet. To deploy to a Cloud Engine, pass the engine's subnet id as `subnet`. To deploy to the mainnet, either omit `subnet` (with an empty mapping the protocol picks an application subnet; with a mapping, new canisters join the subnet the mapped ones are already on, which is why omitting it does not move an app off an engine) or specify an ID of the subnet the user wants. If a mainnet deploy fails with NOT ENOUGH CYCLES, the error says what the funds needed are estimated at ($4 per canister still to be created, $5 at the least) and gives a CyclePay link, for the principal to fund and that amount, where the user can buy cycles by card: relay both to the user as given and do not retry until they say they have paid. On a deploy that reached a Cloud Engine's operator that error should not appear, because the engine funds the canisters rather than the user: seeing it on a deploy meant for one almost always means `subnet` was missing or wrong and the deploy is about to create billed canisters on a public subnet, so check `subnet` before relaying the link. The resource `skill://deploy-with-mcp` has the full guide.",
         annotations(title = "Deploy a project bundle", read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = true),
         output_schema = schema_for_output::<DeployBundleOutput>(),
     )]
@@ -1231,9 +1249,39 @@ mod tests {
             "bundle_path",
             "bundle_upload",
             "authenticate",
+            // `subnet`'s own description sends the agent here for the
+            // Cloud Engine procedure, so the procedure has to be here.
+            "## Deploying to a Cloud Engine",
+            "subnet principal",
+            // The registry's own guide sends agents here for BOTH deploy
+            // paths, and names `getEngineViews` as the public read that an
+            // enrolled developer — not in the registry's owner set — can use.
+            "getEngineViews",
+            "operator-origin",
+            "proxy",
+            "picks at random",
+            // The proxy is the last resort, not the answer to any upload
+            // trouble: a server on the build's own machine takes the bundle
+            // by path however the network is locked down.
+            "check the path route before giving up",
+            // And having the deploy principal is not holding a role on the
+            // engine: one works throughout provisioning, the other is
+            // refused until the operator exists.
+            "`enrollEngineDeveloper` is refused while",
+            "engine_operator_id",
+            "cli.id.ai",
+            // How to obtain that principal: the obvious wrong answer is a
+            // session principal, which is a different one and enrols silently.
+            "get_app_principal",
         ] {
             assert!(body.contains(needle), "the skill must mention `{needle}`");
         }
+        // The two ways a misrouted engine deploy still reports success are
+        // the costly ones, so the skill names both.
+        assert!(body.contains("without `subnet`"), "the pitfall of omitting it");
+        assert!(body.contains("A FIRST deploy to a Cloud Engine"), "scoped to the first deploy");
+        assert!(body.contains("stays on the engine"), "a later deploy inherits it");
+        assert!(body.contains("does not move an app"), "the pitfall of adding it too late");
         // The steps are named in the order an agent performs them.
         let step = |n: &str| body.find(n).unwrap_or_else(|| panic!("missing heading {n}"));
         assert!(
@@ -1273,6 +1321,68 @@ mod tests {
         for field in ["status", "canister_ids", "created", "log"] {
             assert!(output["properties"][field].is_object(), "missing {field}: {output}");
         }
+    }
+
+    // Deploying to a Cloud Engine differs from deploying to the public IC in
+    // one argument and in what it costs, and nothing but these strings tells
+    // an agent so: the surface has no engine-shaped tool, no engine field and
+    // no error that fires before the money is spent. All three say it, and a
+    // deploy that omits `subnet` lands on a random public subnet at the
+    // user's expense, so none of them may quietly go back to naming only the
+    // public IC.
+    #[test]
+    fn the_deploy_tool_teaches_the_cloud_engine_route() {
+        let tool = IcDeployTools::tool_router()
+            .list_all()
+            .into_iter()
+            .find(|t| &*t.name == DEPLOY_TOOL)
+            .expect("deploy");
+        let schema = serde_json::to_value(&tool.input_schema).unwrap();
+
+        // `subnet` is the whole mechanism: what to pass, what happens when it
+        // is left out, and that it moves nothing already created.
+        let subnet = schema["properties"]["subnet"]["description"].as_str().expect("described");
+        for needle in ["Cloud Engine", "AT RANDOM", "$4", "canister_ids", "deploy-with-mcp"] {
+            assert!(subnet.contains(needle), "`subnet` must say `{needle}`: {subnet}");
+        }
+
+        // `cycles` is the argument an agent reaches for when it reads "from
+        // the user's cycles balance"; on an engine it buys nothing.
+        let cycles = schema["properties"]["cycles"]["description"].as_str().expect("described");
+        assert!(cycles.contains("Cloud Engine"), "{cycles}");
+        // It is sent there all the same — the operator takes the same request
+        // the cycles ledger does — so the doc says what it does not do, not
+        // that it goes unsent.
+        assert!(cycles.contains("does not change what the user pays"), "{cycles}");
+
+        // NOT ENOUGH CYCLES on a deploy meant for an engine is the one signal
+        // that arrives before the canisters are bought, so the description
+        // must not have the agent relay a payment link and retry instead.
+        let description = tool.description.as_deref().expect("described");
+        // Both destinations are named before the first mention of money, so an
+        // agent knows there is a choice to make before it reads about paying.
+        let (before, after) =
+            description.split_once("NOT ENOUGH CYCLES").expect("the cycles error");
+        assert!(
+            before.contains("either to a Cloud Engine or to the Internet Computer"),
+            "{before}"
+        );
+        assert!(before.contains("pass the engine's subnet id as `subnet`"), "{before}");
+        assert!(before.contains("omit `subnet`"), "{before}");
+        // Omitting it is only a mistake on a FIRST deploy: with a mapping the
+        // subnet is inherited, so the warning must not read as unconditional
+        // or an agent will retarget an app that is already where it belongs.
+        assert!(before.contains("with an empty mapping"), "{before}");
+        assert!(before.contains("does not move an app off an engine"), "{before}");
+        // And the payment instruction is scoped to the destination that bills.
+        assert!(before.trim_end().ends_with("If a mainnet deploy fails with"), "{before}");
+        assert!(after.contains("should not appear"), "{after}");
+        assert!(after.contains("`subnet`"), "{after}");
+        // An engine's own operator answers the same request type the cycles
+        // ledger does, refusal included, so this error is unlikely on an
+        // engine, not impossible. Said as impossible, an agent that meets one
+        // concludes the subnet is wrong and retargets an app that was right.
+        assert!(!after.contains("cannot happen"), "{after}");
     }
 
     // A server takes the bundle one way and lists it that way: a path where
