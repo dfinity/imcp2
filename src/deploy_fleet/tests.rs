@@ -597,6 +597,7 @@ async fn a_deploy_cut_short_by_its_home_stopping_is_retried_from_a_copy() {
     let session = f.d.sign_in(0, 0, 0).await;
     let rank = f.ranking(&session);
     let upload_id = f.uploaded(rank[3], &session).await;
+    let key = upload_key(&upload_id).to_string();
 
     let running = f.d.send(rank[3], f.deploy_request(&session, &upload_id));
     let running = tokio::spawn(async move { text(running.await).await });
@@ -604,6 +605,7 @@ async fn a_deploy_cut_short_by_its_home_stopping_is_retried_from_a_copy() {
     f.d.nodes[rank[0]].server.deploys().stop();
     let answer = tokio::time::timeout(Duration::from_secs(30), running).await.unwrap().unwrap();
     assert!(result_of(&answer).contains("interrupted"), "{answer}");
+    f.until_state(rank[0], &key, HolderState::HandedBack, "the home hands it back").await;
     f.fleets[rank[0]].flush(Duration::from_secs(5)).await;
 
     let retry = f.d.send(rank[3], f.deploy_request(&session, &upload_id));
@@ -646,6 +648,22 @@ impl Fleets {
     /// What node `i` says of the upload `key`.
     fn state_on(&self, i: usize, key: &str) -> HolderState {
         self.d.nodes[i].server.deploys().fleet().unwrap().store().unwrap().state_of(key)
+    }
+
+    /// Wait until node `i` says `state` of the upload `key`. A deploy's
+    /// answer goes out before its run lets the upload go, which is what
+    /// hands it back or uses it up: a test that acts on that must wait for
+    /// it, not for the answer.
+    async fn until_state(&self, i: usize, key: &str, state: HolderState, what: &str) {
+        let started = std::time::Instant::now();
+        while self.state_on(i, key) != state {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "{what}: {:?}",
+                self.state_on(i, key)
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }
 
@@ -817,7 +835,7 @@ async fn a_relay_stopping_hands_the_upload_back_for_a_retry() {
         .expect("the deploy answered")
         .unwrap();
     assert!(result_of(&answer).contains("interrupted"), "{answer}");
-    assert_eq!(f.state_on(rank[0], &key), HolderState::HandedBack);
+    f.until_state(rank[0], &key, HolderState::HandedBack, "the home hands it back").await;
     f.fleets[rank[0]].flush(Duration::from_secs(5)).await;
 
     let retry = f.d.send(rank[2], f.deploy_request(&session, &upload_id));
@@ -1346,6 +1364,8 @@ async fn a_restarted_home_runs_no_second_deploy_of_a_session_a_copy_runs() {
 
     running.abort();
     f.until_running(rank[1], 0, "the copy's deploy stopped with its client").await;
+    let first_key = upload_key(&first).to_string();
+    f.until_state(rank[1], &first_key, HolderState::Done, "the copy's run uses it up").await;
     f.fleets[rank[1]].flush(Duration::from_secs(5)).await;
     let verdict = f.fleets[rank[0]].verdict(&second, &session.sid).await;
     assert_eq!(verdict, copies::Verdict::Serve, "free once the copy's deploy ended");
