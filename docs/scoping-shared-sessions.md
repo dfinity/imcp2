@@ -2198,7 +2198,7 @@ principal icp reports.
   - `publish-crate.yml` promotes a candidate only once its prerelease carries all four beside the
     binary, the module's bytes match their checksum, and the module rebuilds from the tag to the
     same digest; otherwise no crate is published.
-  - `imcp2-session-canister-verify.yml`, a dist `build-global-jobs` custom job
+  - `imcp2-session-canister-verify.yml`, a dist `global-artifacts-jobs` custom job
     (`dist-workspace.toml`, wired into `v-release.yml`), rebuilds them for the `vX.Y.Z` release
     before `host` creates it, and fails unless the module equals the one the `rc-X.Y.Z-N`
     prerelease on the same commit carries, its bytes checked against its checksum; `host` runs
