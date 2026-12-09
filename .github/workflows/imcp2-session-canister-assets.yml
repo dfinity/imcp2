@@ -13,9 +13,12 @@
 # whose prerelease carries the module that was staged, and the two builds must
 # agree byte for byte. A difference fails the run before anything is attached,
 # so a release never names a module other than the one its candidate staged.
-# (No candidate with a module, say for a release cut before candidates carried
-# one, is a warning, not a failure.) deploy-session-canister.yml installs from
-# either release only after rebuilding the module to the same digest.
+# So does finding no candidate on the commit with a module: deploy-candidate.yml
+# uploads the module with the binary, so its absence means that upload stopped
+# part-way (re-run the candidate's publish job, then this one), and attaching
+# the rebuilt module would release one nobody staged. deploy-session-canister.yml
+# installs from either release only after rebuilding the module to the same
+# digest.
 #
 # Two jobs, split by privilege as in imcp2-local-mcpb.yml. `build` compiles
 # the canister, which runs the build scripts of its whole dependency tree, so
@@ -103,7 +106,8 @@ jobs:
             checked="$rc"
           done
           if [ -z "$checked" ]; then
-            echo "::warning::no rc-${version}-N prerelease on this commit carries a session canister to compare with; attaching the rebuilt module unchecked"
+            echo "::error::no rc-${version}-N prerelease on this commit carries a session canister to compare with, so nothing is attached; complete the candidate's upload (re-run its publish job), then re-run this job" >&2
+            exit 1
           fi
 
       - name: Hand the files to the publish job

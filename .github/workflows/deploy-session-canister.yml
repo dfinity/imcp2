@@ -89,7 +89,9 @@
 #     controller key until someone other than the requester approves the run.
 #     The release job's summary shows the verified digest to approve against.
 #   * Deployment branches and tags: `main` only, so the workflow file and the
-#     script that receive the key are the reviewed ones.
+#     script that receive the key are the reviewed ones. That rule sees the
+#     dispatch ref, not the tag input, so the release job also refuses a tag
+#     whose commit is not on main.
 # Create both environments, rules included, before the first run: a run that
 # names an environment which does not exist yet creates it with no rules at
 # all (that run then fails for want of the secret, but the unprotected
@@ -233,6 +235,17 @@ jobs:
             sha="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$sha" --jq .object.sha)"
           fi
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::cannot resolve $TAG to a commit"; exit 1; }
+          # Only a release of reviewed code. The environments' main-only rule
+          # holds this file and the script to main, not the tag: a tag on a
+          # topic branch, with assets uploaded by hand, would otherwise rebuild
+          # to its own digest and pass. deploy-candidate.yml and
+          # publish-crate.yml refuse such a tag the same way. Checked before
+          # anything from the tag runs.
+          ahead="$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$sha" --jq .ahead_by)"
+          if [ "$ahead" != 0 ]; then
+            echo "::error::$TAG points at commit $sha, which is not on main ($ahead commits ahead of it); only a release cut from main can be deployed"
+            exit 1
+          fi
           echo "commit=$sha" >> "$GITHUB_OUTPUT"
           echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
           mkdir -p "$RUNNER_TEMP/handoff"
