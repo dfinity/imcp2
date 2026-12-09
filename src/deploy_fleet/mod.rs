@@ -114,6 +114,10 @@ pub(crate) struct Timing {
     /// How far a copy may fall behind the client, in bytes, before it is
     /// cut off: a copy never slows the upload.
     pub(crate) copy_buffer: usize,
+    /// How long, once this node is stopping, a deploy it relays may still
+    /// take to answer and to stream its answer back: as long as a deploy
+    /// stopped here takes to end (the stop grace), and a margin.
+    pub(crate) drain: Duration,
 }
 
 impl Default for Timing {
@@ -129,6 +133,7 @@ impl Default for Timing {
             commit_wait: Duration::from_secs(10),
             refresh: Duration::from_secs(60),
             copy_buffer: 8 * 1024 * 1024,
+            drain: imcp2_core::deploy::STOP_GRACE + Duration::from_secs(5),
         }
     }
 }
@@ -196,21 +201,26 @@ pub struct Fleet {
     sending: copies::Sending,
     /// Whether the waiting uploads have been handed back (at the stop).
     handed_back: std::sync::atomic::AtomicBool,
-    /// Stops a deploy call kept on this node, by session and request id, as
-    /// a relaying node's stop (see [`Self::stop_call`]); set when the
-    /// process's deploy state joins the fleet.
+    /// Stops a deploy call kept on this node, by session and request id, for
+    /// the node relaying it (see [`Self::stop_call`]); set when the process's
+    /// deploy state joins the fleet.
     call_stopper: OnceLock<CallStopper>,
 }
 
-/// Stops a deploy call by session and request id (its JSON text), and says
-/// whether one was kept.
-pub(crate) type CallStopper = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+/// Stops a deploy call by session and request id (its JSON text), for its
+/// client or not (see [`StopCall`]), and says whether one was kept.
+pub(crate) type CallStopper = Arc<dyn Fn(&str, &str, bool) -> bool + Send + Sync>;
 
-/// A peer's stop of a deploy call: `POST /peer/v1/calls/stop`.
+/// A peer's stop of a deploy call it relays: `POST /peer/v1/calls/stop`.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct StopCall {
     session: String,
     request: String,
+    /// The client cancelled the call. Otherwise the relaying node is
+    /// stopping, and the upload is handed back to its copies when the
+    /// deploy ends, rather than used up.
+    #[serde(default)]
+    by_client: bool,
 }
 
 impl std::fmt::Debug for Fleet {
@@ -455,19 +465,28 @@ impl Fleet {
             .merge(copies::routes(self.clone()))
     }
 
-    /// Stop deploy calls kept on this node with `stopper`, for peers that
-    /// relay them and stop ([`Self::stop_call`]).
+    /// Stop deploy calls kept on this node with `stopper`, for the peers
+    /// that relay them ([`Self::stop_call`]).
     pub(crate) fn stop_calls_with(&self, stopper: CallStopper) {
         let _ = self.call_stopper.set(stopper);
     }
 
     /// Stop the deploy call of `session` under `request` (the JSON text of
-    /// its id) that `to` runs, as this node relays it and stops: over the
-    /// peer channel, which authenticates both nodes, so no bearer is needed
-    /// (the client's may have been retired since). `to` hands the upload back
-    /// to its copies when the deploy ends. Says whether `to` confirmed it.
-    pub(crate) async fn stop_call(&self, to: &str, session: &str, request: &str) -> bool {
-        let body = StopCall { session: session.to_string(), request: request.to_string() };
+    /// its id) that `to` runs, as this node relays it: over the peer channel,
+    /// which authenticates both nodes, so no bearer is needed (the client's
+    /// may have been retired since). For the client's cancellation when
+    /// `by_client`; otherwise this node is stopping, and `to` hands the
+    /// upload back to its copies when the deploy ends. Says whether `to`
+    /// confirmed it: it keeps the call only once it has checked its bearer.
+    pub(crate) async fn stop_call(
+        &self,
+        to: &str,
+        session: &str,
+        request: &str,
+        by_client: bool,
+    ) -> bool {
+        let body =
+            StopCall { session: session.to_string(), request: request.to_string(), by_client };
         let request = axum::http::Request::post(format!("{PEER_PATH_PREFIX}calls/stop"))
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(serde_json::to_vec(&body).expect("JSON")))
@@ -547,7 +566,8 @@ async fn stopped_call(
     axum::Json(stop): axum::Json<StopCall>,
 ) -> Response {
     let stopper = fleet.call_stopper.get();
-    let found = stopper.is_some_and(|stop_call| stop_call(&stop.session, &stop.request));
+    let found =
+        stopper.is_some_and(|stop_call| stop_call(&stop.session, &stop.request, stop.by_client));
     if found { StatusCode::NO_CONTENT } else { StatusCode::NOT_FOUND }.into_response()
 }
 

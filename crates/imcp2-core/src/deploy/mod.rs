@@ -98,10 +98,10 @@ pub use run::{
 };
 pub use server::WithDeploy;
 pub use uploads::{
-    upload_key, Admitted, CopyView, Held, HolderMessage, HolderState, ReceiveError, Received,
-    TakeError, UploadEvents, Uploads, DEFAULT_MAX_EXTRACTED_BYTES, DEFAULT_MAX_UPLOAD_BYTES,
-    DEFAULT_STORED_BUNDLES, PENDING_COPY_TTL, TICKET_HEADER, TICKET_TTL, UPLOAD_IDLE, UPLOAD_TIME,
-    UPLOAD_TTL,
+    upload_key, Admitted, CopyView, HandBack, Held, HolderMessage, HolderState, ReceiveError,
+    Received, TakeError, UploadEvents, Uploads, DEFAULT_MAX_EXTRACTED_BYTES,
+    DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_STORED_BUNDLES, PENDING_COPY_TTL, TICKET_HEADER, TICKET_TTL,
+    UPLOAD_IDLE, UPLOAD_TIME, UPLOAD_TTL,
 };
 
 /// The name of the deploy tool.
@@ -793,7 +793,8 @@ impl IcDeployTools {
                 None,
             ),
             Some((uploads, _)) => {
-                let taken = match uploads.take(&bundle, &sid).await {
+                let hand_back = hand_back(&ctx).unwrap_or_default();
+                let taken = match uploads.take_for(&bundle, &sid, hand_back).await {
                     Ok(taken) => taken,
                     Err(TakeError::NoSuchUpload) => {
                         return rejected(format!(
@@ -946,6 +947,15 @@ fn client_gone(ctx: &RequestContext<RoleServer>) -> Option<CancellationToken> {
         .get::<http::request::Parts>()
         .and_then(|parts| parts.extensions.get::<ClientGone>())
         .map(|gone| gone.0.clone())
+}
+
+/// The call's [`HandBack`], when the transport left one in the request (a
+/// server that relays deploys between nodes), beside its [`ClientGone`].
+fn hand_back(ctx: &RequestContext<RoleServer>) -> Option<HandBack> {
+    ctx.extensions
+        .get::<http::request::Parts>()
+        .and_then(|parts| parts.extensions.get::<HandBack>())
+        .cloned()
 }
 
 /// How a deploy that ran, or was refused before it could, is counted:

@@ -326,12 +326,17 @@ Keys follow the keyring's kids:
   /peer/v1/calls/stop`, authenticated by the channel, so the client's bearer need not still be
   valid). That node interrupts the deploy as a stop does and hands its upload back to the copies
   when it ends, rather than using it up, so a retry runs from a copy; a stop that comes before the
-  deploy has taken the upload holds too. The answer, naming the canisters it created, still comes
-  back through the stream within the existing grace, and the relayed stream ends at the latest
-  then, so a node that never confirms the stop cannot hold the drain. An upload the node is
-  forwarding is given up as it stops, as one it receives is. A stopping node mints
-  no ticket, for itself or a peer: the mint goes to the next node. A node's peer listener, stopping, lets the streams it carries finish (bounded)
-  before the MCP services behind it are shut down.
+  deploy has taken the upload holds too. The hand-back is that call's own: another call naming the
+  same upload, such as a retry refused while it runs, cannot take it back. A node keeps a
+  forwarded call only once it has checked its bearer, so the relay asks again every 250 ms until
+  the stop is confirmed, as long as the call is forwarded. The answer, naming the canisters it
+  created, still comes back through the stream within the existing grace. A stopping node starts
+  no holder's attempt at a deploy it would relay, and says so; the one under way has until the
+  grace and a margin (25 s) to answer and to stream its answer back: one deadline for both, so
+  holders that never answer cannot hold the drain. An upload the node is forwarding is given up
+  as it stops, as one it receives is. A stopping node mints no ticket, for itself or a peer: the
+  mint goes to the next node. A node's peer listener, stopping, lets the streams it carries
+  finish (bounded) before the MCP services behind it are shut down.
 
 ## 7. Copies of each upload
 
@@ -382,9 +387,11 @@ The home makes them while the archive arrives (hop 2):
 5. Once its own extraction is done, the home waits for the peers' answers for up to two thirds
    of 10 s, and commits each copy whose hash and size match its own (`POST
    /peer/v1/replicas/<hex>/commit`, with the final list of holders) within the rest, so a copy
-   whose answer stalls cannot leave the others no time to commit. Then it answers the client. Every copy left
-   out, one whose commit was not confirmed in time among them, is withdrawn (`DELETE
-   /peer/v1/replicas/<hex>`).
+   whose answer stalls cannot leave the others no time to commit. Then it answers the client.
+   Every copy left out, one whose commit was not confirmed in time among them, is withdrawn
+   (`DELETE /peer/v1/replicas/<hex>`), and its request is dropped with it. An upload that a newer
+   one of its session replaced on the home during the wait is over: every copy is withdrawn, and
+   the id names the home alone, which no longer holds it.
 6. A pending copy that is not committed within 60 s is removed.
 
 The upload id names the holders that committed, in rank order, home first (§4.3). Every node names
@@ -467,7 +474,9 @@ is up. Each one cancels only a request of that session that its own `InFlight` h
 call is in `InFlight` from the moment a node routes it, on the node that received it and on each
 holder it is forwarded to, while the fence is asked: a cancellation that comes before the deploy
 has begun stops it there, and the call answers that nothing was deployed. While a node waits for
-a holder or relays its answer, it passes a cancellation it receives on to that holder.
+a holder or relays its answer, it passes a cancellation it receives on to that holder, over the
+peer channel as a stop at the client's word (`POST /peer/v1/calls/stop`), again until the holder
+confirms it.
 
 A holder whose `taken` did not reach another holder (unreachable as the deploy began) tells it
 again within seconds while the deploy runs, not only at the next minute's refresh, so that a
@@ -623,7 +632,12 @@ These are independent of routing, and needed for the sizes in question either wa
   - a home cut off is waited out for the fence (shortened in the test), then a copy deploys;
   - a restarted home lets the first copy deploy;
   - a reordered id still deploys at the home;
-  - a deploy cut short by its home stopping is retried from a copy.
+  - a deploy cut short by its home stopping is retried from a copy;
+  - a stopping relay starts no holder's attempt, and a holder that never answers holds it no
+    longer than its drain;
+  - a relay's stop that comes before the holder keeps the call is sent again until it holds;
+  - a copy that never answers is let go with its request;
+  - an upload replaced while its copies commit leaves no copy.
 - **Not covered by a test:** a copy that arrives different (nothing in process makes one), and
   the keep-alive timing on a real partition.
 - **The existing suites stay green with the settings unset** (no behaviour change).

@@ -89,7 +89,10 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard,
+    },
     time::{Duration, Instant},
 };
 
@@ -180,9 +183,28 @@ struct State {
     /// or heard were deployed: kept while a copy may live elsewhere, for a
     /// holder that asks ([`Uploads::state_of`]).
     taken: HashMap<String, Taken>,
-    /// The uploads whose running deploy is to be handed back, not used up,
-    /// when it ends ([`Uploads::hand_back_when_ended`]).
-    handing_back: HashSet<String>,
+}
+
+/// A deploy call's word that its stop is not its client's (the node relaying
+/// it is stopping): set before that stop is given, it has the upload the
+/// call's deploy takes handed back to its other holders when the deploy ends,
+/// for a retry there, rather than used up ([`Uploads::take_for`]). Each call
+/// has its own: another call naming the same upload, such as a retry refused
+/// while this one runs, cannot change how this one ends. And the deploy holds
+/// it until it ends, so it outlasts the call's response.
+#[derive(Clone, Debug, Default)]
+pub struct HandBack(Arc<AtomicBool>);
+
+impl HandBack {
+    /// Hand the upload back when the deploy ends.
+    pub fn ask(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether [`Self::ask`] was called.
+    pub fn asked(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
 }
 
 /// What became of an upload taken for a deploy here, or deployed elsewhere.
@@ -439,6 +461,8 @@ pub struct TakenUpload {
     /// The upload's key, and its holders when it has copies elsewhere.
     key: String,
     holders: Vec<String>,
+    /// The call's word to hand the upload back when the deploy ends.
+    hand_back: HandBack,
 }
 
 impl TakenUpload {
@@ -466,8 +490,7 @@ impl Drop for TakenUpload {
         if self.holders.len() > 1 {
             let by_stop = {
                 let mut state = self.store.state();
-                let by_stop =
-                    state.handing_back.remove(&self.key) || self.store.stopping.is_cancelled();
+                let by_stop = self.hand_back.asked() || self.store.stopping.is_cancelled();
                 let until = Instant::now() + UPLOAD_TTL;
                 let taken =
                     if by_stop { Taken::HandedBack { until } } else { Taken::Done { until } };
@@ -1075,6 +1098,19 @@ impl Uploads {
     /// refused for want of that room is left as it was, to be asked for
     /// again.
     pub async fn take(&self, upload_id: &str, session: &str) -> Result<TakenUpload, TakeError> {
+        self.take_for(upload_id, session, HandBack::default()).await
+    }
+
+    /// [`Self::take`], for a deploy call whose `hand_back` says, by the time
+    /// the deploy ends, whether the upload is to be handed back to its other
+    /// holders rather than used up (it has copies, and the call was stopped
+    /// by the node relaying it, not by its client).
+    pub async fn take_for(
+        &self,
+        upload_id: &str,
+        session: &str,
+        hand_back: HandBack,
+    ) -> Result<TakenUpload, TakeError> {
         let upload_id = upload_key(upload_id);
         let (taken, making_way) = self.locked(|state, lapsed| {
             let Some(bytes) = state
@@ -1108,6 +1144,7 @@ impl Uploads {
                 store: self.inner.clone(),
                 key: upload_id.to_string(),
                 holders: upload.holders,
+                hand_back,
             };
             Ok((taken, std::mem::take(lapsed)))
         })?;
@@ -1141,13 +1178,15 @@ impl Uploads {
     }
 
     /// Name the holders of the upload `key` received here, in rank order
-    /// (this node first): it has copies on the others.
-    pub fn set_holders(&self, key: &str, holders: Vec<String>) {
+    /// (this node first): it has copies on the others. False when this store
+    /// no longer holds it: a newer upload of its session replaced it, or it
+    /// lapsed, before its copies were committed.
+    #[must_use]
+    pub fn set_holders(&self, key: &str, holders: Vec<String>) -> bool {
         self.locked(|state, _| {
-            if let Some(upload) = state.uploads.get_mut(upload_key(key)) {
-                upload.holders = holders;
-            }
-        });
+            let upload = state.uploads.get_mut(upload_key(key));
+            upload.map(|upload| upload.holders = holders).is_some()
+        })
     }
 
     /// The upload `key` of `session` as a holder sees it, if this store
@@ -1238,27 +1277,6 @@ impl Uploads {
             leaving.extend(remove_upload(&self.inner, state, key));
             true
         })
-    }
-
-    /// Hand the upload `upload_id` back, rather than use it up, when its
-    /// deploy here ends: that deploy is being interrupted for a reason that
-    /// is not the client's (the node relaying it is stopping), so its copies
-    /// may deploy it again, as after this node's own stop. Kept until that
-    /// deploy ends, or [`Self::forget_hand_back`]: a deploy that has yet to
-    /// take the upload is handed back too. Says whether one runs now.
-    pub fn hand_back_when_ended(&self, upload_id: &str) -> bool {
-        let key = upload_key(upload_id);
-        self.locked(|state, _| {
-            state.handing_back.insert(key.to_string());
-            matches!(state.taken.get(key), Some(Taken::Running))
-        })
-    }
-
-    /// Forget a hand-back asked for the upload `upload_id`: the call that
-    /// asked has ended, whether or not its deploy took the upload.
-    pub fn forget_hand_back(&self, upload_id: &str) {
-        let key = upload_key(upload_id);
-        self.inner.state().handing_back.remove(key);
     }
 
     /// Stop holding the upload `key`: a holder above this one says it was
@@ -1653,16 +1671,16 @@ pub(crate) mod tests {
 
         let received = put(&uploads, "s", bundle(10)).await.unwrap();
         let key = received.upload_id;
-        uploads.set_holders(&key, holders());
+        assert!(uploads.set_holders(&key, holders()));
         let taken = uploads.take(&key, "s").await.unwrap();
         assert_eq!(uploads.state_of(&key), HolderState::Running);
         drop(taken);
         assert_eq!(uploads.state_of(&key), HolderState::Done);
 
         let waiting = put(&uploads, "t", bundle(10)).await.unwrap().upload_id;
-        uploads.set_holders(&waiting, holders());
+        assert!(uploads.set_holders(&waiting, holders()));
         let running = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
-        uploads.set_holders(&running, holders());
+        assert!(uploads.set_holders(&running, holders()));
         let taken = uploads.take(&running, "s").await.unwrap();
         uploads.stop();
         assert_eq!(uploads.hand_back_waiting(), vec![(waiting.clone(), holders())]);
@@ -1682,33 +1700,54 @@ pub(crate) mod tests {
 
     // An upload with copies that a newer one of its session replaces is
     // over, as a deployed one is: remembered as done, and its holders are
-    // told, so that no copy of it deploys the superseded bundle. A running
-    // deploy marked to be handed back (its relay stopping) ends handed back.
+    // told, so that no copy of it deploys the superseded bundle. A deploy
+    // whose call asks for a hand-back (its relay stopping) ends handed back,
+    // asked before or after it takes the upload; another call's word for the
+    // same upload does not count.
     #[tokio::test]
     async fn a_replaced_upload_is_over_and_a_relay_stop_hands_back() {
         let (_dir, uploads) = store(limits(1 << 20, 1 << 20));
         let told = Arc::new(Told::default());
         uploads.observed_by(told.clone());
         let first = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
-        uploads.set_holders(&first, holders());
+        assert!(uploads.set_holders(&first, holders()));
         let second = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
         assert_eq!(uploads.state_of(&first), HolderState::Done);
         assert_eq!(*told.0.lock().unwrap(), [format!("done {} a,b,c", &first[..4])]);
+        assert!(!uploads.set_holders(&first, holders()), "replaced: not held any more");
 
-        uploads.set_holders(&second, holders());
-        assert!(!uploads.hand_back_when_ended(&second), "no deploy of it runs yet");
-        uploads.forget_hand_back(&second);
-        let taken = uploads.take(&second, "s").await.unwrap();
-        assert!(uploads.hand_back_when_ended(&format!("a.b.c.{second}")));
+        assert!(uploads.set_holders(&second, holders()));
+        let call = HandBack::default();
+        let taken = uploads.take_for(&format!("a.b.c.{second}"), "s", call.clone()).await.unwrap();
+        // A retry of the same upload, refused while this deploy runs, and
+        // stopped by its relay: its word is its own.
+        let retry = HandBack::default();
+        assert!(uploads.take_for(&second, "s", retry.clone()).await.is_err());
+        retry.ask();
+        drop(retry);
+        call.ask();
+        drop(call);
         drop(taken);
         assert_eq!(uploads.state_of(&second), HolderState::HandedBack);
 
         // Asked before its deploy takes the upload, the hand-back still holds.
         let third = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
-        uploads.set_holders(&third, holders());
-        assert!(!uploads.hand_back_when_ended(&third));
-        drop(uploads.take(&third, "s").await.unwrap());
+        assert!(uploads.set_holders(&third, holders()));
+        let call = HandBack::default();
+        call.ask();
+        drop(uploads.take_for(&third, "s", call).await.unwrap());
         assert_eq!(uploads.state_of(&third), HolderState::HandedBack);
+
+        // A refused retry's word, asked while another deploy runs, leaves
+        // that deploy's end as it is: used up.
+        let fourth = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
+        assert!(uploads.set_holders(&fourth, holders()));
+        let taken = uploads.take(&fourth, "s").await.unwrap();
+        let retry = HandBack::default();
+        assert!(uploads.take_for(&fourth, "s", retry.clone()).await.is_err());
+        retry.ask();
+        drop(taken);
+        assert_eq!(uploads.state_of(&fourth), HolderState::Done);
         assert_eq!(
             told.0.lock().unwrap()[1..3],
             [

@@ -231,7 +231,7 @@ impl Fleet {
             let request = request.body(body).expect("a copy request");
             let aborted = Arc::new(AtomicBool::new(false));
             let (fleet, target, cut) = (self.clone(), target.clone(), aborted.clone());
-            answers.push(tokio::spawn(async move {
+            answers.push(Aborting(tokio::spawn(async move {
                 let blame = move || !cut.load(Ordering::SeqCst);
                 let response = fleet.send_judged(&target, request, None, blame).await.ok()?;
                 if response.status() != StatusCode::OK {
@@ -240,7 +240,7 @@ impl Fleet {
                 }
                 let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await.ok()?;
                 serde_json::from_slice::<Receipt>(&bytes).ok()
-            }));
+            })));
             let room = Arc::new(Semaphore::new(self.timing.copy_buffer));
             feeds.push(Some(Feed { tx, room, aborted: aborted.clone() }));
             aborts.push(aborted);
@@ -338,8 +338,17 @@ impl Fleet {
         let holders: Vec<String> = std::iter::once(self.own().to_string())
             .chain(matched.into_iter().filter(|t| committed.contains(t)))
             .collect();
-        if holders.len() > 1 {
-            uploads.set_holders(&key, holders.clone());
+        if holders.len() > 1 && !uploads.set_holders(&key, holders.clone()) {
+            // A newer upload of the session replaced this one while its copies
+            // were committed (or it lapsed): it is over, as a deployed one is,
+            // and none of its copies may deploy it. Every one is withdrawn,
+            // and the id names this node alone, which no longer holds it: as
+            // if the newer upload had come once this one was answered.
+            tracing::info!(key, "replaced while its copies were committed: withdrawn");
+            self.withdraw(&key, &targets);
+            self.count_copies(1);
+            let upload_id = format!("{}.{key}", self.own());
+            return Ok(CopiedUpload { upload_id, copies: 1, received });
         }
         // Every copy left out is withdrawn, a committed one whose answer was
         // lost among them: kept, it would hold a holder list the id does not
@@ -677,6 +686,29 @@ impl Tap {
                 }
             }
         }
+    }
+}
+
+/// A copy's task, aborted when this is dropped: when the home stops waiting
+/// for the copy's answer (past the receipts' deadline, or as its own receipt
+/// of the upload fails) or gives up the upload altogether, the copy's request
+/// goes too, rather than live on with its stream and the fleet it holds.
+struct Aborting<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for Aborting<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl<T> std::future::Future for Aborting<T> {
+    type Output = Result<T, tokio::task::JoinError>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.0).poll(cx)
     }
 }
 
