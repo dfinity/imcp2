@@ -204,10 +204,21 @@ pub struct DeployBundleArgs {
     #[serde(default = "default_mode")]
     pub mode: String,
     /// Cycles to fund each canister this deploy creates, taken from the user's
-    /// cycles-ledger balance. Default 2 trillion.
+    /// cycles-ledger balance. Default 2 trillion. Ignored on a cloud engine,
+    /// which creates its canisters free and holds them at 0 cycles.
     #[serde(default)]
     pub cycles: Option<u64>,
-    /// Subnet to create canisters on. Default: picked by the network.
+    /// Subnet to create canisters on, as a subnet principal (not an
+    /// `engine-...` id). **This is how you deploy to a cloud engine**: pass the
+    /// engine's subnet id and the engine creates the canisters, free and
+    /// holding 0 cycles, instead of buying them from the user's cycles balance.
+    /// Pass it on every deploy of that app; it is required on the first.
+    /// Omitted, the subnet of the first canister already in `canister_ids` is
+    /// used, and when that is empty too, a RANDOM PUBLIC application subnet,
+    /// billed to the user at roughly $4 a canister. It governs only the
+    /// canisters a deploy CREATES: one already in `canister_ids` is upgraded
+    /// where it stands, so passing this later does not move a misplaced app.
+    /// `skill://deploy-with-mcp` has the cloud-engine procedure.
     #[serde(default)]
     pub subnet: Option<String>,
     /// Fail instead of creating any canister that does not exist yet.
@@ -701,7 +712,7 @@ impl IcDeployTools {
     }
 
     #[tool(
-        description = "Deploy an ICP app to the Internet Computer. The steps: (1) bundle the project in the user's environment with `icp project bundle --output <file>.tar.gz`; (2) upload that bundle via icp_deploy_upload; (3) save the `canister_ids` this tool returns, unchanged, into `.icp/data/mappings/<environment>.ids.json` file of the project. Skipping step 3 makes the next deploy create a new set of canisters instead of upgrading these. The call lasts as long as the deploy and reports each phase as it completes, as a progress notification (send a progressToken) and a log message; cancelling the call interrupts the deploy at its next step. Returns the status, the resulting canister-id mapping, and a log of each phase; on failure or interruption the mapping still holds every canister that was created, so write it back then too. If the deploy fails with NOT ENOUGH CYCLES, the error says what the funds needed are estimated at ($4 per canister still to be created, $5 at the least) and gives a CyclePay link, for the principal to fund and that amount, where the user can buy cycles by card: relay both to the user as given and do not retry until they say they have paid. The resource `skill://deploy-with-mcp` has the full guide.",
+        description = "Deploy an ICP app to the Internet Computer. The steps: (1) bundle the project in the user's environment with `icp project bundle --output <file>.tar.gz`; (2) upload that bundle via icp_deploy_upload; (3) save the `canister_ids` this tool returns, unchanged, into `.icp/data/mappings/<environment>.ids.json` file of the project. Skipping step 3 makes the next deploy create a new set of canisters instead of upgrading these. The call lasts as long as the deploy and reports each phase as it completes, as a progress notification (send a progressToken) and a log message; cancelling the call interrupts the deploy at its next step. Returns the status, the resulting canister-id mapping, and a log of each phase; on failure or interruption the mapping still holds every canister that was created, so write it back then too. If the deploy fails with NOT ENOUGH CYCLES, the error says what the funds needed are estimated at ($4 per canister still to be created, $5 at the least) and gives a CyclePay link, for the principal to fund and that amount, where the user can buy cycles by card: relay both to the user as given and do not retry until they say they have paid. That error cannot happen on a cloud engine, which creates its canisters free — seeing it on a deploy meant for one means `subnet` was missing or wrong and the deploy is about to create billed canisters on a public subnet, so check `subnet` before relaying the link. To deploy to a cloud engine, pass the engine's subnet id as `subnet`. The resource `skill://deploy-with-mcp` has the full guide.",
         annotations(title = "Deploy a project bundle", read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = true),
         output_schema = schema_for_output::<DeployBundleOutput>(),
     )]
@@ -1273,6 +1284,44 @@ mod tests {
         for field in ["status", "canister_ids", "created", "log"] {
             assert!(output["properties"][field].is_object(), "missing {field}: {output}");
         }
+    }
+
+    // Deploying to a cloud engine differs from deploying to the public IC in
+    // one argument and in what it costs, and nothing but these strings tells
+    // an agent so: the surface has no engine-shaped tool, no engine field and
+    // no error that fires before the money is spent. All three say it, and a
+    // deploy that omits `subnet` lands on a random public subnet at the
+    // user's expense, so none of them may quietly go back to naming only the
+    // public IC.
+    #[test]
+    fn the_deploy_tool_teaches_the_cloud_engine_route() {
+        let tool = IcDeployTools::tool_router()
+            .list_all()
+            .into_iter()
+            .find(|t| &*t.name == DEPLOY_TOOL)
+            .expect("deploy");
+        let schema = serde_json::to_value(&tool.input_schema).unwrap();
+
+        // `subnet` is the whole mechanism: what to pass, what happens when it
+        // is left out, and that it moves nothing already created.
+        let subnet = schema["properties"]["subnet"]["description"].as_str().expect("described");
+        for needle in ["cloud engine", "RANDOM PUBLIC", "$4", "canister_ids", "deploy-with-mcp"] {
+            assert!(subnet.contains(needle), "`subnet` must say `{needle}`: {subnet}");
+        }
+
+        // `cycles` is the argument an agent reaches for when it reads "from
+        // the user's cycles balance"; on an engine it buys nothing.
+        let cycles = schema["properties"]["cycles"]["description"].as_str().expect("described");
+        assert!(cycles.contains("cloud engine"), "{cycles}");
+        assert!(cycles.contains("0 cycles"), "{cycles}");
+
+        // NOT ENOUGH CYCLES on a deploy meant for an engine is the one signal
+        // that arrives before the canisters are bought, so the description
+        // must not have the agent relay a payment link and retry instead.
+        let description = tool.description.as_deref().expect("described");
+        let (_, after) = description.split_once("NOT ENOUGH CYCLES").expect("the cycles error");
+        assert!(after.contains("cannot happen on a cloud engine"), "{after}");
+        assert!(after.contains("`subnet`"), "{after}");
     }
 
     // A server takes the bundle one way and lists it that way: a path where
