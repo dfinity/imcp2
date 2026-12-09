@@ -578,7 +578,13 @@ pub async fn deploy_bundle(
     outcome.canister_ids = ids_for_a_retry(seeded, stored.clone(), &outcome.created);
     if let Some(deploy_principal) = short_of_cycles {
         let to_create = still_to_create(&outcome.canisters, &outcome.canister_ids);
-        outcome.error = Some(insufficient_cycles(deploy_principal, params.cycles, to_create));
+        outcome.error = Some(insufficient_cycles(
+            deploy_principal,
+            params.cycles,
+            to_create,
+            params.subnet,
+            outcome.created.len(),
+        ));
     }
 
     // The outcome carries everything the directory recorded, but it has not
@@ -757,12 +763,54 @@ fn is_insufficient_cycles(error: &DeployError) -> bool {
 /// estimate over what one payment takes says so: the link is then for one
 /// payment's most. The library's own text is left out: its advice is the
 /// CLI's.
-fn insufficient_cycles(deploy_principal: Principal, cycles: u128, to_create: usize) -> String {
+fn insufficient_cycles(
+    deploy_principal: Principal,
+    cycles: u128,
+    to_create: usize,
+    subnet: Option<Principal>,
+    created: usize,
+) -> String {
     // A run that failed creating a canister has at least that one to create.
     let to_create = u64::try_from(to_create).unwrap_or(u64::MAX).max(1);
     let usd = USD_PER_CANISTER.saturating_mul(to_create).max(CYCLEPAY_MIN_USD);
     let canisters = if to_create == 1 { "canister" } else { "canisters" };
     let url = cyclepay_url(deploy_principal, usd.min(CYCLEPAY_MAX_USD));
+    // This error is proof the deploy was not creating on a cloud engine: an
+    // engine creates its canisters itself, free, and has no balance to run
+    // out of. So the agent must not relay a payment request before checking
+    // that the app was meant for the public network at all — paying would
+    // buy canisters in the wrong place, and the deploy would then report
+    // success. Which of the two mistakes it is follows from `subnet`.
+    let heading = match subnet {
+        None => "A CLOUD ENGINE creates its canisters free and can never raise this error, and \
+                 this deploy named no `subnet`, so it was creating on a random public subnet at \
+                 the user's expense: if this app was meant for an engine, do not ask the user to \
+                 pay — deploy again with the engine's subnet id as `subnet`."
+            .to_string(),
+        Some(subnet) => format!(
+            "A CLOUD ENGINE creates its canisters free and can never raise this error, and this \
+             deploy named subnet {subnet}, where creating costs cycles, so that subnet is not an \
+             engine: if this app was meant for one, do not ask the user to pay — that subnet id \
+             is wrong."
+        ),
+    };
+    // Canisters bought before the failure are already on the wrong subnet.
+    // Correcting `subnet` and deploying again from the returned mapping
+    // creates the rest on the engine and upgrades these where they stand,
+    // which splits one app across two subnets and reports `deployed`.
+    let split = match created {
+        0 => String::new(),
+        n => {
+            let (were, these) =
+                if n == 1 { ("canister was", "it") } else { ("canisters were", "they") };
+            format!(
+                " {n} {were} created, and paid for, before this failure, on the subnet this \
+                 deploy was using: correcting `subnet` and deploying again would create the rest \
+                 elsewhere and leave {these} where {these} are, splitting the app across subnets, \
+                 so tell the user what exists and where, and settle it with them first."
+            )
+        }
+    };
     let in_parts = if usd > CYCLEPAY_MAX_USD {
         format!(
             " One payment is ${CYCLEPAY_MAX_USD} at the most, which is what the link is for; \
@@ -774,9 +822,10 @@ fn insufficient_cycles(deploy_principal: Principal, cycles: u128, to_create: usi
     format!(
         "NOT ENOUGH CYCLES: the deploy could not create canister(s) because your Internet \
          Identity does not have enough cycles. Each new canister is funded with {cycles} cycles \
-         from that identity's cycles balance. First, write the `canister_ids` returned here back \
-         to the project now, whatever happens next: any canister already created is listed \
-         there and will not be created again. Then tell the user, in these words or close to \
+         from that identity's cycles balance. {heading} First, write the `canister_ids` returned \
+         here back to the project now, whatever happens next: any canister already created is \
+         listed there and will not be created again.{split} Then, if this app was meant for the \
+         public Internet Computer, tell the user, in these words or close to \
          them: \"Your identity needs more cycles before this app can be deployed. The deployment \
          funds needed are estimated at ${USD_PER_CANISTER} per canister, ${CYCLEPAY_MIN_USD} at \
          the least: ${usd} for the {to_create} {canisters} still to be created. You can fund it \
@@ -1945,7 +1994,7 @@ mod tests {
     #[test]
     fn running_out_of_cycles_names_the_principal_and_where_to_pay() {
         let deploy_principal = Principal::from_text("2vxsx-fae").unwrap();
-        let said = insufficient_cycles(deploy_principal, 2_000_000_000_000, 2);
+        let said = insufficient_cycles(deploy_principal, 2_000_000_000_000, 2, None, 0);
         assert!(said.starts_with("NOT ENOUGH CYCLES: "), "{said}");
         // The estimate, and the link with the principal and that amount.
         assert!(
@@ -1960,17 +2009,64 @@ mod tests {
         );
         assert!(said.contains("You can fund it with CyclePay at"), "{said}");
         // The ids are saved before the user is told, not after they have paid.
-        let (save, tell) = (said.find("write the `canister_ids`"), said.find("Then tell the user"));
+        let (save, tell) =
+            (said.find("write the `canister_ids`"), said.find("tell the user, in these words"));
         assert!(save.zip(tell).is_some_and(|(save, tell)| save < tell), "{said}");
         // The library's text, whose advice is the CLI's, is not passed on.
         assert!(!said.contains("Details") && !said.contains("icp cycles mint"), "{said}");
         assert!(!said.contains('\n') && !said.contains("  "), "{said}");
     }
 
+    // This error proves the deploy was not creating on a cloud engine: an
+    // engine creates its canisters free and has no balance to exhaust. So the
+    // message has to stop the agent relaying a payment request for an app that
+    // was meant for an engine — paying would buy canisters in the wrong place
+    // and the next deploy would report success. `subnet` says which mistake it
+    // is, and canisters already bought make a retry worse, not better.
+    #[test]
+    fn running_out_of_cycles_checks_the_deploy_was_not_meant_for_an_engine() {
+        let deploy_principal = Principal::from_text("2vxsx-fae").unwrap();
+        let engine = Principal::from_text("2vxsx-fae").unwrap();
+
+        // No subnet named: it was heading for a random public subnet.
+        let none = insufficient_cycles(deploy_principal, 2_000_000_000_000, 2, None, 0);
+        assert!(none.contains("named no `subnet`"), "{none}");
+        assert!(none.contains("random public subnet"), "{none}");
+        assert!(none.contains("do not ask the user to pay"), "{none}");
+        // The payment instruction is conditional, not the default.
+        assert!(none.contains("if this app was meant for the public Internet Computer"), "{none}");
+
+        // A subnet was named and creating there still cost cycles, so that
+        // subnet is provably not an engine.
+        let some = insufficient_cycles(deploy_principal, 2_000_000_000_000, 2, Some(engine), 0);
+        assert!(some.contains(&format!("named subnet {engine}")), "{some}");
+        assert!(some.contains("that subnet id is wrong"), "{some}");
+        assert!(!some.contains("named no `subnet`"), "{some}");
+
+        // Nothing created yet: no split to warn about.
+        assert!(!none.contains("splitting the app across subnets"), "{none}");
+
+        // Canisters already bought: a corrected retry would split the app.
+        let partial = insufficient_cycles(deploy_principal, 2_000_000_000_000, 2, None, 3);
+        assert!(partial.contains("3 canisters were created, and paid for"), "{partial}");
+        assert!(partial.contains("splitting the app across subnets"), "{partial}");
+        assert!(partial.contains("settle it with them first"), "{partial}");
+        let one = insufficient_cycles(deploy_principal, 2_000_000_000_000, 2, None, 1);
+        assert!(one.contains("1 canister was created"), "{one}");
+
+        // Still one line, like every other form of this message.
+        for said in [&none, &some, &partial, &one] {
+            assert!(said.starts_with("NOT ENOUGH CYCLES: "), "{said}");
+            assert!(!said.contains('\n') && !said.contains("  "), "{said}");
+        }
+    }
+
     #[test]
     fn the_funds_asked_for_go_by_the_canisters_still_to_create() {
         let deploy_principal = Principal::from_text("2vxsx-fae").unwrap();
-        let said = |to_create| insufficient_cycles(deploy_principal, 2_000_000_000_000, to_create);
+        let said = |to_create| {
+            insufficient_cycles(deploy_principal, 2_000_000_000_000, to_create, None, 0)
+        };
         // One canister, and the run that failed creating one has no fewer:
         // the least asked for, which is more than one canister's estimate.
         for to_create in [0, 1] {

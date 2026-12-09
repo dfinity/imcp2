@@ -274,6 +274,15 @@ Two consequences are worth holding on to, because the deploy reports
   upgraded where it already stands. A later `subnet` on a fully mapped
   deploy is read by nothing.
 
+A third case is the nastiest, because it arrives mid-deploy. A deploy that
+runs out of cycles partway has already created and paid for some canisters
+on the public subnet, and they are in the mapping it returns. Correcting
+`subnet` and deploying again from that mapping creates the remaining
+canisters on the engine and upgrades the bought ones where they stand — one
+app split across two subnets, reported as `deployed`. The NOT ENOUGH CYCLES
+error says so when it happens. Do not retry past it: tell the user which
+canisters exist and where, and settle what to do with them first.
+
 If an app was created in the wrong place, say so plainly and let the user
 decide. For a throwaway first deploy, deploying again from an empty mapping
 is the simple fix. For anything with users or state, it is not: the canister
