@@ -1820,3 +1820,39 @@ async fn a_pending_copy_is_refused_not_passed_over() {
     assert!(why.contains("not committed yet"), "{why}");
     assert_eq!(uploading.await.unwrap(), StatusCode::CREATED);
 }
+
+// ---- Tenth review ----------------------------------------------------------
+
+// A stopping relay's drain deadline runs from the stop itself: a mint it
+// routes long after the stop gets no fresh deadline of its own, so the calls
+// together cannot hold the process past it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relays_drain_deadline_runs_from_its_stop() {
+    let drain = Duration::from_secs(2);
+    let mut f = Fleets::with("1", None, Timing { drain, ..timing() }).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    for &node in &rank[..3] {
+        f.serve_through(node, |request, next: axum::middleware::Next| async move {
+            if is_forwarded_hop(&request) {
+                std::future::pending::<()>().await;
+            }
+            next.run(request).await
+        })
+        .await;
+    }
+    f.d.nodes[rank[3]].server.deploys().stop();
+    tokio::time::sleep(drain + Duration::from_millis(500)).await;
+
+    let started = std::time::Instant::now();
+    let minting = f.d.send(rank[3], f.mint_request(&session));
+    let answer = tokio::time::timeout(Duration::from_secs(5), async { text(minting.await).await })
+        .await
+        .expect("answered");
+    assert!(answer.contains("no server can take an upload now"), "{answer}");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "a fresh deadline: {:?}",
+        started.elapsed()
+    );
+}

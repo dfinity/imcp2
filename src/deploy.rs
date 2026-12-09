@@ -241,6 +241,9 @@ pub struct Deploys {
     /// `{state_dir}/deploys`: each deploy's working directory, and `uploads`.
     dir: std::path::PathBuf,
     stopping: CancellationToken,
+    /// When [`Self::stop`] was first called: the drain deadline of the calls
+    /// a stopping node routes runs from then, not from when each notices.
+    stopped_at: Arc<std::sync::OnceLock<tokio::time::Instant>>,
     /// The lock on `dir` that makes this process its one owner; released
     /// when the last clone goes.
     _owned: Arc<std::fs::File>,
@@ -342,6 +345,7 @@ impl Deploys {
             plugin_limits: config.plugin_limits,
             dir,
             stopping: CancellationToken::new(),
+            stopped_at: Arc::default(),
             _owned: owned,
             sweeping: Arc::default(),
             metrics: Reporting::default(),
@@ -435,6 +439,7 @@ impl Deploys {
     /// with its deploys untold, whether or not its embedder drains; one
     /// that does drain calls this first, for the answers to be sent.
     pub fn stop(&self) {
+        let _ = self.stopped_at.set(tokio::time::Instant::now());
         self.stopping.cancel();
         self.uploads.stop();
         // In a fleet, the uploads waiting here are the other holders' now.
@@ -525,6 +530,8 @@ pub(crate) struct DeployMcp {
     in_flight: InFlight,
     /// Cancelled when the server is stopping ([`Deploys::stop`]).
     stopping: CancellationToken,
+    /// When it began to stop ([`Deploys::stop`]).
+    stopped_at: Arc<std::sync::OnceLock<tokio::time::Instant>>,
     /// The fleet the process deploys in, if any.
     fleet: Option<Arc<Fleet>>,
     /// The MCP mount this endpoint is served at (`/mcp`), which a forward
@@ -613,6 +620,7 @@ impl McpServer {
             metrics: deploys.metrics.clone(),
             in_flight: deploys.in_flight.clone(),
             stopping: deploys.stopping.clone(),
+            stopped_at: deploys.stopped_at.clone(),
             fleet: deploys.fleet().cloned(),
             mcp_path: self.mcp_path.clone(),
             max_request_body: self.max_request_body,
@@ -740,7 +748,37 @@ async fn dispatch(State(mcp): State<Arc<DeployMcp>>, request: Request) -> Respon
             }
         }
     }
+    if from_peer && hop == Hop::Mint {
+        return mint_for_peer(&mcp, parts, bytes, session).await;
+    }
     serve_here(&mcp, parts, bytes, matches!(hop, Hop::Deploy(_)), session).await
+}
+
+/// A mint a peer forwards here, answered whole (a ticket, a few hundred
+/// bytes): a ticket minted as this node began to stop names an upload it
+/// would refuse, so a node stopping by the time the answer is complete
+/// answers 421 instead, and the peer mints at the next node, as it does for a
+/// node stopping when the mint came. So does an answer that does not
+/// complete within a head timeout.
+async fn mint_for_peer(
+    mcp: &DeployMcp,
+    parts: axum::http::request::Parts,
+    bytes: axum::body::Bytes,
+    session: Option<String>,
+) -> Response {
+    let response = serve_here(mcp, parts, bytes, false, session).await;
+    let (head, body) = response.into_parts();
+    let within = mcp.fleet.as_ref().map_or(Duration::from_secs(15), |fleet| fleet.timing.head);
+    let read = tokio::time::timeout(within, axum::body::to_bytes(body, 64 * 1024)).await;
+    match read {
+        _ if mcp.uploads.is_stopping() => {
+            (StatusCode::MISDIRECTED_REQUEST, "this node is stopping").into_response()
+        }
+        Ok(Ok(bytes)) => Response::from_parts(head, Body::from(bytes)),
+        Ok(Err(_)) | Err(_) => {
+            (StatusCode::MISDIRECTED_REQUEST, "this node could not mint a ticket").into_response()
+        }
+    }
 }
 
 /// Mint a ticket at the session's home: the first node in its ranking that
@@ -757,7 +795,7 @@ async fn mint_at_home(
     parts: axum::http::request::Parts,
     bytes: axum::body::Bytes,
 ) -> Response {
-    let mut cut = drain_deadline(&mcp.stopping, fleet.timing.drain);
+    let mut cut = drain_deadline(mcp, fleet.timing.drain);
     for name in fleet.mint_candidates(sid) {
         if name == fleet.own() {
             // Stopping here (a mint already under way when the stop came):
@@ -817,7 +855,7 @@ async fn deploy_at_holder(
     // answer and to stream its answer back: one deadline, for the routing
     // and the relaying, so that holders which never answer cannot hold the
     // drain past it.
-    let mut cut = drain_deadline(&mcp.stopping, fleet.timing.drain);
+    let mut cut = drain_deadline(mcp, fleet.timing.drain);
     let mut refusal: Option<String> = None;
     let mut unreachable: Option<String> = None;
     for (i, name) in holders.iter().enumerate() {
@@ -944,16 +982,20 @@ fn stopping_before_it_answered(body: &[u8], name: &str) -> Response {
     )
 }
 
-/// Resolves `drain` after `stopping` comes: by when a deploy this server
-/// relays must have answered, and streamed its answer back.
+/// Resolves `drain` after the server began to stop: by when a deploy or a
+/// mint this server relays must have answered, and streamed its answer back.
+/// Measured from the stop itself ([`Deploys::stop`]), not from when this
+/// call notices it: a call that notices late gets no fresh `drain` of its
+/// own, so the calls together cannot hold the process past it.
 fn drain_deadline(
-    stopping: &CancellationToken,
+    mcp: &DeployMcp,
     drain: Duration,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
-    let stopping = stopping.clone();
+    let (stopping, stopped_at) = (mcp.stopping.clone(), mcp.stopped_at.clone());
     Box::pin(async move {
         stopping.cancelled().await;
-        tokio::time::sleep(drain).await;
+        let from = stopped_at.get().copied().unwrap_or_else(tokio::time::Instant::now);
+        tokio::time::sleep_until(from + drain).await;
     })
 }
 
@@ -1857,6 +1899,22 @@ mod tests {
     async fn call(app: &Router, bearer: &str, tool: &str, arguments: serde_json::Value) -> String {
         let call = serde_json::json!({ "name": tool, "arguments": arguments });
         text(post(app, bearer, rpc("tools/call", call)).await).await
+    }
+
+    /// A server that began to stop mints no ticket: the upload it would name
+    /// is refused anyway.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopping_server_mints_no_ticket() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server_in(dir.path());
+        let bearer = format!("Bearer {}", server.store.test_bearer().await);
+        let app = server.mcp_router();
+        server.deploys().stop();
+        let minted = call(&app, &bearer, "icp_deploy_upload", serde_json::json!({})).await;
+        let minted: serde_json::Value = serde_json::from_str(&minted).unwrap();
+        assert_eq!(minted["result"]["isError"], true, "{minted}");
+        let text = minted["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("stopping"), "{text}");
     }
 
     /// Two endpoints of one process, as the binary serves production and

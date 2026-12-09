@@ -911,6 +911,11 @@ impl IcDeployTools {
         if let Err(e) = self.identities.require_write(&sid).await {
             return Ok(err(e));
         }
+        // Checked where the ticket is minted, after the wait above: a server
+        // that began to stop meanwhile would refuse the upload it names.
+        if uploads.is_stopping() {
+            return Ok(err("this server is stopping; ask for a ticket again in a moment".into()));
+        }
         let minted = uploads.mint(&sid).await;
         let output = UploadTicketOutput {
             curl: format!(

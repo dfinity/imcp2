@@ -356,11 +356,14 @@ Keys follow the keyring's kids:
   created, still comes back through the stream within the existing grace. A stopping node starts
   no holder's attempt at a deploy it would relay, and says so; the one under way has until the
   grace and a margin (25 s) to answer and to stream its answer back: one deadline for both, so
-  holders that never answer cannot hold the drain. An upload the node is forwarding is given up
+  holders that never answer cannot hold the drain. The deadline runs from the stop itself, not
+  from when each call notices it, so a call routed late gets no fresh 25 s of its own. An upload the node is forwarding is given up
   as it stops, as one it receives is. A stopping node mints no ticket, for itself or a peer: the
   mint goes to the next node, and the nodes it asks share that 25 s deadline, so that peers which
   never answer cannot hold the drain; the deadline holds over a mint's answer body too, as over a
-  relayed deploy's. A node's peer listener, stopping, lets the streams it
+  relayed deploy's. A node checks that it is not stopping where it mints the ticket, and a mint a
+  peer forwards is answered whole: a node that began to stop by then answers 421, so the peer
+  mints at the next node rather than hand out a ticket whose upload would be refused. A node's peer listener, stopping, lets the streams it
   carries finish (bounded) before the MCP services behind it are shut down.
 
 ## 7. Copies of each upload
@@ -715,7 +718,8 @@ These are independent of routing, and needed for the sizes in question either wa
   - a holder that gives no usable answer is said so, not waited out as unreachable;
   - a node that stalls an upload's answer body is given up on, and a stalled mint answer cannot
     hold a stopping relay;
-  - a copy not committed yet is refused, not passed over.
+  - a copy not committed yet is refused, not passed over;
+  - a stopping relay's drain deadline runs from its stop.
 - **Not covered by a test:** a copy that arrives different (nothing in process makes one), and
   the keep-alive timing on a real partition.
 - **The existing suites stay green with the settings unset** (no behaviour change).
