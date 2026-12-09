@@ -775,20 +775,20 @@ fn insufficient_cycles(
     let usd = USD_PER_CANISTER.saturating_mul(to_create).max(CYCLEPAY_MIN_USD);
     let canisters = if to_create == 1 { "canister" } else { "canisters" };
     let url = cyclepay_url(deploy_principal, usd.min(CYCLEPAY_MAX_USD));
-    // This error is proof the deploy was not creating on a cloud engine: an
+    // This error is proof the deploy was not creating on a Cloud Engine: an
     // engine creates its canisters itself, free, and has no balance to run
     // out of. So the agent must not relay a payment request before checking
     // that the app was meant for the public network at all — paying would
     // buy canisters in the wrong place, and the deploy would then report
     // success. Which of the two mistakes it is follows from `subnet`.
     let heading = match subnet {
-        None => "A CLOUD ENGINE creates its canisters free and can never raise this error, and \
+        None => "A Cloud Engine creates its canisters free and can never raise this error, and \
                  this deploy named no `subnet`, so it was creating on a random public subnet at \
                  the user's expense: if this app was meant for an engine, do not ask the user to \
                  pay — deploy again with the engine's subnet id as `subnet`."
             .to_string(),
         Some(subnet) => format!(
-            "A CLOUD ENGINE creates its canisters free and can never raise this error, and this \
+            "A Cloud Engine creates its canisters free and can never raise this error, and this \
              deploy named subnet {subnet}, where creating costs cycles, so that subnet is not an \
              engine: if this app was meant for one, do not ask the user to pay — that subnet id \
              is wrong."
@@ -2017,7 +2017,7 @@ mod tests {
         assert!(!said.contains('\n') && !said.contains("  "), "{said}");
     }
 
-    // This error proves the deploy was not creating on a cloud engine: an
+    // This error proves the deploy was not creating on a Cloud Engine: an
     // engine creates its canisters free and has no balance to exhaust. So the
     // message has to stop the agent relaying a payment request for an app that
     // was meant for an engine — paying would buy canisters in the wrong place
