@@ -197,6 +197,8 @@ pub struct Fleet {
     uploads: OnceLock<imcp2_core::deploy::Uploads>,
     /// The `taken` repeated for each deploy with copies running here, by key.
     refreshing: std::sync::Mutex<HashMap<String, CancellationToken>>,
+    /// The deploys other nodes run, by session, as their `taken` said.
+    runners: std::sync::Mutex<HashMap<String, copies::Runner>>,
     /// The messages to other holders still being sent, for [`Self::flush`].
     sending: copies::Sending,
     /// Whether the waiting uploads have been handed back (at the stop).
@@ -273,6 +275,7 @@ impl Fleet {
             metrics: OnceLock::new(),
             uploads: OnceLock::new(),
             refreshing: std::sync::Mutex::default(),
+            runners: std::sync::Mutex::default(),
             sending: copies::Sending::default(),
             handed_back: std::sync::atomic::AtomicBool::new(false),
             call_stopper: OnceLock::new(),
@@ -436,15 +439,18 @@ impl Fleet {
         }
     }
 
-    /// Send a cancellation to every other node not marked down, and forget
-    /// it: each stops the call it names if it runs it there.
+    /// Send a cancellation to every other node, and forget it: each stops
+    /// the call it names if it runs it there. A node marked down is sent it
+    /// too: the mark says only that a request to it failed lately, not that
+    /// it has stopped the deploys it runs for its own clients, and each send
+    /// is bounded on its own.
     pub(crate) fn broadcast_cancel(
         self: &Arc<Self>,
         parts: &request::Parts,
         mount: &str,
         bytes: axum::body::Bytes,
     ) {
-        for name in self.clients.keys().filter(|name| !self.is_down(name)) {
+        for name in self.clients.keys() {
             let (fleet, name, mount, bytes) =
                 (self.clone(), name.clone(), mount.to_string(), bytes.clone());
             let copy = copy_head(parts);

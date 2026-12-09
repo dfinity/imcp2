@@ -27,8 +27,8 @@ use axum::{Extension, Json, Router};
 use futures_util::future::join_all;
 use futures_util::{StreamExt, TryStreamExt};
 use imcp2_core::deploy::{
-    upload_key, HolderMessage, HolderState, ReceiveError, Received, UploadEvents, Uploads,
-    UPLOAD_TTL,
+    upload_key, HolderMessage, HolderState, NamedHolders, ReceiveError, Received, UploadEvents,
+    Uploads, UPLOAD_TTL,
 };
 use serde::{Deserialize, Serialize};
 use sha2_010::{Digest as _, Sha256};
@@ -41,6 +41,9 @@ use super::{Fleet, PeerIdentity, PEER_PATH_PREFIX};
 /// holders in rank order.
 const SESSION_HEADER: &str = "x-imcp2-session";
 const HOLDERS_HEADER: &str = "x-imcp2-holders";
+/// The header of a copy that carries when its home let the upload in
+/// ([`imcp2_core::deploy::Admitted::generation`]).
+const GENERATION_HEADER: &str = "x-imcp2-generation";
 /// The longest pause between two attempts at telling a holder.
 const MAX_RETRY_PAUSE: Duration = Duration::from_secs(30);
 /// The first and the longest pause before a `taken` that did not reach its
@@ -73,6 +76,25 @@ struct Commit {
 #[derive(Serialize, Deserialize)]
 struct Said {
     state: String,
+    /// The session of a `taken`'s deploy, for the other holders to run no
+    /// other deploy of it meanwhile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session: Option<String>,
+}
+
+impl Said {
+    fn state(state: &str) -> Self {
+        Self { state: state.to_string(), session: None }
+    }
+}
+
+/// A deploy another node runs, as its `taken` said: of which upload, and
+/// until when that word holds unless it is said again.
+#[derive(Clone, Debug)]
+pub(crate) struct Runner {
+    node: String,
+    key: String,
+    until: Instant,
 }
 
 /// Whether a node deploys an upload it is asked to, from what it holds and
@@ -107,9 +129,9 @@ pub(crate) struct CopiedUpload {
 struct Events(Weak<Fleet>);
 
 impl UploadEvents for Events {
-    fn taken(&self, key: &str, holders: &[String]) {
+    fn taken(&self, key: &str, session: &str, holders: &[String]) {
         if let Some(fleet) = self.0.upgrade() {
-            fleet.on_taken(key, holders);
+            fleet.on_taken(key, session, holders);
         }
     }
 
@@ -207,6 +229,7 @@ impl Fleet {
         let uploads = self.store().expect("a fleet with copies is attached").clone();
         let key = Uploads::new_key();
         let admitted = uploads.admit(ticket, &key, declared)?;
+        let generation = admitted.generation();
         let targets = self.place(&key, sid).await;
         let mut holders = vec![self.own().to_string()];
         holders.extend(targets.iter().cloned());
@@ -224,7 +247,8 @@ impl Fleet {
             }));
             let mut request = axum::http::Request::put(replica_path(&key, ""))
                 .header(SESSION_HEADER, sid)
-                .header(HOLDERS_HEADER, holders.join(","));
+                .header(HOLDERS_HEADER, holders.join(","))
+                .header(GENERATION_HEADER, generation);
             if let Some(declared) = declared {
                 request = request.header(header::CONTENT_LENGTH, declared);
             }
@@ -338,17 +362,33 @@ impl Fleet {
         let holders: Vec<String> = std::iter::once(self.own().to_string())
             .chain(matched.into_iter().filter(|t| committed.contains(t)))
             .collect();
-        if holders.len() > 1 && !uploads.set_holders(&key, holders.clone()) {
+        let named = if holders.len() > 1 {
+            uploads.set_holders(&key, holders.clone())
+        } else {
+            NamedHolders::Waiting
+        };
+        match named {
+            NamedHolders::Waiting => {}
+            // This node began to stop while the copies were committed, and
+            // the hand-back of the uploads waiting here may have passed this
+            // one by: it is handed back now, so the copies need not wait for
+            // the fence to deploy it.
+            NamedHolders::HandedBack => {
+                tracing::info!(key, "named its holders while stopping: handed back");
+                self.tell(&key, &holders, HolderMessage::HandedBack);
+            }
             // A newer upload of the session replaced this one while its copies
             // were committed (or it lapsed): it is over, as a deployed one is,
             // and none of its copies may deploy it. Every one is withdrawn,
             // and the id names this node alone, which no longer holds it: as
             // if the newer upload had come once this one was answered.
-            tracing::info!(key, "replaced while its copies were committed: withdrawn");
-            self.withdraw(&key, &targets);
-            self.count_copies(1);
-            let upload_id = format!("{}.{key}", self.own());
-            return Ok(CopiedUpload { upload_id, copies: 1, received });
+            NamedHolders::Gone => {
+                tracing::info!(key, "replaced while its copies were committed: withdrawn");
+                self.withdraw(&key, &targets);
+                self.count_copies(1);
+                let upload_id = format!("{}.{key}", self.own());
+                return Ok(CopiedUpload { upload_id, copies: 1, received });
+            }
         }
         // Every copy left out is withdrawn, a committed one whose answer was
         // lost among them: kept, it would hold a holder list the id does not
@@ -369,7 +409,8 @@ impl Fleet {
     /// runs it; a copy only once every holder above it is gone. The holder a
     /// `taken` pinned the copy to is asked as well, wherever it ranks: the
     /// pin holds while it says it runs the deploy, not past its restart or
-    /// the fence.
+    /// the fence. So is a node that said it runs a deploy of another upload
+    /// of the same session ([`Self::session_busy`]).
     pub(crate) async fn verdict(&self, upload_id: &str, sid: &str) -> Verdict {
         let Some(uploads) = self.store() else { return Verdict::Serve };
         let key = upload_key(upload_id);
@@ -383,10 +424,21 @@ impl Fleet {
             self.count_failover("stopping");
             return Verdict::Refuse(format!("{} is stopping", self.own()));
         }
+        // Asked side by side, each for at most half of what a forward waits
+        // for its answer: the verdict is back before the node that forwarded
+        // the deploy here gives up on this one.
+        let wait = self.timing.head / 2;
+        let elsewhere = self.runner_of(sid).filter(|runner| runner.key != key);
         let Some(view) = uploads.copy_view(key, sid) else {
             // Held without copies (or another session's, which the deploy
             // itself refuses).
-            return Verdict::Serve;
+            return match self.session_busy(elsewhere, wait).await {
+                Some((outcome, why)) => {
+                    self.count_failover(outcome);
+                    Verdict::Refuse(why)
+                }
+                None => Verdict::Serve,
+            };
         };
         if view.pending {
             return Verdict::NotHere;
@@ -402,11 +454,10 @@ impl Fleet {
         if let Some(runner) = runner.filter(|r| !asked.contains(r)) {
             asked.push(runner);
         }
-        // Asked side by side, each for at most half of what a forward waits
-        // for its answer: the verdict is back before the node that forwarded
-        // the deploy here gives up on this one.
-        let wait = self.timing.head / 2;
-        let said = join_all(asked.iter().map(|holder| self.ask_state(holder, key, wait))).await;
+        let (said, busy) = tokio::join!(
+            join_all(asked.iter().map(|holder| self.ask_state(holder, key, wait))),
+            self.session_busy(elsewhere, wait),
+        );
         for (holder, said) in asked.iter().zip(said) {
             match said {
                 Some(HolderState::Unknown | HolderState::HandedBack) => continue,
@@ -440,6 +491,10 @@ impl Fleet {
                     }
                 }
             }
+        }
+        if let Some((outcome, why)) = busy {
+            self.count_failover(outcome);
+            return Verdict::Refuse(why);
         }
         if rank > 0 || runner.is_some() {
             self.count_failover("served");
@@ -477,9 +532,79 @@ impl Fleet {
         }
     }
 
+    /// Whether `runner`, the deploy of another upload of the same session
+    /// that another node said it runs, keeps this deploy from beginning: a
+    /// session runs one deploy at a time across the fleet, as it does on one
+    /// node, so that two deploys of one project cannot each create its
+    /// canisters. Asked, as a pin is: it holds while that node says it runs
+    /// the deploy, not past its restart or the fence. `Some` with the
+    /// refusal's outcome (as counted) and reason.
+    async fn session_busy(
+        &self,
+        runner: Option<Runner>,
+        wait: Duration,
+    ) -> Option<(&'static str, String)> {
+        let runner = runner?;
+        match self.ask_state(&runner.node, &runner.key, wait).await {
+            Some(HolderState::Running) => Some((
+                "session_elsewhere",
+                format!(
+                    "a deploy of this session is running on {}; retry once it has ended",
+                    runner.node
+                ),
+            )),
+            Some(_) => {
+                self.ran(&runner.node, &runner.key);
+                None
+            }
+            None => {
+                let failing = self.health.failing_for(&runner.node).unwrap_or_default();
+                if failing >= self.timing.fence {
+                    return None;
+                }
+                let wait = (self.timing.fence - failing).as_secs().max(1);
+                Some((
+                    "waiting",
+                    format!(
+                        "{}, which runs a deploy of this session, is unreachable; retry in \
+                         {wait} seconds",
+                        runner.node
+                    ),
+                ))
+            }
+        }
+    }
+
+    /// Note that `node` runs the deploy of the upload `key` of `session`, as
+    /// its `taken` says (again, while it runs).
+    fn runs(&self, session: &str, node: &str, key: &str) {
+        if node == self.own() {
+            return;
+        }
+        let now = Instant::now();
+        let mut runners = lock(&self.runners);
+        runners.retain(|_, runner| runner.until > now);
+        let runner =
+            Runner { node: node.to_string(), key: key.to_string(), until: now + UPLOAD_TTL };
+        runners.insert(session.to_string(), runner);
+    }
+
+    /// Forget that `node` runs the deploy of the upload `key`: it said that
+    /// deploy ended, or answers that it does not run it.
+    fn ran(&self, node: &str, key: &str) {
+        lock(&self.runners).retain(|_, runner| runner.node != node || runner.key != key);
+    }
+
+    /// The deploy another node said it runs for `session`, while that word
+    /// holds.
+    fn runner_of(&self, session: &str) -> Option<Runner> {
+        let runners = lock(&self.runners);
+        runners.get(session).filter(|runner| runner.until > Instant::now()).cloned()
+    }
+
     // ---- Telling the other holders ----
 
-    fn on_taken(self: &Arc<Self>, key: &str, holders: &[String]) {
+    fn on_taken(self: &Arc<Self>, key: &str, session: &str, holders: &[String]) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
         let stop = CancellationToken::new();
         if let Some(old) = lock(&self.refreshing).insert(key.to_string(), stop.clone()) {
@@ -489,12 +614,12 @@ impl Fleet {
         // the deploy began) is told again within seconds, not at the next
         // refresh, so that once it is back it does not deploy its copy too.
         for holder in holders.iter().filter(|h| *h != self.own()) {
-            let (fleet, key, holder, stop) =
-                (self.clone(), key.to_string(), holder.clone(), stop.clone());
+            let (fleet, key, holder, stop, session) =
+                (self.clone(), key.to_string(), holder.clone(), stop.clone(), session.to_string());
             runtime.spawn(async move {
                 let mut retry = TAKEN_RETRY_FIRST;
                 loop {
-                    let said = Said { state: "taken".to_string() };
+                    let said = Said { state: "taken".to_string(), session: Some(session.clone()) };
                     let request = json_request(Method::POST, &replica_path(&key, "/state"), &said);
                     let told = tokio::select! {
                         _ = stop.cancelled() => return,
@@ -551,7 +676,7 @@ impl Fleet {
         for holder in holders.iter().filter(|h| *h != self.own()) {
             let path = replica_path(key, "/state");
             self.deliver(holder, label != "taken", move || {
-                json_request(Method::POST, &path, &Said { state: label.to_string() })
+                json_request(Method::POST, &path, &Said::state(label))
             });
         }
     }
@@ -750,7 +875,7 @@ fn refused(e: &ReceiveError) -> Response {
     let status = match e {
         ReceiveError::Full => StatusCode::INSUFFICIENT_STORAGE,
         ReceiveError::Stopping => StatusCode::SERVICE_UNAVAILABLE,
-        ReceiveError::Busy => StatusCode::CONFLICT,
+        ReceiveError::Busy | ReceiveError::Superseded => StatusCode::CONFLICT,
         ReceiveError::TooLarge(_) | ReceiveError::ExtractsTooLarge(_) => {
             StatusCode::PAYLOAD_TOO_LARGE
         }
@@ -779,16 +904,17 @@ async fn receive_copy(
     let Some(uploads) = fleet.store().cloned() else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let (session, holders, declared) = {
+    let (session, holders, generation, declared) = {
         let text = |name: &str| {
             request.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string)
         };
-        let declared: Option<u64> =
-            text(header::CONTENT_LENGTH.as_str()).and_then(|v| v.trim().parse().ok());
-        (text(SESSION_HEADER), text(HOLDERS_HEADER), declared)
+        let number = |name: &str| text(name).and_then(|v| v.trim().parse::<u64>().ok());
+        let declared = number(header::CONTENT_LENGTH.as_str());
+        (text(SESSION_HEADER), text(HOLDERS_HEADER), number(GENERATION_HEADER), declared)
     };
-    let (Some(session), Some(holders)) = (session, holders) else {
-        return (StatusCode::BAD_REQUEST, "a copy names its session and holders").into_response();
+    let (Some(session), Some(holders), Some(generation)) = (session, holders, generation) else {
+        return (StatusCode::BAD_REQUEST, "a copy names its session, holders and generation")
+            .into_response();
     };
     let holders: Vec<String> = holders.split(',').map(str::to_string).collect();
     if !holders.iter().all(|h| fleet.is_node(h)) || !holders.iter().any(|h| h == fleet.own()) {
@@ -803,7 +929,7 @@ async fn receive_copy(
         item.map_err(std::io::Error::other)
     });
     let reader = tokio_util::io::StreamReader::new(stream.into_stream());
-    match uploads.receive_copy(&key, &session, holders, declared, reader).await {
+    match uploads.receive_copy(&key, &session, holders, generation, declared, reader).await {
         Ok(received) => {
             let sha256 = hex::encode(std::mem::take(&mut *lock(&hash)).finalize());
             let receipt =
@@ -822,6 +948,9 @@ async fn commit(
     let Some(uploads) = fleet.store() else { return StatusCode::NOT_FOUND.into_response() };
     if uploads.commit(&key, commit.holders) {
         StatusCode::OK.into_response()
+    } else if uploads.is_stopping() {
+        // Stopping: its home leaves this copy out.
+        (StatusCode::SERVICE_UNAVAILABLE, "stopping").into_response()
     } else {
         StatusCode::NOT_FOUND.into_response()
     }
@@ -829,7 +958,7 @@ async fn commit(
 
 async fn state_of(State(fleet): State<Arc<Fleet>>, Path(key): Path<String>) -> Response {
     let state = fleet.store().map_or(HolderState::Unknown, |uploads| uploads.state_of(&key));
-    Json(Said { state: state.label().to_string() }).into_response()
+    Json(Said::state(state.label())).into_response()
 }
 
 /// The home of the copy `key` left it out of the upload: it goes, if it is
@@ -860,6 +989,13 @@ async fn note(
         "handed_back" => HolderMessage::HandedBack,
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
+    match (&message, said.session.as_deref()) {
+        (HolderMessage::Taken, Some(session)) => fleet.runs(session, &from.name, upload_key(&key)),
+        (HolderMessage::Taken, None) => {}
+        (HolderMessage::Done | HolderMessage::HandedBack, _) => {
+            fleet.ran(&from.name, upload_key(&key));
+        }
+    }
     uploads.note(&key, &from.name, message);
     StatusCode::NO_CONTENT.into_response()
 }

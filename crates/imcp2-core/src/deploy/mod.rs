@@ -98,8 +98,8 @@ pub use run::{
 };
 pub use server::WithDeploy;
 pub use uploads::{
-    upload_key, Admitted, CopyView, HandBack, Held, HolderMessage, HolderState, ReceiveError,
-    Received, TakeError, UploadEvents, Uploads, DEFAULT_MAX_EXTRACTED_BYTES,
+    upload_key, Admitted, CopyView, HandBack, Held, HolderMessage, HolderState, NamedHolders,
+    ReceiveError, Received, TakeError, UploadEvents, Uploads, DEFAULT_MAX_EXTRACTED_BYTES,
     DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_STORED_BUNDLES, PENDING_COPY_TTL, TICKET_HEADER, TICKET_TTL,
     UPLOAD_IDLE, UPLOAD_TIME, UPLOAD_TTL,
 };

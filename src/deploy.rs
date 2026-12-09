@@ -723,6 +723,10 @@ async fn dispatch(State(mcp): State<Arc<DeployMcp>>, request: Request) -> Respon
 /// Mint a ticket at the session's home: the first node in its ranking that
 /// answers and is not stopping. This one is never down to itself, so it
 /// mints when every node above it is down, unless it is stopping too.
+///
+/// Once this server is stopping, the nodes still to ask share one deadline,
+/// the one a relayed deploy has: one that answers in time still mints, but
+/// nodes that never answer cannot hold the drain past it.
 async fn mint_at_home(
     mcp: &DeployMcp,
     fleet: &Arc<Fleet>,
@@ -730,6 +734,7 @@ async fn mint_at_home(
     parts: axum::http::request::Parts,
     bytes: axum::body::Bytes,
 ) -> Response {
+    let mut cut = drain_deadline(&mcp.stopping, fleet.timing.drain);
     for name in fleet.mint_candidates(sid) {
         if name == fleet.own() {
             // Stopping here (a mint already under way when the stop came):
@@ -741,7 +746,11 @@ async fn mint_at_home(
             return serve_here(mcp, parts, bytes, false, Some(sid.to_string())).await;
         }
         let body = Body::from(bytes.clone());
-        match fleet.forward(&name, Route::Mint, &parts, &mcp.mcp_path, body).await {
+        let forwarded = tokio::select! {
+            forwarded = fleet.forward(&name, Route::Mint, &parts, &mcp.mcp_path, body) => forwarded,
+            () = &mut cut => break,
+        };
+        match forwarded {
             // Stopping there: the next node mints.
             Ok(response) if response.status() == StatusCode::MISDIRECTED_REQUEST => {}
             Ok(response) => return response,
@@ -832,9 +841,15 @@ async fn deploy_at_holder(
             () = &mut cut => return stopping_before_it_answered(&bytes, name),
         };
         match forwarded {
-            // Held there, and not that node's to deploy now: why.
+            // Held there, and not that node's to deploy now: why, read as
+            // the call may still be stopped and the drain still runs out.
             Ok(response) if response.status() == StatusCode::MISDIRECTED_REQUEST => {
-                refusal = Some(refusal_of(response).await);
+                let why = tokio::select! {
+                    why = refusal_of(response, name) => why,
+                    _ = call.stop.cancelled() => return cancelled_before_it_began(&bytes),
+                    () = &mut cut => return stopping_before_it_began(&bytes),
+                };
+                refusal = Some(why);
             }
             // Not held there.
             Ok(response) if response.status() == StatusCode::GONE => {}
@@ -988,11 +1003,20 @@ fn relayed(
     Response::from_parts(parts, Body::from_stream(stream))
 }
 
-/// The reason a 421 gives, as its text.
-async fn refusal_of(response: Response) -> String {
-    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap_or_default();
-    String::from_utf8_lossy(&bytes).trim().to_string()
+/// The reason the 421 of holder `name` gives, as its text: the whole of it
+/// within [`REFUSAL_READ`], or a reason of this node's.
+async fn refusal_of(response: Response, name: &str) -> String {
+    let read = axum::body::to_bytes(response.into_body(), 64 * 1024);
+    match tokio::time::timeout(REFUSAL_READ, read).await {
+        Ok(Ok(bytes)) => String::from_utf8_lossy(&bytes).trim().to_string(),
+        Ok(Err(_)) | Err(_) => format!("{name} holds it, but may not deploy it now; retry later"),
+    }
 }
+
+/// How long a holder's refusal (421) has to arrive whole once its head has:
+/// a few hundred bytes, which a holder that stalls them must not make the
+/// routing wait on.
+const REFUSAL_READ: Duration = Duration::from_secs(5);
 
 /// The answer to the tool call in `body` that it failed, saying `text`: what
 /// the tool itself answers with when it refuses.
@@ -1307,7 +1331,7 @@ async fn upload(State(mcp): State<Arc<DeployMcp>>, request: Request) -> Response
         Err(ReceiveError::UnknownTicket) => Upload::BadTicket,
         Err(ReceiveError::TooLarge(_)) => Upload::TooLarge,
         Err(ReceiveError::ExtractsTooLarge(_)) => Upload::ExtractsTooLarge,
-        Err(ReceiveError::Busy) => Upload::SessionBusy,
+        Err(ReceiveError::Busy | ReceiveError::Superseded) => Upload::SessionBusy,
         Err(ReceiveError::Full) => Upload::StoreFull,
         Err(ReceiveError::Body(_)) => Upload::BodyError,
         Err(ReceiveError::NotABundle(_)) => Upload::NotABundle,
@@ -1340,7 +1364,9 @@ async fn upload(State(mcp): State<Arc<DeployMcp>>, request: Request) -> Response
         Err(e @ (ReceiveError::NotABundle(_) | ReceiveError::PluginNotAllowed(_))) => {
             (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response()
         }
-        Err(e @ ReceiveError::Busy) => (StatusCode::CONFLICT, e.to_string()).into_response(),
+        Err(e @ (ReceiveError::Busy | ReceiveError::Superseded)) => {
+            (StatusCode::CONFLICT, e.to_string()).into_response()
+        }
         Err(e @ ReceiveError::Full) => {
             (StatusCode::INSUFFICIENT_STORAGE, e.to_string()).into_response()
         }

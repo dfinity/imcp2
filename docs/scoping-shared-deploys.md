@@ -165,7 +165,7 @@ the session; and in the `upload` handler (`:727`).
 | `tools/call` of `icp_deploy_upload` | `home(sid)` | the bearer's session |
 | `PUT {mcp_path}/deploy/upload` | the node named by the ticket | the `x-deploy-upload-ticket` prefix (there is no bearer on this route) |
 | `tools/call` of `icp_deploy` | the first node named by `bundle_upload` that deploys it (§7.4) | the argument's prefix, then each holder's answer |
-| `notifications/cancelled` | this node if its `InFlight` holds the id, else every peer that is up (§7.5) | the local map |
+| `notifications/cancelled` | this node if its `InFlight` holds the id, else every peer (§7.5) | the local map |
 | anything else | this node, as today | |
 
 In the steady state every hop of a session therefore runs on its home node, so everything
@@ -317,6 +317,8 @@ Keys follow the keyring's kids:
   - A forwarded mint, deploy or cancellation waits at most 15 s for its response head; an
     upload's head comes once its body has arrived, bounded by the upload's own limits
     (`UPLOAD_IDLE`, 30 s idle; `UPLOAD_TIME`, 10 min in all).
+  - A holder's refusal (421) must arrive whole within 5 s of its head, and its reading gives way
+    to a cancellation of the call and to the drain deadline below.
   - Otherwise a forward runs as long as the request it carries: a deploy is bounded by its own
     stop logic, not by the proxy.
 - **A node marked down** is probed every 10 s (`GET /peer/v1/health`) until it answers, which
@@ -335,8 +337,9 @@ Keys follow the keyring's kids:
   grace and a margin (25 s) to answer and to stream its answer back: one deadline for both, so
   holders that never answer cannot hold the drain. An upload the node is forwarding is given up
   as it stops, as one it receives is. A stopping node mints no ticket, for itself or a peer: the
-  mint goes to the next node. A node's peer listener, stopping, lets the streams it carries
-  finish (bounded) before the MCP services behind it are shut down.
+  mint goes to the next node, and the nodes it asks share that 25 s deadline, so that peers which
+  never answer cannot hold the drain. A node's peer listener, stopping, lets the streams it
+  carries finish (bounded) before the MCP services behind it are shut down.
 
 ## 7. Copies of each upload
 
@@ -370,8 +373,9 @@ is also kept on up to two more nodes, and its deploy can run from any of them.
 The home makes them while the archive arrives (hop 2):
 
 1. Once the ticket is spent and room is reserved, the home opens `PUT /peer/v1/replicas/<hex>` on
-   each chosen peer. The request carries the session's `sid`, the ranked list of holders and the
-   declared length. Its body is the archive, passed on as it arrives.
+   each chosen peer. The request carries the session's `sid`, the ranked list of holders, the
+   declared length, and the upload's generation: when the home let it in, in Unix nanoseconds,
+   greater than any upload let in there before. Its body is the archive, passed on as it arrives.
 2. Each peer receives it as the home does (`Uploads::receive`, `uploads.rs:561`), without a
    ticket:
    - extracted as it arrives, within the same limits, its plugins vetted;
@@ -380,6 +384,8 @@ The home makes them while the archive arrives (hop 2):
      replacing the session's earlier bundle on that node, as on the home. A replaced upload with
      copies is over, as a deployed one is: each node it is replaced on remembers it as `done`
      and tells its holders, so a copy the new upload missed is dropped rather than deployed.
+   - A copy older than the session's upload the peer holds (by generation) is refused, so one
+     delayed on its way cannot take a newer upload's place and end it.
    - The copy is *pending*: nothing deploys it yet.
 3. Each peer gets an 8 MiB buffer. A peer that falls that far behind the client is cut off, so a
    copy never slows the upload.
@@ -391,7 +397,9 @@ The home makes them while the archive arrives (hop 2):
    Every copy left out, one whose commit was not confirmed in time among them, is withdrawn
    (`DELETE /peer/v1/replicas/<hex>`), and its request is dropped with it. An upload that a newer
    one of its session replaced on the home during the wait is over: every copy is withdrawn, and
-   the id names the home alone, which no longer holds it.
+   the id names the home alone, which no longer holds it. A peer that is stopping commits no copy,
+   and its home leaves it out. A home that began to stop during the wait hands the upload back as
+   it names the holders, since the hand-back of the uploads waiting there may have passed it by.
 6. A pending copy that is not committed within 60 s is removed.
 
 The upload id names the holders that committed, in rank order, home first (§4.3). Every node names
@@ -405,7 +413,7 @@ The node that takes an upload for a deploy tells the other holders
 
 | Message | Sent when | The other holders |
 |---|---|---|
-| `taken` | the deploy starts, and every 60 s while it runs | keep the copy, pinned: it lapses `UPLOAD_TTL` (5 min) after the last `taken`, not after the upload |
+| `taken`, with the session | the deploy starts, and every 60 s while it runs | keep the copy, pinned: it lapses `UPLOAD_TTL` (5 min) after the last `taken`, not after the upload. Whether they hold a copy or not, they start no other deploy of the session meanwhile (§7.4) |
 | `done` | the deploy ended other than by its node's stop: deployed, failed, cancelled, or its client went | remove the copy. The upload is used up, as on a single node |
 | `handed back` | the node is stopping: at once for each upload waiting there, and for each deploy its stop interrupted once that deploy has ended | may deploy the copy (§7.4), for `UPLOAD_TTL` |
 
@@ -441,6 +449,13 @@ it is gone. A holder above counts as gone when:
 A holder above that answers `held` or `running` is not gone: this one answers 421, and the client
 is sent to that holder or asked to retry.
 
+**One deploy per session.** A node that heard from another node's `taken` that it runs a deploy
+of the session, of another upload, asks that node before it starts one: while it answers
+`running`, this one answers 421 ("retry once it has ended"); `done`, `handed back` or `unknown`
+end it, and so does the fence if it cannot be reached. So a home that restarted while a copy runs
+the session's deploy, and then receives a new upload of the session, does not run both at once,
+as one node would not. It does not cover a node that never heard the `taken` (§8, residual risk).
+
 **Why 60 s.** The wait is the fence against a home that is cut off from the network while it runs
 the deploy:
 - 20 s for peer keepalive (§5.6). A home cut off from the forwarding node sees its deploy's client
@@ -469,8 +484,10 @@ none, so a retry may create some canisters again, as a retry after a crash does 
 ### 7.5 Cancellation
 
 `notifications/cancelled` names a request, not an upload, and the deploy may run on any holder.
-So a node whose own `InFlight` does not hold the request sends the notification to every peer that
-is up. Each one cancels only a request of that session that its own `InFlight` holds. A deploy
+So a node whose own `InFlight` does not hold the request sends the notification to every peer,
+those marked down included: the mark says only that a request to that peer failed lately, not that
+it has stopped the deploys it runs for its own clients. Each one cancels only a request of that
+session that its own `InFlight` holds. A deploy
 call is in `InFlight` from the moment a node routes it, on the node that received it and on each
 holder it is forwarded to, while the fence is asked: a cancellation that comes before the deploy
 has begun stops it there, and the call answers that nothing was deployed. While a node waits for
@@ -565,7 +582,8 @@ The later hardening for both needs no change now:
   - `imcp2_deploy_replica_total{outcome}`: copies `committed`, `refused` (the offer),
     `cut_off`, `mismatched`, `failed`;
   - `imcp2_deploy_failover_total{outcome}`: `served` (a copy deployed), and the refusals
-    `waiting` (the fence), `held_above`, `used_up`, `stopping`.
+    `waiting` (the fence), `held_above`, `used_up`, `stopping`, `session_elsewhere` (another node
+    runs a deploy of the session).
 - **Runbook:** section 6.5 (settings, checking, adding or removing a node, rolling restarts,
   room, a peer down, deploys waiting on the fence), and a line in the emergency rotation (4.6):
   it re-keys the peer channel too.
@@ -611,7 +629,8 @@ These are independent of routing, and needed for the sizes in question either wa
   `cryptography` package for the public key); the fingerprints; the settings
   (`deploy_fleet::config`, `shared_setup`); the peers' health; rendezvous stability (adding a
   node moves only the sessions it now ranks first); the store's copies, holder states,
-  messages, events and hand-back (`uploads.rs`).
+  messages, events and hand-back, a stopping store's naming and commits, and an older copy
+  refused in favour of a newer upload (`uploads.rs`).
 - **Handshake tests** (`peer_tls.rs`, rustls over an in-memory duplex): two named peers
   connect and learn each other's names; a server answering as another node, a client key
   outside the list, and either end on another keyring are refused; nodes on different kids
@@ -637,7 +656,13 @@ These are independent of routing, and needed for the sizes in question either wa
     longer than its drain;
   - a relay's stop that comes before the holder keeps the call is sent again until it holds;
   - a copy that never answers is let go with its request;
-  - an upload replaced while its copies commit leaves no copy.
+  - an upload replaced while its copies commit leaves no copy;
+  - a holder that stalls its refusal's body holds the routing no longer than 5 s;
+  - a stopping node's mint attempts share one deadline;
+  - a cancellation reaches a node marked down;
+  - an upload named as its home stops is handed back, and a copy deploys it at once;
+  - a stopping node commits no copy;
+  - a restarted home runs no second deploy of a session a copy runs.
 - **Not covered by a test:** a copy that arrives different (nothing in process makes one), and
   the keep-alive timing on a real partition.
 - **The existing suites stay green with the settings unset** (no behaviour change).

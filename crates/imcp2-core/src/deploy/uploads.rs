@@ -183,6 +183,9 @@ struct State {
     /// or heard were deployed: kept while a copy may live elsewhere, for a
     /// holder that asks ([`Uploads::state_of`]).
     taken: HashMap<String, Taken>,
+    /// The greatest [`Upload::generation`] given or seen here: the next
+    /// upload let in on a ticket has a greater one, whatever the clock says.
+    generation: u64,
 }
 
 /// A deploy call's word that its stop is not its client's (the node relaying
@@ -241,15 +244,20 @@ struct Upload {
     gone: BTreeSet<String>,
     /// This node handed it back, stopping.
     handed_back: bool,
+    /// When its home let it in (Unix time, nanoseconds; see
+    /// [`Admitted::generation`]): of two uploads of a session, the later one
+    /// has the greater.
+    generation: u64,
 }
 
 impl Upload {
-    fn new(session: String, dir: PathBuf, bytes: u64, expires: Instant) -> Self {
+    fn new(session: String, dir: PathBuf, bytes: u64, expires: Instant, generation: u64) -> Self {
         Self {
             session,
             dir,
             bytes,
             expires,
+            generation,
             holders: Vec::new(),
             pending: false,
             pinned_by: None,
@@ -257,6 +265,22 @@ impl Upload {
             handed_back: false,
         }
     }
+}
+
+/// What [`Uploads::set_holders`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum NamedHolders {
+    /// The holders are named, and the upload waits here for its deploy.
+    Waiting,
+    /// The holders are named, and the upload is handed back at once: this
+    /// store is stopping, and the hand-back it made, or is about to make, of
+    /// the uploads waiting here may have passed this one by. The server tells
+    /// the other holders.
+    HandedBack,
+    /// Not held here any more: a newer upload of its session replaced it, or
+    /// it lapsed.
+    Gone,
 }
 
 /// What a holder of an upload says of it, to the other holders: whether it
@@ -338,8 +362,9 @@ pub struct CopyView {
 /// What a store says of the uploads with copies it hands to a deploy: the
 /// server tells the other holders. Called off the store's lock.
 pub trait UploadEvents: Send + Sync {
-    /// The upload `key`, held by `holders`, was taken for a deploy here.
-    fn taken(&self, key: &str, holders: &[String]);
+    /// The upload `key` of `session`, held by `holders`, was taken for a
+    /// deploy here.
+    fn taken(&self, key: &str, session: &str, holders: &[String]);
     /// The deploy of `key` ended: cut short by this node stopping when
     /// `by_stop`, and otherwise in any way that uses the upload up.
     fn ended(&self, key: &str, holders: &[String], by_stop: bool);
@@ -387,6 +412,9 @@ pub enum ReceiveError {
     /// The server is stopping: the upload was refused, or given up on as it
     /// arrived.
     Stopping,
+    /// A copy older than the session's upload held here: a newer one has
+    /// taken its place, and an older one must not take it back.
+    Superseded,
 }
 
 impl std::fmt::Display for ReceiveError {
@@ -420,6 +448,9 @@ impl std::fmt::Display for ReceiveError {
                 "this server is restarting; nothing was kept. Wait a minute, call \
                  icp_deploy_upload for a new ticket and upload again",
             ),
+            ReceiveError::Superseded => {
+                f.write_str("a newer upload of this session is held here; this copy is not taken")
+            }
         }
     }
 }
@@ -534,6 +565,8 @@ struct Receiving {
     finished: bool,
     /// For a copy, its holders: it is held pending until committed.
     copy_of: Option<Vec<String>>,
+    /// The upload's [`Upload::generation`].
+    generation: u64,
 }
 
 impl Receiving {
@@ -543,7 +576,13 @@ impl Receiving {
         let mut state = self.store.state();
         state.receiving.remove(&self.session);
         state.bytes = state.bytes.saturating_sub(self.reserved) + bytes;
-        let mut upload = Upload::new(self.session.clone(), self.dir.clone(), bytes, Instant::now());
+        let mut upload = Upload::new(
+            self.session.clone(),
+            self.dir.clone(),
+            bytes,
+            Instant::now(),
+            self.generation,
+        );
         match self.copy_of.take() {
             Some(holders) => {
                 upload.holders = holders;
@@ -853,19 +892,23 @@ impl Uploads {
     /// limits, the same budget, the session's earlier bundle here giving way
     /// — but held *pending*, deployable by nothing, until the home commits it
     /// ([`Self::commit`]), and removed after [`PENDING_COPY_TTL`] if it does
-    /// not.
+    /// not. `generation` is the home's [`Admitted::generation`] of it: a copy
+    /// older than the session's upload here is refused
+    /// ([`ReceiveError::Superseded`]), so that one delayed on its way cannot
+    /// replace, and end, the newer upload whose copy this node holds.
     pub async fn receive_copy(
         &self,
         upload_key: &str,
         session: &str,
         holders: Vec<String>,
+        generation: u64,
         declared_len: Option<u64>,
         body: impl AsyncRead + Unpin + Send + 'static,
     ) -> Result<Received, ReceiveError> {
         if !is_key(upload_key) {
             return Err(ReceiveError::Body("not an upload key".into()));
         }
-        let arrival = Arrival::Copy { session, holders };
+        let arrival = Arrival::Copy { session, holders, generation };
         self.let_in(arrival, upload_key, declared_len)?.receive(body).await
     }
 
@@ -908,7 +951,7 @@ impl Uploads {
                 tracing::info!("upload refused: the server is stopping");
                 return Err(ReceiveError::Stopping);
             }
-            let (session, copy_of) = match &arrival {
+            let (session, copy_of, generation) = match &arrival {
                 Arrival::Ticket(ticket) => {
                     let Some(Ticket { session, .. }) = state.tickets.remove(*ticket) else {
                         tracing::info!(
@@ -916,14 +959,22 @@ impl Uploads {
                         );
                         return Err(ReceiveError::UnknownTicket);
                     };
-                    (session, None)
+                    (session, None, now_ns().max(state.generation + 1))
                 }
-                Arrival::Copy { session, holders } => {
+                Arrival::Copy { session, holders, generation } => {
                     if state.uploads.contains_key(&upload_id) {
                         tracing::warn!(session, upload_id, "copy refused: held already");
                         return Err(ReceiveError::Busy);
                     }
-                    (session.to_string(), Some(holders.clone()))
+                    let newer = state
+                        .uploads
+                        .values()
+                        .any(|u| u.session == *session && u.generation > *generation);
+                    if newer {
+                        tracing::warn!(session, upload_id, "copy refused: a newer one is held");
+                        return Err(ReceiveError::Superseded);
+                    }
+                    (session.to_string(), Some(holders.clone()), *generation)
                 }
             };
             if declared_len.is_some_and(|len| len > limits.archive_bytes) {
@@ -974,6 +1025,7 @@ impl Uploads {
                 .extend(replaced.iter().filter_map(|id| remove_upload(&self.inner, state, id)));
             state.bytes += reserved;
             state.receiving.insert(session.clone());
+            state.generation = state.generation.max(generation);
             let receiving = Receiving {
                 store: self.inner.clone(),
                 session,
@@ -981,6 +1033,7 @@ impl Uploads {
                 reserved,
                 finished: false,
                 copy_of,
+                generation,
             };
             Ok((receiving, MakingWay(making_way)))
         })?;
@@ -1019,6 +1072,14 @@ impl Drop for MakingWay {
 }
 
 impl Admitted {
+    /// When the upload was let in here, as Unix time in nanoseconds, and
+    /// greater than any let in here before it: what a home sends with each
+    /// copy ([`Uploads::receive_copy`]), for the copies to tell an older
+    /// upload of the session from a newer one.
+    pub fn generation(&self) -> u64 {
+        self.receiving.generation
+    }
+
     /// Receive the body of the upload let in: extracted as it arrives, and
     /// answered as [`Uploads::receive`] answers.
     pub async fn receive(
@@ -1150,7 +1211,7 @@ impl Uploads {
         })?;
         if taken.holders.len() > 1 {
             if let Some(events) = self.inner.events.get() {
-                events.taken(&taken.key, &taken.holders);
+                events.taken(&taken.key, session, &taken.holders);
             }
         }
         if !making_way.is_empty() {
@@ -1164,9 +1225,13 @@ impl Uploads {
 impl Uploads {
     /// Commit the copy `key`: its home has seen it arrive whole, the same as
     /// its own, and names its final `holders`. From now on it is held like an
-    /// upload, for [`UPLOAD_TTL`]. False when there is no such pending copy.
+    /// upload, for [`UPLOAD_TTL`]. False when there is no such pending copy,
+    /// and once this store is stopping: committed then, the copy would be held
+    /// past the hand-back the stop makes, and the holders below this one would
+    /// wait for it. Its home leaves it out instead.
     pub fn commit(&self, key: &str, holders: Vec<String>) -> bool {
         self.locked(|state, _| match state.uploads.get_mut(key) {
+            _ if self.inner.stopping.is_cancelled() => false,
             Some(upload) if upload.pending => {
                 upload.pending = false;
                 upload.holders = holders;
@@ -1178,14 +1243,21 @@ impl Uploads {
     }
 
     /// Name the holders of the upload `key` received here, in rank order
-    /// (this node first): it has copies on the others. False when this store
-    /// no longer holds it: a newer upload of its session replaced it, or it
-    /// lapsed, before its copies were committed.
-    #[must_use]
-    pub fn set_holders(&self, key: &str, holders: Vec<String>) -> bool {
+    /// (this node first): it has copies on the others. Once this store is
+    /// stopping, an upload named with copies is handed back as it is named,
+    /// as it would have been had it been waiting at the stop
+    /// ([`Self::hand_back_waiting`]), which passes over what this hands back.
+    pub fn set_holders(&self, key: &str, holders: Vec<String>) -> NamedHolders {
         self.locked(|state, _| {
-            let upload = state.uploads.get_mut(upload_key(key));
-            upload.map(|upload| upload.holders = holders).is_some()
+            let Some(upload) = state.uploads.get_mut(upload_key(key)) else {
+                return NamedHolders::Gone;
+            };
+            upload.holders = holders;
+            if self.inner.stopping.is_cancelled() && upload.holders.len() > 1 {
+                upload.handed_back = true;
+                return NamedHolders::HandedBack;
+            }
+            NamedHolders::Waiting
         })
     }
 
@@ -1291,13 +1363,14 @@ impl Uploads {
 
     /// Hand back every upload with copies waiting here, as this node stops:
     /// each is marked so (what [`Self::state_of`] answers), and returned with
-    /// its holders, for the server to tell them.
+    /// its holders, for the server to tell them. One handed back already is
+    /// not returned again: its holders have been told.
     pub fn hand_back_waiting(&self) -> Vec<(String, Vec<String>)> {
         self.locked(|state, _| {
             state
                 .uploads
                 .iter_mut()
-                .filter(|(_, u)| !u.pending && u.holders.len() > 1)
+                .filter(|(_, u)| !u.pending && !u.handed_back && u.holders.len() > 1)
                 .map(|(key, u)| {
                     u.handed_back = true;
                     (key.clone(), u.holders.clone())
@@ -1310,7 +1383,14 @@ impl Uploads {
 /// How an upload arrives: on a ticket, or as a copy from its home.
 enum Arrival<'a> {
     Ticket(&'a str),
-    Copy { session: &'a str, holders: Vec<String> },
+    Copy { session: &'a str, holders: Vec<String>, generation: u64 },
+}
+
+/// Now, as Unix time in nanoseconds (0 for a clock set before 1970).
+fn now_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| u64::try_from(since.as_nanos()).unwrap_or(u64::MAX))
 }
 
 /// Whether `key` is an upload's key: 256 bits in lowercase hex.
@@ -1535,7 +1615,7 @@ pub(crate) mod tests {
     struct Told(Mutex<Vec<String>>);
 
     impl UploadEvents for Told {
-        fn taken(&self, key: &str, holders: &[String]) {
+        fn taken(&self, key: &str, _session: &str, holders: &[String]) {
             self.0.lock().unwrap().push(format!("taken {} {}", &key[..4], holders.join(",")));
         }
         fn ended(&self, key: &str, holders: &[String], by_stop: bool) {
@@ -1548,11 +1628,23 @@ pub(crate) mod tests {
         ["a", "b", "c"].map(String::from).to_vec()
     }
 
-    /// A copy of `key` for session `s`, received whole.
+    /// A copy of `key` for session `s`, received whole, let in at its home
+    /// now.
     async fn copy(uploads: &Uploads, key: &str) -> Received {
+        copy_of(uploads, key, "s", now_ns()).await.unwrap()
+    }
+
+    /// A copy of `key` for `session`, let in at its home as `generation`.
+    async fn copy_of(
+        uploads: &Uploads,
+        key: &str,
+        session: &str,
+        generation: u64,
+    ) -> Result<Received, ReceiveError> {
         let body = bundle(10);
         let len = Some(body.len() as u64);
-        uploads.receive_copy(key, "s", holders(), len, std::io::Cursor::new(body)).await.unwrap()
+        let body = std::io::Cursor::new(body);
+        uploads.receive_copy(key, session, holders(), generation, len, body).await
     }
 
     // A copy is held pending, deployable by nothing, until its home commits
@@ -1574,7 +1666,7 @@ pub(crate) mod tests {
         assert!(uploads.copy_view(&key, "t").is_none(), "another session's");
         assert!(uploads.take(&format!("b.{key}"), "s").await.is_ok());
 
-        let refused = uploads.receive_copy("not-a-key", "s", holders(), None, &b""[..]).await;
+        let refused = uploads.receive_copy("not-a-key", "s", holders(), 1, None, &b""[..]).await;
         assert!(matches!(refused, Err(ReceiveError::Body(_))));
     }
 
@@ -1671,16 +1763,16 @@ pub(crate) mod tests {
 
         let received = put(&uploads, "s", bundle(10)).await.unwrap();
         let key = received.upload_id;
-        assert!(uploads.set_holders(&key, holders()));
+        assert_eq!(uploads.set_holders(&key, holders()), NamedHolders::Waiting);
         let taken = uploads.take(&key, "s").await.unwrap();
         assert_eq!(uploads.state_of(&key), HolderState::Running);
         drop(taken);
         assert_eq!(uploads.state_of(&key), HolderState::Done);
 
         let waiting = put(&uploads, "t", bundle(10)).await.unwrap().upload_id;
-        assert!(uploads.set_holders(&waiting, holders()));
+        assert_eq!(uploads.set_holders(&waiting, holders()), NamedHolders::Waiting);
         let running = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
-        assert!(uploads.set_holders(&running, holders()));
+        assert_eq!(uploads.set_holders(&running, holders()), NamedHolders::Waiting);
         let taken = uploads.take(&running, "s").await.unwrap();
         uploads.stop();
         assert_eq!(uploads.hand_back_waiting(), vec![(waiting.clone(), holders())]);
@@ -1710,13 +1802,13 @@ pub(crate) mod tests {
         let told = Arc::new(Told::default());
         uploads.observed_by(told.clone());
         let first = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
-        assert!(uploads.set_holders(&first, holders()));
+        assert_eq!(uploads.set_holders(&first, holders()), NamedHolders::Waiting);
         let second = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
         assert_eq!(uploads.state_of(&first), HolderState::Done);
         assert_eq!(*told.0.lock().unwrap(), [format!("done {} a,b,c", &first[..4])]);
-        assert!(!uploads.set_holders(&first, holders()), "replaced: not held any more");
+        assert_eq!(uploads.set_holders(&first, holders()), NamedHolders::Gone, "replaced");
 
-        assert!(uploads.set_holders(&second, holders()));
+        assert_eq!(uploads.set_holders(&second, holders()), NamedHolders::Waiting);
         let call = HandBack::default();
         let taken = uploads.take_for(&format!("a.b.c.{second}"), "s", call.clone()).await.unwrap();
         // A retry of the same upload, refused while this deploy runs, and
@@ -1732,7 +1824,7 @@ pub(crate) mod tests {
 
         // Asked before its deploy takes the upload, the hand-back still holds.
         let third = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
-        assert!(uploads.set_holders(&third, holders()));
+        assert_eq!(uploads.set_holders(&third, holders()), NamedHolders::Waiting);
         let call = HandBack::default();
         call.ask();
         drop(uploads.take_for(&third, "s", call).await.unwrap());
@@ -1741,7 +1833,7 @@ pub(crate) mod tests {
         // A refused retry's word, asked while another deploy runs, leaves
         // that deploy's end as it is: used up.
         let fourth = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
-        assert!(uploads.set_holders(&fourth, holders()));
+        assert_eq!(uploads.set_holders(&fourth, holders()), NamedHolders::Waiting);
         let taken = uploads.take(&fourth, "s").await.unwrap();
         let retry = HandBack::default();
         assert!(uploads.take_for(&fourth, "s", retry.clone()).await.is_err());
@@ -1755,6 +1847,61 @@ pub(crate) mod tests {
                 format!("handed back {} a,b,c", &second[..4])
             ]
         );
+    }
+
+    // A copy older than the session's upload held here is refused, so that
+    // one delayed on its way cannot replace the newer upload's copy, and end
+    // it; a newer copy takes the older one's place, as ever. An upload let in
+    // on a ticket is newer than any let in here before it.
+    #[tokio::test]
+    async fn an_older_copy_cannot_replace_a_newer_upload_of_its_session() {
+        let (_dir, uploads) = store(limits(1 << 20, 1 << 20));
+        let told = Arc::new(Told::default());
+        uploads.observed_by(told.clone());
+        let newer = Uploads::new_key();
+        copy_of(&uploads, &newer, "s", 200).await.unwrap();
+        assert!(uploads.commit(&newer, holders()));
+
+        let older = Uploads::new_key();
+        let refused = copy_of(&uploads, &older, "s", 100).await.unwrap_err();
+        assert_eq!(refused, ReceiveError::Superseded);
+        assert_eq!(uploads.state_of(&newer), HolderState::Held, "the newer copy stays");
+        assert_eq!(uploads.state_of(&older), HolderState::Unknown);
+        assert!(told.0.lock().unwrap().is_empty(), "and nothing ended");
+        assert!(copy_of(&uploads, &Uploads::new_key(), "t", 100).await.is_ok(), "another's");
+
+        let newest = Uploads::new_key();
+        copy_of(&uploads, &newest, "s", 300).await.unwrap();
+        assert_eq!(uploads.state_of(&newer), HolderState::Done, "replaced: over");
+
+        let ticket = uploads.mint("u").await.ticket;
+        let first = uploads.admit(&ticket, &Uploads::new_key(), None).unwrap().generation();
+        assert!(first > 300, "after every copy here");
+        let ticket = uploads.mint("u").await.ticket;
+        let second = uploads.admit(&ticket, &Uploads::new_key(), None).unwrap().generation();
+        assert!(second > first);
+    }
+
+    // Once a store is stopping, an upload named with copies is handed back
+    // as it is named, and the hand-back of the uploads waiting passes it
+    // over, its holders told once; no copy is committed any more.
+    #[tokio::test]
+    async fn a_stopping_store_hands_back_what_it_names_and_commits_no_copy() {
+        let (_dir, uploads) = store(limits(1 << 20, 1 << 20));
+        let before = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
+        let after = put(&uploads, "t", bundle(10)).await.unwrap().upload_id;
+        let pending = Uploads::new_key();
+        copy_of(&uploads, &pending, "u", now_ns()).await.unwrap();
+        assert_eq!(uploads.set_holders(&before, holders()), NamedHolders::Waiting);
+
+        uploads.stop();
+        assert_eq!(uploads.set_holders(&after, holders()), NamedHolders::HandedBack);
+        assert_eq!(uploads.state_of(&after), HolderState::HandedBack);
+        assert_eq!(uploads.hand_back_waiting(), vec![(before.clone(), holders())]);
+        assert_eq!(uploads.state_of(&before), HolderState::HandedBack);
+        assert!(uploads.hand_back_waiting().is_empty(), "told once");
+        assert!(!uploads.commit(&pending, holders()), "no copy committed while stopping");
+        assert_eq!(uploads.state_of(&pending), HolderState::Pending);
     }
 
     // A home asks before it copies: a store that is stopping, is receiving

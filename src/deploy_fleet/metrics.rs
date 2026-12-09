@@ -22,7 +22,8 @@ const REPLICA_OUTCOMES: [&str; 5] = ["committed", "refused", "cut_off", "mismatc
 /// served (the holders above it gone); refused while the fence waits on an
 /// unreachable holder above; refused as a holder above holds or runs it;
 /// refused as it was deployed already; refused as this node is stopping.
-const FAILOVER_OUTCOMES: [&str; 5] = ["served", "waiting", "held_above", "used_up", "stopping"];
+const FAILOVER_OUTCOMES: [&str; 6] =
+    ["served", "waiting", "held_above", "used_up", "stopping", "session_elsewhere"];
 /// How many nodes an upload ended up held by, the home included.
 const HOLDERS: &[f64] = &[1.0, 2.0, 3.0, 4.0, 5.0];
 
@@ -87,8 +88,9 @@ impl FleetMetrics {
             Opts::new(
                 "imcp2_deploy_failover_total",
                 "Decisions on deploying an upload with copies here, by outcome: served (a copy, \
-                 the holders above gone), waiting (a holder above unreachable for less than the \
-                 fence), held_above, used_up, stopping.",
+                 the holders above gone), waiting (a holder above, or the node running a deploy \
+                 of the session, unreachable for less than the fence), held_above, used_up, \
+                 stopping, session_elsewhere (another node runs a deploy of the session).",
             ),
             &["outcome"],
         )?;

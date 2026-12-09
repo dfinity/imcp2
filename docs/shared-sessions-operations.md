@@ -673,6 +673,14 @@ nothing.
    included: `n:Kn,k:Kk`, or `3:K3,2:K2,1:K1` if kid 2 leaks while 4.5 waits out kid 1. Confirm
    `verified` on kid n everywhere (4.4). A node that drops a kid before it is retired answers 503
    (`missing_key`) to every value still sealed under it, instead of serving it.
+   - **The deploy fleet splits during this roll** ([6.5](#65-deploy-fleet)). A restarted node
+     presents its peer key under kid n, which the nodes not yet restarted cannot check, so the two
+     groups refuse each other's handshakes until the roll ends. A hop to the other group fails
+     over or tells the client to retry or upload again, an upload gets copies only in its own
+     group, and the holders' messages to the other group wait. Roll quickly, and avoid starting
+     long deploys meanwhile. When the incident allows a few more minutes, roll in two steps
+     instead, as 4.5 does: `k:Kk,n:Kn` everywhere first (nodes still present kid k), then
+     `n:Kn,k:Kk`.
 3. **Retire kid k:** `admin_retire_kid` with `(record { kid = k : nat8 })`.
    - Within about 35 s, every node answers 401 to every value sealed under kid k (reason
      `retired_kid`). That is a poll (1 s) seeing the key-checks version move, the replicated
@@ -973,7 +981,8 @@ request reaches and outlives its home (design: `docs/scoping-shared-deploys.md`)
   node, itself included, under the same names, names itself, and binds its peer listener. Open
   that port to the other nodes. The handshake does not rely on a firewall, but one that admits
   only the nodes' addresses is good practice. The channel is keyed by the keyring: nothing more
-  to provision.
+  to provision. A fleet node takes up to 31 s to stop, so give it `TimeoutStopSec=45`
+  (`deploy/native/README.md`).
 - **Checking.** `imcp2 shared-config-check` prints the fleet and this node's peer-key
   fingerprint under each kid. Every node derives every node's key, so a node whose printed
   fingerprints differ from what another node's check prints for the same name and kid holds
