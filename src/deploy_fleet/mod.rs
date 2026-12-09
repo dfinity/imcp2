@@ -109,6 +109,12 @@ pub(crate) struct Timing {
     pub(crate) probe: Duration,
     /// How long a home waits, past its own extraction, for its copies.
     pub(crate) commit_wait: Duration,
+    /// How long an upload's body may go without a byte arriving, and how long
+    /// it may take in all, before it is given up on: the store's own limits
+    /// ([`imcp2_core::deploy::UPLOAD_IDLE`], [`imcp2_core::deploy::UPLOAD_TIME`]),
+    /// which a relay holds a forwarded upload to as well.
+    pub(crate) upload_idle: Duration,
+    pub(crate) upload_time: Duration,
     /// How often a running deploy says `taken` to the other holders.
     pub(crate) refresh: Duration,
     /// How far a copy may fall behind the client, in bytes, before it is
@@ -131,6 +137,8 @@ impl Default for Timing {
             fence: Duration::from_secs(60),
             probe: Duration::from_secs(10),
             commit_wait: Duration::from_secs(10),
+            upload_idle: imcp2_core::deploy::UPLOAD_IDLE,
+            upload_time: imcp2_core::deploy::UPLOAD_TIME,
             refresh: Duration::from_secs(60),
             copy_buffer: 8 * 1024 * 1024,
             drain: imcp2_core::deploy::STOP_GRACE + Duration::from_secs(5),
@@ -197,8 +205,10 @@ pub struct Fleet {
     uploads: OnceLock<imcp2_core::deploy::Uploads>,
     /// The `taken` repeated for each deploy with copies running here, by key.
     refreshing: std::sync::Mutex<HashMap<String, CancellationToken>>,
-    /// The deploys other nodes run, by session, as their `taken` said.
-    runners: std::sync::Mutex<HashMap<String, copies::Runner>>,
+    /// The deploys other nodes run, by session, as their `taken` said: each
+    /// node's run of each upload on its own, so that a late `taken` from one
+    /// cannot hide another's.
+    runners: std::sync::Mutex<HashMap<String, Vec<copies::Runner>>>,
     /// The messages to other holders still being sent, for [`Self::flush`].
     sending: copies::Sending,
     /// Whether the waiting uploads have been handed back (at the stop).
@@ -386,7 +396,15 @@ impl Fleet {
             return self.forward_upload(to, request, body, blame).await;
         }
         let request = request.body(body).map_err(|e| PeerError::Connection(e.to_string()))?;
-        self.answered(to, route, self.send_judged(to, request, Some(self.timing.head), blame).await)
+        let mut held = true;
+        let head = Some(self.timing.head);
+        let sent = self
+            .send_judged(to, request, head, || {
+                held = blame();
+                held
+            })
+            .await;
+        self.answered(to, route, sent, held)
     }
 
     /// Forward an upload: its answer comes once its body has arrived, so the
@@ -395,6 +413,14 @@ impl Fleet {
     /// [`Timing::commit_wait`]; it is given that and a head timeout more. A
     /// node that takes the body and never answers fails the forward then,
     /// held against it, as any request it does not answer is.
+    ///
+    /// Before the body ends, the node is held to the store's own limits: a
+    /// node that stops taking the body (HTTP/2 flow control then stops
+    /// reading it here) fails the forward once no byte has gone to it for
+    /// [`Timing::upload_idle`] and a head timeout more, and the whole forward
+    /// may take [`Timing::upload_time`] and the answer's wait. A client that
+    /// stops sending is the node's to give up on, at its own idle limit, and
+    /// it answers within the margin.
     async fn forward_upload(
         &self,
         to: &str,
@@ -404,8 +430,11 @@ impl Fleet {
     ) -> Result<Response, PeerError> {
         let ended = CancellationToken::new();
         let ending = ended.clone();
+        let (progress, mut progressed) = tokio::sync::watch::channel(());
         let body = Body::from_stream(futures_util::StreamExt::chain(
-            body.into_data_stream(),
+            futures_util::StreamExt::inspect(body.into_data_stream(), move |_| {
+                let _ = progress.send(());
+            }),
             futures_util::stream::iter(std::iter::from_fn(move || {
                 ending.cancel();
                 None::<Result<axum::body::Bytes, axum::Error>>
@@ -417,26 +446,56 @@ impl Fleet {
             ended.cancelled().await;
             tokio::time::sleep(wait).await;
         };
-        let sent = tokio::select! {
-            sent = self.send_judged(to, request, None, blame) => sent,
-            () = answer_by => {
-                self.health.failed(to);
-                self.count_failure("connection");
-                Err(PeerError::Connection(format!(
-                    "no answer within {}s of the body's end",
-                    wait.as_secs()
-                )))
+        let idle = self.timing.upload_idle + self.timing.head;
+        let stalled = async {
+            loop {
+                tokio::select! {
+                    () = ended.cancelled() => std::future::pending::<()>().await,
+                    moved = tokio::time::timeout(idle, progressed.changed()) => match moved {
+                        Ok(Ok(())) => {}
+                        // The body was dropped: the send has ended, or is ending.
+                        Ok(Err(_)) => std::future::pending::<()>().await,
+                        Err(_) => return,
+                    },
+                }
             }
         };
-        self.answered(to, Route::Upload, sent)
+        let total = self.timing.upload_time + wait;
+        let mut held = true;
+        let sent = tokio::select! {
+            sent = self.send_judged(to, request, None, || { held = blame(); held }) => sent,
+            () = answer_by => Err(self.unanswered(to, format!(
+                "no answer within {}s of the body's end",
+                wait.as_secs()
+            ))),
+            () = stalled => Err(self.unanswered(to, format!(
+                "it took no byte of the body for {}s",
+                idle.as_secs()
+            ))),
+            () = tokio::time::sleep(total) => Err(self.unanswered(to, format!(
+                "no answer within {}s",
+                total.as_secs()
+            ))),
+        };
+        self.answered(to, Route::Upload, sent, held)
     }
 
-    /// Count a forward's outcome, and log one that failed.
+    /// Hold a forward that `to` did not answer in time against it.
+    fn unanswered(&self, to: &str, why: String) -> PeerError {
+        self.health.failed(to);
+        self.count_failure("connection");
+        PeerError::Connection(why)
+    }
+
+    /// Count a forward's outcome, and log one that failed. A failure not
+    /// `held` against the peer (the client's own body failed) is neither
+    /// counted nor warned of: it says nothing about the fleet.
     fn answered(
         &self,
         to: &str,
         route: Route,
         sent: Result<Response, PeerError>,
+        held: bool,
     ) -> Result<Response, PeerError> {
         match sent {
             Ok(response) => {
@@ -444,9 +503,18 @@ impl Fleet {
                 self.count_forward(route, if refused { "refused" } else { "answered" });
                 Ok(response)
             }
-            Err(e) => {
+            Err(e) if held => {
                 tracing::warn!(peer = to, route = route.label(), error = %e, "forward failed");
                 self.count_forward(route, "unreachable");
+                Err(e)
+            }
+            Err(e) => {
+                tracing::debug!(
+                    peer = to,
+                    route = route.label(),
+                    error = %e,
+                    "forward ended by the client's body"
+                );
                 Err(e)
             }
         }

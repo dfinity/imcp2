@@ -267,6 +267,16 @@ impl Upload {
     }
 }
 
+/// Whether `fewer` leaves holders out of `held` and nothing else: the same
+/// home first, the rest in their order, and at least one copy besides it.
+fn narrows(held: &[String], fewer: &[String]) -> bool {
+    let mut rest = held.iter();
+    fewer.len() >= 2
+        && fewer.len() < held.len()
+        && fewer.first() == held.first()
+        && fewer.iter().all(|holder| rest.any(|h| h == holder))
+}
+
 /// What [`Uploads::set_holders`] found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use]
@@ -1229,6 +1239,11 @@ impl Uploads {
     /// and once this store is stopping: committed then, the copy would be held
     /// past the hand-back the stop makes, and the holders below this one would
     /// wait for it. Its home leaves it out instead.
+    ///
+    /// Once committed, the copy takes its commit again only with fewer holders
+    /// (the home first still, the rest in their order, and at least one copy):
+    /// its home could not confirm the others' commits, and the upload id leaves
+    /// them out, so this copy must not wait on a holder no deploy is sent to.
     pub fn commit(&self, key: &str, holders: Vec<String>) -> bool {
         self.locked(|state, _| match state.uploads.get_mut(key) {
             _ if self.inner.stopping.is_cancelled() => false,
@@ -1236,6 +1251,10 @@ impl Uploads {
                 upload.pending = false;
                 upload.holders = holders;
                 upload.expires = Instant::now() + UPLOAD_TTL;
+                true
+            }
+            Some(upload) if narrows(&upload.holders, &holders) => {
+                upload.holders = holders;
                 true
             }
             _ => false,
@@ -1645,6 +1664,25 @@ pub(crate) mod tests {
         let len = Some(body.len() as u64);
         let body = std::io::Cursor::new(body);
         uploads.receive_copy(key, session, holders(), generation, len, body).await
+    }
+
+    // A committed copy takes its commit again only with fewer holders: the
+    // home first still, the rest in their order, and itself among them.
+    #[tokio::test]
+    async fn a_committed_copy_takes_only_fewer_holders_again() {
+        let (_dir, uploads) = store(limits(1 << 20, 1 << 20));
+        let key = Uploads::new_key();
+        copy(&uploads, &key).await;
+        assert!(uploads.commit(&key, holders()));
+        let named = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        for refused in [&["b", "c"][..], &["a"], &["a", "c", "b"], &["c", "a"], &["a", "d"]] {
+            assert!(!uploads.commit(&key, named(refused)), "{refused:?}");
+        }
+        assert!(uploads.commit(&key, named(&["a", "c"])));
+        assert_eq!(uploads.copy_view(&key, "s").unwrap().holders, named(&["a", "c"]));
+        assert!(!uploads.commit(&key, holders()), "never widened again");
+        assert!(!uploads.commit(&key, named(&["a", "c"])), "nor taken twice");
+        assert_eq!(uploads.state_of(&key), HolderState::Held);
     }
 
     // A copy is held pending, deployable by nothing, until its home commits

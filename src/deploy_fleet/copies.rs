@@ -337,31 +337,55 @@ impl Fleet {
                 None => self.count_replica("failed"),
             }
         }
-        let mut final_holders = vec![self.own().to_string()];
-        final_holders.extend(matched.iter().cloned());
-        let commit = Commit { holders: final_holders.clone() };
-        // Within the same deadline: a commit not confirmed by then leaves
-        // its copy out, and withdrawn below.
-        let commits = matched.iter().map(|target| {
-            let request = json_request(Method::POST, &replica_path(&key, "/commit"), &commit);
-            let fleet = self.clone();
-            let target = target.clone();
-            async move {
-                let committed = matches!(
-                    tokio::time::timeout_at(deadline, fleet.send(&target, request, None)).await,
-                    Ok(Ok(response)) if response.status() == StatusCode::OK
-                );
-                committed.then_some(target)
+        // Committed within the same deadline: a commit not confirmed by then
+        // leaves its copy out, and withdrawn below. The copies that confirmed
+        // then hold a list naming those left out, which no deploy is sent to:
+        // each is sent its commit again with them left out, so that it does
+        // not wait on them (the fence, for one unreachable) once the holders
+        // above it are gone. Until every copy kept has confirmed the list it
+        // keeps: one that does not confirm is left out in its turn. The rounds
+        // after the first share half a head timeout of their own, as the first
+        // may have waited out its deadline for a commit that never answered; a
+        // relay waits a head timeout past the commits for this node's answer.
+        let mut kept = matched.clone();
+        let mut sent: Vec<String> = Vec::new();
+        let mut later = None;
+        loop {
+            let by = later.unwrap_or(deadline);
+            let named: Vec<String> =
+                std::iter::once(self.own().to_string()).chain(kept.iter().cloned()).collect();
+            if named == sent {
+                break;
             }
-        });
-        let committed: Vec<String> =
-            futures_util::future::join_all(commits).await.into_iter().flatten().collect();
-        for _ in &committed {
-            self.count_replica("committed");
+            let commit = Commit { holders: named.clone() };
+            let commits = kept.iter().map(|target| {
+                let request = json_request(Method::POST, &replica_path(&key, "/commit"), &commit);
+                let fleet = self.clone();
+                let target = target.clone();
+                async move {
+                    let committed = matches!(
+                        tokio::time::timeout_at(by, fleet.send(&target, request, None)).await,
+                        Ok(Ok(response)) if response.status() == StatusCode::OK
+                    );
+                    committed.then_some(target)
+                }
+            });
+            let confirmed: Vec<String> =
+                futures_util::future::join_all(commits).await.into_iter().flatten().collect();
+            sent = named;
+            later.get_or_insert_with(|| {
+                deadline.max(tokio::time::Instant::now()) + self.timing.head / 2
+            });
+            if confirmed.len() == kept.len() {
+                break;
+            }
+            kept = confirmed;
         }
-        let holders: Vec<String> = std::iter::once(self.own().to_string())
-            .chain(matched.into_iter().filter(|t| committed.contains(t)))
-            .collect();
+        for target in &matched {
+            self.count_replica(if kept.contains(target) { "committed" } else { "failed" });
+        }
+        let holders: Vec<String> =
+            std::iter::once(self.own().to_string()).chain(kept.iter().cloned()).collect();
         let named = if holders.len() > 1 {
             uploads.set_holders(&key, holders.clone())
         } else {
@@ -428,7 +452,8 @@ impl Fleet {
         // for its answer: the verdict is back before the node that forwarded
         // the deploy here gives up on this one.
         let wait = self.timing.head / 2;
-        let elsewhere = self.runner_of(sid).filter(|runner| runner.key != key);
+        let elsewhere: Vec<Runner> =
+            self.runners_of(sid).into_iter().filter(|runner| runner.key != key).collect();
         let Some(view) = uploads.copy_view(key, sid) else {
             // Held without copies (or another session's, which the deploy
             // itself refuses).
@@ -532,74 +557,93 @@ impl Fleet {
         }
     }
 
-    /// Whether `runner`, the deploy of another upload of the same session
-    /// that another node said it runs, keeps this deploy from beginning: a
+    /// Whether `runners`, the deploys of other uploads of the same session
+    /// that other nodes said they run, keep this deploy from beginning: a
     /// session runs one deploy at a time across the fleet, as it does on one
     /// node, so that two deploys of one project cannot each create its
-    /// canisters. Asked, as a pin is: it holds while that node says it runs
-    /// the deploy, not past its restart or the fence. `Some` with the
-    /// refusal's outcome (as counted) and reason.
+    /// canisters. Each is asked, side by side, as a pin is: it holds while
+    /// its node says it runs the deploy, not past its restart or the fence.
+    /// `Some` with the refusal's outcome (as counted) and reason: a deploy
+    /// running anywhere before a node that cannot be reached yet.
     async fn session_busy(
         &self,
-        runner: Option<Runner>,
+        runners: Vec<Runner>,
         wait: Duration,
     ) -> Option<(&'static str, String)> {
-        let runner = runner?;
-        match self.ask_state(&runner.node, &runner.key, wait).await {
-            Some(HolderState::Running) => Some((
-                "session_elsewhere",
-                format!(
-                    "a deploy of this session is running on {}; retry once it has ended",
-                    runner.node
-                ),
-            )),
-            Some(_) => {
-                self.ran(&runner.node, &runner.key);
-                None
-            }
-            None => {
-                let failing = self.health.failing_for(&runner.node).unwrap_or_default();
-                if failing >= self.timing.fence {
-                    return None;
+        let said = join_all(runners.iter().map(|r| self.ask_state(&r.node, &r.key, wait))).await;
+        let mut waiting = None;
+        for (runner, said) in runners.iter().zip(said) {
+            match said {
+                Some(HolderState::Running) => {
+                    return Some((
+                        "session_elsewhere",
+                        format!(
+                            "a deploy of this session is running on {}; retry once it has ended",
+                            runner.node
+                        ),
+                    ))
                 }
-                let wait = (self.timing.fence - failing).as_secs().max(1);
-                Some((
-                    "waiting",
-                    format!(
-                        "{}, which runs a deploy of this session, is unreachable; retry in \
-                         {wait} seconds",
-                        runner.node
-                    ),
-                ))
+                Some(_) => self.ran(&runner.node, &runner.key),
+                None => {
+                    let failing = self.health.failing_for(&runner.node).unwrap_or_default();
+                    if failing < self.timing.fence && waiting.is_none() {
+                        let wait = (self.timing.fence - failing).as_secs().max(1);
+                        waiting = Some((
+                            "waiting",
+                            format!(
+                                "{}, which runs a deploy of this session, is unreachable; retry \
+                                 in {wait} seconds",
+                                runner.node
+                            ),
+                        ));
+                    }
+                }
             }
         }
+        waiting
     }
 
     /// Note that `node` runs the deploy of the upload `key` of `session`, as
-    /// its `taken` says (again, while it runs).
-    fn runs(&self, session: &str, node: &str, key: &str) {
+    /// its `taken` says (again, while it runs). Kept beside any other node's
+    /// run of the session: a `taken` that comes late, after its deploy ended,
+    /// must not hide one that runs, and asking each sorts them out.
+    pub(super) fn runs(&self, session: &str, node: &str, key: &str) {
         if node == self.own() {
             return;
         }
         let now = Instant::now();
         let mut runners = lock(&self.runners);
-        runners.retain(|_, runner| runner.until > now);
-        let runner =
-            Runner { node: node.to_string(), key: key.to_string(), until: now + UPLOAD_TTL };
-        runners.insert(session.to_string(), runner);
+        runners.retain(|_, runs| {
+            runs.retain(|runner| runner.until > now);
+            !runs.is_empty()
+        });
+        let runs = runners.entry(session.to_string()).or_default();
+        match runs.iter_mut().find(|runner| runner.node == node && runner.key == key) {
+            Some(runner) => runner.until = now + UPLOAD_TTL,
+            None => runs.push(Runner {
+                node: node.to_string(),
+                key: key.to_string(),
+                until: now + UPLOAD_TTL,
+            }),
+        }
     }
 
     /// Forget that `node` runs the deploy of the upload `key`: it said that
     /// deploy ended, or answers that it does not run it.
-    fn ran(&self, node: &str, key: &str) {
-        lock(&self.runners).retain(|_, runner| runner.node != node || runner.key != key);
+    pub(super) fn ran(&self, node: &str, key: &str) {
+        lock(&self.runners).retain(|_, runs| {
+            runs.retain(|runner| runner.node != node || runner.key != key);
+            !runs.is_empty()
+        });
     }
 
-    /// The deploy another node said it runs for `session`, while that word
+    /// The deploys other nodes said they run for `session`, while each word
     /// holds.
-    fn runner_of(&self, session: &str) -> Option<Runner> {
+    pub(super) fn runners_of(&self, session: &str) -> Vec<Runner> {
+        let now = Instant::now();
         let runners = lock(&self.runners);
-        runners.get(session).filter(|runner| runner.until > Instant::now()).cloned()
+        let runs = runners.get(session).map(Vec::as_slice).unwrap_or_default();
+        runs.iter().filter(|runner| runner.until > now).cloned().collect()
     }
 
     // ---- Telling the other holders ----

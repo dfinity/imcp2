@@ -34,6 +34,8 @@ fn timing() -> Timing {
         fence: Duration::from_secs(60),
         probe: Duration::from_millis(200),
         commit_wait: Duration::from_secs(10),
+        upload_idle: imcp2_core::deploy::UPLOAD_IDLE,
+        upload_time: imcp2_core::deploy::UPLOAD_TIME,
         refresh: Duration::from_secs(60),
         copy_buffer: 8 * 1024 * 1024,
         drain: imcp2_core::deploy::STOP_GRACE + Duration::from_secs(5),
@@ -825,13 +827,16 @@ async fn a_relay_stopping_hands_the_upload_back_for_a_retry() {
 }
 
 // An upload whose client body fails on its way to the node holding the
-// ticket is not held against that node: it is not marked down.
+// ticket is not held against that node: it is not marked down, nor counted
+// as a forward that could not reach it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_body_failing_on_a_forwarded_upload_marks_no_peer_down() {
     let f = Fleets::new("1").await;
     let session = f.d.sign_in(0, 0, 0).await;
     let (home, others) = f.home_of(&session);
     let ticket = f.mint(others[0], &session).await;
+    let registry = prometheus::Registry::new();
+    f.fleets[others[0]].report_to(FleetMetrics::register(&registry).unwrap());
     let chunks: Vec<Result<axum::body::Bytes, std::io::Error>> = vec![
         Ok(axum::body::Bytes::from(bundle()[..8].to_vec())),
         Err(std::io::Error::other("the client went away")),
@@ -843,6 +848,10 @@ async fn a_client_body_failing_on_a_forwarded_upload_marks_no_peer_down() {
     let resp = f.d.send(others[0], request).await;
     assert_ne!(resp.status(), StatusCode::CREATED);
     assert!(!f.fleets[others[0]].is_down(&name(home)), "the home is not at fault");
+    let mut text = String::new();
+    prometheus::TextEncoder::new().encode_utf8(&registry.gather(), &mut text).unwrap();
+    let line = r#"imcp2_deploy_forwarded_total{outcome="unreachable",route="upload"} 0"#;
+    assert!(text.contains(line), "not counted as unreachable:\n{text}");
 }
 
 // A deploy is kept among the calls from the moment it is routed: a
@@ -1472,4 +1481,122 @@ async fn a_second_fleet_is_turned_away_whole() {
     assert!(Arc::ptr_eq(kept, &f.fleets[0]), "the first fleet is kept");
     assert!(second.store().is_none(), "the second is given no store");
     assert!(second.call_stopper.get().is_none(), "nor the calls");
+}
+
+// ---- Seventh review --------------------------------------------------------
+
+// A node that keeps a forwarded upload open but stops taking its body (flow
+// control then stops the relay reading it, so the body never ends) is given
+// up on once no byte has gone to it for the idle limit: the relay answers,
+// and holds it against the node.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_stops_taking_a_forwarded_upload_is_given_up_on() {
+    let (upload_idle, head) = (Duration::from_millis(500), Duration::from_secs(1));
+    let mut f = Fleets::with("1", None, Timing { upload_idle, head, ..timing() }).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let ticket = f.mint(others[0], &session).await;
+    f.serve_through(home, |request, next: axum::middleware::Next| async move {
+        let upload = request.method() == axum::http::Method::PUT
+            && request.uri().path().ends_with(crate::deploy::UPLOAD_PATH);
+        if !upload {
+            return next.run(request).await;
+        }
+        let _kept = request;
+        std::future::pending::<Response>().await
+    })
+    .await;
+
+    // Far more than the flow-control windows and the send buffer hold, and
+    // never ending while the node does not take it. (Were it all taken, the
+    // answer's own wait, commit_wait and a head timeout, would outlast the
+    // timeout below.)
+    let chunk = axum::body::Bytes::from(vec![0u8; 64 * 1024]);
+    let chunks =
+        futures_util::stream::iter(std::iter::repeat_n(chunk, 256).map(Ok::<_, std::io::Error>));
+    let request = Request::put(format!("{}{}", PROD.path, crate::deploy::UPLOAD_PATH))
+        .header(imcp2_core::deploy::TICKET_HEADER, &ticket)
+        .body(Body::from_stream(chunks))
+        .unwrap();
+    let resp = tokio::time::timeout(Duration::from_secs(8), f.d.send(others[0], request))
+        .await
+        .expect("the forward gave up");
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(f.fleets[others[0]].is_down(&name(home)), "the node is held to it");
+}
+
+// A `taken` that comes late, after its node's deploy ended, hides no other
+// node's run of the session: the home keeps each run on its own and asks
+// each before it deploys, so it still sees the copy's run and refuses.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_taken_hides_no_other_run_of_the_session() {
+    let (_silent, ic_url) = silent_ic();
+    let mut f = Fleets::calling("3", Some(ic_url)).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let first = f.uploaded(rank[3], &session).await;
+    f.restart(rank[0]).await;
+
+    let running = f.d.send(rank[3], f.deploy_request(&session, &first));
+    let running = tokio::spawn(async move { text(running.await).await });
+    f.until_running(rank[1], 1, "the first copy runs the deploy").await;
+    let started = std::time::Instant::now();
+    while f.fleets[rank[0]].runners_of(&session.sid).is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(10), "the home hears the copy's `taken`");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Another node's `taken` for a deploy of the session that has ended,
+    // delivered late.
+    f.fleets[rank[0]].runs(&session.sid, &name(rank[2]), &imcp2_core::deploy::Uploads::new_key());
+
+    let second = f.uploaded(rank[3], &session).await;
+    let verdict = f.fleets[rank[0]].verdict(&second, &session.sid).await;
+    let copies::Verdict::Refuse(why) = verdict else { panic!("deployed: {verdict:?}") };
+    assert!(why.contains(&format!("running on {}", name(rank[1]))), "{why}");
+    running.abort();
+}
+
+// A copy whose commit goes unconfirmed (it took it, but its answer never
+// came) is left out of the id, and the copies kept are told: they hold the
+// id's holders. So once the home stops, the next copy deploys at once, not
+// waiting on the one left out, which, cut off, would hold it for the fence.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_left_out_unconfirmed_is_left_out_of_every_copys_holders() {
+    let commit_wait = Duration::from_secs(2);
+    let mut f = Fleets::with("3", None, Timing { commit_wait, ..timing() }).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    f.serve_through(rank[1], |request, next: axum::middleware::Next| async move {
+        let commit = request.method() == axum::http::Method::POST
+            && request.uri().path().ends_with("/commit");
+        if !commit {
+            return next.run(request).await;
+        }
+        let _ = next.run(request).await;
+        std::future::pending::<Response>().await
+    })
+    .await;
+    let registry = prometheus::Registry::new();
+    f.fleets[rank[0]].report_to(FleetMetrics::register(&registry).unwrap());
+
+    let upload_id = f.uploaded(rank[3], &session).await;
+    let key = upload_key(&upload_id).to_string();
+    let named = vec![name(rank[0]), name(rank[2])];
+    assert_eq!(upload_id, format!("{}.{key}", named.join(".")));
+    let view = f.fleets[rank[2]].store().unwrap().copy_view(&key, &session.sid);
+    assert_eq!(view.expect("the copy kept").holders, named, "the copy kept is told");
+    let mut text = String::new();
+    prometheus::TextEncoder::new().encode_utf8(&registry.gather(), &mut text).unwrap();
+    for line in [
+        r#"imcp2_deploy_replica_total{outcome="committed"} 1"#,
+        r#"imcp2_deploy_replica_total{outcome="failed"} 1"#,
+    ] {
+        assert!(text.contains(line), "{line}:\n{text}");
+    }
+
+    f.cut_off(rank[1]).await;
+    f.d.nodes[rank[0]].server.deploys().stop();
+    f.fleets[rank[0]].flush(Duration::from_secs(5)).await;
+    let result = f.deploy(rank[3], &session, &upload_id).await;
+    assert!(result.contains("mcp_prepare_delegation"), "it ran at once: {result}");
 }

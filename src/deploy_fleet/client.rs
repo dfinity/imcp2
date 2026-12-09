@@ -168,6 +168,9 @@ impl PeerClient {
             .ok_or_else(|| PeerError::Handshake("the peer's key is not accepted".into()))?;
         let (sender, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
             .timer(TokioTimer::new())
+            // As the listener's: fixed windows would throttle a stream on a
+            // high-latency link below what the link carries.
+            .adaptive_window(true)
             .keep_alive_interval(timing.keepalive)
             .keep_alive_timeout(timing.keepalive_timeout)
             .keep_alive_while_idle(true)

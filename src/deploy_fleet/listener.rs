@@ -103,15 +103,19 @@ pub(super) async fn serve(
             (fleet.clone(), acceptor.clone(), app.clone(), stop.clone());
         connections.spawn(async move {
             let _ = tcp.set_nodelay(true);
+            // Logged at debug: the port may be reachable from the internet,
+            // and a warning per refused connection would let any scanner
+            // flood the journal. The count is what to watch; a node of the
+            // fleet that is refused logs its own side at warn.
             let tls = match tokio::time::timeout(fleet.timing.connect, acceptor.accept(tcp)).await {
                 Ok(Ok(tls)) => tls,
                 Ok(Err(e)) => {
-                    tracing::warn!(%from, error = %e, "peer handshake refused");
+                    tracing::debug!(%from, error = %e, "peer handshake refused");
                     fleet.count_failure("handshake_in");
                     return;
                 }
                 Err(_) => {
-                    tracing::warn!(%from, "peer handshake timed out");
+                    tracing::debug!(%from, "peer handshake timed out");
                     fleet.count_failure("handshake_in");
                     return;
                 }
@@ -130,8 +134,13 @@ pub(super) async fn serve(
             let service =
                 TowerToHyperService::new(app.layer(Extension(PeerIdentity { name, kid })));
             let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+            // Adaptive flow-control windows: hyper's fixed defaults (1 MiB a
+            // connection, shared by every upload and copy to this node) would
+            // hold a healthy copy on a high-latency link more than 8 MiB
+            // behind its upload, and have it cut off.
             builder
                 .timer(TokioTimer::new())
+                .adaptive_window(true)
                 .keep_alive_interval(fleet.timing.keepalive)
                 .keep_alive_timeout(fleet.timing.keepalive_timeout);
             let connection = builder.serve_connection(TokioIo::new(tls), service);

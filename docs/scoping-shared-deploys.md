@@ -287,6 +287,12 @@ Keys follow the keyring's kids:
 - **Keepalive.** Both sides of a peer connection send HTTP/2 pings every 10 s, and close the
   connection after 10 s without an answer. So a node cut off from the peer that forwarded a
   request to it sees that request's client go within 20 s. The fence of §7.4 counts on that.
+- **Flow control.** Both sides size their HTTP/2 windows adaptively. hyper's fixed 1 MiB, shared
+  by every upload and copy on a connection, would hold a healthy copy on a high-latency link
+  behind its upload by more than its 8 MiB buffer, and have it cut off (§7.2).
+- **Refused handshakes** on the listener are counted (`handshake_in`) and logged at debug: the
+  port may be reachable from the internet, and a warning per connection would let a scanner flood
+  the journal. A node of the fleet that is refused logs its own side as a failed forward.
 - **Authorization is unchanged.** The home still checks the forwarded bearer, or the ticket,
   itself. The peer channel authenticates the node, never the user.
 - A firewall that admits only the peers' addresses is good practice, but the handshake does not
@@ -324,7 +330,13 @@ Keys follow the keyring's kids:
   - A forwarded mint, deploy or cancellation waits at most 15 s for its response head; an
     upload's head comes once its body has arrived, bounded by the upload's own limits
     (`UPLOAD_IDLE`, 30 s idle; `UPLOAD_TIME`, 10 min in all), and then within the commit wait
-    and a head timeout (25 s) of the body's end.
+    and a head timeout (25 s) of the body's end. The relay holds the node to those limits too: a
+    node that stops taking the body (flow control then stops the relay reading it, and the body
+    never ends) fails the forward once no byte has gone to it for `UPLOAD_IDLE` and a head
+    timeout (45 s), and the whole forward fails after `UPLOAD_TIME` and the answer's wait. A
+    client that stops sending is the node's to give up on, at its own idle limit. A forward that
+    fails because the client's own body failed is held against no peer, nor counted or warned of
+    as one.
   - A holder's refusal (421) must arrive whole within 5 s of its head, and its reading gives way
     to a cancellation of the call and to the drain deadline below.
   - Otherwise a forward runs as long as the request it carries: a deploy is bounded by its own
@@ -401,7 +413,12 @@ The home makes them while the archive arrives (hop 2):
 5. Once its own extraction is done, the home waits for the peers' answers for up to two thirds
    of 10 s, and commits each copy whose hash and size match its own (`POST
    /peer/v1/replicas/<hex>/commit`, with the final list of holders) within the rest, so a copy
-   whose answer stalls cannot leave the others no time to commit. Then it answers the client.
+   whose answer stalls cannot leave the others no time to commit. A copy whose commit is not
+   confirmed is left out, and the copies kept then hold a list naming it: the home sends each its
+   commit again with the list the id names, which a committed copy takes only when it drops
+   holders (the home first, the rest in their order), so that it never waits on a holder no
+   deploy is sent to (the fence, for one unreachable). One that does not confirm that is left out
+   in its turn. Those rounds share half a head timeout past the wait. Then it answers the client.
    Every copy left out, one whose commit was not confirmed in time among them, is withdrawn
    (`DELETE /peer/v1/replicas/<hex>`), and its request is dropped with it. An upload that a newer
    one of its session replaced on the home during the wait is over: every copy is withdrawn, and
@@ -460,9 +477,11 @@ is sent to that holder or asked to retry.
 **One deploy per session.** A node that heard from another node's `taken` that it runs a deploy
 of the session, of another upload, asks that node before it starts one: while it answers
 `running`, this one answers 421 ("retry once it has ended"); `done`, `handed back` or `unknown`
-end it, and so does the fence if it cannot be reached. So a home that restarted while a copy runs
-the session's deploy, and then receives a new upload of the session, does not run both at once,
-as one node would not. It does not cover a node that never heard the `taken` (§8, residual risk).
+end it, and so does the fence if it cannot be reached. Each node's run of each upload is kept and
+asked on its own, so a `taken` that comes late, after its deploy ended, cannot hide another node's
+run that goes on. So a home that restarted while a copy runs the session's deploy, and then
+receives a new upload of the session, does not run both at once, as one node would not. It does
+not cover a node that never heard the `taken` (§8, residual risk).
 
 **Why 60 s.** The wait is the fence against a home that is cut off from the network while it runs
 the deploy:
@@ -588,7 +607,8 @@ The later hardening for both needs no change now:
   - `imcp2_deploy_peers_up`;
   - `imcp2_deploy_upload_copies`, a histogram of the holders each upload got;
   - `imcp2_deploy_replica_total{outcome}`: copies `committed`, `refused` (the offer),
-    `cut_off`, `mismatched`, `failed`;
+    `cut_off`, `mismatched`, `failed` (unreachable, no receipt in time, or a commit not
+    confirmed);
   - `imcp2_deploy_failover_total{outcome}`: `served` (a copy deployed), and the refusals
     `waiting` (the fence), `held_above`, `used_up`, `stopping`, `session_elsewhere` (another node
     runs a deploy of the session).
@@ -675,7 +695,13 @@ These are independent of routing, and needed for the sizes in question either wa
     nothing;
   - a hop sent to a sub-path of the endpoint reaches the home;
   - a home that takes a forwarded upload and never answers fails the forward;
-  - a second fleet is turned away whole.
+  - a second fleet is turned away whole;
+  - a node that keeps a forwarded upload open but stops taking its body is given up on;
+  - a client body failing on a forwarded upload marks no peer down, and is not counted as one
+    unreachable;
+  - a late `taken` hides no other node's run of the session;
+  - a copy whose commit goes unconfirmed is left out of every kept copy's holders, so the next
+    copy deploys at once once the home stops, and the failed commit is counted.
 - **Not covered by a test:** a copy that arrives different (nothing in process makes one), and
   the keep-alive timing on a real partition.
 - **The existing suites stay green with the settings unset** (no behaviour change).
