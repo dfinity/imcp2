@@ -51,7 +51,7 @@ post-announce-jobs = ["./imcp2-local-install-note", "./imcp2-local-mcpb", "./imc
 # checks it against the candidate's, so a release whose canister does not
 # check out is never created (its files are attached after the announcement,
 # by imcp2-session-canister-assets above).
-build-global-jobs = ["./imcp2-session-canister-verify"]
+global-artifacts-jobs = ["./imcp2-session-canister-verify"]
 # The bundle workflow attests what it builds, which needs an OIDC token and
 # write access to attestations beyond this workflow's default
 # `contents: write`. This grants the union; inside, the job that builds gets

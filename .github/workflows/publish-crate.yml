@@ -218,6 +218,12 @@ jobs:
             jq -e '.prerelease' <<<"$release" >/dev/null || continue
             assets="$(jq -r '.assets[].name' <<<"$release")"
             grep -qxF imcp2-session-canister.wasm.gz.sha256 <<<"$assets" || continue
+            # A checksum without its module is a candidate part-uploaded: it
+            # fails here as in imcp2-session-canister-verify.yml.
+            if ! grep -qxF imcp2-session-canister.wasm.gz <<<"$assets"; then
+              echo "::error::$rc carries the session canister's checksum but not the module; nothing is published" >&2
+              exit 1
+            fi
             dir="$RUNNER_TEMP/$rc"
             gh release download "$rc" --dir "$dir" \
               --pattern imcp2-session-canister.wasm.gz \
