@@ -198,8 +198,11 @@ jobs:
   # it is promoted, but nothing here installs it: that is
   # deploy-session-canister.yml, which rebuilds the module from this tag and
   # refuses to install one whose digest differs from the .sha256 published here.
-  # Only on the tag-push path, the one that publishes.
+  # Only on the tag-push path, the one that publishes, and only once `verify`
+  # has accepted the tag: nothing is built for a tag off main or one whose
+  # version the manifests disagree with.
   session-canister:
+    needs: verify
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 30

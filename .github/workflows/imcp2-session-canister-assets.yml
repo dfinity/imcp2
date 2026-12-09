@@ -91,12 +91,20 @@ jobs:
             # step rather than reading as "nothing to compare with".
             assets="$(gh release view "$rc" --repo "$GITHUB_REPOSITORY" \
               --json assets --jq '.assets[].name')"
-            if ! grep -qxF imcp2-session-canister.wasm.gz.sha256 <<<"$assets"; then
+            if ! grep -qxF imcp2-session-canister.wasm.gz.sha256 <<<"$assets" ||
+               ! grep -qxF imcp2-session-canister.wasm.gz <<<"$assets"; then
               echo "$rc points at this commit but its prerelease carries no session canister"
               continue
             fi
+            # The module itself, not only its checksum's text: a module missing
+            # or replaced beside an intact checksum must not pass.
             gh release download "$rc" --repo "$GITHUB_REPOSITORY" \
+              --pattern imcp2-session-canister.wasm.gz \
               --pattern imcp2-session-canister.wasm.gz.sha256 --dir "$dir"
+            ( cd "$dir" && sha256sum --check --strict imcp2-session-canister.wasm.gz.sha256 ) || {
+              echo "::error::the module $rc published does not match its own checksum; nothing is attached" >&2
+              exit 1
+            }
             staged="$(cut -d' ' -f1 "$dir/imcp2-session-canister.wasm.gz.sha256")"
             if [ "$staged" != "$built" ]; then
               echo "::error::the module rebuilt for $tag ($built) differs from the one $rc published ($staged); the canister build is not reproducible across these runs, so nothing is attached" >&2
