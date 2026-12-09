@@ -248,10 +248,17 @@ the public Internet Computer, and the whole difference is one argument.
 ```
 
 `subnet` is a **subnet principal**, not the `engine-...` id. Read it from the
-engine registry at `opencloud.org`: `listMyEngines` names the user's engines
-and `getEngine` returns one engine's `subnet_id`. If you cannot reach the
-registry, ask the user for it from their Open Cloud console rather than
-guessing.
+engine registry at `opencloud.org` rather than asking the user for it:
+`listMyEngines` names the engines the caller owns or is a member of, and
+`getEngineViews` takes those `engine_id`s and answers each engine's
+`subnet_id`.
+
+Use that pair, not `getEngine`. Engine reads by principal — `getEngine` and
+`listVisibleEngines` — serve only the engine's registry owner-and-admin set,
+and answer `Unauthorized` to anyone else. A developer enrolled to deploy is a
+member of the engine's operator and *not* of that set, so for the identity
+that usually does the deploying those calls fail. `getEngineViews` is public
+and answers by id.
 
 `cycles` is ignored on an engine, which funds nothing from the user's
 balance.
@@ -302,6 +309,20 @@ does not by itself enrol the deploy identity. The principal is stable across
 reconnects, so this is a one-time step per engine per user, done by the user
 in their console.
 
+Which principal depends on how you will deploy, and the two are different
+identities. Enrolling the wrong one succeeds and then fails at the first call:
+
+| Deploy path | Principal to enrol | How to get it |
+| --- | --- | --- |
+| `icp_deploy` (this tool) | the `cli.id.ai` principal | `get_app_principal` with `derivation_origin: "https://cli.id.ai"` |
+| the engine operator's `proxy` | the operator-origin principal | `get_app_principal` at `https://<engine_operator_id>.icp.net` |
+
+The operator-origin principal is also what operator reads and app management
+need, whichever path deployed the app, so an agent that deploys with
+`icp_deploy` and then manages the app wants both. An authorisation failure
+after a successful enrolment does not mean the principal rotated — check you
+enrolled the one for the path you are on.
+
 Get the principal before you do either of these, and get it the right way:
 
 ```json
@@ -322,14 +343,46 @@ Holding a role lets the identity **create** canisters on the engine.
 Upgrading a canister that already exists is a separate matter: that needs
 the identity to be a controller of that canister.
 
+### When the bundle cannot be uploaded
+
+`icp_deploy` needs the bundle to reach the server: by path where the server
+reads your filesystem, by upload otherwise. Where the build environment has
+no outbound HTTPS to upload with, neither works, and the engine's own
+**operator `proxy`** is the way in — it relays management-canister calls, so
+you create and install through it instead of deploying a bundle.
+
+Three things to know before taking it:
+
+- It acts as the **operator-origin** principal, not the `cli.id.ai` one, so
+  it needs its own enrolment (see the table above).
+- It relays management-canister calls only. It does not sync an asset
+  canister's frontend files, so a project with a frontend is not fully
+  deployed by it.
+- Its arguments travel as textual Candid, which bounds how large a wasm it
+  can carry in one call — far below what `icp_deploy` handles, since
+  `icp_deploy` chunks large wasms by itself.
+
+The mechanics are the operator's own: read its `getApiDoc` at
+`https://<engine_operator_id>.icp.net`. Prefer `icp_deploy` whenever the
+bundle can reach the server at all.
+
 ### Is the engine ready?
 
 A freshly bought engine is provisioned over some minutes, and the registry
 populates its fields as it goes — a record can already carry a status, a
 subnet and nodes while the engine itself is not finished. The field that
-says the engine can create canisters is `engine_operator_id`: while it is
-`null` there is no operator to create them. Wait for it rather than reading
-readiness off the other fields.
+says the engine has an operator is `engine_operator_id`: while it is `null`
+there is none, `enrollEngineDeveloper` is refused, and there is nothing to
+talk to. Wait for it rather than reading readiness off the other fields.
+
+`engine_operator_id` being set is necessary and not quite sufficient: the
+operator's subnet-admin setup can still be finishing, and a canister creation
+that arrives then is explicitly rejected for that reason. Wait and retry when
+it is; do not treat it as a wrong `subnet`.
+
+None of this blocks the rest of the work. Build and bundle the project,
+settle the manifest, and get the deploy principal enrolled while the engine
+provisions. Only the deploy itself needs the operator.
 
 ## Common Pitfalls
 

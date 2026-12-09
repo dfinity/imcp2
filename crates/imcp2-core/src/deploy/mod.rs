@@ -1246,6 +1246,12 @@ mod tests {
             // Cloud Engine procedure, so the procedure has to be here.
             "## Deploying to a Cloud Engine",
             "subnet principal",
+            // The registry's own guide sends agents here for BOTH deploy
+            // paths, and names `getEngineViews` as the public read that an
+            // enrolled developer — not in the registry's owner set — can use.
+            "getEngineViews",
+            "operator-origin",
+            "proxy",
             "random public application subnet",
             "engine_operator_id",
             "cli.id.ai",
