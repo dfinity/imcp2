@@ -218,9 +218,11 @@ pub struct DeployBundleArgs {
     /// one whose name sorts first); when that is empty too, a subnet the
     /// protocol picks AT RANDOM from its default list, buying each canister
     /// from the user's balance — which the tool prices at roughly $4 a canister
-    /// when it has to ask them to top it up. A `subnet` that parses but is not
-    /// an engine's is billed exactly like none at all, and reports `deployed`
-    /// either way. It governs only the canisters a deploy CREATES: one already
+    /// when it has to ask them to top it up. Naming a public subnet instead is
+    /// billed exactly like omitting it and reports `deployed`; a principal that
+    /// names no subnet fails the deploy, and another engine's subnet reaches
+    /// that engine's operator, which refuses an identity it has no enrolment
+    /// for. It governs only the canisters a deploy CREATES: one already
     /// in `canister_ids` is upgraded where it stands, so passing this later
     /// does not move a misplaced app. `skill://deploy-with-mcp` has the Cloud
     /// Engine procedure.

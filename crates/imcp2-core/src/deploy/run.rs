@@ -819,10 +819,21 @@ fn insufficient_cycles(
     // really was meant for the public network needs none of this and should
     // go straight to the payment instructions below.
     let existing = seeded.saturating_add(created);
-    let placement = if existing == 0 {
+    let placement = if existing == 0 && subnet.is_none() {
         " If this app was meant for a Cloud Engine, do not ask the user to pay: no canister \
          exists yet, so deploy again with the engine's subnet id as `subnet` and nothing is left \
          behind."
+            .to_string()
+    } else if existing == 0 {
+        // A subnet was named and nothing exists yet. Which fix applies turns
+        // on whether that id was the engine's: deploying again unchanged is
+        // the right move for neither, and a bare retry for an operator
+        // shortfall just fails the same way.
+        " If this app was meant for a Cloud Engine, do not ask the user to pay, and check the \
+         subnet named above before doing anything else: no canister exists yet, so if it is not \
+         the engine's, deploy again with the right one and nothing is left behind. If it IS the \
+         engine's, the engine's own operator reported the shortfall, and deploying again \
+         unchanged fails the same way — tell the user and let them settle it with the engine."
             .to_string()
     } else {
         let exist =
@@ -878,9 +889,11 @@ fn insufficient_cycles(
         String::new()
     };
     format!(
-        "NOT ENOUGH CYCLES: the deploy could not create canister(s) because your Internet \
-         Identity does not have enough cycles. Each new canister is funded with {cycles} cycles \
-         from that identity's cycles balance. {heading}{placement} First, write the `canister_ids` returned \
+        "NOT ENOUGH CYCLES: the deploy could not create canister(s) because whoever was to fund \
+         them was short. On the public Internet Computer that is the user's own Internet \
+         Identity, whose balance funds each new canister with {cycles} cycles; on a Cloud Engine \
+         it is the engine's operator, and the user's balance is not touched. \
+         {heading}{placement} First, write the `canister_ids` returned \
          here back to the project now, whatever happens next: any canister already created is \
          listed there and will not be created again. Then, if this app was meant for the \
          public Internet Computer, tell the user, in these words or close to \
@@ -2116,6 +2129,15 @@ mod tests {
         assert!(named.contains(&format!("named subnet {other}")), "{named}");
         assert!(named.contains("not an engine's, or its operator reported a shortfall"), "{named}");
         assert!(!named.contains("random public subnet"), "{named}");
+        // Nothing exists yet, so retargeting is free — but only if the subnet
+        // named was the wrong one. If it was the engine's, the shortfall came
+        // from the engine, and deploying again unchanged fails identically.
+        assert!(named.contains("check the subnet named above"), "{named}");
+        assert!(named.contains("If it IS the engine's"), "{named}");
+        assert!(named.contains("fails the same way"), "{named}");
+        // The no-subnet form keeps the simple advice: naming one IS the fix.
+        assert!(fresh.contains("deploy again with the engine's subnet id"), "{fresh}");
+        assert!(!fresh.contains("check the subnet named above"), "{fresh}");
 
         // Mapped canisters and no subnet: the subnet was INHERITED from them,
         // not random, and retargeting may strand them.
@@ -2175,6 +2197,13 @@ mod tests {
             // unscoped, it tells an engine-intended deploy to wait for funding
             // the same message has just said not to ask for.
             assert!(said.contains("for that destination only, do not retry"), "{said}");
+            // The opening cannot name the user's identity as the one that ran
+            // short: on the operator path the heading admits, the engine is
+            // short and the user's balance is not involved at all. Funding it
+            // would be funding the wrong account.
+            assert!(!said.contains("your Internet Identity does not have enough"), "{said}");
+            assert!(said.contains("whoever was to fund them was short"), "{said}");
+            assert!(said.contains("the user's balance is not touched"), "{said}");
             assert!(!said.contains('\n') && !said.contains("  "), "{said}");
             // No singular/plural slips in the clause that counts canisters.
             // (The opening sentence says "canister(s)" on purpose: it is

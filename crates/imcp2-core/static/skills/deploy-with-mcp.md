@@ -287,14 +287,22 @@ Three consequences are worth holding on to, because the deploy reports
   upgraded where it already stands. A later `subnet` on a fully mapped
   deploy changes nothing — it is still checked for being a principal, so a
   malformed one fails the deploy, but no canister moves.
-- **A `subnet` that is not an engine's is billed like no `subnet` at
-  all.** The deploy creates where you named, whatever that is: it asks
-  whether that subnet is a Cloud Engine, and when it is not — a public
-  subnet id, a stale or someone else's engine, a typo that still parses —
-  it buys the canisters from the user's balance. NOT ENOUGH CYCLES catches
-  this only if the balance runs short; a funded balance is charged in
-  silence. Read the subnet id for *this* engine rather than carrying one
-  over from notes or another project.
+- **A public `subnet` is billed like no `subnet` at all.** The deploy
+  creates where you named, whatever that is: it asks whether that subnet
+  is a Cloud Engine, and when it is a real subnet that is not one it buys
+  the canisters from the user's balance. NOT ENOUGH CYCLES catches this
+  only if the balance runs short; a funded balance is charged in silence.
+  Read the subnet id for *this* engine rather than carrying one over from
+  notes or another project.
+
+  Two neighbouring mistakes fail differently, and reading either as a
+  billed misroute sends you after the wrong fix. A principal that names
+  no subnet at all — a canister id, a typo that still parses — fails the
+  deploy outright, because the subnet is looked up before anything is
+  created. And **another engine's subnet is still a Cloud Engine**: the
+  check is on the subnet's type, not on who owns it, so the deploy
+  reaches that engine's operator and is refused for want of enrolment.
+  Nothing is bought in either case.
 
 A third case is the nastiest, because it arrives mid-deploy. A deploy that
 runs out of cycles partway has already created and paid for some canisters
