@@ -88,9 +88,15 @@ impl<H: ServerHandler> WithDeploy<H> {
         format!(
             "DEPLOYING. `icp_deploy` deploys an icp project bundle (`icp project bundle \
              --output <file>`, built in the user's environment) to the Internet Computer, \
-             creating new canisters from the user's cycles balance and upgrading those named in \
-             `canister_ids`. To deploy to a Cloud Engine instead, pass the engine's subnet id as \
-             `subnet`: the engine creates the canisters itself, free and holding 0 cycles. \
+             creating the canisters it has no id for and upgrading those named in \
+             `canister_ids`. To deploy to a Cloud Engine, pass the engine's subnet id as \
+             `subnet`: the engine creates the canisters itself, free and holding 0 cycles, \
+             instead of buying them from the user's cycles balance. Pass it on every deploy of \
+             that app. Omitted, the deploy creates on the subnet of ONE mapped canister — the \
+             one whose name sorts first — so a mapping wholly on an engine keeps the new \
+             canisters there, while one that straddles subnets can put them on a public subnet \
+             and bill the user; with nothing mapped either, it creates on a subnet the protocol \
+             picks at random and the user pays for each. \
              {bundle} It needs an \"Actions & \
              questions\" session and lasts as long as the deploy; send a progressToken to see \
              each phase. It returns `canister_ids`, the app's development metadata: write it \
