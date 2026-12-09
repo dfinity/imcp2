@@ -1,6 +1,6 @@
 ---
 name: deploy-with-mcp
-description: "Deploy an icp project to the Internet Computer through this MCP server's icp_deploy tool instead of running icp deploy yourself. Covers the three steps an agent performs: bundle the project with icp project bundle, call icp_deploy with the bundle and the environment's canister ids file, and write the canister ids the tool returns back to that file. Use when the user asks you to deploy, ship, publish, upgrade or redeploy an icp project, or asks what icp_deploy needs. Do NOT use for projects targeting a local network (run icp deploy there) or for building the project (see the icp-cli skill)."
+description: "Deploy an icp project to the Internet Computer through this MCP server's icp_deploy tool instead of running icp deploy yourself. Covers the three steps an agent performs: bundle the project with icp project bundle, call icp_deploy with the bundle and the environment's canister ids file, and write the canister ids the tool returns back to that file. Covers deploying to the public Internet Computer and to a cloud engine, which is the same tool with the engine's subnet passed as subnet. Use when the user asks you to deploy, ship, publish, upgrade or redeploy an icp project, asks what icp_deploy needs, or asks how to deploy to their cloud engine. Do NOT use for projects targeting a local network (run icp deploy there) or for building the project (see the icp-cli skill)."
 license: Apache-2.0
 metadata:
   title: Deploy with this MCP server
@@ -42,11 +42,15 @@ not know the canisters already exist and would create a second set.
   `auth_status`. One that does not (a hosted server) is signed in to by the
   MCP client as it connects: ask the user to reconnect the server in their
   client, then retry.
-- Cycles. Each new canister is created from the user's cycles balance, 2T
+- Cycles, when deploying to the public Internet Computer. Each new canister
+  is created from the user's cycles balance, 2T
   cycles unless `cycles` says otherwise. Before a deploy that will create canisters, tell the
   user how many and confirm; creation is not undone by a later failure. The
   balance spent is the deploy account's (the user's Internet Identity account
-  at `https://cli.id.ai`).
+  at `https://cli.id.ai`). A deploy to a **cloud engine** spends nothing and
+  needs no balance — see "Deploying to a cloud engine" below — but it needs
+  `subnet`, and a deploy that omits it falls back to the public IC and the
+  user's cycles.
 - An environment on the `ic` network (mainnet), which every manifest has.
   The tool deploys to the Internet Computer only: an environment on any other
   network — the default `local`, a testnet — is refused. Deploy those with
@@ -173,6 +177,9 @@ check; an incompatible interface change fails the deploy before any code is
 replaced. Pass `skip_candid_check: true` only when the user has accepted the
 break. `mode` (default `auto`; `install`, `reinstall`, `upgrade`),
 `cycles`, `subnet` and `no_create` mirror the flags of `icp deploy`.
+`subnet` is also how a deploy reaches a cloud engine rather than the public
+Internet Computer, which the next section covers; on a project that targets
+one, it is not optional.
 
 ### Watch it run
 
@@ -217,6 +224,89 @@ the project's only record of which on-chain canisters belong to it; the
 `icp-cli` skill lists committing `.icp/data/` to version control as the
 rule, and losing the file as the pitfall. Tell the user which canisters were
 created and their ids.
+
+## Deploying to a cloud engine
+
+A **cloud engine** is a slice of Internet Computer capacity the user rents
+through [opencloud.org](https://opencloud.org) and owns: a dedicated subnet
+of their own nodes. Canisters on it are created by the engine, free, and
+held at 0 cycles; execution, storage, messaging and HTTPS outcalls cost the
+user nothing beyond the rent. It is reached by the same `icp_deploy` tool as
+the public Internet Computer, and the whole difference is one argument.
+
+### Pass the engine's subnet
+
+```json
+{
+  "bundle_path": "/absolute/path/to/myapp.tar.gz",
+  "environment": "ic",
+  "subnet": "to2jb-mo7pm-...-5qe",
+  "canister_ids": {}
+}
+```
+
+`subnet` is a **subnet principal**, not the `engine-...` id. Read it from the
+engine registry at `opencloud.org`: `listMyEngines` names the user's engines
+and `getEngine` returns one engine's `subnet_id`. If you cannot reach the
+registry, ask the user for it from their Open Cloud console rather than
+guessing.
+
+`cycles` is ignored on an engine, which funds nothing from the user's
+balance.
+
+### Where the deploy lands, and why omitting `subnet` costs money
+
+The deploy picks the subnet for the canisters it **creates**, in this order:
+
+1. `subnet`, when you pass it.
+2. Otherwise the subnet of the first canister already in `canister_ids`.
+3. Otherwise **a random public application subnet**, billed to the user's
+   cycles balance at roughly $4 a canister.
+
+Two consequences are worth holding on to, because the deploy reports
+`deployed` in both cases and nothing else warns you:
+
+- **Omitting `subnet` on a first deploy to an engine puts the app on the
+  public Internet Computer and charges the user for it.** Rule 2 cannot save
+  you: on a first deploy `canister_ids` is empty.
+- **Passing `subnet` does not move an app that is already deployed.** The
+  subnet governs creation only; a canister named in `canister_ids` is
+  upgraded where it already stands. A later `subnet` on a fully mapped
+  deploy is read by nothing.
+
+If an app was created in the wrong place, say so plainly and let the user
+decide. For a throwaway first deploy, deploying again from an empty mapping
+is the simple fix. For anything with users or state, it is not: the canister
+id is what its users and its controllers refer to, so preserve the id and
+the mapping and work out a migration with the user before replacing
+anything.
+
+### Enrolment
+
+The identity that deploys is the user's Internet Identity account at
+`https://cli.id.ai`, and it must hold a role on the engine before it can
+create canisters there. It is **not** the same principal as the one the user
+signs in with at the Open Cloud console, so owning the engine in the console
+does not by itself enrol the deploy identity. The principal is stable across
+reconnects, so this is a one-time step per engine per user, done by the user
+in their console.
+
+You can check it without acting as that identity: the Engine Operator
+canister's `getRole` query takes the principal to check as an argument. Read
+the operator's Candid for the argument's shape.
+
+Holding a role lets the identity **create** canisters on the engine.
+Upgrading a canister that already exists is a separate matter: that needs
+the identity to be a controller of that canister.
+
+### Is the engine ready?
+
+A freshly bought engine is provisioned over some minutes, and the registry
+populates its fields as it goes — a record can already carry a status, a
+subnet and nodes while the engine itself is not finished. The field that
+says the engine can create canisters is `engine_operator_id`: while it is
+`null` there is no operator to create them. Wait for it rather than reading
+readiness off the other fields.
 
 ## Common Pitfalls
 
@@ -271,7 +361,14 @@ created and their ids.
    delete the directory, and only then deploy again; otherwise the retry
    creates a second set.
 9. **NOT ENOUGH CYCLES.** The deploy account could not pay for a new
-   canister. The error says what the funds needed are estimated at, $4 for
+   canister. On a deploy meant for a cloud engine this error should never
+   appear, because an engine creates its canisters free: seeing it means
+   `subnet` was missing or wrong and the deploy was about to create billed
+   canisters on a public subnet. Check `subnet` before you relay anything to
+   the user; do not have them buy cycles to make a misrouted deploy succeed.
+
+   On a deploy that was meant for the public Internet Computer, the error is
+   what it says. It says what the funds needed are estimated at, $4 for
    each canister still to be created and $5 at the least, and gives a
    CyclePay link
    (`https://www.cyclepay.org/?dest=ledger&to=<principal>&usd=<amount>&from=icp-cli`)
@@ -281,3 +378,12 @@ created and their ids.
    the mapping and is not created again. Then relay the estimate and the
    link to the user as given, and do not retry until they say they have
    paid; then deploy again with the same bundle and that mapping.
+10. **Deploying to a cloud engine without `subnet`.** The app is created on
+    a random public subnet and the user is billed for it, and the deploy
+    reports `deployed` — because it did deploy, just not where it was meant
+    to. Pass `subnet` on every deploy of an engine project; it is required
+    on the first one, when there is no mapping to infer it from.
+11. **Expecting `subnet` to move an app that already exists.** It is read
+    only for the canisters a deploy creates. Adding it to a deploy whose
+    canisters are all in `canister_ids` changes nothing, and reports
+    `deployed`. See "Deploying to a cloud engine" for what to do instead.

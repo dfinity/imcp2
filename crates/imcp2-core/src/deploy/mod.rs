@@ -1242,9 +1242,20 @@ mod tests {
             "bundle_path",
             "bundle_upload",
             "authenticate",
+            // `subnet`'s own description sends the agent here for the
+            // cloud-engine procedure, so the procedure has to be here.
+            "## Deploying to a cloud engine",
+            "subnet principal",
+            "random public application subnet",
+            "engine_operator_id",
+            "cli.id.ai",
         ] {
             assert!(body.contains(needle), "the skill must mention `{needle}`");
         }
+        // The two ways a misrouted engine deploy still reports success are
+        // the costly ones, so the skill names both.
+        assert!(body.contains("without `subnet`"), "the pitfall of omitting it");
+        assert!(body.contains("does not move an app"), "the pitfall of adding it too late");
         // The steps are named in the order an agent performs them.
         let step = |n: &str| body.find(n).unwrap_or_else(|| panic!("missing heading {n}"));
         assert!(
