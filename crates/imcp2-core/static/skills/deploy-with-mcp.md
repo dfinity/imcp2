@@ -260,20 +260,24 @@ member of the engine's operator and *not* of that set, so for the identity
 that usually does the deploying those calls fail. `getEngineViews` is public
 and answers by id.
 
-`cycles` is ignored on an engine, which funds nothing from the user's
-balance.
+`cycles` is sent on an engine deploy like any other — the operator takes the
+same request the cycles ledger does — but the engine funds the canisters
+itself, so raising or lowering it changes nothing the user pays.
 
 ### Where the deploy lands, and why omitting `subnet` costs money
 
 The deploy picks the subnet for the canisters it **creates**, in this order:
 
 1. `subnet`, when you pass it.
-2. Otherwise the subnet of the first canister already in `canister_ids`.
-3. Otherwise **a random public application subnet**, billed to the user's
-   cycles balance at roughly $4 a canister.
+2. Otherwise the subnet of a canister already in `canister_ids` — the one
+   whose **name sorts first**, not the first line of the ids file. The
+   mapping is read as a sorted map, so the file's own order is gone before
+   the deploy sees it.
+3. Otherwise **a subnet the protocol picks at random** from its default
+   list, billed to the user's cycles balance.
 
-Two consequences are worth holding on to, because the deploy reports
-`deployed` in both cases and nothing else warns you:
+Three consequences are worth holding on to, because the deploy reports
+`deployed` in every case and nothing else warns you:
 
 - **Omitting `subnet` on a first deploy to an engine puts the app on the
   public Internet Computer and charges the user for it.** Rule 2 cannot save
@@ -281,7 +285,16 @@ Two consequences are worth holding on to, because the deploy reports
 - **Passing `subnet` does not move an app that is already deployed.** The
   subnet governs creation only; a canister named in `canister_ids` is
   upgraded where it already stands. A later `subnet` on a fully mapped
-  deploy is read by nothing.
+  deploy changes nothing — it is still checked for being a principal, so a
+  malformed one fails the deploy, but no canister moves.
+- **A `subnet` that is not an engine's is billed like no `subnet` at
+  all.** The deploy creates where you named, whatever that is: it asks
+  whether that subnet is a Cloud Engine, and when it is not — a public
+  subnet id, a stale or someone else's engine, a typo that still parses —
+  it buys the canisters from the user's balance. NOT ENOUGH CYCLES catches
+  this only if the balance runs short; a funded balance is charged in
+  silence. Read the subnet id for *this* engine rather than carrying one
+  over from notes or another project.
 
 A third case is the nastiest, because it arrives mid-deploy. A deploy that
 runs out of cycles partway has already created and paid for some canisters
@@ -335,13 +348,20 @@ principal that deploys. Do not use a session or login principal in its place
 different principal at a different origin. Enrolling that one looks like it
 worked and leaves deploys unauthorised.
 
-You can then check enrolment without acting as that identity: the Engine
-Operator canister's `getRole` query takes the principal to check as an
-argument. Read the operator's Candid for the argument's shape.
+Enrolment can be checked without acting as that identity, if the operator
+exposes a read-only query that takes a principal — the console calls this a
+role. Read the operator's own Candid or `getApiDoc` for the method and its
+argument rather than assuming a name.
 
-Holding a role lets the identity **create** canisters on the engine.
-Upgrading a canister that already exists is a separate matter: that needs
-the identity to be a controller of that canister.
+Whether an identity may create on the engine is the **operator's** decision,
+not the deploy's: on an engine subnet the deploy asks the registry which
+operator serves it and relays that operator's refusal unchanged. Upgrading a
+canister that already exists is a separate matter and does not go through
+the operator at all — it is `install_code` on that canister as the deploy
+principal, so that identity needs controller rights on it. Whether a
+canister the engine created lists it among the controllers is the operator's
+choice too; read `canister_status` or the console rather than assuming
+either way.
 
 ### When the bundle cannot be uploaded
 
@@ -374,6 +394,12 @@ subnet and nodes while the engine itself is not finished. The field that
 says the engine has an operator is `engine_operator_id`: while it is `null`
 there is none, `enrollEngineDeveloper` is refused, and there is nothing to
 talk to. Wait for it rather than reading readiness off the other fields.
+
+A deploy aimed at that subnet meanwhile does not stop with a clean "no
+operator": finding none, it falls back to creating through the management
+canister on that subnet, which needs subnet-administrator rights and
+normally fails for want of them. Read that failure as *the engine is not
+ready yet*, not as a wrong `subnet`.
 
 `engine_operator_id` being set is necessary and not quite sufficient: the
 operator's subnet-admin setup can still be finishing, and a canister creation
@@ -437,11 +463,16 @@ provisions. Only the deploy itself needs the operator.
    delete the directory, and only then deploy again; otherwise the retry
    creates a second set.
 9. **NOT ENOUGH CYCLES.** The deploy account could not pay for a new
-   canister. On a deploy meant for a Cloud Engine this error should never
-   appear, because an engine creates its canisters free: seeing it means
-   `subnet` was missing or wrong and the deploy was about to create billed
-   canisters on a public subnet. Check `subnet` before you relay anything to
-   the user; do not have them buy cycles to make a misrouted deploy succeed.
+   canister. On a deploy that reached a Cloud Engine's operator this error
+   should not appear, because the engine funds the canisters rather than the
+   user: seeing it on a deploy meant for one almost always means `subnet`
+   was missing or wrong and the deploy was about to create billed canisters
+   on a public subnet. Check `subnet` before you relay anything to the user;
+   do not have them buy cycles to make a misrouted deploy succeed. It is not
+   a guarantee, though — an engine's operator answers the same request the
+   cycles ledger does, so an operator reporting its own shortfall surfaces
+   as the same error. If `subnet` is right, say so rather than relaying a
+   payment link that would not help.
 
    On a deploy that was meant for the public Internet Computer, the error is
    what it says. It says what the funds needed are estimated at, $4 for
@@ -462,7 +493,7 @@ provisions. Only the deploy itself needs the operator.
     deploy inherits the engine from the mapping, so omitting it then is not
     the same mistake; pass it anyway, so the intended destination is stated
     rather than inferred.
-11. **Expecting `subnet` to move an app that already exists.** It is read
-    only for the canisters a deploy creates. Adding it to a deploy whose
+11. **Expecting `subnet` to move an app that already exists.** It takes
+    effect only for the canisters a deploy creates. Adding it to a deploy whose
     canisters are all in `canister_ids` changes nothing, and reports
     `deployed`. See "Deploying to a Cloud Engine" for what to do instead.

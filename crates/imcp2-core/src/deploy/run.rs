@@ -781,9 +781,12 @@ fn insufficient_cycles(
     let usd = USD_PER_CANISTER.saturating_mul(to_create).max(CYCLEPAY_MIN_USD);
     let canisters = if to_create == 1 { "canister" } else { "canisters" };
     let url = cyclepay_url(deploy_principal, usd.min(CYCLEPAY_MAX_USD));
-    // This error is proof the deploy was not creating on a Cloud Engine: an
-    // engine creates its canisters itself, free, and has no balance to run
-    // out of. So the agent must not relay a payment request before checking
+    // An engine creates its canisters itself, free, so this error is strong
+    // evidence the deploy was not creating on one — not proof. An engine's
+    // operator answers the same request the cycles ledger does, refusal
+    // included, so an operator short of its own funds surfaces here too, and
+    // the text must not have the agent abandon a `subnet` that was right.
+    // Either way the agent must not relay a payment request before checking
     // that the app was meant for the public network at all — paying would
     // buy canisters in the wrong place, and the deploy would then report
     // success. Which mistake it is follows from `subnet` and from whether
@@ -791,19 +794,20 @@ fn insufficient_cycles(
     // subnet of the first canister in the mapping, and only falls through to
     // a random public subnet when there is no mapping to take one from.
     let heading = match subnet {
-        None if seeded == 0 => "A Cloud Engine creates its canisters free and can never raise \
-                                this error. This deploy named no `subnet` and had no mapped \
-                                canister to take one from, so it was creating on a random public \
-                                subnet at the user's expense."
+        None if seeded == 0 => "A Cloud Engine funds its canisters itself, so a deploy that \
+                                reached one rarely raises this error. This deploy named no \
+                                `subnet` and had no mapped canister to take one from, so it was \
+                                creating on a random public subnet at the user's expense."
             .to_string(),
-        None => "A Cloud Engine creates its canisters free and can never raise this error. This \
-                 deploy named no `subnet`, so it was creating on the subnet of the canisters \
-                 already in the mapping it was given."
+        None => "A Cloud Engine funds its canisters itself, so a deploy that reached one rarely \
+                 raises this error. This deploy named no `subnet`, so it was creating on the \
+                 subnet of the canisters already in the mapping it was given."
             .to_string(),
         Some(subnet) => format!(
-            "A Cloud Engine creates its canisters free and can never raise this error, and this \
-             deploy named subnet {subnet}, where creating costs cycles, so that subnet is not an \
-             engine."
+            "A Cloud Engine funds its canisters itself, so a deploy that reached one rarely \
+             raises this error, and this deploy named subnet {subnet}. Either that subnet is not \
+             an engine's, or its operator reported a shortfall of its own: check which before \
+             treating the subnet as wrong."
         ),
     };
     // What to do about it, which turns on whether any canister exists yet.
@@ -2078,11 +2082,13 @@ mod tests {
         assert!(fresh.contains("deploy again with the engine's subnet id"), "{fresh}");
         assert!(!fresh.contains("splitting the app"), "{fresh}");
 
-        // A subnet was named and creating there still cost cycles, so it is
-        // provably not an engine.
+        // A subnet was named and creating there still cost cycles. That is
+        // nearly always a subnet that is not an engine's — but an operator
+        // refusing for want of its own funds reaches the same error, so the
+        // text must leave the agent somewhere to look rather than assert it.
         let named = said(Some(other), 0, 0);
         assert!(named.contains(&format!("named subnet {other}")), "{named}");
-        assert!(named.contains("that subnet is not an engine"), "{named}");
+        assert!(named.contains("not an engine's, or its operator reported a shortfall"), "{named}");
         assert!(!named.contains("random public subnet"), "{named}");
 
         // Mapped canisters and no subnet: the subnet was INHERITED from them,
