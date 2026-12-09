@@ -138,8 +138,8 @@ impl Metrics {
                 metric!("live_sessions"),
                 "Authenticated sessions holding a currently-valid Internet Identity grant, \
                  per instance. A session counts from grant redemption until expiry, idle or not, \
-                 or until Internet Identity answers a signed call saying the grant is gone \
-                 (replaced by a newer connection, or revoked).",
+                 or until Internet Identity reports the grant gone (replaced by a newer \
+                 connection, or revoked), which the server checks every 10 minutes.",
             ),
             &[SESSION_LABEL],
         )?;

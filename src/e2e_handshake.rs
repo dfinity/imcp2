@@ -11,8 +11,12 @@
 //! `get_mcp_registration_delegation`, playing the browser/frontend) → feed the
 //! **real** delegation to the server's `/oauth/connect/redeem` → the server
 //! signs `mcp_register_v2` on the live II → `/oauth/token` → the minted bearer
-//! token authenticates (`session_for_token`). Only the human's browser clicks
-//! are stood in for; every canister interaction and every signature is genuine.
+//! token authenticates (`session_for_token`). Then the live-session sweep
+//! (`sweep_ended_sessions`) asks that II, through the server's agent, which of
+//! its sessions are live: it keeps the session while II holds the grant, and
+//! closes it once the anchor revokes MCP access, with II's real query reply and
+//! update-call confirmation. Only the human's browser clicks are stood in for;
+//! every canister interaction and every signature is genuine.
 //!
 //! ## Gating (default `cargo test` is untouched and offline)
 //! Behind the `e2e` cargo feature (so `pocket-ic` is neither compiled nor
@@ -20,10 +24,14 @@
 //! artifacts — which cargo does not fetch — are provided:
 //!
 //! ```text
-//! II_WASM=/abs/internet_identity_backend.wasm.gz \   # release asset, gz as-is
+//! II_WASM=/abs/internet_identity_backend.wasm.gz \   # gz as-is
 //! POCKET_IC_BIN=/abs/pocket-ic \                      # pocket-ic v15 server
 //!   cargo test --features e2e -- --nocapture
 //! ```
+//!
+//! The II build must serve `mcp_filter_live_sessions`, the query the sweep
+//! calls: II `main` from dfinity/internet-identity#4535 on, or the first
+//! release after it. Against an older II the sweep step fails.
 //!
 //! The candid types below are hand-rolled from `internet_identity.did` at tag
 //! `release-2026-07-17` (rather than a git dependency) so the crate stays
@@ -525,4 +533,25 @@ async fn registration_delegation_end_to_end() {
         .await
         .unwrap();
     assert_ne!(resp.status(), StatusCode::UNAUTHORIZED, "valid token must pass require_token");
+
+    // --- 7. The live-session sweep, against the live II ---
+    // II holds the grant: the sweep asks about the session and keeps it.
+    assert_eq!(server.identities.sweep_ended_sessions().await, Ok(0));
+    assert_eq!(server.session_gauges().await.live, 1);
+
+    // The anchor revokes MCP access, which deletes the grant at II and tells
+    // the server nothing. The sweep's query leaves the session out, the
+    // update call confirms it, and the session is closed.
+    let revoke = pic
+        .update_call(
+            ii,
+            principal_1(),
+            "mcp_set_config",
+            Encode!(&anchor, &McpConfig { enabled: false, url: None }).unwrap(),
+        )
+        .await
+        .expect("mcp_set_config call");
+    Decode!(&revoke, Result<(), String>).unwrap().expect("mcp_set_config Ok");
+    assert_eq!(server.identities.sweep_ended_sessions().await, Ok(1));
+    assert_eq!(server.session_gauges().await.live, 0);
 }
