@@ -1432,10 +1432,13 @@ wasm with every release). Any process can then serve any hop of a sign-in and ev
 later request, with one exception: a hosted deploy ([Deploying a project
 bundle](#deploying-a-project-bundle)) keeps its upload ticket, its bundle and the running
 deploy in the process that minted the ticket. A deployment that serves the deploy tools
-sends every hop of a deploy (the mint, the `PUT`, `icp_deploy` and its cancellation) to
-one process. Affinity for the MCP endpoint is not enough: the upload is a `curl` the
-agent runs, perhaps from another machine, carrying only its ticket. Route the MCP
-endpoint and the upload path to one fixed upstream, or run a single process.
+from several processes configures a deploy fleet ([Deploys across several
+processes](#deploys-across-several-processes)), which routes each hop to that process.
+Without one, it sends every hop of a deploy (the mint, the `PUT`, `icp_deploy` and its
+cancellation) to one process. Affinity for the MCP endpoint is not enough then: the
+upload is a `curl` the agent runs, perhaps from another machine, carrying only its
+ticket. Route the MCP endpoint and the upload path to one fixed upstream, or run a
+single process.
 
 **When to use it:** to run more than one process for one public origin, or to redeploy
 without signing users out. With sharing off (the default), imcp2 behaves as before; the

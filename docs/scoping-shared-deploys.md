@@ -472,7 +472,12 @@ it is gone. A holder above counts as gone when:
 - this holder has been unable to reach it for **60 s**.
 
 A holder above that answers `held` or `running` is not gone: this one answers 421, and the client
-is sent to that holder or asked to retry.
+is sent to that holder or asked to retry. Every node that said it runs this upload (`taken`) is
+asked as well, wherever it ranks, unless it handed the upload back since: not only the latest
+`taken`, which one that comes late, from a node whose hand-back this one never heard, would
+replace. A node that answers but not with a state (another status, a body that names none) is
+neither gone nor unreachable: this one answers 421 with what it got (counted as `unusable`), and
+no fence runs down for it.
 
 **One deploy per session.** A node that heard from another node's `taken` that it runs a deploy
 of the session, of another upload, asks that node before it starts one: while it answers
@@ -611,7 +616,7 @@ The later hardening for both needs no change now:
     confirmed);
   - `imcp2_deploy_failover_total{outcome}`: `served` (a copy deployed), and the refusals
     `waiting` (the fence), `held_above`, `used_up`, `stopping`, `session_elsewhere` (another node
-    runs a deploy of the session).
+    runs a deploy of the session), `unusable` (a node asked gave an answer this one cannot read).
 - **Runbook:** section 6.5 (settings, checking, adding or removing a node, rolling restarts,
   room, a peer down, deploys waiting on the fence), and a line in the emergency rotation (4.6):
   it re-keys the peer channel too.
@@ -701,7 +706,9 @@ These are independent of routing, and needed for the sizes in question either wa
     unreachable;
   - a late `taken` hides no other node's run of the session;
   - a copy whose commit goes unconfirmed is left out of every kept copy's holders, so the next
-    copy deploys at once once the home stops, and the failed commit is counted.
+    copy deploys at once once the home stops, and the failed commit is counted;
+  - a late `taken` for the same upload hides no run of it;
+  - a holder that gives no usable answer is said so, not waited out as unreachable.
 - **Not covered by a test:** a copy that arrives different (nothing in process makes one), and
   the keep-alive timing on a real partition.
 - **The existing suites stay green with the settings unset** (no behaviour change).

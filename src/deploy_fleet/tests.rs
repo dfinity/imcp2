@@ -1600,3 +1600,84 @@ async fn a_copy_left_out_unconfirmed_is_left_out_of_every_copys_holders() {
     let result = f.deploy(rank[3], &session, &upload_id).await;
     assert!(result.contains("mcp_prepare_delegation"), "it ran at once: {result}");
 }
+
+// ---- Eighth review ---------------------------------------------------------
+
+// A holder asks every node that said it runs the upload, not only the one its
+// pin names: a `taken` that comes late, from a node whose hand-back it never
+// heard, takes the pin over, and must not hide the run that goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_taken_for_the_same_upload_hides_no_run_of_it() {
+    let (_silent, ic_url) = silent_ic();
+    let fence = Duration::from_secs(1);
+    let mut f = Fleets::with("3", Some(ic_url), Timing { fence, ..timing() }).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let upload_id = f.uploaded(rank[3], &session).await;
+    let key = upload_key(&upload_id).to_string();
+    // The home and the first copy are cut off (neither hands anything back):
+    // once the fence has passed, the second copy runs the deploy.
+    f.cut_off(rank[0]).await;
+    f.cut_off(rank[1]).await;
+    let refused = f.deploy(rank[3], &session, &upload_id).await;
+    assert!(refused.contains("retry in"), "{refused}");
+    tokio::time::sleep(fence + Duration::from_millis(500)).await;
+    let running = f.d.send(rank[3], f.deploy_request(&session, &upload_id));
+    let running = tokio::spawn(async move { text(running.await).await });
+    f.until_running(rank[2], 1, "the second copy runs the deploy").await;
+
+    // The first copy comes back, still holding its copy, and hears the run.
+    f.reconnect(rank[1]).await;
+    let store = f.fleets[rank[1]].store().unwrap().clone();
+    let started = std::time::Instant::now();
+    while store.copy_view(&key, &session.sid).and_then(|v| v.pinned_by) != Some(name(rank[2])) {
+        assert!(started.elapsed() < Duration::from_secs(10), "the first copy hears `taken`");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // A `taken` from the home, from before it was cut off, delivered late.
+    let home = name(rank[0]);
+    store.note(&key, &home, imcp2_core::deploy::HolderMessage::Taken);
+    f.fleets[rank[1]].runs(&session.sid, &home, &key);
+    assert_eq!(store.copy_view(&key, &session.sid).unwrap().pinned_by, Some(home));
+
+    // The home is waited out for the fence; past it, it counts as gone, and
+    // the run on the second copy is what keeps the first from deploying.
+    let verdict = f.fleets[rank[1]].verdict(&upload_id, &session.sid).await;
+    assert!(matches!(verdict, copies::Verdict::Refuse(_)), "{verdict:?}");
+    tokio::time::sleep(fence + Duration::from_millis(500)).await;
+    let verdict = f.fleets[rank[1]].verdict(&upload_id, &session.sid).await;
+    let copies::Verdict::Refuse(why) = verdict else { panic!("deployed: {verdict:?}") };
+    assert!(why.contains(&format!("running on {}", name(rank[2]))), "{why}");
+    running.abort();
+}
+
+// A holder above that answers, but not with a state (another status, here a
+// 403), is neither taken for gone nor waited out as unreachable: the copy
+// refuses with what it got, and no fence count that never counts down.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_holder_that_gives_no_usable_answer_is_said_so() {
+    let mut f = Fleets::new("3").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let upload_id = f.uploaded(rank[3], &session).await;
+    f.serve_through(rank[0], |request, next: axum::middleware::Next| async move {
+        let asked = request.method() == axum::http::Method::GET
+            && request.uri().path().starts_with("/peer/v1/replicas/");
+        if asked {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        next.run(request).await
+    })
+    .await;
+    let registry = prometheus::Registry::new();
+    f.fleets[rank[1]].report_to(FleetMetrics::register(&registry).unwrap());
+
+    let verdict = f.fleets[rank[1]].verdict(&upload_id, &session.sid).await;
+    let copies::Verdict::Refuse(why) = verdict else { panic!("deployed: {verdict:?}") };
+    assert!(why.contains("no usable answer") && why.contains("HTTP 403"), "{why}");
+    assert!(!why.contains("unreachable"), "{why}");
+    let mut text = String::new();
+    prometheus::TextEncoder::new().encode_utf8(&registry.gather(), &mut text).unwrap();
+    let line = r#"imcp2_deploy_failover_total{outcome="unusable"} 1"#;
+    assert!(text.contains(line), "{line}:\n{text}");
+}

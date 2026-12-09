@@ -800,7 +800,8 @@ With several nodes:
     the node that issued it, and `/oauth/authorize` on another node answers `invalid_client`.
   - **Except for deploys.** The hosted deploy tools keep their upload tickets, bundles and
     running deploys in the process that minted the ticket, and sharing does not change that. A
-    deployment that serves them sends every hop of a deploy (the mint, the upload `PUT`,
+    deployment that serves them configures a deploy fleet first (6.5), which routes each hop to
+    that process. Without one, it sends every hop of a deploy (the mint, the upload `PUT`,
     `icp_deploy` and its cancellation) to one node, and affinity for the MCP endpoint is not
     enough: the upload is a `curl` the agent runs, perhaps from another machine, carrying only its
     ticket. Route the MCP endpoint and the upload path to one fixed upstream, or run one node.
@@ -1010,7 +1011,9 @@ request reaches and outlives its home (design: `docs/scoping-shared-deploys.md`)
 - **Deploys waiting on the fence.** A copy is deployed only once every holder above it has
   handed the upload back, restarted, or been unreachable for 60 s. Until then the client is told
   when to retry, and `imcp2_deploy_failover_total{outcome="waiting"}` counts it; `served`
-  counts the deploys run from a copy.
+  counts the deploys run from a copy. `unusable` counts refusals because a node answered with
+  something other than a state (the client's message names the status): that is no outage to
+  wait out, but a node to look at (a version that answers otherwise, a retired kid it presents).
 
 ## 7. Canister upgrades and rollback
 

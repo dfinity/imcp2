@@ -21,9 +21,11 @@ const REPLICA_OUTCOMES: [&str; 5] = ["committed", "refused", "cut_off", "mismatc
 /// What a holder decided when asked to deploy an upload with copies: a copy
 /// served (the holders above it gone); refused while the fence waits on an
 /// unreachable holder above; refused as a holder above holds or runs it;
-/// refused as it was deployed already; refused as this node is stopping.
-const FAILOVER_OUTCOMES: [&str; 6] =
-    ["served", "waiting", "held_above", "used_up", "stopping", "session_elsewhere"];
+/// refused as it was deployed already; refused as this node is stopping;
+/// refused as another node runs a deploy of the session; refused as a node
+/// asked gave an answer this one cannot read.
+const FAILOVER_OUTCOMES: [&str; 7] =
+    ["served", "waiting", "held_above", "used_up", "stopping", "session_elsewhere", "unusable"];
 /// How many nodes an upload ended up held by, the home included.
 const HOLDERS: &[f64] = &[1.0, 2.0, 3.0, 4.0, 5.0];
 
@@ -90,7 +92,8 @@ impl FleetMetrics {
                 "Decisions on deploying an upload with copies here, by outcome: served (a copy, \
                  the holders above gone), waiting (a holder above, or the node running a deploy \
                  of the session, unreachable for less than the fence), held_above, used_up, \
-                 stopping, session_elsewhere (another node runs a deploy of the session).",
+                 stopping, session_elsewhere (another node runs a deploy of the session), \
+                 unusable (a node asked gave an answer this one cannot read).",
             ),
             &["outcome"],
         )?;

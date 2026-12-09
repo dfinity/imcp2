@@ -88,6 +88,23 @@ impl Said {
     }
 }
 
+/// What a node said when asked of an upload ([`Fleet::ask_state`]).
+enum Asked {
+    /// Its state of the upload.
+    Said(HolderState),
+    /// An answer, but not one this node can read (another status, or a body
+    /// that names no state): never taken for an answer that lets a deploy
+    /// past the node, nor for an unreachable node the fence can wait out.
+    Unusable(String),
+    /// No answer in time (held against its health, which the fence reads).
+    Unreachable,
+}
+
+/// The refusal when `node` gave no usable answer (`why`) about the upload.
+fn unusable(node: &str, why: &str) -> String {
+    format!("{node} gave no usable answer about it ({why}); retry once that is fixed")
+}
+
 /// A deploy another node runs, as its `taken` said: of which upload, and
 /// until when that word holds unless it is said again.
 #[derive(Clone, Debug)]
@@ -452,8 +469,9 @@ impl Fleet {
         // for its answer: the verdict is back before the node that forwarded
         // the deploy here gives up on this one.
         let wait = self.timing.head / 2;
+        let runs = self.runners_of(sid);
         let elsewhere: Vec<Runner> =
-            self.runners_of(sid).into_iter().filter(|runner| runner.key != key).collect();
+            runs.iter().filter(|runner| runner.key != key).cloned().collect();
         let Some(view) = uploads.copy_view(key, sid) else {
             // Held without copies (or another session's, which the deploy
             // itself refuses).
@@ -474,10 +492,21 @@ impl Fleet {
             .map(String::as_str)
             .filter(|h| !view.gone.contains(*h))
             .collect();
-        let runner =
-            view.pinned_by.as_deref().filter(|r| *r != self.own() && !view.gone.contains(*r));
-        if let Some(runner) = runner.filter(|r| !asked.contains(r)) {
-            asked.push(runner);
+        // Every node that said it runs this upload is asked, not only the pin:
+        // a `taken` that comes late (after its node handed the upload back,
+        // which this node did not hear) takes the pin over, and must not hide
+        // a run that goes on. A holder that handed it back is done with it.
+        let running: Vec<&str> = view
+            .pinned_by
+            .as_deref()
+            .into_iter()
+            .chain(runs.iter().filter(|r| r.key == key).map(|r| r.node.as_str()))
+            .filter(|r| *r != self.own() && !view.gone.contains(*r))
+            .collect();
+        for runner in &running {
+            if !asked.contains(runner) {
+                asked.push(runner);
+            }
         }
         let (said, busy) = tokio::join!(
             join_all(asked.iter().map(|holder| self.ask_state(holder, key, wait))),
@@ -485,27 +514,31 @@ impl Fleet {
         );
         for (holder, said) in asked.iter().zip(said) {
             match said {
-                Some(HolderState::Unknown | HolderState::HandedBack) => continue,
-                Some(HolderState::Done) => {
+                Asked::Said(HolderState::Unknown | HolderState::HandedBack) => continue,
+                Asked::Said(HolderState::Done) => {
                     uploads.discard(key);
                     self.count_failover("used_up");
                     return Verdict::Refuse("it was deployed already".into());
                 }
-                Some(HolderState::Running) => {
+                Asked::Said(HolderState::Running) => {
                     self.count_failover("held_above");
                     return Verdict::Refuse(format!(
                         "its deploy is running on {holder}; retry in {} seconds",
                         self.timing.fence.as_secs()
                     ));
                 }
-                Some(_) => {
+                Asked::Said(_) => {
                     self.count_failover("held_above");
                     return Verdict::Refuse(format!(
                         "{holder} holds it; retry in {} seconds",
                         self.timing.fence.as_secs()
                     ));
                 }
-                None => {
+                Asked::Unusable(why) => {
+                    self.count_failover("unusable");
+                    return Verdict::Refuse(unusable(holder, &why));
+                }
+                Asked::Unreachable => {
                     let failing = self.health.failing_for(holder).unwrap_or_default();
                     if failing < self.timing.fence {
                         self.count_failover("waiting");
@@ -521,39 +554,42 @@ impl Fleet {
             self.count_failover(outcome);
             return Verdict::Refuse(why);
         }
-        if rank > 0 || runner.is_some() {
+        if rank > 0 || !running.is_empty() {
             self.count_failover("served");
             tracing::info!(upload = key, rank, "deploying a copy: the holders above are gone");
         }
         Verdict::Serve
     }
 
-    /// What `holder` says of the upload `key`, asked for at most `wait`;
-    /// `None` when it does not answer in time (held against its health, as
-    /// any failed request is, which the fence reads).
-    async fn ask_state(&self, holder: &str, key: &str, wait: Duration) -> Option<HolderState> {
+    /// What `holder` says of the upload `key`, asked for at most `wait`.
+    async fn ask_state(&self, holder: &str, key: &str, wait: Duration) -> Asked {
         let ask =
             axum::http::Request::get(replica_path(key, "")).body(Body::empty()).expect("a request");
         // The whole answer, body included, within `wait`.
         let asking = async {
-            let response = self.send(holder, ask, Some(wait)).await.ok()?;
+            let Ok(response) = self.send(holder, ask, Some(wait)).await else {
+                return Asked::Unreachable;
+            };
             if response.status() != StatusCode::OK {
-                return Some(None);
+                return Asked::Unusable(format!("HTTP {}", response.status().as_u16()));
             }
             let Ok(bytes) = axum::body::to_bytes(response.into_body(), 4096).await else {
-                return None;
+                return Asked::Unreachable;
             };
             let said = serde_json::from_slice::<Said>(&bytes).ok();
-            Some(said.and_then(|said| HolderState::from_label(&said.state)))
+            match said.and_then(|said| HolderState::from_label(&said.state)) {
+                Some(state) => Asked::Said(state),
+                None => Asked::Unusable("a state this node cannot read".into()),
+            }
         };
         match tokio::time::timeout(wait, asking).await {
-            Ok(Some(said)) => said,
-            // No answer: the request failed (held against the holder by
-            // `send`), its body broke off, or the time ran out.
-            Ok(None) | Err(_) => {
+            Ok(Asked::Unreachable) | Err(_) => {
+                // The request failed (held against the holder by `send`), its
+                // body broke off, or the time ran out.
                 self.health.failed(holder);
-                None
+                Asked::Unreachable
             }
+            Ok(asked) => asked,
         }
     }
 
@@ -564,7 +600,8 @@ impl Fleet {
     /// canisters. Each is asked, side by side, as a pin is: it holds while
     /// its node says it runs the deploy, not past its restart or the fence.
     /// `Some` with the refusal's outcome (as counted) and reason: a deploy
-    /// running anywhere before a node that cannot be reached yet.
+    /// running anywhere first, then a node that gave no usable answer, then
+    /// one that cannot be reached yet.
     async fn session_busy(
         &self,
         runners: Vec<Runner>,
@@ -572,9 +609,10 @@ impl Fleet {
     ) -> Option<(&'static str, String)> {
         let said = join_all(runners.iter().map(|r| self.ask_state(&r.node, &r.key, wait))).await;
         let mut waiting = None;
+        let mut unanswered = None;
         for (runner, said) in runners.iter().zip(said) {
             match said {
-                Some(HolderState::Running) => {
+                Asked::Said(HolderState::Running) => {
                     return Some((
                         "session_elsewhere",
                         format!(
@@ -583,8 +621,11 @@ impl Fleet {
                         ),
                     ))
                 }
-                Some(_) => self.ran(&runner.node, &runner.key),
-                None => {
+                Asked::Said(_) => self.ran(&runner.node, &runner.key),
+                Asked::Unusable(why) => {
+                    unanswered.get_or_insert(("unusable", unusable(&runner.node, &why)));
+                }
+                Asked::Unreachable => {
                     let failing = self.health.failing_for(&runner.node).unwrap_or_default();
                     if failing < self.timing.fence && waiting.is_none() {
                         let wait = (self.timing.fence - failing).as_secs().max(1);
@@ -600,7 +641,7 @@ impl Fleet {
                 }
             }
         }
-        waiting
+        unanswered.or(waiting)
     }
 
     /// Note that `node` runs the deploy of the upload `key` of `session`, as
