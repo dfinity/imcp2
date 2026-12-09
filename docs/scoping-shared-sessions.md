@@ -32,7 +32,8 @@ Section numbers are kept stable so that code comments can cite them ("design §4
 
 Several imcp2 processes, behind a load balancer that is not sticky, serve one user's sign-in and
 tool calls interchangeably; the hosted deploy tools are the exception, their tickets, bundles and
-running deploys staying in one process (the runbook's 5.2 says how to route them). They share
+running deploys staying in one process, unless a deploy fleet routes them
+(`docs/scoping-shared-deploys.md`; the runbook's 5.2 says how to route them without one). They share
 Internet Identity (II) sessions through **one ICP canister**:
 
 - **The canister stores each granted session sealed.** The record holds the session key S under a
