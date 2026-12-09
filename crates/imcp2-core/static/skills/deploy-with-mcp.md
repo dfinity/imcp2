@@ -479,8 +479,10 @@ deploy itself does.
    canister the deploy had created. Do step 3 with that file's contents,
    delete the directory, and only then deploy again; otherwise the retry
    creates a second set.
-9. **NOT ENOUGH CYCLES.** The deploy account could not pay for a new
-   canister. On a deploy that reached a Cloud Engine's operator this error
+9. **NOT ENOUGH CYCLES.** Whoever was to fund a new canister was short —
+   the user's deploy account on the public Internet Computer, the engine's
+   own operator on a Cloud Engine. Do not name one before you know which.
+   On a deploy that reached a Cloud Engine's operator this error
    should not appear, because the engine funds the canisters rather than the
    user: seeing it on a deploy meant for one almost always means `subnet`
    was missing or wrong and the deploy was about to create billed canisters

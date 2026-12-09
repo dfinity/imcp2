@@ -801,7 +801,7 @@ fn insufficient_cycles(
             .to_string(),
         None => "A Cloud Engine funds its canisters itself, so a deploy that reached one rarely \
                  raises this error. This deploy named no `subnet`, so it was creating on the \
-                 subnet of the canisters already in the mapping it was given."
+                 subnet of a canister already in the mapping it was given."
             .to_string(),
         Some(subnet) => format!(
             "A Cloud Engine funds its canisters itself, so a deploy that reached one rarely \
@@ -839,15 +839,16 @@ fn insufficient_cycles(
         let exist =
             if existing == 1 { "canister already exists" } else { "canisters already exist" };
         // Only what this run created is known to be on the subnet it was
-        // using: it put them there.
+        // using: it put them there. WHO PAID is a different question and not
+        // one this run can answer — on an engine the operator funds the
+        // canister and the user's balance is never touched — so the clause
+        // says placement and stops.
         let bought = if created == 0 {
             String::new()
         } else if created == existing {
-            ", created and paid for by this run on the subnet it was using".to_string()
+            ", created by this run on the subnet it was using".to_string()
         } else {
-            format!(
-                ", {created} of them created and paid for by this run on the subnet it was using"
-            )
+            format!(", {created} of them created by this run on the subnet it was using")
         };
         // A canister that came in with the mapping is a different matter, and
         // which matter depends on how the subnet was chosen.
@@ -877,7 +878,12 @@ fn insufficient_cycles(
              retargeted deploy creates the rest on the engine and upgrades each of these where \
              it stands, so any that is not already on the engine leaves the app split across \
              subnets. Check where each canister in the mapping actually is, tell the user what \
-             exists and where, and settle it with them before deploying again."
+             exists and where, and settle it with them before deploying again. Whether the user \
+             was billed for any of it is not something this run can say: an engine's operator funds the \
+             canisters it creates without touching the user's balance, and an operator short of \
+             its own funds raises this same error — so if the subnet this deploy was using is \
+             the engine's, nothing is misplaced and nothing was bought, and the user settles it \
+             with the engine rather than paying for canisters."
         )
     };
     let in_parts = if usd > CYCLEPAY_MAX_USD {
@@ -2142,45 +2148,52 @@ mod tests {
         // Mapped canisters and no subnet: the subnet was INHERITED from them,
         // not random, and retargeting may strand them.
         let mapped = said(None, 1, 0);
-        assert!(mapped.contains("subnet of the canisters already in the mapping"), "{mapped}");
+        assert!(mapped.contains("subnet of a canister already in the mapping"), "{mapped}");
         assert!(!mapped.contains("random public subnet"), "{mapped}");
         assert!(mapped.contains("1 canister already exists"), "{mapped}");
         assert!(mapped.contains("leaves the app split across subnets"), "{mapped}");
-        assert!(!mapped.contains("paid for by this run"), "{mapped}");
+        assert!(!mapped.contains("created by this run"), "{mapped}");
 
         // Bought by this run, all of them: these ARE provably on the subnet
         // this deploy was using, because this deploy put them there.
         let bought = said(None, 0, 3);
         assert!(bought.contains("3 canisters already exist"), "{bought}");
-        assert!(
-            bought.contains("created and paid for by this run on the subnet it was using"),
-            "{bought}"
-        );
+        assert!(bought.contains("created by this run on the subnet it was using"), "{bought}");
         // Nothing came in with the mapping, so nothing is left unplaced.
-        assert!(!bought.contains("not known from here"), "{bought}");
+        // (Scoped to the placement claim: the billing claim is also hedged,
+        // in its own words, in every form that has canisters.)
+        assert!(!bought.contains("mapping are is not known from here"), "{bought}");
 
         // Some mapped, some bought: the count is both, the attribution partial.
         let both = said(None, 2, 1);
         assert!(both.contains("3 canisters already exist"), "{both}");
-        assert!(both.contains("1 of them created and paid for by this run"), "{both}");
+        assert!(both.contains("1 of them created by this run"), "{both}");
 
         // A named subnet is obeyed whatever the mapping holds, so a deploy
         // that named the wrong one can leave canisters on the right engine.
         // Placing them on the subnet this deploy was using would be a guess,
         // and would argue against the correction that reunites the app.
         for unplaced in [&said(Some(other), 2, 0), &said(Some(other), 1, 2)] {
-            assert!(unplaced.contains("not known from here"), "{unplaced}");
+            assert!(unplaced.contains("mapping are is not known from here"), "{unplaced}");
             assert!(unplaced.contains("may already be on the engine"), "{unplaced}");
         }
         let misrouted = said(Some(other), 2, 0);
-        assert!(!misrouted.contains("paid for by this run"), "{misrouted}");
+        assert!(!misrouted.contains("created by this run"), "{misrouted}");
 
         // Without one, though, the mapping is what supplied the subnet, and
         // the heading says so. Calling their placement unknown here would
         // contradict it, so these say the opposite of the case above.
+        // Every form that has canisters must leave the engine's own operator
+        // on the table: the heading asks which it was, and an agent handed
+        // only the misroute answer pays for canisters it already has free.
+        for existing in [&mapped, &bought, &both, &said(Some(other), 1, 2)] {
+            assert!(existing.contains("nothing is misplaced and nothing was bought"), "{existing}");
+            assert!(existing.contains("settles it with the engine"), "{existing}");
+        }
+
         for inherited in [&mapped, &both] {
             assert!(inherited.contains("was taken from that mapping"), "{inherited}");
-            assert!(!inherited.contains("not known from here"), "{inherited}");
+            assert!(!inherited.contains("mapping are is not known from here"), "{inherited}");
         }
 
         // Every form scopes its advice to an engine-intended deploy, so a
@@ -2204,6 +2217,12 @@ mod tests {
             assert!(!said.contains("your Internet Identity does not have enough"), "{said}");
             assert!(said.contains("whoever was to fund them was short"), "{said}");
             assert!(said.contains("the user's balance is not touched"), "{said}");
+            // And the run must never claim the user BOUGHT what it created.
+            // On an engine the operator funds it; an operator short of its
+            // own funds raises this very error, so "paid for by this run" is
+            // a fabricated fact — and the one an agent would use to conclude
+            // a correct `subnet` was wrong.
+            assert!(!said.contains("paid for by this run"), "{said}");
             assert!(!said.contains('\n') && !said.contains("  "), "{said}");
             // No singular/plural slips in the clause that counts canisters.
             // (The opening sentence says "canister(s)" on purpose: it is
