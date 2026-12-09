@@ -1280,9 +1280,16 @@ mod tests {
             // How to obtain that principal: the obvious wrong answer is a
             // session principal, which is a different one and enrols silently.
             "get_app_principal",
+            // The $100 ceiling caps what the LINK names, not what a payment
+            // can carry: signing in lifts it, and the estimate ignores the
+            // balance, so one payment may well settle the deploy. Said as
+            // "one payment is then not the whole bill", the guide has the
+            // agent tell the user to split a payment that would have done.
+            "not what a payment can carry",
         ] {
             assert!(body.contains(needle), "the skill must mention `{needle}`");
         }
+        assert!(!body.contains("one payment is then not"), "the skill overstates the cap");
         // The two ways a misrouted engine deploy still reports success are
         // the costly ones, so the skill names both.
         assert!(body.contains("without `subnet`"), "the pitfall of omitting it");

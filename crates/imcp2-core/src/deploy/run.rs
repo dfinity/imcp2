@@ -905,7 +905,8 @@ fn insufficient_cycles(
     let in_parts = if usd > CYCLEPAY_MAX_USD {
         format!(
             " The link is set to ${CYCLEPAY_MAX_USD}, the most CyclePay takes by card without \
-             signing in; sign in there to pay more at once, or pay again to cover the rest."
+             signing in; sign in there to pay more at once, or pay again if that leaves the \
+             deploy short."
         )
     } else {
         String::new()
@@ -2306,8 +2307,8 @@ mod tests {
         assert!(
             said_70.contains(
                 "deploying. The link is set to $100, the most CyclePay takes by card without \
-                 signing in; sign in there to pay more at once, or pay again to cover the \
-                 rest.\" — and for that destination only"
+                 signing in; sign in there to pay more at once, or pay again if that leaves \
+                 the deploy short.\" — and for that destination only"
             ),
             "{said_70}"
         );
