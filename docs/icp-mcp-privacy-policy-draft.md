@@ -160,6 +160,13 @@ the Service.
 the session duration and access level you chose. Purpose: performing the
 requests your assistant makes. Legal basis: performance of the service you
 requested.
+During sign-in the Service also sets one transient cookie (`mcp_connect`;
+HttpOnly, Secure, SameSite=Lax), set and read by the server only and not
+accessible to scripts in web pages. It binds the sign-in to the browser that
+started it, protecting you against session-fixation attacks, and is not used
+for tracking. Legal basis: our legitimate interest in securing the sign-in,
+and it is strictly necessary for a function you requested.
+
 <!-- NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions. Proposed paragraph; the facts are in docs/scoping-shared-sessions.md, 9.1. -->
 **[NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions]** Where the Service runs
 several servers that share sign-ins ("shared sessions"), each session is also
@@ -177,12 +184,7 @@ expiry, and, only if an inactivity limit is configured, approximate last
 activity), one-way values that make each authorization code single-use,
 and which of our servers stored it. Because the sessions live there, they
 survive restarts of the Service. Purpose and legal basis: as above.
-During sign-in the Service also sets one transient cookie (`mcp_connect`;
-HttpOnly, Secure, SameSite=Lax), set and read by the server only and not
-accessible to scripts in web pages. It binds the sign-in to the browser that
-started it, protecting you against session-fixation attacks, and is not used
-for tracking. Legal basis: our legitimate interest in securing the sign-in,
-and it is strictly necessary for a function you requested.
+
 <!-- NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions. Proposed sentence on what the cookie carries in that mode. -->
 **[NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions]** With shared sessions the
 cookie carries the pending sign-in itself, encrypted (including your

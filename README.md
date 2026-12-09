@@ -1338,10 +1338,11 @@ can cost in memory and disk, not the request rate. Put a rate limiter in front
 With [shared sessions](#shared-sessions-several-processes), `/oauth/register` and
 `/oauth/authorize` store nothing: a registration is a self-describing client id, and
 a connect in flight rides in its sealed `mcp_connect` cookie (so `redirect_uri`
-plus `state` may come to at most 2600 bytes). A session is held in a process's
-memory only while it is being served there, at most `IMCP2_SHARED_ADOPTED_CAP`
-(50 000) per instance, a session idle for 15 minutes making room; a cache full of
-active sessions answers `503`, never evicting anyone. The other per-process bounds
+plus `state` may come to at most 2600 bytes). A session a process opens, at sign-in
+or for a request, stays in its memory until its grant expires or II reports it gone,
+at most `IMCP2_SHARED_ADOPTED_CAP` (50 000) per instance: only when that cache is
+full does a session idle for 15 minutes make room, and a cache full of active
+sessions answers `503`, never evicting anyone. The other per-process bounds
 are the mirror of sealed records (`IMCP2_SHARED_MIRROR_CAP`, 500 000), a redeem
 claim per connect (1 024), the token-exchange cache (10 000 codes for 360 s), the
 activity reports (200 000) and the negative and replicated-read caches (10 000
