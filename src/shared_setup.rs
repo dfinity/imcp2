@@ -1358,9 +1358,9 @@ mod tests {
     fn each_line_is_the_argument_of_admin_set_key_check() {
         use imcp2_session_api::SetKeyCheckArg;
 
-        let did = include_str!("../crates/imcp2-session-api/imcp2_session.did");
-        let (env, actor) =
-            candid_parser::utils::CandidSource::Text(did).load().expect("the .did loads");
+        let (env, actor) = candid_parser::utils::CandidSource::Text(imcp2_session_api::CANDID)
+            .load()
+            .expect("the .did loads");
         let actor = actor.expect("a service");
         let method = env.get_method(&actor, "admin_set_key_check").expect("method");
         let as_icp_sends = |text: &str| -> SetKeyCheckArg {

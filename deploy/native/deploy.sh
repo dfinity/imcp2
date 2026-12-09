@@ -185,11 +185,18 @@ if [ -n "$shared_canister_id" ]; then
   # and this check and have root run its code with the keys readable (the same
   # boundary as the dashboard's root-owned copy below). Root takes the copy,
   # and its digest must be the shipped binary's, so whatever was swapped in
-  # before the copy is refused rather than run.
+  # before the copy is refused rather than run. Each run takes a directory of
+  # its own (root's, mode 700, from mktemp), so a deploy that overlaps this one
+  # cannot put its copy where this one has checked the digest and is about to
+  # run it.
   echo ">> checking the shared-sessions configuration with the new binary"
-  check_dir=/usr/local/libexec/imcp2-check
+  check_dir="$($SSH "sudo mkdir -p /usr/local/libexec && sudo mktemp -d /usr/local/libexec/imcp2-check.XXXXXXXX")"
+  case "$check_dir" in
+    /usr/local/libexec/imcp2-check.*) ;;
+    *) echo "ERROR: could not make a directory for the check on $HOST (got '$check_dir')." >&2; exit 1 ;;
+  esac
   check_bin="$check_dir/imcp2"
-  copied="$($SSH "sudo install -d -m 700 -o root -g root $check_dir && sudo install -m 700 -o root -g root $new_bin $check_bin && sudo sha256sum $check_bin" | cut -d' ' -f1)"
+  copied="$($SSH "sudo install -m 700 -o root -g root $new_bin $check_bin && sudo sha256sum $check_bin" | cut -d' ' -f1)"
   if [ "$copied" != "$shipped" ]; then
     $SSH "sudo rm -rf $check_dir" || true
     echo "ERROR: $new_bin on $HOST (sha256 ${copied:-unreadable}) is not the binary this deploy shipped ($shipped). Nothing has been installed: find out what changed it before deploying again." >&2
@@ -206,8 +213,9 @@ the binary and drop-in it had. Fix the file as root
     IMCP2_SHARED_KEYS_FILE=/etc/imcp2/keys \\
     IMCP2_SHARED_IDENTITY_PEM_FILE=/etc/imcp2/identity.pem \\
     $check_bin shared-config-check
-(the root-owned copy of the new binary; the next deploy replaces it), then
-deploy again, or unset the variable to deploy without sharing.
+(the root-owned copy of the new binary, in a directory this run made: remove
+it with sudo rm -rf $check_dir once done), then deploy again, or unset the
+variable to deploy without sharing.
 MSG
     exit 1
   fi

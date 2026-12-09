@@ -167,7 +167,10 @@ e2e = ["dep:pocket-ic"]
 
 [dev-dependencies]
 # The real canister state machine, run in-process by the shared-sessions tests
-# (src/shared: MemoryCanister). Path-only, so `cargo publish` strips it.
+# (src/shared: MemoryCanister). Path-only, so `cargo publish` strips it: the
+# canister is not published (it ships as a wasm module), so the published
+# package's tests do not build. The workspace runs them; nothing else in the
+# tests reads a file outside the package.
 imcp2-session-canister = { path = "crates/imcp2-session-canister" }
 # The binary's tests parse what `imcp2 shared-key-check` prints as the Candid
 # text the icp CLI would, and type it against the canister's interface.

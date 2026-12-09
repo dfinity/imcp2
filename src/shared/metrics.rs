@@ -16,6 +16,7 @@
 //!
 //! Every node reports the same canister gauges; aggregate them with `max()`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use imcp2_session_api::Status;
@@ -263,17 +264,26 @@ impl SharedMetrics {
 
     /// Publish the canister's `status` (from `get_status`, called as an
     /// update). `instances` names the namespaces of the servers attached here;
-    /// each gets its session count (0 when the canister holds none). The
-    /// per-instance series are replaced as a whole.
+    /// each instance name gets the session count of its namespaces (0 when the
+    /// canister holds none). Servers on one Internet Identity instance under
+    /// different issuer paths have one name and several namespaces: their
+    /// counts add up, each namespace once. The per-instance series are
+    /// replaced as a whole.
     pub(crate) fn set_canister_status(&self, status: &Status, instances: &[([u8; 16], &str)]) {
         let Some(c) = self.on() else { return };
-        c.canister_sessions.reset();
+        let mut namespaces: BTreeMap<&str, BTreeSet<&[u8; 16]>> = BTreeMap::new();
         for (ns, name) in instances {
+            namespaces.entry(name).or_default().insert(ns);
+        }
+        c.canister_sessions.reset();
+        for (name, of_name) in namespaces {
             let sessions = status
                 .per_namespace
                 .iter()
-                .find(|count| count.namespace.as_slice() == ns.as_slice())
-                .map_or(0, |count| count.sessions);
+                .filter(|count| {
+                    of_name.iter().any(|ns| count.namespace.as_slice() == ns.as_slice())
+                })
+                .fold(0u64, |sum, count| sum.saturating_add(count.sessions));
             c.canister_sessions.with_label_values(&[name]).set(gauge_value(sessions));
         }
         c.canister_tombstones.set(gauge_value(status.tombstones));
@@ -493,8 +503,6 @@ pub(super) fn kid_state_label(state: KidState) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
-
     use candid::Nat;
     use imcp2_session_api::{Config, Counters, KeyChecks, NamespaceCount};
 
@@ -728,6 +736,22 @@ mod tests {
         );
         metrics.set_canister_status(&status(), &[(PROD_NS, "prod")]);
         assert!(!encode(&registry).contains(r#"ii_instance="beta""#));
+
+        // Two servers on one II instance under different issuer paths: one
+        // name, two namespaces, whose counts add up. A namespace attached
+        // twice counts once.
+        let mut two = status();
+        two.per_namespace.push(NamespaceCount {
+            namespace: BETA_NS.to_vec(),
+            sessions: 5,
+            tombstones: 0,
+        });
+        metrics
+            .set_canister_status(&two, &[(PROD_NS, "prod"), (BETA_NS, "prod"), (PROD_NS, "prod")]);
+        let out = encode(&registry);
+        let series: Vec<&str> =
+            out.lines().filter(|l| l.starts_with("imcp2_shared_canister_sessions{")).collect();
+        assert_eq!(series, [r#"imcp2_shared_canister_sessions{ii_instance="prod"} 17"#]);
     }
 
     #[test]
