@@ -150,6 +150,8 @@ type RetireKidArg = record { kid : nat8 };
 type PurgeFilter = record {
   namespace : variant { Any; Is : Namespace };
   kid : variant { Any; Is : nat8 };             // byte 2 of the sealed envelope
+  // Is(p) for a principal missing from a full callers table (1,024 entries,
+  // get_status.callers) matches every opener the table could not record.
   opened_by : variant { Any; Is : principal };
   created_from : variant { Any; Is : Seconds };  // created_at >= created_from
   created_to : variant { Any; Is : Seconds };    // created_at <= created_to

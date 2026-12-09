@@ -413,6 +413,16 @@ pub struct PurgeFilter {
     pub kid: Match<u8>,
     /// The node identity that stored the session, to purge what a compromised
     /// node created.
+    ///
+    /// The canister records a session's opener by its index in the callers
+    /// table, which holds the first 1,024 distinct callers it has seen
+    /// ([`Status::callers`]). A session stored by a caller the full table had
+    /// no room for is marked unrecorded, so `Is(p)` for a principal missing from
+    /// a full table matches every unrecorded opener's sessions, not only
+    /// `p`'s, and the job refuses their puts while it runs: the purge errs
+    /// towards removing too much rather than missing the compromised node's
+    /// sessions. Check that `p` is in `get_status`'s `callers` first; while it
+    /// is, `Is(p)` matches `p`'s sessions alone.
     pub opened_by: Match<Principal>,
     /// `Is(t)` matches sessions created at `t` or later (`created_at >= t`).
     pub created_from: Match<Seconds>,
