@@ -413,7 +413,10 @@ The home makes them while the archive arrives (hop 2):
      copies is over, as a deployed one is: each node it is replaced on remembers it as `done`
      and tells its holders, so a copy the new upload missed is dropped rather than deployed.
    - A copy older than the session's upload the peer holds (by generation) is refused, so one
-     delayed on its way cannot take a newer upload's place and end it.
+     delayed on its way cannot take a newer upload's place and end it. Generations come from
+     each home's clock, so they order only one home's uploads: a copy whose home differs from
+     that of the upload held is refused as well, its order unknown (its home has one copy fewer).
+     An upload let in on a ticket, here, is the session's newest, and replaces any.
    - The copy is *pending*: nothing deploys it yet.
 3. Each peer gets an 8 MiB buffer. A peer that falls that far behind the client is cut off, so a
    copy never slows the upload.
@@ -421,15 +424,15 @@ The home makes them while the archive arrives (hop 2):
 5. Once its own extraction is done, the home waits for the peers' answers for up to two thirds
    of 10 s, and commits each copy whose hash and size match its own (`POST
    /peer/v1/replicas/<hex>/commit`, with the final list of holders) within the rest, so a copy
-   whose answer stalls cannot leave the others no time to commit. A copy whose commit is not
-   confirmed is left out, and the copies kept then hold a list naming it: the home sends each its
-   commit again with the list the id names, which a committed copy takes only when it drops
-   holders (the home first, the rest in their order), so that it never waits on a holder no
-   deploy is sent to (the fence, for one unreachable). One that does not confirm that is left out
-   in its turn. A copy keeps the holders a commit dropped as ones to tell, though not to wait on:
-   it tells them what it tells the holders and hears them as it hears the holders, so a dropped
-   copy whose withdrawal has not landed and a kept copy pin each other if either runs. Those rounds share half a head timeout past the wait. Then it answers the client.
-   Every copy left out, one whose commit was not confirmed in time among them, is withdrawn
+   whose answer stalls cannot leave the others no time to commit. A commit is confirmed, refused
+   (any answer but 200: not committed), or unanswered. A copy whose commit went unanswered may
+   hold the upload, so it stays a holder, named in the id and in every copy's list and waited on
+   like any holder (it answers `unknown` once a commit that never landed lapses): left out of
+   the lists, it and a copy below it could each pass the fence and deploy the upload twice. Only
+   a refused copy is left out, and the copies kept are sent their commit again without it, which
+   a committed copy takes only when it drops holders (the home first, the rest in their order),
+   best effort within half a head timeout past the wait. Then the home answers the client.
+   Every copy left out (different, cut off, failed, or refused) is withdrawn
    (`DELETE /peer/v1/replicas/<hex>`), and its request is dropped with it. An upload that a newer
    one of its session replaced on the home during the wait is over: every copy is withdrawn, and
    the id names the home alone, which no longer holds it. A peer that is stopping commits no copy,
@@ -437,9 +440,9 @@ The home makes them while the archive arrives (hop 2):
    it names the holders, since the hand-back of the uploads waiting there may have passed it by.
 6. A pending copy that is not committed within 60 s is removed.
 
-The upload id names the holders that committed, in rank order, home first (§4.3). Every node names
-the directory by the random part alone, as today (`remove_leftovers`, `uploads.rs:801`). The `PUT`
-answer adds `copies`, the number of holders.
+The upload id names the holders that committed or may have, in rank order, home first (§4.3).
+Every node names the directory by the random part alone, as today (`remove_leftovers`,
+`uploads.rs:801`). The `PUT` answer adds `copies`, the number of holders.
 
 ### 7.3 What the holders tell each other
 
@@ -628,8 +631,8 @@ The later hardening for both needs no change now:
   - `imcp2_deploy_peers_up`;
   - `imcp2_deploy_upload_copies`, a histogram of the holders each upload got;
   - `imcp2_deploy_replica_total{outcome}`: copies `committed`, `refused` (the offer),
-    `cut_off`, `mismatched`, `failed` (unreachable, no receipt in time, or a commit not
-    confirmed);
+    `cut_off`, `mismatched`, `failed` (unreachable, no receipt in time, or a commit refused or
+    unanswered; a copy whose commit went unanswered is still named, as it may hold the upload);
   - `imcp2_deploy_failover_total{outcome}`: `served` (a copy deployed), and the refusals
     `waiting` (the fence), `held_above`, `used_up`, `stopping`, `session_elsewhere` (another node
     runs a deploy of the session), `unusable` (a node asked gave an answer this one cannot read).
@@ -721,17 +724,16 @@ These are independent of routing, and needed for the sizes in question either wa
   - a client body failing on a forwarded upload marks no peer down, and is not counted as one
     unreachable;
   - a late `taken` hides no other node's run of the session;
-  - a copy whose commit goes unconfirmed is left out of every kept copy's holders, so the next
-    copy deploys at once once the home stops, and the failed commit is counted;
+  - a copy whose commit goes unanswered stays a holder (counted as failed), and one whose commit
+    is refused is left out of the id and the kept copies' lists;
   - a late `taken` for the same upload hides no run of it;
   - a holder that gives no usable answer is said so, not waited out as unreachable;
   - a node that stalls an upload's answer body is given up on, and a stalled mint answer cannot
     hold a stopping relay;
   - a copy not committed yet is refused, not passed over;
   - a stopping relay's drain deadline runs from its stop;
-  - a copy left out alone still sees its home's run, and a home with no copy named still hears a
-    copy's run;
-  - a copy left out hears what becomes of the upload.
+  - a copy whose commit went unanswered waits on its home's run, and a home back from a cut hears
+    the run of such a copy.
 - **Not covered by a test:** a copy that arrives different (nothing in process makes one), and
   the keep-alive timing on a real partition.
 - **The existing suites stay green with the settings unset** (no behaviour change).

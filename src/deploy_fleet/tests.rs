@@ -1576,12 +1576,11 @@ async fn a_late_taken_hides_no_other_run_of_the_session() {
     running.abort();
 }
 
-// A copy whose commit goes unconfirmed (it took it, but its answer never
-// came) is left out of the id, and the copies kept are told: they hold the
-// id's holders. So once the home stops, the next copy deploys at once, not
-// waiting on the one left out, which, cut off, would hold it for the fence.
+// A copy whose commit goes unanswered (it took it, but its answer never
+// came) may hold the upload, so it stays a holder: named in the id and in
+// the kept copies' lists, waited on like any holder. Counted as failed.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_copy_left_out_unconfirmed_is_left_out_of_every_copys_holders() {
+async fn a_copy_whose_commit_goes_unanswered_stays_a_holder() {
     let commit_wait = Duration::from_secs(2);
     let mut f = Fleets::with("3", None, Timing { commit_wait, ..timing() }).await;
     let session = f.d.sign_in(0, 0, 0).await;
@@ -1601,10 +1600,10 @@ async fn a_copy_left_out_unconfirmed_is_left_out_of_every_copys_holders() {
 
     let upload_id = f.uploaded(rank[3], &session).await;
     let key = upload_key(&upload_id).to_string();
-    let named = vec![name(rank[0]), name(rank[2])];
+    let named = vec![name(rank[0]), name(rank[1]), name(rank[2])];
     assert_eq!(upload_id, format!("{}.{key}", named.join(".")));
     let view = f.fleets[rank[2]].store().unwrap().copy_view(&key, &session.sid);
-    assert_eq!(view.expect("the copy kept").holders, named, "the copy kept is told");
+    assert_eq!(view.expect("the copy kept").holders, named, "the copy waits on it");
     let mut text = String::new();
     prometheus::TextEncoder::new().encode_utf8(&registry.gather(), &mut text).unwrap();
     for line in [
@@ -1613,12 +1612,30 @@ async fn a_copy_left_out_unconfirmed_is_left_out_of_every_copys_holders() {
     ] {
         assert!(text.contains(line), "{line}:\n{text}");
     }
+}
 
-    f.cut_off(rank[1]).await;
-    f.d.nodes[rank[0]].server.deploys().stop();
-    f.fleets[rank[0]].flush(Duration::from_secs(5)).await;
-    let result = f.deploy(rank[3], &session, &upload_id).await;
-    assert!(result.contains("mcp_prepare_delegation"), "it ran at once: {result}");
+// A copy whose commit is refused holds nothing: it is left out of the id,
+// and the kept copies are told to stop waiting on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_whose_commit_is_refused_is_left_out() {
+    let mut f = Fleets::new("3").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    f.serve_through(rank[1], |request, next: axum::middleware::Next| async move {
+        if request.method() == axum::http::Method::POST && request.uri().path().ends_with("/commit")
+        {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        next.run(request).await
+    })
+    .await;
+
+    let upload_id = f.uploaded(rank[3], &session).await;
+    let key = upload_key(&upload_id).to_string();
+    let named = vec![name(rank[0]), name(rank[2])];
+    assert_eq!(upload_id, format!("{}.{key}", named.join(".")));
+    let view = f.fleets[rank[2]].store().unwrap().copy_view(&key, &session.sid);
+    assert_eq!(view.expect("the copy kept").holders, named, "the copy no longer waits on it");
 }
 
 // ---- Eighth review ---------------------------------------------------------
@@ -1859,12 +1876,11 @@ async fn a_relays_drain_deadline_runs_from_its_stop() {
 
 // ---- Eleventh review -------------------------------------------------------
 
-// A home whose only copy's commit went unconfirmed (the copy took it, but
-// the answer was lost), and whose withdrawal has not reached it yet, still
-// answers for the upload while it deploys it: the copy, asked through an
-// edited id, sees the home's run and refuses rather than deploy it too.
+// A copy whose commit went unanswered (it took it, but the answer was lost)
+// stays a holder below its home: while the home deploys the upload, the copy
+// sees its run and refuses rather than deploy it too.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_copy_left_out_alone_still_sees_the_homes_run() {
+async fn a_copy_whose_commit_went_unanswered_waits_on_the_homes_run() {
     let (_silent, ic_url) = silent_ic();
     let commit_wait = Duration::from_secs(2);
     let mut f = Fleets::with("2", Some(ic_url), Timing { commit_wait, ..timing() }).await;
@@ -1886,24 +1902,22 @@ async fn a_copy_left_out_alone_still_sees_the_homes_run() {
 
     let upload_id = f.uploaded(rank[3], &session).await;
     let key = upload_key(&upload_id).to_string();
-    assert_eq!(upload_id, format!("{}.{key}", name(rank[0])), "the copy is left out");
+    assert_eq!(upload_id, format!("{}.{}.{key}", name(rank[0]), name(rank[1])), "still named");
     let running = f.d.send(rank[3], f.deploy_request(&session, &upload_id));
     let running = tokio::spawn(async move { text(running.await).await });
     f.until_running(rank[0], 1, "the deploy runs at the home").await;
 
-    let edited = format!("{}.{key}", name(rank[1]));
-    let verdict = f.fleets[rank[1]].verdict(&edited, &session.sid).await;
+    let verdict = f.fleets[rank[1]].verdict(&upload_id, &session.sid).await;
     let copies::Verdict::Refuse(why) = verdict else { panic!("deployed: {verdict:?}") };
     assert!(why.contains(&format!("running on {}", name(rank[0]))), "{why}");
     running.abort();
 }
 
-// A home whose only copy was left out, unconfirmed, holds the upload with no
-// copy named, and still hears that copy's run: once the copy ran it (through
-// an edited id, the home cut off past the fence), the home, back, refuses its
-// own deploy of the upload rather than run it too.
+// A home whose only copy's commit went unanswered still hears that copy's
+// run: once the copy ran it (the home cut off past the fence), the home,
+// back, refuses its own deploy of the upload rather than run it too.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_home_with_no_copy_named_still_hears_a_copys_run() {
+async fn a_home_back_hears_the_run_of_a_copy_whose_commit_went_unanswered() {
     let (_silent, ic_url) = silent_ic();
     let (fence, commit_wait) = (Duration::from_secs(1), Duration::from_secs(2));
     let mut f = Fleets::with("2", Some(ic_url), Timing { fence, commit_wait, ..timing() }).await;
@@ -1924,14 +1938,13 @@ async fn a_home_with_no_copy_named_still_hears_a_copys_run() {
     .await;
     let upload_id = f.uploaded(rank[3], &session).await;
     let key = upload_key(&upload_id).to_string();
-    assert_eq!(upload_id, format!("{}.{key}", name(rank[0])), "the copy is left out");
+    assert_eq!(upload_id, format!("{}.{}.{key}", name(rank[0]), name(rank[1])), "still named");
 
     f.cut_off(rank[0]).await;
-    let edited = format!("{}.{key}", name(rank[1]));
-    let refused = f.deploy(rank[3], &session, &edited).await;
+    let refused = f.deploy(rank[3], &session, &upload_id).await;
     assert!(refused.contains("retry in"), "{refused}");
     tokio::time::sleep(fence + Duration::from_millis(500)).await;
-    let running = f.d.send(rank[3], f.deploy_request(&session, &edited));
+    let running = f.d.send(rank[3], f.deploy_request(&session, &upload_id));
     let running = tokio::spawn(async move { text(running.await).await });
     f.until_running(rank[1], 1, "the copy runs the deploy").await;
 
@@ -1945,39 +1958,4 @@ async fn a_home_with_no_copy_named_still_hears_a_copys_run() {
     let copies::Verdict::Refuse(why) = verdict else { panic!("deployed: {verdict:?}") };
     assert!(why.contains(&format!("running on {}", name(rank[1]))), "{why}");
     running.abort();
-}
-
-// A copy whose commit went unconfirmed is dropped from the kept copies'
-// holders (they do not wait on it), but still told what they are told: when
-// one of them runs the deploy, the copy left out hears its end, and drops its
-// copy, though its own withdrawal has not reached it.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_copy_left_out_hears_what_becomes_of_the_upload() {
-    let commit_wait = Duration::from_secs(2);
-    let mut f = Fleets::with("3", None, Timing { commit_wait, ..timing() }).await;
-    let session = f.d.sign_in(0, 0, 0).await;
-    let rank = f.ranking(&session);
-    f.serve_through(rank[1], |request, next: axum::middleware::Next| async move {
-        let path = request.uri().path().to_string();
-        let method = request.method().clone();
-        if method == axum::http::Method::POST && path.ends_with("/commit") {
-            let _ = next.run(request).await;
-            return std::future::pending::<Response>().await;
-        }
-        if method == axum::http::Method::DELETE && path.starts_with("/peer/v1/replicas/") {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        }
-        next.run(request).await
-    })
-    .await;
-    let upload_id = f.uploaded(rank[3], &session).await;
-    let key = upload_key(&upload_id).to_string();
-    assert_eq!(upload_id, format!("{}.{}.{key}", name(rank[0]), name(rank[2])));
-    assert_eq!(f.state_on(rank[1], &key), HolderState::Held, "left out, not withdrawn");
-
-    f.d.nodes[rank[0]].server.deploys().stop();
-    f.fleets[rank[0]].flush(Duration::from_secs(5)).await;
-    let result = f.deploy(rank[3], &session, &upload_id).await;
-    assert!(result.contains("mcp_prepare_delegation"), "it ran at the kept copy: {result}");
-    f.until_state(rank[1], &key, HolderState::Done, "the copy left out hears the run end").await;
 }

@@ -354,52 +354,61 @@ impl Fleet {
                 None => self.count_replica("failed"),
             }
         }
-        // Committed within the same deadline: a commit not confirmed by then
-        // leaves its copy out, and withdrawn below. The copies that confirmed
-        // then hold a list naming those left out, which no deploy is sent to:
-        // each is sent its commit again with them left out, so that it does
-        // not wait on them (the fence, for one unreachable) once the holders
-        // above it are gone. Until every copy kept has confirmed the list it
-        // keeps: one that does not confirm is left out in its turn. The rounds
-        // after the first share half a head timeout of their own, as the first
-        // may have waited out its deadline for a commit that never answered; a
-        // relay waits a head timeout past the commits for this node's answer.
-        let mut kept = matched.clone();
-        let mut sent: Vec<String> = Vec::new();
-        let mut later = None;
-        loop {
-            let by = later.unwrap_or(deadline);
-            let named: Vec<String> =
-                std::iter::once(self.own().to_string()).chain(kept.iter().cloned()).collect();
-            if named == sent {
-                break;
+        // Committed within the same deadline. A commit ends one of three ways:
+        // confirmed; refused (any answer but 200: the copy is not committed,
+        // its node stopping or the copy lapsed); or unanswered (no answer in
+        // time, the connection lost). A copy whose commit went unanswered may
+        // hold the upload as a holder does, so it stays one: named in the id
+        // and in every copy's list, and waited on by the copies below it like
+        // any holder (once a commit that never landed lapses, it answers
+        // `unknown`). Leaving it out of the others' lists would let it, through
+        // an edited id, and a copy below it each pass the fence and deploy the
+        // upload twice. Only a refused copy, which holds nothing, is left out:
+        // the copies kept are sent their commit again without it, best effort
+        // and within half a head timeout of their own (a list that still names
+        // it is safe: it answers `unknown`); a relay waits a head timeout past
+        // the commits for this node's answer.
+        let commit = Commit {
+            holders: std::iter::once(self.own().to_string())
+                .chain(matched.iter().cloned())
+                .collect(),
+        };
+        let commits = matched.iter().map(|target| {
+            let request = json_request(Method::POST, &replica_path(&key, "/commit"), &commit);
+            let fleet = self.clone();
+            async move {
+                match tokio::time::timeout_at(deadline, fleet.send(target, request, None)).await {
+                    Ok(Ok(response)) if response.status() == StatusCode::OK => Some(true),
+                    Ok(Ok(_)) => Some(false),
+                    Ok(Err(_)) | Err(_) => None,
+                }
             }
-            let commit = Commit { holders: named.clone() };
-            let commits = kept.iter().map(|target| {
-                let request = json_request(Method::POST, &replica_path(&key, "/commit"), &commit);
+        });
+        let outcomes = futures_util::future::join_all(commits).await;
+        let kept: Vec<String> = matched
+            .iter()
+            .zip(&outcomes)
+            .filter(|(_, outcome)| **outcome != Some(false))
+            .map(|(target, _)| target.clone())
+            .collect();
+        for outcome in &outcomes {
+            self.count_replica(if *outcome == Some(true) { "committed" } else { "failed" });
+        }
+        if kept.len() < matched.len() && !kept.is_empty() {
+            let narrowed = Commit {
+                holders: std::iter::once(self.own().to_string())
+                    .chain(kept.iter().cloned())
+                    .collect(),
+            };
+            let by = deadline.max(tokio::time::Instant::now()) + self.timing.head / 2;
+            let narrowing = kept.iter().map(|target| {
+                let request = json_request(Method::POST, &replica_path(&key, "/commit"), &narrowed);
                 let fleet = self.clone();
-                let target = target.clone();
                 async move {
-                    let committed = matches!(
-                        tokio::time::timeout_at(by, fleet.send(&target, request, None)).await,
-                        Ok(Ok(response)) if response.status() == StatusCode::OK
-                    );
-                    committed.then_some(target)
+                    let _ = tokio::time::timeout_at(by, fleet.send(target, request, None)).await;
                 }
             });
-            let confirmed: Vec<String> =
-                futures_util::future::join_all(commits).await.into_iter().flatten().collect();
-            sent = named;
-            later.get_or_insert_with(|| {
-                deadline.max(tokio::time::Instant::now()) + self.timing.head / 2
-            });
-            if confirmed.len() == kept.len() {
-                break;
-            }
-            kept = confirmed;
-        }
-        for target in &matched {
-            self.count_replica(if kept.contains(target) { "committed" } else { "failed" });
+            futures_util::future::join_all(narrowing).await;
         }
         let holders: Vec<String> =
             std::iter::once(self.own().to_string()).chain(kept.iter().cloned()).collect();
@@ -431,9 +440,9 @@ impl Fleet {
                 return Ok(CopiedUpload { upload_id, copies: 1, received });
             }
         }
-        // Every copy left out is withdrawn, a committed one whose answer was
-        // lost among them: kept, it would hold a holder list the id does not
-        // name, and lie to the holders below it about the upload.
+        // Every copy left out is withdrawn: one that arrived different, was
+        // cut off or failed, or whose commit was refused. None of them holds
+        // the upload; the withdrawal only frees the room a pending copy holds.
         let left_out: Vec<String> =
             targets.iter().filter(|t| !holders.contains(t)).cloned().collect();
         self.withdraw(&key, &left_out);
