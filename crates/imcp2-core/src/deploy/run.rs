@@ -827,21 +827,46 @@ fn insufficient_cycles(
     } else {
         let exist =
             if existing == 1 { "canister already exists" } else { "canisters already exist" };
-        let stay = if existing == 1 { "it stays where it is" } else { "they stay where they are" };
+        // Only what this run created is known to be on the subnet it was
+        // using: it put them there.
         let bought = if created == 0 {
             String::new()
         } else if created == existing {
-            ", created and paid for by this run".to_string()
+            ", created and paid for by this run on the subnet it was using".to_string()
         } else {
-            format!(", {created} of them created and paid for by this run")
+            format!(
+                ", {created} of them created and paid for by this run on the subnet it was using"
+            )
+        };
+        // A canister that came in with the mapping is a different matter, and
+        // which matter depends on how the subnet was chosen.
+        let mapped = if seeded == 0 {
+            String::new()
+        } else if subnet.is_some() {
+            // An explicit `subnet` is obeyed whatever the mapping says, so a
+            // deploy that named the wrong one can leave canisters sitting on
+            // the right engine. Placing them where this deploy was creating
+            // would be a guess, and would argue against the very correction
+            // that reunites them.
+            " Where the canisters that came in with the mapping are is not known from here; they \
+             may already be on the engine."
+                .to_string()
+        } else {
+            // With no `subnet` the mapping is what supplied one, so at least
+            // the canister it was taken from is on the subnet this deploy was
+            // using. Saying their placement is unknown would contradict the
+            // heading above, which says where the subnet came from.
+            " The subnet this deploy used was taken from that mapping, so at least one of those \
+             canisters is on it."
+                .to_string()
         };
         format!(
             " If this app was meant for a Cloud Engine, do not ask the user to pay, and do not \
-             simply correct `subnet` and deploy again: {existing} {exist} on the subnet this \
-             deploy was using{bought}, and a retargeted deploy would create the rest on the \
-             engine while {stay}, splitting the app across subnets. Check every canister in the \
-             mapping, tell the user what exists and where, and settle it with them before \
-             deploying again."
+             simply correct `subnet` and deploy again: {existing} {exist}{bought}.{mapped} A \
+             retargeted deploy creates the rest on the engine and upgrades each of these where \
+             it stands, so any that is not already on the engine leaves the app split across \
+             subnets. Check where each canister in the mapping actually is, tell the user what \
+             exists and where, and settle it with them before deploying again."
         )
     };
     let in_parts = if usd > CYCLEPAY_MAX_USD {
@@ -863,8 +888,9 @@ fn insufficient_cycles(
          funds needed are estimated at ${USD_PER_CANISTER} per canister, ${CYCLEPAY_MIN_USD} at \
          the least: ${usd} for the {to_create} {canisters} still to be created. You can fund it \
          with CyclePay at {url} — let me know once the payment has gone through and I'll retry \
-         deploying.{in_parts}\" Do not retry until the user confirms they are done funding; \
-         then retry deploying with the same bundle and those `canister_ids`."
+         deploying.{in_parts}\" — and for that destination only, do not retry until the user \
+         confirms they are done funding; then retry deploying with the same bundle and those \
+         `canister_ids`."
     )
 }
 
@@ -2092,25 +2118,48 @@ mod tests {
         assert!(!named.contains("random public subnet"), "{named}");
 
         // Mapped canisters and no subnet: the subnet was INHERITED from them,
-        // not random, and retargeting would strand them.
+        // not random, and retargeting may strand them.
         let mapped = said(None, 1, 0);
         assert!(mapped.contains("subnet of the canisters already in the mapping"), "{mapped}");
         assert!(!mapped.contains("random public subnet"), "{mapped}");
         assert!(mapped.contains("1 canister already exists"), "{mapped}");
-        assert!(mapped.contains("it stays where it is"), "{mapped}");
-        assert!(mapped.contains("splitting the app across subnets"), "{mapped}");
+        assert!(mapped.contains("leaves the app split across subnets"), "{mapped}");
         assert!(!mapped.contains("paid for by this run"), "{mapped}");
 
-        // Bought by this run, all of them.
+        // Bought by this run, all of them: these ARE provably on the subnet
+        // this deploy was using, because this deploy put them there.
         let bought = said(None, 0, 3);
         assert!(bought.contains("3 canisters already exist"), "{bought}");
-        assert!(bought.contains("created and paid for by this run"), "{bought}");
-        assert!(bought.contains("they stay where they are"), "{bought}");
+        assert!(
+            bought.contains("created and paid for by this run on the subnet it was using"),
+            "{bought}"
+        );
+        // Nothing came in with the mapping, so nothing is left unplaced.
+        assert!(!bought.contains("not known from here"), "{bought}");
 
         // Some mapped, some bought: the count is both, the attribution partial.
         let both = said(None, 2, 1);
         assert!(both.contains("3 canisters already exist"), "{both}");
         assert!(both.contains("1 of them created and paid for by this run"), "{both}");
+
+        // A named subnet is obeyed whatever the mapping holds, so a deploy
+        // that named the wrong one can leave canisters on the right engine.
+        // Placing them on the subnet this deploy was using would be a guess,
+        // and would argue against the correction that reunites the app.
+        for unplaced in [&said(Some(other), 2, 0), &said(Some(other), 1, 2)] {
+            assert!(unplaced.contains("not known from here"), "{unplaced}");
+            assert!(unplaced.contains("may already be on the engine"), "{unplaced}");
+        }
+        let misrouted = said(Some(other), 2, 0);
+        assert!(!misrouted.contains("paid for by this run"), "{misrouted}");
+
+        // Without one, though, the mapping is what supplied the subnet, and
+        // the heading says so. Calling their placement unknown here would
+        // contradict it, so these say the opposite of the case above.
+        for inherited in [&mapped, &both] {
+            assert!(inherited.contains("was taken from that mapping"), "{inherited}");
+            assert!(!inherited.contains("not known from here"), "{inherited}");
+        }
 
         // Every form scopes its advice to an engine-intended deploy, so a
         // deploy that really was meant for mainnet is not blocked by it, and
@@ -2122,6 +2171,10 @@ mod tests {
                 said.contains("if this app was meant for the public Internet Computer"),
                 "{said}"
             );
+            // Waiting on a payment belongs to the destination that bills. Left
+            // unscoped, it tells an engine-intended deploy to wait for funding
+            // the same message has just said not to ask for.
+            assert!(said.contains("for that destination only, do not retry"), "{said}");
             assert!(!said.contains('\n') && !said.contains("  "), "{said}");
             // No singular/plural slips in the clause that counts canisters.
             // (The opening sentence says "canister(s)" on purpose: it is
@@ -2162,7 +2215,7 @@ mod tests {
         assert!(
             said_70.contains(
                 "deploying. One payment is $100 at the most, which is what the link is for; the \
-                 rest takes further payments there.\" Do not retry"
+                 rest takes further payments there.\" — and for that destination only"
             ),
             "{said_70}"
         );
