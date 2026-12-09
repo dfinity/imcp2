@@ -712,7 +712,7 @@ impl IcDeployTools {
     }
 
     #[tool(
-        description = "Deploy an ICP app to the Internet Computer. The steps: (1) bundle the project in the user's environment with `icp project bundle --output <file>.tar.gz`; (2) upload that bundle via icp_deploy_upload; (3) save the `canister_ids` this tool returns, unchanged, into `.icp/data/mappings/<environment>.ids.json` file of the project. Skipping step 3 makes the next deploy create a new set of canisters instead of upgrading these. The call lasts as long as the deploy and reports each phase as it completes, as a progress notification (send a progressToken) and a log message; cancelling the call interrupts the deploy at its next step. Returns the status, the resulting canister-id mapping, and a log of each phase; on failure or interruption the mapping still holds every canister that was created, so write it back then too. This tool deploys either to a Cloud Engine or to the Internet Computer mainnet. To deploy to a Cloud Engine, pass the engine's subnet id as `subnet`. To deploy to the mainnet, either omit `subnet` (the protocol will pick an application subnet for you) or specify an ID of the subnet the user wants. If a mainnet deploy fails with NOT ENOUGH CYCLES, the error says what the funds needed are estimated at ($4 per canister still to be created, $5 at the least) and gives a CyclePay link, for the principal to fund and that amount, where the user can buy cycles by card: relay both to the user as given and do not retry until they say they have paid. That error cannot happen on a Cloud Engine, which creates its canisters free — seeing it on a deploy meant for one means `subnet` was missing or wrong and the deploy is about to create billed canisters on a public subnet, so check `subnet` before relaying the link. The resource `skill://deploy-with-mcp` has the full guide.",
+        description = "Deploy an ICP app to the Internet Computer. The steps: (1) bundle the project in the user's environment with `icp project bundle --output <file>.tar.gz`; (2) upload that bundle via icp_deploy_upload; (3) save the `canister_ids` this tool returns, unchanged, into `.icp/data/mappings/<environment>.ids.json` file of the project. Skipping step 3 makes the next deploy create a new set of canisters instead of upgrading these. The call lasts as long as the deploy and reports each phase as it completes, as a progress notification (send a progressToken) and a log message; cancelling the call interrupts the deploy at its next step. Returns the status, the resulting canister-id mapping, and a log of each phase; on failure or interruption the mapping still holds every canister that was created, so write it back then too. This tool deploys either to a Cloud Engine or to the Internet Computer mainnet. To deploy to a Cloud Engine, pass the engine's subnet id as `subnet`. To deploy to the mainnet, either omit `subnet` (with an empty mapping the protocol picks an application subnet; with a mapping, new canisters join the subnet the mapped ones are already on, which is why omitting it does not move an app off an engine) or specify an ID of the subnet the user wants. If a mainnet deploy fails with NOT ENOUGH CYCLES, the error says what the funds needed are estimated at ($4 per canister still to be created, $5 at the least) and gives a CyclePay link, for the principal to fund and that amount, where the user can buy cycles by card: relay both to the user as given and do not retry until they say they have paid. That error cannot happen on a Cloud Engine, which creates its canisters free — seeing it on a deploy meant for one means `subnet` was missing or wrong and the deploy is about to create billed canisters on a public subnet, so check `subnet` before relaying the link. The resource `skill://deploy-with-mcp` has the full guide.",
         annotations(title = "Deploy a project bundle", read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = true),
         output_schema = schema_for_output::<DeployBundleOutput>(),
     )]
@@ -1258,6 +1258,8 @@ mod tests {
         // The two ways a misrouted engine deploy still reports success are
         // the costly ones, so the skill names both.
         assert!(body.contains("without `subnet`"), "the pitfall of omitting it");
+        assert!(body.contains("A FIRST deploy to a Cloud Engine"), "scoped to the first deploy");
+        assert!(body.contains("stays on the engine"), "a later deploy inherits it");
         assert!(body.contains("does not move an app"), "the pitfall of adding it too late");
         // The steps are named in the order an agent performs them.
         let step = |n: &str| body.find(n).unwrap_or_else(|| panic!("missing heading {n}"));
@@ -1343,6 +1345,11 @@ mod tests {
         );
         assert!(before.contains("pass the engine's subnet id as `subnet`"), "{before}");
         assert!(before.contains("omit `subnet`"), "{before}");
+        // Omitting it is only a mistake on a FIRST deploy: with a mapping the
+        // subnet is inherited, so the warning must not read as unconditional
+        // or an agent will retarget an app that is already where it belongs.
+        assert!(before.contains("with an empty mapping"), "{before}");
+        assert!(before.contains("does not move an app off an engine"), "{before}");
         // And the payment instruction is scoped to the destination that bills.
         assert!(before.trim_end().ends_with("If a mainnet deploy fails with"), "{before}");
         assert!(after.contains("cannot happen on a Cloud Engine"), "{after}");

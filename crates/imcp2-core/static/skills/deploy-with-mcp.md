@@ -49,8 +49,10 @@ not know the canisters already exist and would create a second set.
   balance spent is the deploy account's (the user's Internet Identity account
   at `https://cli.id.ai`). A deploy to a **Cloud Engine** spends nothing and
   needs no balance — see "Deploying to a Cloud Engine" below — but it needs
-  `subnet`, and a deploy that omits it falls back to the public IC and the
-  user's cycles.
+  `subnet` on the FIRST deploy, when there is no mapping to take a subnet
+  from: omit it then and the app is created on the public IC at the user's
+  expense. Once the app's canisters are in the mapping they carry the engine
+  forward, so a later deploy that omits `subnet` stays on the engine.
 - An environment on the `ic` network (mainnet), which every manifest has.
   The tool deploys to the Internet Computer only: an environment on any other
   network — the default `local`, a testnet — is refused. Deploy those with
@@ -399,11 +401,14 @@ readiness off the other fields.
    the mapping and is not created again. Then relay the estimate and the
    link to the user as given, and do not retry until they say they have
    paid; then deploy again with the same bundle and that mapping.
-10. **Deploying to a Cloud Engine without `subnet`.** The app is created on
-    a random public subnet and the user is billed for it, and the deploy
-    reports `deployed` — because it did deploy, just not where it was meant
-    to. Pass `subnet` on every deploy of an engine project; it is required
-    on the first one, when there is no mapping to infer it from.
+10. **A FIRST deploy to a Cloud Engine without `subnet`.** With an empty
+    mapping there is nothing to take a subnet from, so the app is created on
+    a random public subnet and the user is billed for it — and the deploy
+    reports `deployed`, because it did deploy, just not where it was meant
+    to. Pass `subnet` on the first deploy of an engine project. A later
+    deploy inherits the engine from the mapping, so omitting it then is not
+    the same mistake; pass it anyway, so the intended destination is stated
+    rather than inferred.
 11. **Expecting `subnet` to move an app that already exists.** It is read
     only for the canisters a deploy creates. Adding it to a deploy whose
     canisters are all in `canister_ids` changes nothing, and reports
