@@ -1033,7 +1033,7 @@ impl Identities {
             ),
             None => {}
         }
-        closed
+        closed.is_some()
     }
 
     /// Close every session whose grant Internet Identity no longer holds, and
