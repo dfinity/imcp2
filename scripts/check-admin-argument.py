@@ -438,6 +438,10 @@ def main(argv):
     except (ParseError, ValueError, OSError) as e:
         print(f"cannot check the argument: {e}", file=sys.stderr)
         return 2
+    except RecursionError:
+        # The parser and the check recurse once per level of nesting.
+        print("cannot check the argument: it is nested too deeply to read", file=sys.stderr)
+        return 2
     for problem in problems:
         print(problem, file=sys.stderr)
     return 1 if problems else 0

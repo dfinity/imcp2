@@ -251,13 +251,20 @@ cmd_deploy() {
   # vanish meanwhile, replacing it fails after the stop, and the canister is
   # started again as for any failure there.)
   # (JSON: icp's --quiet listing still prints the human-readable one too.)
-  snapshots="$(icp_canister snapshot list "$CANISTER_ID" --json | jq -r '.snapshots[].snapshot_id')" ||
-    die "could not list the snapshots"
-  count="$(grep -cE '^[0-9a-f]+$' <<<"$snapshots" || true)"
+  # Counted by the listing's length, not by the ids that look right: an id in
+  # another form must not make two snapshots count as one, or none.
+  listing="$(icp_canister snapshot list "$CANISTER_ID" --json)" || die "could not list the snapshots"
+  count="$(jq -er '.snapshots | if type == "array" then length else error("no snapshots") end' \
+    <<<"$listing")" || die "could not read the snapshot listing"
+  snapshots="$(jq -r '.snapshots[].snapshot_id' <<<"$listing")"
   if [[ "$count" -gt 1 ]]; then
     icp_canister snapshot list "$CANISTER_ID" >&2 || true
     summary "| Outcome | refused before the stop: $count snapshots, where this deploy replaces one |" ""
     die "$CANISTER_ID has $count snapshots; delete the ones no longer needed (icp canister snapshot delete) so that one is left for this deploy to replace"
+  fi
+  if [[ "$count" -eq 1 && ! "$snapshots" =~ ^[0-9a-f]+$ ]]; then
+    summary "| Outcome | refused before the stop: a snapshot id this script does not recognize |" ""
+    die "the snapshot of $CANISTER_ID has an id this script does not recognize (icp canister snapshot list shows it); nothing was changed"
   fi
 
   # From here on, a failure must not leave the canister stopped. Armed before

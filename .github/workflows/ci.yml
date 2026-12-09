@@ -220,3 +220,34 @@ jobs:
       # a Copilot outage into a failed build.
       - name: Test the gate checker
         run: bash .github/scripts/pr-gates.test.sh
+
+  # Guard the session canister's operator scripts. deploy-session-canister.yml
+  # runs scripts/deploy-session-canister.sh with the controller key, and its
+  # admin calls can be destructive (a purge is not idempotent). Before each
+  # one, scripts/check-admin-argument.py refuses an argument Candid would
+  # partly drop, and its failure mode is silent: a checker that waves an
+  # argument through looks exactly like one that checked it, and the call
+  # then succeeds without doing what it says. Several cases in these suites
+  # are bypasses that were once live; others hold the script to refusing
+  # before it stops the canister or sends the call, to recording the call
+  # as submitted before it goes out, and to keeping text from the argument
+  # out of the log's workflow commands.
+  #
+  # Both are offline: the real scripts against the real interface and a
+  # stubbed `icp`, so they need no network, no canister and no credentials.
+  session-canister-scripts:
+    name: Session canister operator scripts
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Test the admin argument checker
+        run: bash scripts/check-admin-argument.test.sh
+
+      - name: Test the operations script
+        run: bash scripts/deploy-session-canister.test.sh
