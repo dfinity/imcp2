@@ -1856,3 +1856,44 @@ async fn a_relays_drain_deadline_runs_from_its_stop() {
         started.elapsed()
     );
 }
+
+// ---- Eleventh review -------------------------------------------------------
+
+// A home whose only copy's commit went unconfirmed (the copy took it, but
+// the answer was lost), and whose withdrawal has not reached it yet, still
+// answers for the upload while it deploys it: the copy, asked through an
+// edited id, sees the home's run and refuses rather than deploy it too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_left_out_alone_still_sees_the_homes_run() {
+    let (_silent, ic_url) = silent_ic();
+    let commit_wait = Duration::from_secs(2);
+    let mut f = Fleets::with("2", Some(ic_url), Timing { commit_wait, ..timing() }).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    f.serve_through(rank[1], |request, next: axum::middleware::Next| async move {
+        let path = request.uri().path().to_string();
+        let method = request.method().clone();
+        if method == axum::http::Method::POST && path.ends_with("/commit") {
+            let _ = next.run(request).await;
+            return std::future::pending::<Response>().await;
+        }
+        if method == axum::http::Method::DELETE && path.starts_with("/peer/v1/replicas/") {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        next.run(request).await
+    })
+    .await;
+
+    let upload_id = f.uploaded(rank[3], &session).await;
+    let key = upload_key(&upload_id).to_string();
+    assert_eq!(upload_id, format!("{}.{key}", name(rank[0])), "the copy is left out");
+    let running = f.d.send(rank[3], f.deploy_request(&session, &upload_id));
+    let running = tokio::spawn(async move { text(running.await).await });
+    f.until_running(rank[0], 1, "the deploy runs at the home").await;
+
+    let edited = format!("{}.{key}", name(rank[1]));
+    let verdict = f.fleets[rank[1]].verdict(&edited, &session.sid).await;
+    let copies::Verdict::Refuse(why) = verdict else { panic!("deployed: {verdict:?}") };
+    assert!(why.contains(&format!("running on {}", name(rank[0]))), "{why}");
+    running.abort();
+}

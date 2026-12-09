@@ -526,9 +526,10 @@ impl std::fmt::Debug for TakenUpload {
 
 impl Drop for TakenUpload {
     fn drop(&mut self) {
-        // An upload with copies elsewhere: what became of it is remembered,
-        // for the holders that ask, and they are told.
-        if self.holders.len() > 1 {
+        // What became of the upload is remembered for any holder that asks,
+        // in a fleet (one whose commit went unconfirmed asks too, though not
+        // named here), and the holders of one with copies are told.
+        if self.holders.len() > 1 || self.store.node.get().is_some() {
             let by_stop = {
                 let mut state = self.store.state();
                 let by_stop = self.hand_back.asked() || self.store.stopping.is_cancelled();
@@ -538,8 +539,10 @@ impl Drop for TakenUpload {
                 state.taken.insert(self.key.clone(), taken);
                 by_stop
             };
-            if let Some(events) = self.store.events.get() {
-                events.ended(&self.key, &self.holders, by_stop);
+            if self.holders.len() > 1 {
+                if let Some(events) = self.store.events.get() {
+                    events.ended(&self.key, &self.holders, by_stop);
+                }
             }
         }
         // Gone already when the deploy moved it in, which is the usual case:
@@ -1205,7 +1208,10 @@ impl Uploads {
             state.bytes += charged - bytes;
             tracing::info!(session, upload_id, "upload taken by a deploy");
             let upload = state.uploads.remove(upload_id).expect("looked up above, under the lock");
-            if upload.holders.len() > 1 {
+            // Remembered for every upload of a node in a fleet, copies or not:
+            // a copy whose commit went unconfirmed still holds a list naming
+            // this node, and asks it what became of the upload.
+            if upload.holders.len() > 1 || self.inner.node.get().is_some() {
                 state.taken.insert(upload_id.to_string(), Taken::Running);
             }
             let taken = TakenUpload {

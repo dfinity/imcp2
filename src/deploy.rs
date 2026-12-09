@@ -440,8 +440,11 @@ impl Deploys {
     /// that does drain calls this first, for the answers to be sent.
     pub fn stop(&self) {
         let _ = self.stopped_at.set(tokio::time::Instant::now());
-        self.stopping.cancel();
+        // The store first: a deploy the cancellation below ends must find it
+        // stopping, or it records its upload used up rather than handed back,
+        // and its copies would refuse the retry.
         self.uploads.stop();
+        self.stopping.cancel();
         // In a fleet, the uploads waiting here are the other holders' now.
         if let Some(fleet) = self.fleet() {
             fleet.hand_back();

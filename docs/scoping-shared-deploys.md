@@ -447,9 +447,12 @@ The node that takes an upload for a deploy tells the other holders
 | `done` | the deploy ended other than by its node's stop: deployed, failed, cancelled, or its client went | remove the copy. The upload is used up, as on a single node |
 | `handed back` | the node is stopping: at once for each upload waiting there, and for each deploy its stop interrupted once that deploy has ended | may deploy the copy (§7.4), for `UPLOAD_TTL` |
 
-Every holder remembers each upload it took, running or done, for as long as a copy of it may live.
-So it can answer a peer's "do you hold this upload?" truthfully: `held`, `running`, `done`,
-`handed back` or `unknown`. A node that restarted knows nothing, and answers `unknown`. A
+Every node of a fleet remembers each upload it took, running or done, for as long as a copy of it
+may live, an upload whose id names no copy included: a copy whose commit went unconfirmed still
+holds a list naming its home, and asks it. So it can answer a peer's "do you hold this upload?"
+truthfully: `held`, `running`, `done`, `handed back` or `unknown`. A node that restarted knows
+nothing, and answers `unknown`. A deploy its stop cuts short is remembered as handed back, never as
+done: the stop marks the upload store stopping before it interrupts the deploys. A
 holder that learns from `taken` that another node runs the upload does not deploy its own copy
 until `handed back`.
 
@@ -719,7 +722,8 @@ These are independent of routing, and needed for the sizes in question either wa
   - a node that stalls an upload's answer body is given up on, and a stalled mint answer cannot
     hold a stopping relay;
   - a copy not committed yet is refused, not passed over;
-  - a stopping relay's drain deadline runs from its stop.
+  - a stopping relay's drain deadline runs from its stop;
+  - a copy left out alone still sees its home's run.
 - **Not covered by a test:** a copy that arrives different (nothing in process makes one), and
   the keep-alive timing on a real partition.
 - **The existing suites stay green with the settings unset** (no behaviour change).

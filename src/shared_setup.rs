@@ -878,7 +878,13 @@ fn describe_fleet(fleet: &FleetConfig, keys: &SealingKeys) -> Vec<String> {
         .iter()
         .map(|p| {
             let this = if p.name == fleet.own { ", this node" } else { "" };
-            format!("{} ({}:{}{this})", p.name, p.host, p.port)
+            // An IPv6 host in brackets, as in a URL, so its port is not read
+            // as one more group of the address.
+            let host = match p.host.parse::<std::net::Ipv6Addr>() {
+                Ok(ip) => format!("[{ip}]"),
+                Err(_) => p.host.clone(),
+            };
+            format!("{} ({host}:{}{this})", p.name, p.port)
         })
         .collect();
     let copies = match fleet.copies_in_effect() {
@@ -976,6 +982,18 @@ mod tests {
     const K2: &str = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8";
     /// A canister id (production II's, as good as any for parsing).
     const CANISTER: &str = "rdmx6-jaaaa-aaaaa-aaadq-cai";
+
+    // The check names each node with its host and port, an IPv6 host in
+    // brackets, so the port is not read as a group of the address.
+    #[test]
+    fn the_fleet_check_brackets_ipv6_hosts() {
+        let peers = "node-a=https://a.example:8443,node-c=https://[fd00::3]:443";
+        let fleet = FleetConfig::parse(peers, "node-a", "0.0.0.0:8443", None).expect("valid");
+        let keys = SealingKeys::parse(&format!("1:{K1}")).expect("keys");
+        let nodes = describe_fleet(&fleet, &keys).join("\n");
+        assert!(nodes.contains("node-c ([fd00::3]:443)"), "{nodes}");
+        assert!(nodes.contains("node-a (a.example:8443, this node)"), "{nodes}");
+    }
 
     /// An [`Env`] over `vars`.
     fn env_of(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
