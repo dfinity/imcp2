@@ -469,13 +469,17 @@ mod tests {
         // still has to learn that from them.
         assert!(instructions.contains("Cloud Engine"), "{instructions}");
         assert!(instructions.contains("subnet id as `subnet`"), "{instructions}");
-        // Omitting `subnet` is not the same as buying. A mapping keeps the
-        // deploy on the subnet those canisters are already on — an engine's
-        // included — and only a deploy with nothing mapped falls through to a
-        // random subnet the user pays for. Said as "creates from the user's
+        // Omitting `subnet` is not the same as buying. The deploy follows
+        // ONE mapped canister, the first by name, so a mapping wholly on an
+        // engine keeps the new canisters there while one that straddles
+        // subnets can still bill the user; only with nothing mapped does it
+        // fall through to a random subnet. Said as "creates from the user's
         // balance" full stop, this paragraph would teach the one model the
-        // tool description exists to correct, and it is read first.
-        assert!(instructions.contains("does not move an app off an engine"), "{instructions}");
+        // tool description exists to correct, and it is read first. Said as
+        // "the subnet the mapped canisters are on", it would promise an
+        // engine a straddling mapping does not deliver.
+        assert!(instructions.contains("whose name sorts first"), "{instructions}");
+        assert!(instructions.contains("straddles subnets"), "{instructions}");
         assert!(instructions.contains("picks at random"), "{instructions}");
         assert!(
             !instructions.contains("creating new canisters from the user's cycles balance"),

@@ -499,7 +499,12 @@ deploy itself does.
    CyclePay link
    (`https://www.cyclepay.org/?dest=ledger&to=<principal>&usd=<amount>&from=icp-cli`)
    where the user can buy cycles by card, for the deploy principal and that
-   amount. First do step 3 with the returned `canister_ids`, right away and
+   amount — but above $100 the link preselects $100, the most CyclePay takes
+   by card without a sign-in, and the error says so: one payment is then not
+   the whole bill. Treat the figure as an estimate in any case. It is a flat
+   $4 a canister and follows neither the `cycles` each canister is created
+   with nor the balance already there, so a deploy that raised `cycles` may
+   still be short after paying it. First do step 3 with the returned `canister_ids`, right away and
    whether or not the user pays: a canister created before the failure is in
    the mapping and is not created again. Then relay the estimate and the
    link to the user as given, and do not retry until they say they have

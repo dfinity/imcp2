@@ -209,8 +209,11 @@ pub struct DeployBundleArgs {
     /// lowering it does not change what the user pays there. Where the user
     /// does pay, raising it costs them more for each canister created, while
     /// the top-up a NOT ENOUGH CYCLES error asks for stays a flat $4 a
-    /// canister: after raising this, that estimate is LOW, so say so rather
-    /// than relay the amount alone.
+    /// canister ($5 at the least) and follows neither this nor the balance
+    /// already there. After raising this, that top-up MAY NOT COVER the
+    /// retry — it may still, if the balance was only a little short — so
+    /// relay it as an estimate that may fall short, not as the amount that
+    /// settles the deploy.
     #[serde(default)]
     pub cycles: Option<u64>,
     /// Subnet to create canisters on, as a subnet principal (not an
@@ -723,7 +726,7 @@ impl IcDeployTools {
     }
 
     #[tool(
-        description = "Deploy an ICP app to the Internet Computer. The steps: (1) bundle the project in the user's environment with `icp project bundle --output <file>.tar.gz`; (2) upload that bundle via icp_deploy_upload; (3) save the `canister_ids` this tool returns, unchanged, into `.icp/data/mappings/<environment>.ids.json` file of the project. Skipping step 3 makes the next deploy create a new set of canisters instead of upgrading these. The call lasts as long as the deploy and reports each phase as it completes, as a progress notification (send a progressToken) and a log message; cancelling the call interrupts the deploy at its next step. Returns the status, the resulting canister-id mapping, and a log of each phase; on failure or interruption the mapping still holds every canister that was created, so write it back then too. This tool deploys either to a Cloud Engine or to the Internet Computer mainnet. To deploy to a Cloud Engine, pass the engine's subnet id as `subnet`. To deploy to the mainnet, either omit `subnet` (with an empty mapping the protocol picks an application subnet; with a mapping, new canisters join the subnet the mapped ones are already on, which is why omitting it does not move an app off an engine) or specify an ID of the subnet the user wants. If a mainnet deploy fails with NOT ENOUGH CYCLES, the error says what the funds needed are estimated at ($4 per canister still to be created, $5 at the least) and gives a CyclePay link, for the principal to fund and for that amount — above $100 the link is for the most one payment takes and the error says so — where the user can buy cycles by card: relay both to the user as given and do not retry until they say they have paid. On a deploy that reached a Cloud Engine's operator that error should not appear, because the engine funds the canisters rather than the user: seeing it on a deploy meant for one almost always means `subnet` was missing or wrong and the deploy is about to create billed canisters on a public subnet, so check `subnet` before relaying the link. The resource `skill://deploy-with-mcp` has the full guide.",
+        description = "Deploy an ICP app to the Internet Computer. The steps: (1) bundle the project in the user's environment with `icp project bundle --output <file>.tar.gz`; (2) upload that bundle via icp_deploy_upload; (3) save the `canister_ids` this tool returns, unchanged, into `.icp/data/mappings/<environment>.ids.json` file of the project. Skipping step 3 makes the next deploy create a new set of canisters instead of upgrading these. The call lasts as long as the deploy and reports each phase as it completes, as a progress notification (send a progressToken) and a log message; cancelling the call interrupts the deploy at its next step. Returns the status, the resulting canister-id mapping, and a log of each phase; on failure or interruption the mapping still holds every canister that was created, so write it back then too. This tool deploys either to a Cloud Engine or to the Internet Computer mainnet. To deploy to a Cloud Engine, pass the engine's subnet id as `subnet`. To deploy to the mainnet, either omit `subnet` (with an empty mapping the protocol picks an application subnet; with a mapping, new canisters join the subnet of the mapped canister whose name sorts first, which is why omitting it does not move an app off an engine it is wholly on) or specify an ID of the subnet the user wants. If a mainnet deploy fails with NOT ENOUGH CYCLES, the error says what the funds needed are estimated at ($4 per canister still to be created, $5 at the least) and gives a CyclePay link, for the principal to fund and for that amount — above $100 the link preselects $100, the most CyclePay takes by card without a sign-in, and the error says so — where the user can buy cycles by card: relay both to the user as given and do not retry until they say they have paid. On a deploy that reached a Cloud Engine's operator that error should not appear, because the engine funds the canisters rather than the user: seeing it on a deploy meant for one almost always means `subnet` was missing or wrong and the deploy is about to create billed canisters on a public subnet, so check `subnet` before relaying the link. The resource `skill://deploy-with-mcp` has the full guide.",
         annotations(title = "Deploy a project bundle", read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = true),
         output_schema = schema_for_output::<DeployBundleOutput>(),
     )]
@@ -1360,10 +1363,14 @@ mod tests {
         assert!(cycles.contains("does not change what the user pays"), "{cycles}");
         // Where the user DOES pay, this argument scales what each canister
         // costs while the top-up estimate stays flat, so an agent that raised
-        // it and then relays "$4 a canister" under-funds the retry and the
-        // user pays twice to fail twice.
+        // it and then relays "$4 a canister" can under-fund the retry. CAN,
+        // not does: the estimate ignores the balance as well as the cycles,
+        // so a balance only a little short is still covered. Said as a
+        // certainty it would have the agent talk a user out of a payment
+        // that would have worked.
         assert!(cycles.contains("$4"), "{cycles}");
-        assert!(cycles.contains("LOW"), "{cycles}");
+        assert!(cycles.contains("MAY NOT COVER"), "{cycles}");
+        assert!(!cycles.contains("estimate is LOW"), "{cycles}");
 
         // NOT ENOUGH CYCLES on a deploy meant for an engine is the one signal
         // that arrives before the canisters are bought, so the description
@@ -1395,8 +1402,18 @@ mod tests {
         assert!(!after.contains("cannot happen"), "{after}");
         // The link is capped where the estimate is not: above $100 it funds
         // $100, and an agent told it is "for that amount" would tell the user
-        // one payment settles a bill it does not settle.
-        assert!(after.contains("above $100 the link is for the most one payment takes"), "{after}");
+        // one payment settles a bill it does not settle. The cap belongs to
+        // CyclePay's signed-out checkout, not to payments in general, so the
+        // description names that condition: unqualified, it would have the
+        // agent tell a signed-in user to split a payment needlessly.
+        assert!(after.contains("the link preselects $100"), "{after}");
+        assert!(after.contains("without a sign-in"), "{after}");
+        assert!(!after.contains("the most one payment takes"), "{after}");
+        // Rule 2 follows ONE mapped canister, the first by name. A mapping
+        // that straddles subnets can therefore bill the user even though it
+        // holds engine canisters, so the no-move promise is scoped.
+        assert!(before.contains("whose name sorts first"), "{before}");
+        assert!(before.contains("off an engine it is wholly on"), "{before}");
     }
 
     // A server takes the bundle one way and lists it that way: a path where

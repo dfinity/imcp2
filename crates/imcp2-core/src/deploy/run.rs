@@ -904,8 +904,8 @@ fn insufficient_cycles(
     };
     let in_parts = if usd > CYCLEPAY_MAX_USD {
         format!(
-            " One payment is ${CYCLEPAY_MAX_USD} at the most, which is what the link is for; \
-             the rest takes further payments there."
+            " The link is set to ${CYCLEPAY_MAX_USD}, the most CyclePay takes by card without \
+             signing in; sign in there to pay more at once, or pay again to cover the rest."
         )
     } else {
         String::new()
@@ -2289,22 +2289,25 @@ mod tests {
             let said = said(to_create);
             assert!(said.contains("$5 for the 1 canister still to be created"), "{said}");
             assert!(said.contains("to=2vxsx-fae&usd=5&from=icp-cli "), "{said}");
-            assert!(!said.contains("One payment is"), "{said}");
+            assert!(!said.contains("The link is set to"), "{said}");
         }
-        // The most one payment takes is asked for whole, in one link.
+        // At the ceiling the estimate is asked for whole, in one link.
         let said_25 = said(25);
         assert!(said_25.contains("$100 for the 25 canisters still to be created"), "{said_25}");
         assert!(said_25.contains("to=2vxsx-fae&usd=100&from=icp-cli "), "{said_25}");
-        assert!(!said_25.contains("One payment is"), "{said_25}");
-        // Past it the estimate is whole, the link is for one payment's most,
-        // and the user is told the rest takes more.
+        assert!(!said_25.contains("The link is set to"), "{said_25}");
+        // Past it the estimate is still whole, the link is capped, and the
+        // user is told what the cap IS — the most CyclePay takes without a
+        // sign-in — not that $100 is all any payment can carry. Said flatly,
+        // a signed-in user is sent to split a payment they could make once.
         let said_70 = said(70);
         assert!(said_70.contains("$280 for the 70 canisters still to be created"), "{said_70}");
         assert!(said_70.contains("to=2vxsx-fae&usd=100&from=icp-cli "), "{said_70}");
         assert!(
             said_70.contains(
-                "deploying. One payment is $100 at the most, which is what the link is for; the \
-                 rest takes further payments there.\" — and for that destination only"
+                "deploying. The link is set to $100, the most CyclePay takes by card without \
+                 signing in; sign in there to pay more at once, or pay again to cover the \
+                 rest.\" — and for that destination only"
             ),
             "{said_70}"
         );

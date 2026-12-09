@@ -92,10 +92,11 @@ impl<H: ServerHandler> WithDeploy<H> {
              `canister_ids`. To deploy to a Cloud Engine, pass the engine's subnet id as \
              `subnet`: the engine creates the canisters itself, free and holding 0 cycles, \
              instead of buying them from the user's cycles balance. Pass it on every deploy of \
-             that app. Omitted, the deploy creates on the subnet the canisters already in \
-             `canister_ids` are on, whichever that is, which is why omitting it does not move \
-             an app off an engine; with nothing mapped either, it creates on a subnet the \
-             protocol picks at random and the user pays for each. \
+             that app. Omitted, the deploy creates on the subnet of ONE mapped canister — the \
+             one whose name sorts first — so a mapping wholly on an engine keeps the new \
+             canisters there, while one that straddles subnets can put them on a public subnet \
+             and bill the user; with nothing mapped either, it creates on a subnet the protocol \
+             picks at random and the user pays for each. \
              {bundle} It needs an \"Actions & \
              questions\" session and lasts as long as the deploy; send a progressToken to see \
              each phase. It returns `canister_ids`, the app's development metadata: write it \
