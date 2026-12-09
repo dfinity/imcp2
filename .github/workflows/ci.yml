@@ -168,7 +168,9 @@ jobs:
   # its artifacts are provided: here POCKET_IC_BIN (fetched exactly as above),
   # SESSION_CANISTER_WASM and, for the two II tests, II_WASM.
   e2e-shared-sessions:
-    name: End-to-end, shared sessions (PocketIC)
+    # No comma in the name: pr-gates.conf lists required checks by name,
+    # separated by commas.
+    name: End-to-end shared sessions (PocketIC)
     needs: canister
     runs-on: ubuntu-24.04
     # A from-scratch build with pocket-ic plus a few minutes of tests (the
