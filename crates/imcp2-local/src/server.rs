@@ -469,6 +469,18 @@ mod tests {
         // still has to learn that from them.
         assert!(instructions.contains("Cloud Engine"), "{instructions}");
         assert!(instructions.contains("subnet id as `subnet`"), "{instructions}");
+        // Omitting `subnet` is not the same as buying. A mapping keeps the
+        // deploy on the subnet those canisters are already on — an engine's
+        // included — and only a deploy with nothing mapped falls through to a
+        // random subnet the user pays for. Said as "creates from the user's
+        // balance" full stop, this paragraph would teach the one model the
+        // tool description exists to correct, and it is read first.
+        assert!(instructions.contains("does not move an app off an engine"), "{instructions}");
+        assert!(instructions.contains("picks at random"), "{instructions}");
+        assert!(
+            !instructions.contains("creating new canisters from the user's cycles balance"),
+            "{instructions}"
+        );
         for gone in ["no tool here", "exception", "cli.id.ai", "icp identity", "at a time"] {
             assert!(!instructions.contains(gone), "`{gone}` in: {instructions}");
         }
