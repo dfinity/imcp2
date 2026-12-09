@@ -243,7 +243,10 @@ records it, and a snapshot load can be followed by a replay ([8.10](#810-disaste
   (*Record the request*), and each attempt's *Outcome* rows and approvers. A load replays every
   run since its snapshot (8.10, step 2), and the deploy job's snapshot is as old as the last
   upgrade, which can be older than that retention. So archive each attempt's summaries somewhere
-  durable before its logs expire, and keep them until an upgrade has taken a newer snapshot.
+  durable before its logs expire, and keep them until an upgrade has taken a newer snapshot. Keep
+  one older entry as long as that snapshot: the last `admin_purge_sessions` run before it that
+  answered `Ok`. A deploy does not wait for a purge to finish, so the snapshot can hold that job
+  part-way, and a load counts it (8.10, step 2).
   <!-- TODO(reconcile): ownership decision. Name the durable place for journal entries (design record, 13 item 12). -->
 - If you ever call an `admin_*` method by hand, record it in the incident notes as a journal entry.
 - **The argument is checked before the call** against the method's parameter types in the
@@ -272,8 +275,15 @@ records it, and a snapshot load can be followed by a replay ([8.10](#810-disaste
   for approval, and a re-run makes its call again later under the same run.
 
 ```sh
-gh run list --workflow deploy-session-canister.yml --limit 200 \
-  --json databaseId,displayTitle,conclusion,createdAt,updatedAt,attempt,url
+# Every run, both targets and modes, newest first, every page (gh run list stops at its --limit):
+gh api --paginate \
+  'repos/dfinity/imcp2/actions/workflows/deploy-session-canister.yml/runs?per_page=100' \
+  --jq '.workflow_runs[] | [.id, .run_attempt, .conclusion, .created_at, .updated_at,
+        .display_title, .html_url] | @tsv' > journal-runs.tsv
+# It must list as many runs as there are: compare the two counts before going on.
+wc -l < journal-runs.tsv
+gh api 'repos/dfinity/imcp2/actions/workflows/deploy-session-canister.yml/runs?per_page=1' \
+  --jq .total_count
 # When attempt <N> of run <RUN_ID> made its call:
 gh run view <RUN_ID> --attempt <N> --json jobs \
   --jq '.jobs[] | select(.name | startswith("admin on")) | .startedAt'
@@ -1347,7 +1357,7 @@ Steps:
    started after `T_snap`, in any attempt (for a run whose logs have expired, read its archived
    summaries, 2.3): a run created before the snapshot counts if it was approved, or re-run, after
    it.
-   Every such run's `updatedAt` is after `T_snap`, so check the attempts of those runs. Order the
+   Every such run's `updated_at` is after `T_snap`, so check the attempts of those runs. Order the
    entries by that start time; "oldest first" in steps 5 and 8 means this order.
    - **Replay** every run whose last *Outcome* row is `Ok`.
    - **Inspect** a run whose last outcome is `call failed` or `unrecognized reply`, and a run that

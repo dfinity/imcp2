@@ -428,15 +428,18 @@ ships the new binary **beside** the running one, as `/opt/imcp2/imcp2.new`, logg
 its digest (`>> shipping binary (sha256 …)`), and runs it as root on these two
 files with the variables the drop-in sets. Root never runs `imcp2.new` itself:
 `/opt/imcp2` belongs to the deploy user, which is also the user the service runs
-as, so a compromised service could swap the file. The deploy copies it as root to
-`/usr/local/libexec/imcp2-check/imcp2`, checks the copy's digest against the
-shipped one, runs the check from there, and removes the copy:
+as, so a compromised service could swap the file. The deploy copies it as root
+into a directory it makes for this run (`/usr/local/libexec/imcp2-check.XXXXXXXX`,
+root's, mode `700`, so an overlapping deploy cannot replace the copy), checks the
+copy's digest against the shipped one, runs the check from there, and removes the
+directory. A failed check leaves it, and its error prints the command with the
+directory's name:
 
 ```sh
 sudo env -i IMCP2_SHARED_CANISTER_ID=<canister id> \
   IMCP2_SHARED_KEYS_FILE=/etc/imcp2/keys \
   IMCP2_SHARED_IDENTITY_PEM_FILE=/etc/imcp2/identity.pem \
-  /usr/local/libexec/imcp2-check/imcp2 shared-config-check
+  /usr/local/libexec/imcp2-check.XXXXXXXX/imcp2 shared-config-check
 ```
 
 `shared-config-check` runs every check imcp2 makes on its shared-sessions

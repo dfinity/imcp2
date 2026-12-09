@@ -2211,9 +2211,10 @@ principal icp reports.
   shipping that `/etc/imcp2/keys` and `/etc/imcp2/identity.pem` are regular, non-empty, root-owned
   mode-600 files. It then ships the new binary beside the running one (`imcp2.new`), logging its
   digest, and checks the files' contents with it: `imcp2 shared-config-check`, as root, with the
-  drop-in's three variables (6.10). Root runs a copy it took into `/usr/local/libexec/imcp2-check`
-  and checked against the shipped digest, never `imcp2.new`: `/opt/imcp2` belongs to the deploy
-  user, the user the internet-facing service runs as. A failed check stops the deploy before
+  drop-in's three variables (6.10). Root runs a copy it took into a directory of the run's own
+  (`/usr/local/libexec/imcp2-check.XXXXXXXX`, from `mktemp`) and checked against the shipped
+  digest, never `imcp2.new`: `/opt/imcp2` belongs to the deploy user, the user the internet-facing
+  service runs as. A failed check stops the deploy before
   anything is installed, so the host keeps running, and would restart into, its old binary and
   drop-in. Only once it passes does `deploy.sh` move the binary into place, render the drop-in
   `imcp2.service.d/shared.conf` (`LoadCredential=` for both, `IMCP2_SHARED_KEYS_FILE=%d/keys`,
