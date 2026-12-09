@@ -368,14 +368,77 @@ impl Fleet {
         body: Body,
         blame: impl FnOnce() -> bool,
     ) -> Result<Response, PeerError> {
-        let path = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+        // An upload keeps its path; every MCP hop goes to the endpoint
+        // itself, which the router here takes at any sub-path but the peer
+        // listener at the mount alone.
+        let path = match (route, parts.uri.query()) {
+            (Route::Upload, _) => {
+                parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/").to_string()
+            }
+            (_, Some(query)) => format!("/?{query}"),
+            (_, None) => "/".to_string(),
+        };
         let uri = format!("{mount}{path}");
         let mut request = axum::http::Request::builder().method(parts.method.clone()).uri(uri);
         let headers = request.headers_mut().expect("a request under construction");
         copy_headers(&parts.headers, headers, &FORWARDED_HEADERS);
+        if route == Route::Upload {
+            return self.forward_upload(to, request, body, blame).await;
+        }
         let request = request.body(body).map_err(|e| PeerError::Connection(e.to_string()))?;
-        let head = (route != Route::Upload).then_some(self.timing.head);
-        match self.send_judged(to, request, head, blame).await {
+        self.answered(to, route, self.send_judged(to, request, Some(self.timing.head), blame).await)
+    }
+
+    /// Forward an upload: its answer comes once its body has arrived, so the
+    /// wait for its head starts when the body ends here. A home answers once
+    /// it has extracted the last bytes and its copies have committed, within
+    /// [`Timing::commit_wait`]; it is given that and a head timeout more. A
+    /// node that takes the body and never answers fails the forward then,
+    /// held against it, as any request it does not answer is.
+    async fn forward_upload(
+        &self,
+        to: &str,
+        request: axum::http::request::Builder,
+        body: Body,
+        blame: impl FnOnce() -> bool,
+    ) -> Result<Response, PeerError> {
+        let ended = CancellationToken::new();
+        let ending = ended.clone();
+        let body = Body::from_stream(futures_util::StreamExt::chain(
+            body.into_data_stream(),
+            futures_util::stream::iter(std::iter::from_fn(move || {
+                ending.cancel();
+                None::<Result<axum::body::Bytes, axum::Error>>
+            })),
+        ));
+        let request = request.body(body).map_err(|e| PeerError::Connection(e.to_string()))?;
+        let wait = self.timing.commit_wait + self.timing.head;
+        let answer_by = async {
+            ended.cancelled().await;
+            tokio::time::sleep(wait).await;
+        };
+        let sent = tokio::select! {
+            sent = self.send_judged(to, request, None, blame) => sent,
+            () = answer_by => {
+                self.health.failed(to);
+                self.count_failure("connection");
+                Err(PeerError::Connection(format!(
+                    "no answer within {}s of the body's end",
+                    wait.as_secs()
+                )))
+            }
+        };
+        self.answered(to, Route::Upload, sent)
+    }
+
+    /// Count a forward's outcome, and log one that failed.
+    fn answered(
+        &self,
+        to: &str,
+        route: Route,
+        sent: Result<Response, PeerError>,
+    ) -> Result<Response, PeerError> {
+        match sent {
             Ok(response) => {
                 let refused = response.status() == StatusCode::MISDIRECTED_REQUEST;
                 self.count_forward(route, if refused { "refused" } else { "answered" });

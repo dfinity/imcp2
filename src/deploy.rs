@@ -357,6 +357,12 @@ impl Deploys {
     /// then), once; a second fleet is ignored. Every endpoint of the process
     /// shares it, as it shares this state.
     pub fn join_fleet(&self, fleet: Arc<Fleet>) {
+        // Claimed first: a second fleet is turned away before it is given
+        // the store or the calls, which stay the first one's.
+        if self.fleet.set(fleet.clone()).is_err() {
+            tracing::warn!("this process deploys in a fleet already: a second one is ignored");
+            return;
+        }
         self.uploads.name_node(fleet.own());
         fleet.attach(self.uploads.clone());
         // A peer relaying a call that runs here stops it over the peer
@@ -366,7 +372,6 @@ impl Deploys {
         fleet.stop_calls_with(Arc::new(move |session: &str, request: &str, by_client: bool| {
             stop_named(&in_flight, session, request, !by_client)
         }));
-        let _ = self.fleet.set(fleet);
     }
 
     /// The fleet this process deploys in, if it is in one.
@@ -531,6 +536,11 @@ pub(crate) struct DeployMcp {
     /// the dispatch has already held the body to. A cap of its own here
     /// would be a second, lower limit on every call, deploy or not.
     max_request_body: usize,
+    /// The `Host` and `Origin` allow-lists of the endpoint's transport, which
+    /// the dispatch applies before it routes a hop anywhere: a forward
+    /// carries neither header to the node it goes to.
+    allowed_hosts: Vec<String>,
+    allowed_origins: Vec<String>,
 }
 
 /// The deploy calls whose response is still being sent, each by the session
@@ -593,6 +603,8 @@ impl McpServer {
                 transport,
             )
         };
+        let (allowed_hosts, allowed_origins) =
+            (transport.allowed_hosts.clone(), transport.allowed_origins.clone());
         let mcp = Arc::new(DeployMcp {
             json: service(transport.clone().with_json_response(true)),
             sse: service(transport.with_json_response(false)),
@@ -604,6 +616,8 @@ impl McpServer {
             fleet: deploys.fleet().cloned(),
             mcp_path: self.mcp_path.clone(),
             max_request_body: self.max_request_body,
+            allowed_hosts,
+            allowed_origins,
         });
         (
             Router::new().fallback(dispatch).with_state(mcp.clone()),
@@ -661,6 +675,15 @@ async fn dispatch(State(mcp): State<Arc<DeployMcp>>, request: Request) -> Respon
     let post = parts.method == Method::POST;
     let hop = if post { hop_of(&bytes) } else { Hop::Other };
     let from_peer = parts.extensions.get::<PeerIdentity>().is_some();
+    // A request the transport would turn away for its `Host` or `Origin` is
+    // handed to it here, and goes no further: neither header reaches the
+    // node a hop is forwarded to (whose listener puts the public host
+    // back), and a cancellation would otherwise act before the transport
+    // looked.
+    if !from_peer && !rebinding::admits(&parts, &mcp.allowed_hosts, &mcp.allowed_origins) {
+        let session = parts.extensions.get::<auth::AuthedSession>().map(|s| s.session_id.clone());
+        return serve_here(&mcp, parts, bytes, false, session).await;
+    }
     if from_peer && hop == Hop::Other {
         return (StatusCode::FORBIDDEN, "the peer listener serves the deploy hops alone")
             .into_response();
@@ -1380,6 +1403,103 @@ async fn upload(State(mcp): State<Arc<DeployMcp>>, request: Request) -> Response
         Err(e @ ReceiveError::Stopping) => {
             (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response()
         }
+    }
+}
+
+/// The transport's DNS-rebinding check (rmcp's `validate_dns_rebinding_headers`,
+/// `streamable_http_server/tower.rs`), applied by the dispatch before a hop
+/// leaves this node. It follows the transport's rules exactly, so that it
+/// admits nothing the transport would refuse; what it refuses, the transport
+/// is handed, and answers as it always does.
+mod rebinding {
+    use axum::http::{header, request::Parts, uri::Authority, Uri};
+
+    /// A host and port, as the transport compares them.
+    #[derive(PartialEq)]
+    struct Authorized {
+        host: String,
+        port: Option<u16>,
+    }
+
+    fn normalized(host: &str, port: Option<u16>) -> Authorized {
+        Authorized { host: host.trim_matches('[').trim_matches(']').to_ascii_lowercase(), port }
+    }
+
+    /// The request's `Host` (or the URI's authority), as the transport reads
+    /// it; `None` when it would refuse it as malformed or missing.
+    fn host_of(uri: &Uri, parts: &Parts) -> Option<Authorized> {
+        if let Some(host) = parts.headers.get(header::HOST) {
+            let authority = Authority::try_from(host.to_str().ok()?).ok()?;
+            return Some(normalized(authority.host(), authority.port_u16()));
+        }
+        let authority = uri.authority()?;
+        Some(normalized(authority.host(), authority.port_u16()))
+    }
+
+    fn host_allowed(host: &Authorized, allowed: &[String]) -> bool {
+        if allowed.is_empty() {
+            return true;
+        }
+        allowed.iter().filter_map(|entry| parse_allowed(entry)).any(|entry| {
+            entry.host == host.host && entry.port.is_none_or(|port| host.port == Some(port))
+        })
+    }
+
+    fn parse_allowed(entry: &str) -> Option<Authorized> {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            return None;
+        }
+        match Authority::try_from(entry) {
+            Ok(authority) => Some(normalized(authority.host(), authority.port_u16())),
+            Err(_) => Some(normalized(entry, None)),
+        }
+    }
+
+    /// An `Origin` as the transport compares it: `null`, or scheme, host
+    /// and port.
+    #[derive(PartialEq)]
+    enum Origin {
+        Null,
+        Tuple(String, String, Option<u16>),
+    }
+
+    fn parse_origin(value: &str) -> Option<Origin> {
+        let value = value.trim();
+        if value.is_empty() {
+            return None;
+        }
+        if value.eq_ignore_ascii_case("null") {
+            return Some(Origin::Null);
+        }
+        let uri = Uri::try_from(value).ok()?;
+        let scheme = uri.scheme_str()?.to_ascii_lowercase();
+        let authority = uri.authority()?;
+        let host = normalized(authority.host(), None).host;
+        Some(Origin::Tuple(scheme, host, authority.port_u16()))
+    }
+
+    fn origin_allowed(parts: &Parts, allowed: &[String]) -> bool {
+        if allowed.is_empty() {
+            return true;
+        }
+        let Some(origin) = parts.headers.get(header::ORIGIN) else { return true };
+        let Some(origin) = origin.to_str().ok().and_then(parse_origin) else { return false };
+        allowed.iter().filter_map(|entry| parse_origin(entry)).any(|entry| {
+            match (&entry, &origin) {
+                (Origin::Null, Origin::Null) => true,
+                (Origin::Tuple(s, h, p), Origin::Tuple(os, oh, op)) => {
+                    s == os && h == oh && (p.is_none() || p == op)
+                }
+                _ => false,
+            }
+        })
+    }
+
+    /// Whether the transport would admit `parts` by its `Host` and `Origin`.
+    pub(super) fn admits(parts: &Parts, hosts: &[String], origins: &[String]) -> bool {
+        host_of(&parts.uri, parts).is_some_and(|host| host_allowed(&host, hosts))
+            && origin_allowed(parts, origins)
     }
 }
 

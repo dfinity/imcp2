@@ -66,22 +66,18 @@ struct Open {
 pub(crate) struct PeerClient {
     peer: Peer,
     server_name: ServerName<'static>,
-    connector: TlsConnector,
     open: tokio::sync::Mutex<Option<Open>>,
 }
 
 impl PeerClient {
     pub(crate) fn new(peer: Peer, keys: &PeerKeys) -> Result<Self, rustls::Error> {
-        let config = keys.client_config(&peer.name)?;
+        // Each connection gets a configuration of its own (see `connect`);
+        // one is made here so that a configuration error shows at once.
+        keys.client_config(&peer.name)?;
         // The name only goes in the SNI: the server is checked by its key.
         let server_name = ServerName::try_from(peer.host.clone())
             .unwrap_or_else(|_| ServerName::try_from("peer.invalid").expect("a DNS name"));
-        Ok(Self {
-            peer,
-            server_name,
-            connector: TlsConnector::from(config),
-            open: tokio::sync::Mutex::new(None),
-        })
+        Ok(Self { peer, server_name, open: tokio::sync::Mutex::new(None) })
     }
 
     /// The `https://host:port` this peer is reached at, for request URIs.
@@ -137,10 +133,16 @@ impl PeerClient {
     }
 
     async fn connect(&self, keys: &PeerKeys, timing: &Timing) -> Result<Open, PeerError> {
-        // What the handshake presents, read the same way it reads it.
+        // The key this node presents, chosen once and held to for the
+        // handshake, however long the connect takes and whatever the key
+        // checks become meanwhile: the connection is dropped once that kid
+        // is retired, so it must be the kid the peer saw.
         let own_kid = keys
             .presented_kid()
             .ok_or_else(|| PeerError::Handshake("no key to present: no key checks yet".into()))?;
+        let config = keys
+            .client_config_presenting(&self.peer.name, own_kid)
+            .map_err(|e| PeerError::Handshake(e.to_string()))?;
         let address = (self.peer.host.as_str(), self.peer.port);
         let tcp = tokio::time::timeout(timing.connect, TcpStream::connect(address))
             .await
@@ -149,7 +151,7 @@ impl PeerClient {
         let _ = tcp.set_nodelay(true);
         let tls = tokio::time::timeout(
             timing.connect,
-            self.connector.connect(self.server_name.clone(), tcp),
+            TlsConnector::from(config).connect(self.server_name.clone(), tcp),
         )
         .await
         .map_err(|_| PeerError::Handshake("timed out".into()))?

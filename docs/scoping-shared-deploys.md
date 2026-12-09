@@ -280,7 +280,10 @@ Keys follow the keyring's kids:
   gets 403. A deploy the node does not hold gets 410, and one it holds but may not deploy now
   gets 421 with the reason (§7.4).
 - **`Host`.** The transport checks the `Host` (or HTTP/2 `:authority`) against the public URL,
-  and a forward is addressed to the peer, so the listener puts the public host back.
+  and a forward is addressed to the peer, so the listener puts the public host back. The node a
+  hop first reaches applies the transport's own `Host` and `Origin` check before it routes the
+  hop, so a request the transport would refuse is refused there, and goes nowhere; a
+  cancellation under such a `Host` stops nothing.
 - **Keepalive.** Both sides of a peer connection send HTTP/2 pings every 10 s, and close the
   connection after 10 s without an answer. So a node cut off from the peer that forwarded a
   request to it sees that request's client go within 20 s. The fence of §7.4 counts on that.
@@ -292,9 +295,11 @@ Keys follow the keyring's kids:
 ## 6. Forwarding mechanics
 
 - **Request.**
-  - Same method and path; the headers that matter (`Authorization`, `x-deploy-upload-ticket`,
-    `Content-Type`, `Content-Length`, `Accept`, `User-Agent`, the MCP protocol headers). The
-    calling node is known by its key, so no `X-Forwarded-For` is added.
+  - Same method; the endpoint itself for an MCP hop (the router takes any sub-path for it, the
+    peer listener the mount alone), the upload path for an upload. The headers that matter
+    (`Authorization`, `x-deploy-upload-ticket`, `Content-Type`, `Content-Length`, `Accept`,
+    `User-Agent`, the MCP protocol headers). The calling node is known by its key, so no
+    `X-Forwarded-For` is added.
   - Hop-by-hop headers are dropped.
 - **Bodies.**
   - Hop 2's archive is streamed through as it arrives, never buffered.
@@ -308,7 +313,9 @@ Keys follow the keyring's kids:
     The home's `cancel_on_drop` (`src/deploy.rs:679`) then fires `ClientGone`
     (`deploy/mod.rs:126`) exactly as for a local client.
 - **Client.** hyper's HTTP/2 client, over tokio-rustls with the configuration of §5.3, one
-  connection per peer, opened again when it closes or the peer's kid is no longer accepted.
+  connection per peer, opened again when it closes or either side's kid is no longer accepted.
+  Each handshake presents the kid chosen as it began, so the client knows which of its keys a
+  connection stands on.
   Not reqwest: its HTTP/2 feature would switch the IC client to HTTP/2 as well. HTTP/2 is
   enabled in hyper alone, so the public listener (`axum::serve`, through hyper-util) stays on
   HTTP/1.1.
@@ -316,7 +323,8 @@ Keys follow the keyring's kids:
   - The TCP connect, then the TLS handshake, must each finish within 2 s.
   - A forwarded mint, deploy or cancellation waits at most 15 s for its response head; an
     upload's head comes once its body has arrived, bounded by the upload's own limits
-    (`UPLOAD_IDLE`, 30 s idle; `UPLOAD_TIME`, 10 min in all).
+    (`UPLOAD_IDLE`, 30 s idle; `UPLOAD_TIME`, 10 min in all), and then within the commit wait
+    and a head timeout (25 s) of the body's end.
   - A holder's refusal (421) must arrive whole within 5 s of its head, and its reading gives way
     to a cancellation of the call and to the drain deadline below.
   - Otherwise a forward runs as long as the request it carries: a deploy is bounded by its own
@@ -662,7 +670,12 @@ These are independent of routing, and needed for the sizes in question either wa
   - a cancellation reaches a node marked down;
   - an upload named as its home stops is handed back, and a copy deploys it at once;
   - a stopping node commits no copy;
-  - a restarted home runs no second deploy of a session a copy runs.
+  - a restarted home runs no second deploy of a session a copy runs;
+  - a hop under a `Host` the transport refuses goes nowhere, and a cancellation under one stops
+    nothing;
+  - a hop sent to a sub-path of the endpoint reaches the home;
+  - a home that takes a forwarded upload and never answers fails the forward;
+  - a second fleet is turned away whole.
 - **Not covered by a test:** a copy that arrives different (nothing in process makes one), and
   the keep-alive timing on a real partition.
 - **The existing suites stay green with the settings unset** (no behaviour change).

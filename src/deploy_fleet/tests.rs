@@ -1341,3 +1341,135 @@ async fn a_restarted_home_runs_no_second_deploy_of_a_session_a_copy_runs() {
     let verdict = f.fleets[rank[0]].verdict(&second, &session.sid).await;
     assert_eq!(verdict, copies::Verdict::Serve, "free once the copy's deploy ended");
 }
+
+// ---- Sixth review ----------------------------------------------------------
+
+impl Fleets {
+    /// A JSON-RPC call for `session` to `path`, with `Host: host`.
+    fn call_at(&self, path: &str, host: &str, session: &Session, message: Value) -> Request<Body> {
+        Request::post(path)
+            .header(header::HOST, host)
+            .header(header::AUTHORIZATION, format!("Bearer {}", session.token))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .body(Body::from(message.to_string()))
+            .unwrap()
+    }
+}
+
+/// `tools/call` of `name` with `arguments`, as JSON-RPC.
+fn tool_call(name: &str, arguments: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": { "name": name, "arguments": arguments } })
+}
+
+// A hop whose `Host` the transport refuses is refused where it lands, as the
+// transport refuses it, and goes nowhere: a forward carries no `Host`, and
+// the peer listener puts the public one back. A cancellation under such a
+// `Host` stops nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hop_under_a_host_the_transport_refuses_goes_nowhere() {
+    let (_silent, ic_url) = silent_ic();
+    let f = Fleets::calling("1", Some(ic_url)).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let upload_id = f.uploaded(others[0], &session).await;
+    let evil = "attacker.example";
+
+    let mint = tool_call("icp_deploy_upload", json!({}));
+    let resp = f.d.send(others[0], f.call_at(PROD.path, evil, &session, mint)).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "the mint is refused");
+    let deploy =
+        tool_call("icp_deploy", json!({ "bundle_upload": upload_id, "environment": "ic" }));
+    let resp = f.d.send(others[0], f.call_at(PROD.path, evil, &session, deploy)).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "the deploy is refused");
+    assert_eq!(f.running()[home], 0, "and never reached the home");
+
+    let running = f.d.send(home, f.deploy_request(&session, &upload_id));
+    let running = tokio::spawn(async move { text(running.await).await });
+    f.until_running(home, 1, "the deploy runs at the home").await;
+    let cancel = json!({
+        "jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": { "requestId": 7, "reason": "not from here" },
+    });
+    for node in [home, others[1]] {
+        let resp = f.d.send(node, f.call_at(PROD.path, evil, &session, cancel.clone())).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(f.running()[home], 1, "the deploy goes on");
+    running.abort();
+}
+
+// A hop sent to a sub-path of the endpoint, which the router serves as the
+// endpoint, is forwarded to the endpoint itself: it is served at the home,
+// as it would be here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hop_sent_to_a_sub_path_reaches_the_home() {
+    let f = Fleets::new("1").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let sub = format!("{}/rpc", PROD.path);
+
+    let mint = tool_call("icp_deploy_upload", json!({}));
+    let answer = json(f.d.send(others[0], f.call_at(&sub, HOST, &session, mint)).await).await;
+    let ticket = answer["result"]["structuredContent"]["ticket"].as_str().expect("a ticket");
+    assert!(ticket.starts_with(&format!("{}.", name(home))), "minted at the home: {ticket}");
+    let resp = f.put(others[1], ticket, bundle()).await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let upload_id = json(resp).await["upload_id"].as_str().unwrap().to_string();
+
+    let deploy =
+        tool_call("icp_deploy", json!({ "bundle_upload": upload_id, "environment": "ic" }));
+    let answer = text(f.d.send(others[1], f.call_at(&sub, HOST, &session, deploy)).await).await;
+    let result = result_of(&answer);
+    assert!(result.contains("mcp_prepare_delegation"), "it ran at the home: {answer}");
+    assert_eq!(f.held(), vec![0; NODES], "the deploy took the upload");
+}
+
+// A home that takes a forwarded upload's body and never answers fails the
+// forward once its time after the body's end has passed: the client is told
+// to upload again, not left waiting.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_home_that_takes_an_upload_and_never_answers_fails_the_forward() {
+    let (commit_wait, head) = (Duration::from_secs(1), Duration::from_secs(2));
+    let mut f = Fleets::with("1", None, Timing { commit_wait, head, ..timing() }).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let ticket = f.mint(others[0], &session).await;
+    f.serve_through(home, |request, next: axum::middleware::Next| async move {
+        let upload = request.method() == axum::http::Method::PUT
+            && request.uri().path().ends_with(crate::deploy::UPLOAD_PATH);
+        if !upload {
+            return next.run(request).await;
+        }
+        let _ = axum::body::to_bytes(request.into_body(), usize::MAX).await;
+        std::future::pending::<Response>().await
+    })
+    .await;
+
+    let resp = tokio::time::timeout(Duration::from_secs(15), f.put(others[0], &ticket, bundle()))
+        .await
+        .expect("the forward gave up");
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = text(resp).await;
+    assert!(body.contains("upload again"), "{body}");
+}
+
+// A second fleet is turned away whole: the process's store and calls stay
+// the first fleet's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_fleet_is_turned_away_whole() {
+    let mut f = Fleets::new("3").await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let listen = listener.local_addr().unwrap().to_string();
+    let config = FleetConfig::parse(&f.peers, &name(0), &listen, Some(&f.copies)).unwrap();
+    let node = &mut f.d.nodes[0];
+    let keys = node.shared.peer_keys(&config.own, &config.names()).unwrap();
+    let second = Fleet::with_keys(config, keys, PUBLIC_URL, f.timing.clone()).unwrap();
+    node.server.deploys().join_fleet(second.clone());
+    let kept = node.server.deploys().fleet().expect("a fleet");
+    assert!(Arc::ptr_eq(kept, &f.fleets[0]), "the first fleet is kept");
+    assert!(second.store().is_none(), "the second is given no store");
+    assert!(second.call_stopper.get().is_none(), "nor the calls");
+}

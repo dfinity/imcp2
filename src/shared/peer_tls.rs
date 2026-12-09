@@ -176,7 +176,11 @@ impl PeerKeys {
     /// The key this node presents: its own under its sealing kid. `None` until
     /// the key checks are known and one of its kids is verified.
     fn presented(&self) -> Option<Arc<CertifiedKey>> {
-        let kid = self.0.keys.sealing_kid(self.list().as_deref())?;
+        self.own_key(self.presented_kid()?)
+    }
+
+    /// This node's key under `kid`.
+    fn own_key(&self, kid: u8) -> Option<Arc<CertifiedKey>> {
         self.0
             .nodes
             .iter()
@@ -203,8 +207,29 @@ impl PeerKeys {
         self.still_accepted(node.kid).then(|| (node.name.clone(), node.kid))
     }
 
-    /// The configuration of a connection to node `target`.
+    /// The configuration of a connection to node `target`, presenting the
+    /// key [`Self::presented`] names when the handshake asks.
     pub(crate) fn client_config(&self, target: &str) -> Result<Arc<ClientConfig>, Error> {
+        self.client_config_with(target, Arc::new(Presents(self.clone())))
+    }
+
+    /// The configuration of one connection to node `target`, presenting this
+    /// node's key under `kid` whatever the key checks say by the time the
+    /// handshake asks: the client then knows which of its keys the
+    /// connection stands on, and drops it once that kid is retired.
+    pub(crate) fn client_config_presenting(
+        &self,
+        target: &str,
+        kid: u8,
+    ) -> Result<Arc<ClientConfig>, Error> {
+        self.client_config_with(target, Arc::new(PresentsKid(self.clone(), kid)))
+    }
+
+    fn client_config_with(
+        &self,
+        target: &str,
+        presents: Arc<dyn ResolvesClientCert>,
+    ) -> Result<Arc<ClientConfig>, Error> {
         let mut config = ClientConfig::builder_with_provider(PROVIDER.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .dangerous()
@@ -212,7 +237,7 @@ impl PeerKeys {
                 keys: self.clone(),
                 target: target.to_string(),
             }))
-            .with_client_cert_resolver(Arc::new(Presents(self.clone())));
+            .with_client_cert_resolver(presents);
         config.alpn_protocols = vec![ALPN_H2.to_vec()];
         config.resumption = Resumption::disabled();
         Ok(Arc::new(config))
@@ -262,6 +287,24 @@ struct Presents(PeerKeys);
 impl ResolvesClientCert for Presents {
     fn resolve(&self, _: &[&[u8]], _: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
         self.0.presented()
+    }
+
+    fn only_raw_public_keys(&self) -> bool {
+        true
+    }
+
+    fn has_certs(&self) -> bool {
+        true
+    }
+}
+
+/// Presents this node's key under one kid, on the client side.
+#[derive(Debug)]
+struct PresentsKid(PeerKeys, u8);
+
+impl ResolvesClientCert for PresentsKid {
+    fn resolve(&self, _: &[&[u8]], _: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
+        self.0.own_key(self.1)
     }
 
     fn only_raw_public_keys(&self) -> bool {
@@ -529,6 +572,46 @@ mod tests {
                 assert!(!seen.contains(&subkey.to_vec()), "apart from the sealing subkeys");
             }
         }
+    }
+
+    /// The node and kid of the key `client` presents to `server` under
+    /// `config`.
+    async fn presented_under(
+        config: Arc<ClientConfig>,
+        server: &Node,
+    ) -> Result<(String, u8), String> {
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let acceptor = TlsAcceptor::from(server.keys.server_config().expect("server config"));
+        let serving = tokio::spawn(async move {
+            let mut tls = acceptor.accept(far).await.map_err(|e| e.to_string())?;
+            let spki = tls.get_ref().1.peer_certificates().expect("a client key")[0].to_vec();
+            let mut byte = [0u8; 1];
+            tls.read_exact(&mut byte).await.map_err(|e| e.to_string())?;
+            Ok::<_, String>(spki)
+        });
+        let name = ServerName::try_from("peer.test").expect("name");
+        let mut tls =
+            TlsConnector::from(config).connect(name, near).await.map_err(|e| e.to_string())?;
+        tls.write_all(b"x").await.map_err(|e| e.to_string())?;
+        tls.flush().await.map_err(|e| e.to_string())?;
+        let spki = serving.await.expect("the server task")?;
+        server.keys.identify(&spki).ok_or_else(|| "the server cannot name the client".into())
+    }
+
+    // A connection's configuration presents the kid it was made for, though
+    // the key checks now name another: the client knows which of its keys
+    // the connection stands on.
+    #[tokio::test]
+    async fn a_connection_presents_the_kid_it_was_made_for() {
+        let keyring = keys();
+        let both = || Some(checks(&keyring, &[1, 2], &[]));
+        let a = Node::new(&keyring, "node-a", both());
+        let b = Node::new(&keyring, "node-b", both());
+        assert_eq!(a.keys.presented_kid(), Some(1), "the checks name kid 1 now");
+        let frozen = a.keys.client_config_presenting("node-b", 2).expect("config");
+        assert_eq!(presented_under(frozen, &b).await, Ok(("node-a".into(), 2)));
+        let live = a.keys.client_config("node-b").expect("config");
+        assert_eq!(presented_under(live, &b).await, Ok(("node-a".into(), 1)));
     }
 
     #[tokio::test]
