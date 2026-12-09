@@ -56,6 +56,10 @@ pub(crate) const PEER_PATH_PREFIX: &str = "/peer/v1/";
 /// The label the rendezvous scores start with.
 const HOME_LABEL: &[u8] = b"imcp2/deploy-home/v1\0";
 
+/// The most of an upload's answer a relay reads: a short JSON body (the id,
+/// the copies) or a short refusal.
+const ANSWER_LIMIT: usize = 64 * 1024;
+
 /// The headers a forward carries: what the transport, the bearer gate and the
 /// upload route read. Everything else, hop-by-hop headers and `Host` among
 /// them, stays behind.
@@ -462,8 +466,22 @@ impl Fleet {
         };
         let total = self.timing.upload_time + wait;
         let mut held = true;
+        // The answer is a small JSON body, read whole within these deadlines:
+        // a node that sends its head and stalls the rest is given up on as
+        // one that sends nothing is, and the relay's own stop covers it too.
+        let answered = async {
+            let response = self.send_judged(to, request, None, || {
+                held = blame();
+                held
+            });
+            let (parts, body) = response.await?.into_parts();
+            match axum::body::to_bytes(body, ANSWER_LIMIT).await {
+                Ok(bytes) => Ok(Response::from_parts(parts, Body::from(bytes))),
+                Err(e) => Err(self.unanswered(to, format!("its answer broke off: {e}"))),
+            }
+        };
         let sent = tokio::select! {
-            sent = self.send_judged(to, request, None, || { held = blame(); held }) => sent,
+            sent = answered => sent,
             () = answer_by => Err(self.unanswered(to, format!(
                 "no answer within {}s of the body's end",
                 wait.as_secs()

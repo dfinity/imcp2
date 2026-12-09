@@ -334,9 +334,10 @@ Keys follow the keyring's kids:
     node that stops taking the body (flow control then stops the relay reading it, and the body
     never ends) fails the forward once no byte has gone to it for `UPLOAD_IDLE` and a head
     timeout (45 s), and the whole forward fails after `UPLOAD_TIME` and the answer's wait. A
-    client that stops sending is the node's to give up on, at its own idle limit. A forward that
-    fails because the client's own body failed is held against no peer, nor counted or warned of
-    as one.
+    client that stops sending is the node's to give up on, at its own idle limit. The upload's
+    answer, a short JSON body, is read whole within the same deadlines: a node that sends its head
+    and stalls the rest is given up on as one that sends nothing. A forward that fails because the
+    client's own body failed is held against no peer, nor counted or warned of as one.
   - A holder's refusal (421) must arrive whole within 5 s of its head, and its reading gives way
     to a cancellation of the call and to the drain deadline below.
   - Otherwise a forward runs as long as the request it carries: a deploy is bounded by its own
@@ -358,7 +359,8 @@ Keys follow the keyring's kids:
   holders that never answer cannot hold the drain. An upload the node is forwarding is given up
   as it stops, as one it receives is. A stopping node mints no ticket, for itself or a peer: the
   mint goes to the next node, and the nodes it asks share that 25 s deadline, so that peers which
-  never answer cannot hold the drain. A node's peer listener, stopping, lets the streams it
+  never answer cannot hold the drain; the deadline holds over a mint's answer body too, as over a
+  relayed deploy's. A node's peer listener, stopping, lets the streams it
   carries finish (bounded) before the MCP services behind it are shut down.
 
 ## 7. Copies of each upload
@@ -459,7 +461,9 @@ uploaded the bundle again.
 (§6):
 - A holder that does not hold the upload answers **410 Gone**, and one that holds it but will
   not deploy it now answers **421 Misdirected Request** with its reason, before it streams
-  anything; either way the next one is tried.
+  anything; either way the next one is tried. A copy not committed yet is refused (421), not
+  passed over as absent: passed over, the last holder would hand the call to the deploy tool,
+  which takes what it holds by then without the fence, should the commit land meanwhile.
 - When none takes it, the client gets the last reason: "retry in N seconds", or "no such upload;
   upload again".
 
@@ -708,7 +712,10 @@ These are independent of routing, and needed for the sizes in question either wa
   - a copy whose commit goes unconfirmed is left out of every kept copy's holders, so the next
     copy deploys at once once the home stops, and the failed commit is counted;
   - a late `taken` for the same upload hides no run of it;
-  - a holder that gives no usable answer is said so, not waited out as unreachable.
+  - a holder that gives no usable answer is said so, not waited out as unreachable;
+  - a node that stalls an upload's answer body is given up on, and a stalled mint answer cannot
+    hold a stopping relay;
+  - a copy not committed yet is refused, not passed over.
 - **Not covered by a test:** a copy that arrives different (nothing in process makes one), and
   the keep-alive timing on a real partition.
 - **The existing suites stay green with the settings unset** (no behaviour change).

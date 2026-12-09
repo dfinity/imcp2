@@ -776,7 +776,7 @@ async fn mint_at_home(
         match forwarded {
             // Stopping there: the next node mints.
             Ok(response) if response.status() == StatusCode::MISDIRECTED_REQUEST => {}
-            Ok(response) => return response,
+            Ok(response) => return until_cut(response, cut),
             Err(_) => {}
         }
     }
@@ -1024,6 +1024,17 @@ fn relayed(
         |(mut data, guard)| async move { data.next().await.map(|item| (item, (data, guard))) },
     );
     Response::from_parts(parts, Body::from_stream(stream))
+}
+
+/// `response`, its body ended once `cut` (the drain deadline) fires: a peer
+/// that sends the head and then stalls the body cannot hold the drain past
+/// it, as [`relayed`] does for a deploy's answer.
+fn until_cut(
+    response: Response,
+    cut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+) -> Response {
+    let (parts, body) = response.into_parts();
+    Response::from_parts(parts, Body::from_stream(body.into_data_stream().take_until(cut)))
 }
 
 /// The reason the 421 of holder `name` gives, as its text: the whole of it

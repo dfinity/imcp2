@@ -483,8 +483,15 @@ impl Fleet {
                 None => Verdict::Serve,
             };
         };
+        // Not committed yet: refused, not passed over as absent. Passed over,
+        // a last holder would hand the call to the deploy tool, which takes
+        // whatever it holds by then, without the fence, should the commit
+        // land in between.
         if view.pending {
-            return Verdict::NotHere;
+            return Verdict::Refuse(format!(
+                "its copy on {} is not committed yet; retry in a few seconds",
+                self.own()
+            ));
         }
         let rank = view.holders.iter().position(|h| h == self.own()).unwrap_or(0);
         let mut asked: Vec<&str> = view.holders[..rank]

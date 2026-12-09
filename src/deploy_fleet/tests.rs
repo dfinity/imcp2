@@ -1701,3 +1701,122 @@ async fn a_holder_that_gives_no_usable_answer_is_said_so() {
     let line = r#"imcp2_deploy_failover_total{outcome="unusable"} 1"#;
     assert!(text.contains(line), "{line}:\n{text}");
 }
+
+// ---- Ninth review ----------------------------------------------------------
+
+/// `response` with its body replaced by one that never ends.
+fn stalled_body(response: Response) -> Response {
+    let (mut parts, _) = response.into_parts();
+    parts.headers.remove(header::CONTENT_LENGTH);
+    let stalled = futures_util::stream::pending::<Result<axum::body::Bytes, std::io::Error>>();
+    Response::from_parts(parts, Body::from_stream(stalled))
+}
+
+// A node that sends an upload's answer head and then stalls its body is
+// given up on within the answer's wait, as one that sends nothing is: the
+// relay answers, and holds it against the node.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_stalls_an_uploads_answer_body_is_given_up_on() {
+    let (commit_wait, head) = (Duration::from_secs(1), Duration::from_secs(1));
+    let mut f = Fleets::with("1", None, Timing { commit_wait, head, ..timing() }).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let ticket = f.mint(others[0], &session).await;
+    f.serve_through(home, |request, next: axum::middleware::Next| async move {
+        let upload = request.method() == axum::http::Method::PUT
+            && request.uri().path().ends_with(crate::deploy::UPLOAD_PATH);
+        let response = next.run(request).await;
+        if upload {
+            stalled_body(response)
+        } else {
+            response
+        }
+    })
+    .await;
+
+    let answered = async {
+        let resp = f.put(others[0], &ticket, bundle()).await;
+        (resp.status(), text(resp).await)
+    };
+    let (status, body) =
+        tokio::time::timeout(Duration::from_secs(8), answered).await.expect("the relay answered");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(f.fleets[others[0]].is_down(&name(home)), "the node is held to it");
+}
+
+// A mint whose answer head came but whose body stalls is cut off at the
+// relay's drain deadline once the relay is stopping, as a relayed deploy's
+// answer is: it cannot hold the drain.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_mint_answer_cannot_hold_a_stopping_relay() {
+    let drain = Duration::from_secs(1);
+    let mut f = Fleets::with("1", None, Timing { drain, ..timing() }).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    f.serve_through(home, |request, next: axum::middleware::Next| async move {
+        let hop = is_forwarded_hop(&request);
+        let response = next.run(request).await;
+        if hop {
+            stalled_body(response)
+        } else {
+            response
+        }
+    })
+    .await;
+
+    let resp = f.d.send(others[0], f.mint_request(&session)).await;
+    let reading = tokio::spawn(text(resp));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    f.d.nodes[others[0]].server.deploys().stop();
+    tokio::time::timeout(Duration::from_secs(5), reading)
+        .await
+        .expect("the answer ends within the drain")
+        .unwrap();
+}
+
+// A copy not committed yet is refused, not passed over as absent: a deploy
+// that reaches it as the last holder is not handed to the deploy tool, which
+// would take the copy without the fence should the commit land meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pending_copy_is_refused_not_passed_over() {
+    let commit_wait = Duration::from_secs(3);
+    let mut f = Fleets::with("2", None, Timing { commit_wait, ..timing() }).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    // The copy's key is noted as it arrives, and its commit held back, so
+    // the copy stays pending a while.
+    let seen = Arc::new(std::sync::Mutex::new(None::<String>));
+    let noting = seen.clone();
+    f.serve_through(rank[1], move |request, next: axum::middleware::Next| {
+        let noting = noting.clone();
+        async move {
+            let path = request.uri().path().to_string();
+            if is_copy_put(&request) {
+                let key = path.trim_start_matches("/peer/v1/replicas/").to_string();
+                *noting.lock().unwrap() = Some(key);
+            } else if request.method() == axum::http::Method::POST && path.ends_with("/commit") {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            next.run(request).await
+        }
+    })
+    .await;
+    let ticket = f.mint(rank[3], &session).await;
+    let uploading = f.d.send(rank[3], f.put_request(&ticket, bundle()));
+    let uploading = tokio::spawn(async move { uploading.await.status() });
+
+    let store = f.fleets[rank[1]].store().unwrap().clone();
+    let started = std::time::Instant::now();
+    let key = loop {
+        let key = seen.lock().unwrap().clone();
+        if let Some(key) = key.filter(|key| store.state_of(key) == HolderState::Pending) {
+            break key;
+        }
+        assert!(started.elapsed() < Duration::from_secs(5), "the copy arrives, pending");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let verdict = f.fleets[rank[1]].verdict(&key, &session.sid).await;
+    let copies::Verdict::Refuse(why) = verdict else { panic!("{verdict:?}") };
+    assert!(why.contains("not committed yet"), "{why}");
+    assert_eq!(uploading.await.unwrap(), StatusCode::CREATED);
+}
