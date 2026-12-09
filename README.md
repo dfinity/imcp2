@@ -1552,10 +1552,18 @@ shared.register_metrics(&registry)?;            // once per process
 
 let server = McpServer::with_shared_sessions(config, &shared)?; // not McpServer::new
 server.spawn_session_reaper();                  // also starts the engine's sync loop, once
-// ... nest and merge the routers exactly as for McpServer::new; then, after draining:
+// ... nest and merge the routers, and stop, exactly as for McpServer::new: on the
+// shutdown signal, server.deploys().stop() before the drain. Then, after draining:
+let (_all_ended, _) = tokio::join!(
+    server.deploys().stopped(),                       // the bounded wait for deploys
+    tokio::time::timeout(flush_limit, shared.flush()), // pending activity reports
+);
 server.shutdown();
-shared.flush().await;                           // send pending activity reports
 ```
+
+Bound the flush (the bundled binary gives it 5 s) and run it beside the deploys' wait,
+not after it: a canister that does not answer must not hold the stop past what the
+service manager allows, and one wait after the other might not fit.
 
 - **One engine, many servers.** A `sibling` of a sharing server (beta II beside
   production, say) shares through the same `SharedSessions`; each server is its own

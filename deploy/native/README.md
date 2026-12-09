@@ -424,11 +424,12 @@ shred -u keys.txt node.pem   # or however the copies got onto the box
 `deploy.sh` checks both before it ships anything (each must be a regular file,
 owned by root, mode `600`, not empty) and stops with these instructions otherwise,
 leaving the host as it was. That check cannot see inside them, so the deploy then
-ships the new binary **beside** the running one, as `/opt/imcp2/imcp2.new`, logging
-its digest (`>> shipping binary (sha256 …)`), and runs it as root on these two
-files with the variables the drop-in sets. Root never runs `imcp2.new` itself:
-`/opt/imcp2` belongs to the deploy user, which is also the user the service runs
-as, so a compromised service could swap the file. The deploy copies it as root
+ships the new binary **beside** the running one, as `/opt/imcp2/imcp2.new.XXXXXXXX`
+(a name of this run's own, from `mktemp`, so an overlapping deploy cannot replace
+it), logging its digest (`>> shipping binary (sha256 …)`), and runs it as root on
+these two files with the variables the drop-in sets. Root never runs the staged
+file itself: `/opt/imcp2` belongs to the deploy user, which is also the user the
+service runs as, so a compromised service could swap the file. The deploy copies it as root
 into a directory it makes for this run (`/usr/local/libexec/imcp2-check.XXXXXXXX`,
 root's, mode `700`, so an overlapping deploy cannot replace the copy), checks the
 copy's digest against the shipped one, runs the check from there, and removes the
@@ -470,7 +471,9 @@ whether `/ready/shared` answers 200 within 30 s (`shared sessions: /ready/shared
 not on the allow-list, key check not published, first sync pending) is one the load
 balancer should skip: readiness steers upstream selection, it does not gate requests.
 A request that reaches the node anyway gets 503 on the shared paths while its
-identity is refused. With no verified kid it issues nothing new, but still serves
+identity is refused, except `/oauth/authorize`, which sends the client back with
+`error=temporarily_unavailable` (a 302), and shows a 503 page only when it cannot
+redirect. With no verified kid it issues nothing new, but still serves
 tokens that open under a key it holds and the canister has not retired; during the
 first sync it is served, tokens resolving through a replicated read of the canister
 (runbook 8.3).

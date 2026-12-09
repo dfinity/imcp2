@@ -1391,8 +1391,10 @@ can matter:
   consumption time, which is what the canister holds until a report raises it (`consume_code`
   records it as the first activity), so the node never judges a session younger than the canister
   does. Its first request there may ask for a prompt report even if another node reported it since:
-  that report was due anyway and is only sent sooner. The extra cost is at most one update call per
-  5 s per node, and only while touches are effective.
+  that report was due anyway and is only sent sooner. The extra cost is at most one flush per 5 s
+  per node, and only while touches are effective. A flush sends every report that is due, not only
+  the prompt one, so each can take up to 25 update calls like any other; the reports besides the
+  prompt one were due anyway, and prompting sends them sooner, in smaller batches.
 - **Bounded:** at most `TOUCH_CAP` (200 000) sessions, evicting the soonest-expiring 1% when full.
   Losing an entry loses at most one report.
 - **Feedback:** `TouchMap::mark_reported` records accepted batches, `TouchMap::drop_unknown` drops
@@ -1943,7 +1945,7 @@ sequenceDiagram
 |---|---|
 | Nothing (an internet client) | Without an MCP consent of its own at II, at most a free query: no paid call to the canister, and no write. Register and authorize make no call. Redeem reads the canister only after a locally verified II chain, rooted at a canister signature of the server's II canister (a chain rooted at any other key is refused before any call: X is public, so a hop to it proves nothing). That root shows only that some II anchor signed the chain, not consent to this connect: anyone with an ordinary II login for any dapp can root a chain there, and it costs at most one free `get_sessions_non_replicated` query and one `mcp_register_v2` update before II, the consent judge, refuses it (7, redeem step 4). `put_session` follows only II's yes. Token calls it only with a code that opens under the keyring and a matching PKCE verifier. `/mcp` calls it only for a token that opens under the keyring. |
 | A node identity (stolen PEM) | Cannot consume other users' codes (it lacks `code_proof`) or read S (it lacks the keyring). It can: flood `put_session` up to the caps, and at a cap under a lowered idle timeout make each put evict an idle session (those users sign in again, and purging its own records does not bring them back); read every record with its metadata (`get_sessions`, `list_changes`), sealed, so useless without the key but kept, and readable if that key ever leaks; report activity for any consumed record (`touch_sessions` does not check who opened it), which keeps sessions from the idle purge and from eviction until their grants expire; and spend the canister's cycles on updates. **Response:** remove it from `authorized`, then `admin_purge_sessions{opened_by}`, check the cycle balance; treat the records as copied (the leaked-key row) if the key may leak later. |
-| A lying query replica | Cannot remove anything (D4). It can delay removals by at most one replicated interval (5 min). It cannot inject a session: a positive answer must open under AEAD, be consumed, and match the token's `at_bind`. |
+| A lying query replica | Cannot remove anything (D4). It can delay removals by at most one replicated interval (5 min). It cannot inject a session: a positive answer must open under AEAD, be consumed, and match the token's `at_bind`. **Except after a snapshot load:** a resync forgets the node's final tombstones (6.3), and the restored feed holds nothing for a record created and removed between the snapshot and the load, so a replica that kept such a record can replay it under the new epoch, and no replicated read removes it. A token for it then works until its grant expires or II reports the grant gone; a record under a kid retired since is refused once the retirements are replayed (8.4, step 2). |
 | The key only | Nothing usable. A token needs `at_bind` and a code needs `code_proof`, both from S, and the canister checks the proof. It can still make a node pay: each forged code that passes its own PKCE costs one `consume_code` update (cached per code id, not rate-limited), and each forged token one replicated `get_sessions` (at most one per key per 30 s, and at most 10 000 keys per 30 s per node). |
 | The key + canister state (node operators of a standard subnet, controllers through a snapshot download, a leaked controller key) | Every S. This is the same trust model as the custom-domains certificates. The controller PEM lives in a protected GitHub environment with required reviewers. |
 | The key + a captured connect cookie (at most 10 min, `HttpOnly`, cleared at redeem) | That user's S. This follows from deterministic S, which redeem idempotency needs. **The cookie must never be logged** (load balancer, Caddy, request logs). |
@@ -1976,7 +1978,7 @@ replica, `a_stopped_canister_leaves_a_node_unavailable_not_broken` checks the fi
 | Canister down, stopped or frozen (upgrade windows included; a frozen canister rejects queries too) | ok | "retry" | 503 within 8 s | ok | 503 |
 | Node not authorized, or a fresh start while the canister is down | authorize → `temporarily_unavailable` | 503 | 503 | 503 | 503; not ready, so the load balancer skips the node |
 | Wrong key on this node (`Mismatch` for one kid) | seals under another Verified kid, else authorize → `temporarily_unavailable` | ok under another Verified kid, else 503 | a code under the mismatched kid: 503; others ok | a token under the mismatched kid: 503 (`kid_drift`), never 401; others ok | the same |
-| Lying query replica | | | | removals delayed up to 5 min; nothing removed early | positives AEAD- and binding-checked; negatives replicated |
+| Lying query replica | | | | removals delayed up to 5 min (after a snapshot load, a record created and removed since the snapshot can be replayed until its grant ends, 9.2); nothing removed early | positives AEAD- and binding-checked; negatives replicated |
 | Adopted cache full of active sessions | ok | ok | 503 | 503 if not adopted | 503 |
 | Store at capacity, default idle | ok | "retry" (`CapacityExceeded`) | ok | ok | ok |
 | Snapshot load | ok | ok | ok; a code stored before the load's detection → `invalid_grant` ("code expired") → new sign-in | ok after resync; a lost session, or one signed in after the snapshot (back unconsumed) → 401 → re-auth | same |
@@ -2210,12 +2212,13 @@ principal icp reports.
 - **The staging host.** `deploy-native.yml` passes the `staging` environment's
   `IMCP2_SHARED_CANISTER_ID` variable to `deploy.sh`. When it is set, `deploy.sh` checks before
   shipping that `/etc/imcp2/keys` and `/etc/imcp2/identity.pem` are regular, non-empty, root-owned
-  mode-600 files. It then ships the new binary beside the running one (`imcp2.new`), logging its
-  digest, and checks the files' contents with it: `imcp2 shared-config-check`, as root, with the
-  drop-in's three variables (6.10). Root runs a copy it took into a directory of the run's own
-  (`/usr/local/libexec/imcp2-check.XXXXXXXX`, from `mktemp`) and checked against the shipped
-  digest, never `imcp2.new`: `/opt/imcp2` belongs to the deploy user, the user the internet-facing
-  service runs as. A failed check stops the deploy before
+  mode-600 files. It then ships the new binary beside the running one, under a name of the run's
+  own (`imcp2.new.XXXXXXXX`, from `mktemp`, so an overlapping deploy cannot replace it), logging
+  its digest, and checks the files' contents with it: `imcp2 shared-config-check`, as root, with
+  the drop-in's three variables (6.10). Root runs a copy it took into a directory of the run's own
+  (`/usr/local/libexec/imcp2-check.XXXXXXXX`) and checked against the shipped digest, never the
+  staged file: `/opt/imcp2` belongs to the deploy user, the user the internet-facing service runs
+  as. A failed check stops the deploy before
   anything is installed, so the host keeps running, and would restart into, its old binary and
   drop-in. Only once it passes does `deploy.sh` move the binary into place, render the drop-in
   `imcp2.service.d/shared.conf` (`LoadCredential=` for both, `IMCP2_SHARED_KEYS_FILE=%d/keys`,

@@ -153,10 +153,11 @@ Environment=IMCP2_SHARED_KEYS_FILE=%d/keys IMCP2_SHARED_IDENTITY_PEM_FILE=%d/ide
   symlinks), owned by root, mode `600` and not empty. If they are not, it stops and leaves the host
   as it was.
 - **Before installing anything,** it checks what is in them, which the check above cannot see: it
-  ships the new binary beside the running one (`/opt/imcp2/imcp2.new`), logging its digest
-  (`>> shipping binary (sha256 …)`), and runs its `shared-config-check` (2.1) on both files, as
-  root, with the drop-in's three variables. Root runs a root-owned copy whose digest it checks
-  against the shipped one, never `imcp2.new` itself. If that fails, it stops with the binary's
+  ships the new binary beside the running one, under a name of the run's own
+  (`/opt/imcp2/imcp2.new.XXXXXXXX`, so an overlapping deploy cannot replace it), logging its
+  digest (`>> shipping binary (sha256 …)`), and runs its `shared-config-check` (2.1) on both
+  files, as root, with the drop-in's three variables. Root runs a root-owned copy whose digest it
+  checks against the shipped one, never the staged file itself. If that fails, it stops with the binary's
   `Error:` line: nothing is installed, and imcp2 keeps running, and would restart into, its old
   binary and drop-in (5.2).
 - **After the restart,** it checks that systemd loaded the drop-in, or did not when sharing is off.
@@ -244,8 +245,9 @@ records it, and a snapshot load can be followed by a replay ([8.10](#810-disaste
   run since its snapshot (8.10, step 2), and the deploy job's snapshot is as old as the last
   upgrade, which can be older than that retention. So archive each attempt's summaries somewhere
   durable before its logs expire, and keep them until an upgrade has taken a newer snapshot. Keep
-  one older entry as long as that snapshot: the last `admin_purge_sessions` run before it that
-  answered `Ok`. A deploy does not wait for a purge to finish, so the snapshot can hold that job
+  older entries as long as that snapshot: the last `admin_purge_sessions` run before it that
+  answered `Ok`, and every later one before it that may have been submitted (no final *Outcome*,
+  8.10, step 2). A deploy does not wait for a purge to finish, so the snapshot can hold such a job
   part-way, and a load counts it (8.10, step 2).
   <!-- TODO(reconcile): ownership decision. Name the durable place for journal entries (design record, 13 item 12). -->
 - If you ever call an `admin_*` method by hand, record it in the incident notes as a journal entry.
@@ -526,9 +528,11 @@ curl -s http://127.0.0.1:8000/metrics | grep '^imcp2_shared_key_info'
 - **The last line** should list the kids of the new keyring ([4.4](#44-verify-on-every-node)).
 - **Restarting a node** discards nothing durable. It answers some shared requests with 503 until
   its first sync completes; with several nodes, the load balancer skips it meanwhile. That sync is
-  one `get_key_checks` and then the whole feed as update calls, one per 1000 live sessions (about
-  2 s each), so the time to ready grows with the store: about 2 s per 1000 sessions, plus a few
-  seconds.
+  one `get_key_checks` and then the whole feed as update calls, one per 1000 entries (about 2 s
+  each). The feed holds the consumed sessions and the tombstones of removed ones, each kept until
+  its grant would have expired plus ten minutes, so after a large purge it can hold far more
+  entries than there are live sessions. The time to ready grows with it: about 2 s per 1000 feed
+  entries, plus a few seconds; `get_status`'s `sessions` plus `tombstones` bounds the count.
   <!-- TODO(reconcile): staging measurement. Measure how long a restarted node takes to become ready, against a store of realistic size. -->
 
 ### 4.3 Publish the key check
@@ -706,7 +710,7 @@ On the staging host:
 2. **Redeploy.** Run `deploy-candidate.yml` from the Actions tab, with the rc tag that staging runs
    now as its `ref` input. The variable takes effect only at a deploy. `deploy.sh` then:
    - checks the credentials' owner, mode and size;
-   - ships the new binary beside the running one (`/opt/imcp2/imcp2.new`) and runs its
+   - ships the new binary beside the running one (`/opt/imcp2/imcp2.new.XXXXXXXX`) and runs its
      `shared-config-check` on the credentials, as root, with the drop-in's variables (2.1);
    - if that fails, stops with the binary's `Error:` line: nothing is installed, and imcp2 keeps
      running, and would restart into, its old binary and drop-in. Fix the file, then redeploy;
@@ -1382,9 +1386,12 @@ Steps:
      job part-way: the load brings back the sessions it removed after `T_snap`, until the job,
      which resumes from where the snapshot left it, reaches them again. One job runs at a time,
      so only the last `admin_purge_sessions` run before `T_snap` that answered `Ok` can be such a
-     job, and the journal does not say when it finished. If it is a revocation purge, count it as
-     a revocation since `T_snap` for step 3, unless you saw it `done` before the snapshot was
-     taken. It needs no replay: step 5 waits for it.
+     job, or a later one before `T_snap` that may have been submitted (no final *Outcome*, as
+     above): a lost reply does not mean no job started. The journal does not say when any of them
+     finished. If such a run is a revocation purge, count it as a revocation since `T_snap` for
+     step 3, unless you saw its job `done` before the snapshot was taken (a `get_status` taken
+     before `T_snap` whose `purge_job` names its filter and is `done`). It needs no replay: step 5
+     waits for it.
    - **Split them:** step 5 replays the `admin_set_key_check` and `admin_retire_kid` entries and
      the **revocation purges** (`admin_purge_sessions` by `opened_by` for a stolen identity, 8.6, or
      by `kid` for a leaked key, 4.6); step 3 sets the allow-list; step 8 replays everything else
@@ -1531,8 +1538,11 @@ Each node serves these at `/metrics` on its own port. Caddy answers 404 on the p
 | `imcp2_shared_canister_sessions{ii_instance}`, `…_canister_tombstones`, `…_canister_events_total{event}`, `…_canister_cycles`, `…_canister_stable_memory_bytes`, `…_canister_purge_backlog_seconds` | The canister's `get_status`, read by every node as an update. Every node reports the same values: **aggregate with `max()`**. `event` is one of `opened`, `consumed`, `abandoned`, `expired`, `idle_purged`, `evicted`, `admin_purged`, `tombstones_collected`, `restores_detected`. |
 
 In shared mode, `imcp2_live_sessions` and `imcp2_active_sessions` count the sessions adopted **on
-this node**: summed over nodes, a client served by several counts several times. For the
-deployment-wide count, use `max by (ii_instance) (imcp2_shared_canister_sessions)`.
+this node**: summed over nodes, a client served by several counts several times. There is no
+deduplicated deployment-wide count of live or active sessions. The nearest is the canister's count
+of stored records, `max by (ii_instance) (imcp2_shared_canister_sessions)`, and it counts more:
+sign-ins not yet exchanged for a token, and sessions II has ended, whose local grants close while
+their records stay until the grant expires or a purge removes them, which can be weeks.
 
 The canister gauges are read right after a node's first sync, then every 15 minutes (60 s after a
 failed read), so they lag the canister by up to that much.
