@@ -1109,11 +1109,14 @@ itself. Any upgrade re-arms the timer and ends it at once.
 The load balancer skips a node that is not ready: readiness steers the choice of upstreams, it does
 not gate requests. A request that reaches the node anyway gets what the cause allows:
 
-- **Its identity refused:** 503 on every shared path.
-- **No verified kid:** it issues nothing new (authorize, redeem and the token exchange answer 503:
-  they seal), but it still serves a token or record that opens under a key it holds and the
-  canister has not retired; a value whose key differs from the fleet's answers 503 (`kid_drift`)
-  only when it does not open.
+- **Its identity refused:** `/oauth/authorize` sends the client back to its `redirect_uri` with
+  `error=temporarily_unavailable` (a 302, or a 503 sign-in page when that redirect cannot be
+  sent); every other shared path answers 503.
+- **No verified kid:** it issues nothing new (authorize sends the client back with
+  `temporarily_unavailable`, and redeem and the token exchange answer 503: they seal), but it
+  still serves a token or record that opens under a key it holds and the canister has not
+  retired; a value whose key differs from the fleet's answers 503 (`kid_drift`) only when it does
+  not open.
 - **Only its first sync pending:** served. A code exchanges, and a token resolves through a
   replicated read of the canister (the multi-instance test
   `a_token_exchanged_before_a_nodes_first_page_does_not_outlive_a_snapshot_load`).
@@ -1166,7 +1169,8 @@ verification until a retry succeeds.
 **Effect:**
 
 - The node seals under another verified kid if it has one; with none, it issues nothing new
-  (authorize, redeem and the token exchange answer 503).
+  (authorize sends the client back to its `redirect_uri` with `error=temporarily_unavailable`, and
+  redeem and the token exchange answer 503).
 - A value sealed elsewhere under the drifted kid answers 503 there (`kid_drift`), never 401, when
   it does not open under this node's key. Values that do open, under any key it holds and the
   canister has not retired, are served.
