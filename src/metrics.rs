@@ -29,10 +29,13 @@
 //! opens each one in a process only when a request there uses it. Its
 //! `imcp2_live_sessions` and `imcp2_active_sessions` therefore count the
 //! sessions open **on this process**, not the deployment's: summing them over
-//! processes counts a client served by several of them several times. The
-//! deployment's count is the canister's: `max by (ii_instance)
+//! processes counts a client served by several of them several times. There
+//! is no deduplicated deployment-wide count of live or active sessions. The
+//! nearest is the canister's count of stored records, `max by (ii_instance)
 //! (imcp2_shared_canister_sessions)` (every process reports the same canister,
-//! so take one value per instance, not the sum).
+//! so take one value per instance, not the sum), which also counts sign-ins
+//! not yet exchanged for a token and sessions whose II grant has ended, until
+//! the grant expires or a purge removes them.
 //! The `imcp2_shared_*` series are not registered here: register them once per
 //! process with [`SharedSessions::register_metrics`](crate::SharedSessions::register_metrics).
 
