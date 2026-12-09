@@ -249,6 +249,9 @@ Keys follow the keyring's kids:
   each side accepts every kid it holds that is not retired.
 - **Once a kid is retired,** keys derived from it are refused everywhere, in the same ~35 s that
   values sealed under it are.
+- **A node whose identity the canister refuses** takes no part: it no longer learns retirements,
+  so its view of the kids may be stale (a leaked kid retired since would still look good to it),
+  and it presents and accepts no key until it is allowed again, as it seals nothing meanwhile.
 - **The emergency rotation after a host compromise** (runbook 4.6) therefore re-keys the peer
   channel too, with no extra step.
 
@@ -423,7 +426,9 @@ The home makes them while the archive arrives (hop 2):
    commit again with the list the id names, which a committed copy takes only when it drops
    holders (the home first, the rest in their order), so that it never waits on a holder no
    deploy is sent to (the fence, for one unreachable). One that does not confirm that is left out
-   in its turn. Those rounds share half a head timeout past the wait. Then it answers the client.
+   in its turn. A copy keeps the holders a commit dropped as ones to tell, though not to wait on:
+   it tells them what it tells the holders and hears them as it hears the holders, so a dropped
+   copy whose withdrawal has not landed and a kept copy pin each other if either runs. Those rounds share half a head timeout past the wait. Then it answers the client.
    Every copy left out, one whose commit was not confirmed in time among them, is withdrawn
    (`DELETE /peer/v1/replicas/<hex>`), and its request is dropped with it. An upload that a newer
    one of its session replaced on the home during the wait is over: every copy is withdrawn, and
@@ -447,8 +452,8 @@ The node that takes an upload for a deploy tells the other holders
 | `done` | the deploy ended other than by its node's stop: deployed, failed, cancelled, or its client went | remove the copy. The upload is used up, as on a single node |
 | `handed back` | the node is stopping: at once for each upload waiting there, and for each deploy its stop interrupted once that deploy has ended | may deploy the copy (§7.4), for `UPLOAD_TTL` |
 
-Every node of a fleet remembers each upload it took, running or done, for as long as a copy of it
-may live, an upload whose id names no copy included: a copy whose commit went unconfirmed still
+Every node of a fleet remembers each upload it took or a newer one replaced, running or done, for
+as long as a copy of it may live, an upload whose id names no copy included: a copy whose commit went unconfirmed still
 holds a list naming its home, and asks it. So it can answer a peer's "do you hold this upload?"
 truthfully: `held`, `running`, `done`, `handed back` or `unknown`. A node that restarted knows
 nothing, and answers `unknown`. A deploy its stop cuts short is remembered as handed back, never as
@@ -492,8 +497,9 @@ no fence runs down for it.
 **One deploy per session.** A node that heard from another node's `taken` that it runs a deploy
 of the session, of another upload, asks that node before it starts one: while it answers
 `running`, this one answers 421 ("retry once it has ended"); `done`, `handed back` or `unknown`
-end it, and so does the fence if it cannot be reached. Each node's run of each upload is kept and
-asked on its own, so a `taken` that comes late, after its deploy ended, cannot hide another node's
+end it, and so does the fence if it cannot be reached. A home holding an upload with no copy named
+asks every run it heard of, that upload's included: a copy left out unconfirmed can still run it.
+Each node's run of each upload is kept and asked on its own, so a `taken` that comes late, after its deploy ended, cannot hide another node's
 run that goes on. So a home that restarted while a copy runs the session's deploy, and then
 receives a new upload of the session, does not run both at once, as one node would not. It does
 not cover a node that never heard the `taken` (§8, residual risk).
@@ -723,7 +729,9 @@ These are independent of routing, and needed for the sizes in question either wa
     hold a stopping relay;
   - a copy not committed yet is refused, not passed over;
   - a stopping relay's drain deadline runs from its stop;
-  - a copy left out alone still sees its home's run.
+  - a copy left out alone still sees its home's run, and a home with no copy named still hears a
+    copy's run;
+  - a copy left out hears what becomes of the upload.
 - **Not covered by a test:** a copy that arrives different (nothing in process makes one), and
   the keep-alive timing on a real partition.
 - **The existing suites stay green with the settings unset** (no behaviour change).

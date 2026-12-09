@@ -142,6 +142,14 @@ async fn node_not_allow_listed() {
     inner.round().await;
     let status = b.shared.status();
     assert!(status.identity_refused && !status.ready);
+    // Nor does it take part in a deploy fleet: it no longer learns
+    // retirements, so its peer keys present and accept nothing.
+    let names = ["node-a".to_string(), "node-b".to_string()];
+    let peer = b.shared.peer_keys("node-b", &names).unwrap();
+    assert_eq!(peer.presented_kid(), None);
+    assert!((0..=u8::MAX).all(|kid| !peer.still_accepted(kid)));
+    let peer = a.shared.peer_keys("node-a", &names).unwrap();
+    assert!(peer.presented_kid().is_some(), "a node still allowed takes part");
     assert_eq!(authorize(b), Err(SealFailure::IdentityRefused));
     assert!(connect(b, HOUR).is_err());
     assert_eq!(b.shared.put_session(prepared).await, Err(PutFailure::Unavailable("reject")));

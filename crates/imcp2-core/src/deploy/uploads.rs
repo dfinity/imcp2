@@ -242,6 +242,11 @@ struct Upload {
     pinned_by: Option<String>,
     /// The holders that handed it back as they stopped.
     gone: BTreeSet<String>,
+    /// Holders its home's commit dropped from `holders` (their commits went
+    /// unconfirmed, so they may hold a committed copy until their withdrawal
+    /// lands): never waited on, but told what the holders are told, and
+    /// heard as the holders are, so that a run on either side pins the other.
+    also_tell: Vec<String>,
     /// This node handed it back, stopping.
     handed_back: bool,
     /// When its home let it in (Unix time, nanoseconds; see
@@ -262,9 +267,16 @@ impl Upload {
             pending: false,
             pinned_by: None,
             gone: BTreeSet::new(),
+            also_tell: Vec::new(),
             handed_back: false,
         }
     }
+}
+
+/// The nodes to tell what becomes of `upload`: its holders, and those its
+/// home's commit dropped ([`Upload::also_tell`]).
+fn told(upload: &Upload) -> Vec<String> {
+    upload.holders.iter().chain(&upload.also_tell).cloned().collect()
 }
 
 /// Whether `fewer` leaves holders out of `held` and nothing else: the same
@@ -1026,11 +1038,16 @@ impl Uploads {
             // A replaced upload with copies elsewhere is over, as a deployed
             // one is: remembered so, for its holders that ask, and they are
             // told, so that no copy of it deploys the superseded bundle.
+            // In a fleet a replaced upload without copies is remembered too: a
+            // copy whose commit went unconfirmed still names this node, and
+            // asks it.
             for id in &replaced {
-                let holders = state.uploads.get(id).map(|u| u.holders.clone()).unwrap_or_default();
-                if holders.len() > 1 {
+                let holders = state.uploads.get(id).map(told).unwrap_or_default();
+                if holders.len() > 1 || self.inner.node.get().is_some() {
                     let until = Instant::now() + UPLOAD_TTL;
                     state.taken.insert(id.clone(), Taken::Done { until });
+                }
+                if holders.len() > 1 {
                     superseded.push((id.clone(), holders));
                 }
             }
@@ -1214,13 +1231,14 @@ impl Uploads {
             if upload.holders.len() > 1 || self.inner.node.get().is_some() {
                 state.taken.insert(upload_id.to_string(), Taken::Running);
             }
+            let holders = told(&upload);
             let taken = TakenUpload {
                 dir: upload.dir,
                 bytes,
                 charged,
                 store: self.inner.clone(),
                 key: upload_id.to_string(),
-                holders: upload.holders,
+                holders,
                 hand_back,
             };
             Ok((taken, std::mem::take(lapsed)))
@@ -1260,6 +1278,8 @@ impl Uploads {
                 true
             }
             Some(upload) if narrows(&upload.holders, &holders) => {
+                let dropped = upload.holders.iter().filter(|h| !holders.contains(h)).cloned();
+                upload.also_tell.extend(dropped);
                 upload.holders = holders;
                 true
             }
@@ -1335,7 +1355,8 @@ impl Uploads {
         let key = upload_key(key);
         self.locked(|state, leaving| {
             let Some(upload) = state.uploads.get_mut(key) else { return };
-            if upload.pending || !upload.holders.iter().any(|h| h == from) {
+            let heard = upload.holders.iter().chain(&upload.also_tell).any(|h| h == from);
+            if upload.pending || !heard {
                 return;
             }
             let later = Instant::now() + UPLOAD_TTL;
@@ -1398,7 +1419,7 @@ impl Uploads {
                 .filter(|(_, u)| !u.pending && !u.handed_back && u.holders.len() > 1)
                 .map(|(key, u)| {
                     u.handed_back = true;
-                    (key.clone(), u.holders.clone())
+                    (key.clone(), told(u))
                 })
                 .collect()
         })
@@ -1689,6 +1710,45 @@ pub(crate) mod tests {
         assert!(!uploads.commit(&key, holders()), "never widened again");
         assert!(!uploads.commit(&key, named(&["a", "c"])), "nor taken twice");
         assert_eq!(uploads.state_of(&key), HolderState::Held);
+
+        // The holder dropped is not waited on, but still heard: its run pins
+        // the copy, as a holder's would.
+        assert_eq!(uploads.copy_view(&key, "s").unwrap().holders, named(&["a", "c"]));
+        uploads.note(&key, "b", HolderMessage::Taken);
+        assert_eq!(uploads.state_of(&key), HolderState::RunningElsewhere);
+        assert_eq!(uploads.copy_view(&key, "s").unwrap().pinned_by.as_deref(), Some("b"));
+    }
+
+    // A copy narrowed by its home still tells the holder dropped what becomes
+    // of the upload, so that its copy, if it holds one, is pinned in turn.
+    #[tokio::test]
+    async fn a_narrowed_copy_still_tells_the_holder_dropped() {
+        let (_dir, uploads) = store(limits(1 << 20, 1 << 20));
+        let told = Arc::new(Told::default());
+        uploads.observed_by(told.clone());
+        let key = Uploads::new_key();
+        copy(&uploads, &key).await;
+        assert!(uploads.commit(&key, holders()));
+        let named = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert!(uploads.commit(&key, named(&["a", "c"])));
+        drop(uploads.take(&format!("c.{key}"), "s").await.unwrap());
+        let said = told.0.lock().unwrap().clone();
+        assert_eq!(
+            said,
+            [format!("taken {} a,c,b", &key[..4]), format!("done {} a,c,b", &key[..4])]
+        );
+    }
+
+    // In a fleet, an upload a newer one replaces is remembered as over even
+    // without copies: a copy whose commit went unconfirmed still names this
+    // node, and asks it.
+    #[tokio::test]
+    async fn a_fleet_node_remembers_an_upload_replaced_without_copies() {
+        let (_dir, uploads) = store(limits(1 << 20, 1 << 20));
+        uploads.name_node("a");
+        let first = put(&uploads, "s", bundle(10)).await.unwrap();
+        put(&uploads, "s", bundle(10)).await.unwrap();
+        assert_eq!(uploads.state_of(&first.upload_id), HolderState::Done);
     }
 
     // A copy is held pending, deployable by nothing, until its home commits

@@ -474,8 +474,10 @@ impl Fleet {
             runs.iter().filter(|runner| runner.key != key).cloned().collect();
         let Some(view) = uploads.copy_view(key, sid) else {
             // Held without copies (or another session's, which the deploy
-            // itself refuses).
-            return match self.session_busy(elsewhere, wait).await {
+            // itself refuses). Every run of the session is asked, this upload's
+            // included: a copy whose commit went unconfirmed can still run it,
+            // and say so, though no copy is named here.
+            return match self.session_busy(runs.clone(), wait).await {
                 Some((outcome, why)) => {
                     self.count_failover(outcome);
                     Verdict::Refuse(why)

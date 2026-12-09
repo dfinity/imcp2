@@ -455,10 +455,14 @@ impl SharedSessions {
 
     /// The keys of the deploy peer channel for node `own` of the fleet whose
     /// nodes are `names`: derived from the keyring, and judged against the key
-    /// checks as this engine fetches them.
+    /// checks as this engine fetches them. None while the canister refuses
+    /// this node's identity: it no longer learns retirements, so its view of
+    /// the kids may be stale (a leaked kid retired since would still be
+    /// accepted), and it takes no part in the fleet, as it seals nothing.
     pub(crate) fn peer_keys(&self, own: &str, names: &[String]) -> Result<PeerKeys, PeerTlsError> {
         let inner = self.0.clone();
-        PeerKeys::new(&self.0.keys, own, names, Arc::new(move || inner.key_list()))
+        let list = move || if inner.identity_refused() { None } else { inner.key_list() };
+        PeerKeys::new(&self.0.keys, own, names, Arc::new(list))
     }
 
     /// The canister's key checks as last fetched, `None` until the first

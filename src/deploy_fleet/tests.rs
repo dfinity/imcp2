@@ -1897,3 +1897,87 @@ async fn a_copy_left_out_alone_still_sees_the_homes_run() {
     assert!(why.contains(&format!("running on {}", name(rank[0]))), "{why}");
     running.abort();
 }
+
+// A home whose only copy was left out, unconfirmed, holds the upload with no
+// copy named, and still hears that copy's run: once the copy ran it (through
+// an edited id, the home cut off past the fence), the home, back, refuses its
+// own deploy of the upload rather than run it too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_home_with_no_copy_named_still_hears_a_copys_run() {
+    let (_silent, ic_url) = silent_ic();
+    let (fence, commit_wait) = (Duration::from_secs(1), Duration::from_secs(2));
+    let mut f = Fleets::with("2", Some(ic_url), Timing { fence, commit_wait, ..timing() }).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    f.serve_through(rank[1], |request, next: axum::middleware::Next| async move {
+        let path = request.uri().path().to_string();
+        let method = request.method().clone();
+        if method == axum::http::Method::POST && path.ends_with("/commit") {
+            let _ = next.run(request).await;
+            return std::future::pending::<Response>().await;
+        }
+        if method == axum::http::Method::DELETE && path.starts_with("/peer/v1/replicas/") {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        next.run(request).await
+    })
+    .await;
+    let upload_id = f.uploaded(rank[3], &session).await;
+    let key = upload_key(&upload_id).to_string();
+    assert_eq!(upload_id, format!("{}.{key}", name(rank[0])), "the copy is left out");
+
+    f.cut_off(rank[0]).await;
+    let edited = format!("{}.{key}", name(rank[1]));
+    let refused = f.deploy(rank[3], &session, &edited).await;
+    assert!(refused.contains("retry in"), "{refused}");
+    tokio::time::sleep(fence + Duration::from_millis(500)).await;
+    let running = f.d.send(rank[3], f.deploy_request(&session, &edited));
+    let running = tokio::spawn(async move { text(running.await).await });
+    f.until_running(rank[1], 1, "the copy runs the deploy").await;
+
+    f.reconnect(rank[0]).await;
+    let started = std::time::Instant::now();
+    while f.fleets[rank[0]].runners_of(&session.sid).is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(10), "the home hears the copy's `taken`");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let verdict = f.fleets[rank[0]].verdict(&upload_id, &session.sid).await;
+    let copies::Verdict::Refuse(why) = verdict else { panic!("deployed: {verdict:?}") };
+    assert!(why.contains(&format!("running on {}", name(rank[1]))), "{why}");
+    running.abort();
+}
+
+// A copy whose commit went unconfirmed is dropped from the kept copies'
+// holders (they do not wait on it), but still told what they are told: when
+// one of them runs the deploy, the copy left out hears its end, and drops its
+// copy, though its own withdrawal has not reached it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_left_out_hears_what_becomes_of_the_upload() {
+    let commit_wait = Duration::from_secs(2);
+    let mut f = Fleets::with("3", None, Timing { commit_wait, ..timing() }).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    f.serve_through(rank[1], |request, next: axum::middleware::Next| async move {
+        let path = request.uri().path().to_string();
+        let method = request.method().clone();
+        if method == axum::http::Method::POST && path.ends_with("/commit") {
+            let _ = next.run(request).await;
+            return std::future::pending::<Response>().await;
+        }
+        if method == axum::http::Method::DELETE && path.starts_with("/peer/v1/replicas/") {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        next.run(request).await
+    })
+    .await;
+    let upload_id = f.uploaded(rank[3], &session).await;
+    let key = upload_key(&upload_id).to_string();
+    assert_eq!(upload_id, format!("{}.{}.{key}", name(rank[0]), name(rank[2])));
+    assert_eq!(f.state_on(rank[1], &key), HolderState::Held, "left out, not withdrawn");
+
+    f.d.nodes[rank[0]].server.deploys().stop();
+    f.fleets[rank[0]].flush(Duration::from_secs(5)).await;
+    let result = f.deploy(rank[3], &session, &upload_id).await;
+    assert!(result.contains("mcp_prepare_delegation"), "it ran at the kept copy: {result}");
+    f.until_state(rank[1], &key, HolderState::Done, "the copy left out hears the run end").await;
+}
