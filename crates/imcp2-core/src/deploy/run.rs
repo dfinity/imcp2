@@ -902,7 +902,10 @@ fn insufficient_cycles(
          {heading}{placement} First, write the `canister_ids` returned \
          here back to the project now, whatever happens next: any canister already created is \
          listed there and will not be created again. Then, if this app was meant for the \
-         public Internet Computer, tell the user, in these words or close to \
+         public Internet Computer AND the deploy was really creating there — a mapping that \
+         already points at an engine takes the deploy to that engine even when no `subnet` was \
+         passed, and then it is the engine's operator that is short and paying would not help \
+         — tell the user, in these words or close to \
          them: \"Your identity needs more cycles before this app can be deployed. The deployment \
          funds needed are estimated at ${USD_PER_CANISTER} per canister, ${CYCLEPAY_MIN_USD} at \
          the least: ${usd} for the {to_create} {canisters} still to be created. You can fund it \
@@ -2223,6 +2226,12 @@ mod tests {
             // a fabricated fact — and the one an agent would use to conclude
             // a correct `subnet` was wrong.
             assert!(!said.contains("paid for by this run"), "{said}");
+            // Intent alone does not decide who was short. A mapping that
+            // points at an engine takes the deploy there with no `subnet`
+            // passed, so a deploy MEANT for the public network can still be
+            // stopped by the engine's operator — and funding the user's own
+            // identity would do nothing for it.
+            assert!(said.contains("the deploy was really creating there"), "{said}");
             assert!(!said.contains('\n') && !said.contains("  "), "{said}");
             // No singular/plural slips in the clause that counts canisters.
             // (The opening sentence says "canister(s)" on purpose: it is
