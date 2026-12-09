@@ -72,10 +72,29 @@ Environment:
   IMCP2_STATE_DIR              directory of the operational files (default: the current one)
   MCP_SERVE_BETA               1/true/yes/on: also serve /mcp-beta (beta Internet Identity)
   MCP_SERVE_METRICS            1/true/yes/on: serve /metrics (never on the public internet)
+  MCP_MAX_REQUEST_BODY         the most an MCP request body may hold, in bytes (default 4 MiB)
   OAUTH_REQUIRE_RESOURCE       0/false/no/off: tolerate a missing RFC 8707 resource
   OAUTH_CIMD_ENABLED           0/false/no/off: no Client ID Metadata Documents
+  OAUTH_ALLOWED_REDIRECT_PREFIXES  more https://host/path redirect prefixes clients may register
   OPENAI_APPS_CHALLENGE_TOKEN  serve this token at /.well-known/openai-apps-challenge
+  II_URL_PROD, II_CANISTER_ID_PROD  the Internet Identity of /mcp
+                               (default https://id.ai, rdmx6-jaaaa-aaaaa-aaadq-cai)
+  II_URL, II_CANISTER_ID       the Internet Identity of /mcp-beta
+                               (default https://beta.id.ai, fgte5-ciaaa-aaaad-aaatq-cai)
+  IC_DASHBOARD_API             the IC dashboard API that names canisters
+                               (default https://ic-api.internetcomputer.org)
   RUST_LOG                     log filter (default info)
+
+Deploy tools:
+  MCP_DEPLOY_MAX_CONCURRENT              deploys at once, one per session (default 2)
+  MCP_DEPLOY_MAX_UPLOAD_BYTES            the largest bundle archive (default 64 MiB)
+  MCP_DEPLOY_MAX_EXTRACTED_BYTES         the most a bundle may extract to (default 128 MiB)
+  MCP_DEPLOY_MAX_STORED_BYTES            extracted bundles held in all
+                                         (default: one per deploy at once, and one more)
+  MCP_DEPLOY_ALLOWED_PLUGINS             sync plugins to run besides the known ones
+  MCP_DEPLOY_PLUGIN_MAX_MEMORY_BYTES     each sync plugin run's memory (default 4 GiB)
+  MCP_DEPLOY_PLUGIN_MAX_COMPUTE_SECS     each sync plugin run's compute time (default 60)
+  MCP_DEPLOY_PLUGIN_MAX_WALL_CLOCK_SECS  each sync plugin run's wall-clock time (default none)
 
 Shared sessions (several imcp2 processes behind a load balancer that is not sticky):
   IMCP2_SHARED_CANISTER_ID        the session canister; unset or empty: no sharing
@@ -1395,8 +1414,33 @@ mod tests {
             let refused = parse(extra).unwrap_err();
             assert!(refused.starts_with("shared-config-check takes no argument"), "{refused}");
         }
-        // The help names every shared-sessions variable and both subcommands.
+        // The help names every variable the binary reads, and both
+        // subcommands.
         for name in [
+            "PORT",
+            "PUBLIC_URL",
+            "IMCP2_STATE_DIR",
+            "MCP_SERVE_BETA",
+            "MCP_SERVE_METRICS",
+            "MCP_MAX_REQUEST_BODY",
+            "OAUTH_REQUIRE_RESOURCE",
+            "OAUTH_CIMD_ENABLED",
+            "OAUTH_ALLOWED_REDIRECT_PREFIXES",
+            "OPENAI_APPS_CHALLENGE_TOKEN",
+            "II_URL_PROD",
+            "II_CANISTER_ID_PROD",
+            "II_URL,",
+            "II_CANISTER_ID ",
+            "IC_DASHBOARD_API",
+            "RUST_LOG",
+            "MCP_DEPLOY_MAX_CONCURRENT",
+            "MCP_DEPLOY_MAX_UPLOAD_BYTES",
+            "MCP_DEPLOY_MAX_EXTRACTED_BYTES",
+            "MCP_DEPLOY_MAX_STORED_BYTES",
+            "MCP_DEPLOY_ALLOWED_PLUGINS",
+            "MCP_DEPLOY_PLUGIN_MAX_MEMORY_BYTES",
+            "MCP_DEPLOY_PLUGIN_MAX_COMPUTE_SECS",
+            "MCP_DEPLOY_PLUGIN_MAX_WALL_CLOCK_SECS",
             "IMCP2_SHARED_CANISTER_ID",
             "IMCP2_SHARED_IDENTITY_PEM_FILE",
             "IMCP2_SHARED_KEYS_FILE",
