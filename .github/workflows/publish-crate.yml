@@ -159,7 +159,6 @@ jobs:
       # no staged module to check the release's against, and
       # deploy-session-canister.yml could not deploy the candidate.
       - name: Check the tag promotes a deployed candidate
-        id: candidate
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -187,42 +186,60 @@ jobs:
             exit 1
           fi
           echo "promotes ${deployed}, whose staging deploy succeeded"
-          echo "rc=${deployed}" >> "$GITHUB_OUTPUT"
 
-      # The candidate's module itself, before anything irreversible: its bytes
-      # against its own checksum, and a reproducible rebuild from this commit
-      # (scripts/build-session-canister-docker.sh) against both.
-      # imcp2-session-canister-assets.yml compares them again when it attaches
-      # the module to the release; checked here too, a module that fails stops
-      # the crates from being published at all, so a release never reaches
-      # crates.io without the canister its candidate staged.
-      - name: Check the candidate's session canister
+      # The candidates' modules themselves, before anything irreversible: a
+      # reproducible rebuild from this commit (scripts/build-session-canister-
+      # docker.sh), against the module of every candidate on this commit that
+      # carries one, each module's bytes checked against its own checksum.
+      # imcp2-session-canister-verify.yml holds the release to the same rule,
+      # every candidate's module, so the two cannot disagree: a module that
+      # fails stops both the crates and the GitHub release, and a release never
+      # reaches crates.io without the canister its candidates staged.
+      - name: Check the candidates' session canister
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RC: ${{ steps.candidate.outputs.rc }}
         run: |
           set -euo pipefail
-          dir="$RUNNER_TEMP/candidate"
-          gh release download "$RC" --dir "$dir" \
-            --pattern imcp2-session-canister.wasm.gz \
-            --pattern imcp2-session-canister.wasm.gz.sha256
-          # Hashed by its own path, not through `sha256sum --check`, which
-          # hashes whatever file the checksum names.
-          staged="$(cut -d' ' -f1 "$dir/imcp2-session-canister.wasm.gz.sha256")"
-          module="$(sha256sum "$dir/imcp2-session-canister.wasm.gz" | cut -d' ' -f1)"
-          if [ "$module" != "$staged" ]; then
-            echo "::error::the module $RC published ($module) does not match its own checksum ($staged); nothing is published" >&2
-            exit 1
-          fi
+          tag="${GITHUB_REF_NAME#v}"
           # GIT_SHA defaults to the checkout's HEAD: the tagged commit.
           scripts/build-session-canister-docker.sh "$RUNNER_TEMP/rebuilt"
           built="$(cut -d' ' -f1 "$RUNNER_TEMP/rebuilt/imcp2-session-canister.wasm.gz.sha256")"
-          if [ "$built" != "$staged" ]; then
-            echo "::error::this commit rebuilds the session canister to $built, but $RC published $staged; nothing is published" >&2
-            exit 1
-          fi
-          echo "the module $RC published ($staged) rebuilds from this commit"
+          checked=""
+          for rc in $(git tag --points-at "${GITHUB_SHA}" | grep -Ex "rc-${tag//./\\.}-[0-9]+" || true); do
+            # A tag with no release (its deploy failed) is no candidate; any
+            # other failure to read the release fails the step, so that an
+            # outage cannot hide a candidate's module.
+            if ! release="$(gh api "repos/$GH_REPO/releases/tags/$rc" 2>"$RUNNER_TEMP/release.err")"; then
+              grep -q "HTTP 404" "$RUNNER_TEMP/release.err" && continue
+              cat "$RUNNER_TEMP/release.err" >&2
+              exit 1
+            fi
+            jq -e '.prerelease' <<<"$release" >/dev/null || continue
+            assets="$(jq -r '.assets[].name' <<<"$release")"
+            grep -qxF imcp2-session-canister.wasm.gz.sha256 <<<"$assets" || continue
+            dir="$RUNNER_TEMP/$rc"
+            gh release download "$rc" --dir "$dir" \
+              --pattern imcp2-session-canister.wasm.gz \
+              --pattern imcp2-session-canister.wasm.gz.sha256
+            # Hashed by its own path, not through `sha256sum --check`, which
+            # hashes whatever file the checksum names.
+            staged="$(cut -d' ' -f1 "$dir/imcp2-session-canister.wasm.gz.sha256")"
+            module="$(sha256sum "$dir/imcp2-session-canister.wasm.gz" | cut -d' ' -f1)"
+            if [ "$module" != "$staged" ]; then
+              echo "::error::the module $rc published ($module) does not match its own checksum ($staged); nothing is published" >&2
+              exit 1
+            fi
+            if [ "$built" != "$staged" ]; then
+              echo "::error::this commit rebuilds the session canister to $built, but $rc published $staged; nothing is published" >&2
+              exit 1
+            fi
+            echo "the module $rc published ($staged) rebuilds from this commit"
+            checked="$rc"
+          done
+          # The step above found a complete candidate, so one is checked here
+          # unless its release changed in between.
+          [ -n "$checked" ] || { echo "::error::no candidate on this commit carries a session canister" >&2; exit 1; }
 
       # ci.yml runs on pull requests and on pushes to main; a tag can point at any
       # commit, so re-run the suite against the exact revision about to become an
