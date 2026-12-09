@@ -18,13 +18,15 @@
 #         every successful admin run made since the snapshot was taken, oldest
 #         first: key checks and retirements right after the load, then config
 #         and allow-list, and purges.
-#         The run name carries target, method and argument, and outlives the
-#         logs:
+#         The run name carries target, method and argument (a long argument
+#         cut short), and outlives the logs:
 #           gh run list --workflow deploy-session-canister.yml --limit 200 \
 #             --json displayTitle,conclusion,createdAt,url
-#         The summaries (canister, module, result, approver) are kept only as
-#         long as the repository's log retention; copy an entry somewhere
-#         durable if it must outlive that. A run that stopped before its
+#         The summaries (the whole argument, canister, module, result,
+#         approver) are kept only as long as the repository's log retention,
+#         while a load replays every run since its snapshot, which is as old
+#         as the last upgrade: archive each attempt's summaries before its
+#         logs expire (runbook 2.3). A run that stopped before its
 #         "Admin call" step changed nothing, nor did a call the canister
 #         refused (Err). Once icp has submitted the call, the IC executes it
 #         whatever becomes of the run, so a run that reached that step

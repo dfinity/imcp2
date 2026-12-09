@@ -65,9 +65,18 @@ jobs:
           echo "built $built from $head for $tag"
 
           # Listed first, so that a failing API call fails the step rather than
-          # reading as "no candidate".
-          prereleases="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 \
-            --json tagName,isPrerelease --jq '.[] | select(.isPrerelease) | .tagName')"
+          # reading as "no candidate". Every page is read: the candidate this
+          # tag promotes can be older than the newest 100 releases. Paged by
+          # hand, as .github/scripts/pr-gates.sh does: `gh api --paginate` has
+          # been seen to stop after the first page without saying so.
+          prereleases=""
+          page=1
+          while :; do
+            chunk="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100&page=$page")"
+            prereleases+="$(jq -r '.[] | select(.prerelease) | .tag_name' <<<"$chunk")"$'\n'
+            [ "$(jq length <<<"$chunk")" -eq 100 ] || break
+            page=$((page + 1))
+          done
           checked=""
           for rc in $(grep -Ex "rc-${version//./\\.}-[0-9]+" <<<"$prereleases" || true); do
             # The commits API peels an annotated tag to its commit.

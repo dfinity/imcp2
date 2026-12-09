@@ -38,7 +38,7 @@ PRIMITIVES = {
 
 TOKEN = re.compile(
     r"""
-    (?P<ws>\s+|//[^\n]*|/\*.*?\*/)
+    (?P<ws>\s+|//[^\n]*)
   | (?P<string>"(?:[^"\\]|\\.)*")
   | (?P<arrow>->)
   | (?P<number>[+-]?(?:0x[0-9a-fA-F_]+|[0-9][0-9_]*(?:\.[0-9_]*)?(?:[eE][+-]?[0-9]+)?))
@@ -53,9 +53,31 @@ class ParseError(Exception):
     pass
 
 
+def block_comment_end(text, pos):
+    """The offset just past the block comment that starts at `pos`. Candid nests
+    block comments: inside one, it reads `/*` and `*/` alone, from left to right,
+    one character at a time when neither is there (`/* // */` ends at its `*/`,
+    `/* //*/` opens a second comment, and `/* **/` ends)."""
+    depth, pos = 1, pos + 2
+    while depth:
+        if pos >= len(text):
+            raise ParseError("unclosed block comment")
+        pair = text[pos:pos + 2]
+        if pair == "/*":
+            depth, pos = depth + 1, pos + 2
+        elif pair == "*/":
+            depth, pos = depth - 1, pos + 2
+        else:
+            pos += 1
+    return pos
+
+
 def tokenize(text):
     tokens, pos = [], 0
     while pos < len(text):
+        if text.startswith("/*", pos):
+            pos = block_comment_end(text, pos)
+            continue
         m = TOKEN.match(text, pos)
         if not m:
             raise ParseError(f"unexpected character {text[pos]!r} at offset {pos}")
