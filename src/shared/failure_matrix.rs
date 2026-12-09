@@ -19,20 +19,20 @@
 use std::time::Duration;
 
 use imcp2_core::identities::SessionOrigin;
-use imcp2_session_api::{ConfigPatch, Lookup, Match, PurgeFilter, Tombstone};
+use imcp2_session_api::{ConfigPatch, ConsumeCodeArg, Lookup, Match, PurgeFilter, Tombstone};
 
 use super::backend::{method, CallError};
 use super::clock::Clock;
 use super::codec::TokenPayload;
-use super::exchange::ExchangeUnavailable;
-use super::keys::SealingKeys;
+use super::exchange::{ExchangeUnavailable, Refusal};
+use super::keys::{code_proof, exchange_id, SealingKeys};
 use super::memory_canister::QueryReply;
 use super::metrics::CallMode;
 use super::resolve::Resolution;
 use super::seal::{Nonce, OpenError, Purpose};
 use super::sessions::{AdoptFailure, PutFailure, SealFailure};
 use super::test_support::{
-    connect, consume, exchange_token, grant, put, ClusterSpec, TestCluster, TestNode,
+    connect, consume, exchange_token, grant, put, ClusterSpec, Granted, TestCluster, TestNode,
 };
 use super::test_vectors;
 
@@ -364,22 +364,48 @@ async fn adopted_cache_full_of_active_sessions() {
     assert!(b.ids.grant_expiration_ns(&second.sid).await.is_none());
 }
 
+/// What the canister answers the token exchange of `granted`'s code, asked
+/// from `node`: `None` for a consumed record, else the refusal (a definite
+/// `400 invalid_grant`).
+async fn exchange_refusal(node: &TestNode, granted: &Granted) -> Option<Refusal> {
+    let arg = ConsumeCodeArg {
+        key: granted.key.to_vec(),
+        exchange_id: exchange_id(&granted.sid_uuid, "test-verifier").to_vec(),
+        code_proof: code_proof(&granted.s_seed).to_vec(),
+    };
+    match node.shared.consume_code(arg).await.expect("consume_code: a call error") {
+        Ok(_) => None,
+        Err(err) => Some(Refusal::from_consume_error(&err).expect("a refusal")),
+    }
+}
+
 // A snapshot load (disaster recovery): every step works after it; a node
 // stays ready through its resync (the restored key list still verifies its
 // sealing kid here; design record §6.9 has the exception); sessions the
 // load kept are served, and
 // one it lost is gone (401, the client re-authorizes) and leaves the cache.
+// A session exchanged after the snapshot comes back unconsumed, so its token
+// is refused too (401), and a code from before the detected load is not
+// exchanged any more (`CodeExpired`, 400 `invalid_grant`): its sign-in starts
+// again.
 #[tokio::test]
 async fn snapshot_load() {
     let cluster = TestCluster::new(2);
     cluster.start().await;
     let (a, b) = (cluster.node(0), cluster.node(1));
     let kept = grant(a, HOUR).await;
+    let pending = put(a, HOUR).await;
+    let rewound = put(a, HOUR).await;
     let snapshot = cluster.canister.snapshot();
+    let rewound = consume(a, rewound).await;
     let lost = grant(a, HOUR).await;
     b.shared.inner().poll_once().await.unwrap();
-    assert!(is_ready(&mcp(b, &kept.token).await) && is_ready(&mcp(b, &lost.token).await));
+    for granted in [&kept, &rewound, &lost] {
+        assert!(is_ready(&mcp(b, &granted.token).await));
+    }
 
+    // The fence counts whole seconds: the detection comes in a later one.
+    cluster.clock.advance(Duration::from_secs(1));
     cluster.canister.load_snapshot(snapshot);
     cluster.canister.tick();
     for node in [a, b] {
@@ -391,6 +417,10 @@ async fn snapshot_load() {
     assert!(is_ready(&mcp(b, &kept.token).await));
     assert_eq!(mcp(b, &lost.token).await, Resolution::Gone("absent"));
     assert!(b.ids.grant_expiration_ns(&lost.sid).await.is_none());
+    assert_eq!(mcp(b, &rewound.token).await, Resolution::Invalid("unconsumed"));
+    for granted in [&pending, &rewound] {
+        assert_eq!(exchange_refusal(b, granted).await, Some(Refusal::CodeExpired));
+    }
 
     assert!(authorize(b).is_ok());
     assert_eq!(redeem(b).await, Ok(()));
