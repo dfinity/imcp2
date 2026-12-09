@@ -68,7 +68,8 @@ or an owner can settle: a measurement, an ownership decision, a threshold.
 - **A snapshot load is disaster recovery only.**
   - The canister detects it from its own history and bumps its `epoch`.
   - Every node then discards its mirror and resyncs.
-  - Sessions created after the snapshot must sign in again.
+  - Sessions created or signed in after the snapshot must sign in again, and so must sign-ins
+    under way when the load is detected.
   - Admin changes made since the snapshot are replayed from the journal.
 - **With `IMCP2_SHARED_CANISTER_ID` unset, imcp2 behaves as before.** The one exception: it
   still accepts the `imcp2_dcr1.` client ids that shared mode issues.
@@ -236,9 +237,13 @@ gh workflow run deploy-session-canister.yml --ref main \
 **The admin journal.** Every `admin_*` call goes through this workflow, so that its run history
 records it, and a snapshot load can be followed by a replay ([8.10](#810-disaster-recovery-snapshot-load)).
 
-- The run name (`<target>: <method> <argument>`) is kept permanently.
-- The summaries (result, approvers) are kept only as long as the repository's log retention. Copy
-  each entry somewhere durable if it must outlive that.
+- The run name (`<target>: <method> <argument>`) is kept permanently, but it can cut a long
+  argument short.
+- The summaries are kept only as long as the repository's log retention: the whole argument
+  (*Record the request*), and each attempt's *Outcome* rows and approvers. A load replays every
+  run since its snapshot (8.10, step 2), and the deploy job's snapshot is as old as the last
+  upgrade, which can be older than that retention. So archive each attempt's summaries somewhere
+  durable before its logs expire, and keep them until an upgrade has taken a newer snapshot.
   <!-- TODO(reconcile): ownership decision. Name the durable place for journal entries (design record, 13 item 12). -->
 - If you ever call an `admin_*` method by hand, record it in the incident notes as a journal entry.
 - **The argument is checked before the call** against the method's parameter types in the
@@ -703,8 +708,8 @@ On the staging host:
    - `imcp2_shared_up` and `imcp2_shared_ready` are 1;
    - kid states are as in 4.4;
    - `/version` has a `shared` block ([9.4](#94-version));
-   - sign in with an MCP client (e.g. `claude mcp add --transport http <origin>/mcp`), call a tool,
-     and check that `imcp2_shared_resolve_total{result="ready"}` grows while
+   - sign in with an MCP client (e.g. `claude mcp add --transport http imcp2 <origin>/mcp`), call
+     a tool, and check that `imcp2_shared_resolve_total{result="ready"}` grows while
      `imcp2_shared_unavailable_total` stays flat;
    - watch for unexpected 401s, and check how Claude, ChatGPT and Cursor handle a 503 from `/mcp`.
 
@@ -1014,7 +1019,7 @@ What clients see, per condition:
 | Wrong key on this node (`Mismatch` for one kid) | sealed under another verified kid; with none, authorize redirects with `temporarily_unavailable` | ok under another verified kid, else 503 | a code under the mismatched kid: 503; others ok | a token under the mismatched kid: 503 (`kid_drift`), never 401; others ok | the same |
 | Adopted-session cache full of active sessions | ok | ok | 503 | 503 if not adopted | 503 |
 | Store at capacity, default idle timeout | ok | "couldn't save" (503) | ok | ok | ok |
-| Snapshot load | ok | ok | ok | ok after the resync; a lost session gets 401 and signs in again | same |
+| Snapshot load | ok | ok | ok, but a code stored before the load was detected gets 400 `invalid_grant` ("code expired"), and that sign-in starts again | ok after the resync; a session the load lost, or brought back unconsumed (signed in after the snapshot), gets 401 and signs in again | same |
 
 Each row is a test in the code (`src/shared/failure_matrix.rs`, and the multi-instance suite
 through the real routers); the stopped canister was also checked against the real canister in
@@ -1291,7 +1296,12 @@ use it to roll back code (7.2).
 **What a load costs:**
 
 - **Sessions created after the snapshot are gone.** Their next request gets 401, and the client
-  signs in again.
+  signs in again. So do sessions signed in after it: the load brings their record back
+  unconsumed, and no token is accepted for an unconsumed record.
+- **Sign-ins under way when the load is detected start again.** A code whose record was stored
+  before the detection is refused at the token endpoint (400 `invalid_grant`, "code expired"),
+  even one never exchanged: the canister cannot tell it from a code whose exchange the load undid
+  (design record 4.7).
 - **Sessions purged or evicted after the snapshot come back** until they are purged again. A
   purge that revoked sessions (a stolen identity's, 8.6, or a leaked key's, 4.6) is undone too, so
   step 5 replays it at once; one still running at the snapshot is undone in part, until it resumes
@@ -1334,8 +1344,9 @@ Steps:
 2. **Pick the journal entries to replay, before the load:** step 3 sets the allow-list before the
    canister starts, and step 5 replays the key entries as soon as it is back, so have them at
    hand. List the admin journal (2.3), and keep this target's `admin` runs whose apply job
-   started after `T_snap`, in any attempt: a run created before the snapshot counts if it was
-   approved, or re-run, after it.
+   started after `T_snap`, in any attempt (for a run whose logs have expired, read its archived
+   summaries, 2.3): a run created before the snapshot counts if it was approved, or re-run, after
+   it.
    Every such run's `updatedAt` is after `T_snap`, so check the attempts of those runs. Order the
    entries by that start time; "oldest first" in steps 5 and 8 means this order.
    - **Replay** every run whose last *Outcome* row is `Ok`.

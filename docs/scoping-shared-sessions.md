@@ -1978,7 +1978,7 @@ replica, `a_stopped_canister_leaves_a_node_unavailable_not_broken` checks the fi
 | Lying query replica | | | | removals delayed up to 5 min; nothing removed early | positives AEAD- and binding-checked; negatives replicated |
 | Adopted cache full of active sessions | ok | ok | 503 | 503 if not adopted | 503 |
 | Store at capacity, default idle | ok | "retry" (`CapacityExceeded`) | ok | ok | ok |
-| Snapshot load | ok | ok | ok | ok after resync; a lost session → 401 → re-auth | same |
+| Snapshot load | ok | ok | ok; a code stored before the load's detection → `invalid_grant` ("code expired") → new sign-in | ok after resync; a lost session, or one signed in after the snapshot (back unconsumed) → 401 → re-auth | same |
 
 ## 11. Testing
 
