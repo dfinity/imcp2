@@ -348,15 +348,17 @@ workspace (`imcp2`, `imcp2-core`, `imcp2-local`, `imcp2-session-api`,
   `rc-X.Y.Z-N` prerelease carries its module (`imcp2-session-canister.wasm.gz`,
   its `.sha256`, `imcp2_session.did`, `build-info.txt`), built reproducibly from
   the tagged commit by `deploy-candidate.yml`, and the `vX.Y.Z` release carries
-  the same files (`imcp2-session-canister-assets.yml`, run from `v-release.yml`),
-  rebuilt and attached only if they match the module the candidate on the same
-  commit published, its bytes checked against its own checksum. A candidate
-  without those files is not promotable: `publish-crate.yml` refuses the
-  `vX.Y.Z` tag until the candidate's prerelease carries all four beside the
-  binary, and the assets job fails, attaching nothing, when no candidate on the
-  commit carries a module. After a candidate upload that stopped part-way,
-  re-run that candidate's publish job to complete it, then re-run the failed
-  jobs of the release. Nothing installs it: `deploy-session-canister.yml` does,
+  the same files. `v-release.yml` rebuilds them before it creates the release
+  (`imcp2-session-canister-verify.yml`) and creates it only if they match the
+  module the candidate on the same commit published, its bytes checked against
+  its own checksum; `imcp2-session-canister-assets.yml` attaches them once the
+  release exists. A candidate without those files is not promotable:
+  `publish-crate.yml` refuses the `vX.Y.Z` tag until the candidate's prerelease
+  carries all four beside the binary and its module rebuilds from the tag, and
+  `v-release.yml` creates no release when no candidate on the commit carries a
+  module. After a candidate upload that stopped part-way, re-run that
+  candidate's publish job to complete it, then re-run the failed jobs of both
+  release workflows. Nothing installs it: `deploy-session-canister.yml` does,
   by hand, after rebuilding it from the tag to the same digest, and only for a
   tag whose commit is on `main` (see `docs/shared-sessions-operations.md`).
 - **`imcp2-session-api`** is a dependency of `imcp2` from 0.20.0, so it must

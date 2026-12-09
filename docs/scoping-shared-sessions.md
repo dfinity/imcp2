@@ -1932,8 +1932,10 @@ sequenceDiagram
 
 - **In plaintext:**
   - namespace hashes and unkeyed record keys;
-  - timestamps: created, grant expiry (seconds), consumed, last active (at no finer than the touch
-    granularity, at least 5 min, and nothing beyond creation and consumption at the default);
+  - timestamps: created, grant expiry (seconds), consumed, last active. Last active is a second,
+    as a node reported it; the granularity (at least 5 min) bounds how often each node reports a
+    session, not the timestamp's precision, so nodes serving one session can each report it, a
+    second apart. Nothing beyond creation and consumption is reported at the default;
   - `op_id`, the consuming `exchange_id`, `code_lock`;
   - `opened_by` (a callers-table index), per-caller statistics, the authorized principals;
   - key checks (PRF outputs) and retired kids;
@@ -2194,12 +2196,14 @@ principal icp reports.
   - `publish-crate.yml` promotes a candidate only once its prerelease carries all four beside the
     binary, the module's bytes match their checksum, and the module rebuilds from the tag to the
     same digest; otherwise no crate is published.
-  - `imcp2-session-canister-assets.yml`, a dist `post-announce-jobs` custom job
-    (`dist-workspace.toml`, wired into `v-release.yml`), rebuilds them for the `vX.Y.Z` release and
-    attaches nothing unless the module equals the one the `rc-X.Y.Z-N` prerelease on the same
-    commit carries, its bytes checked against its checksum. No such prerelease fails the job too,
-    attaching nothing: complete the candidate's upload (re-run its publish job), then re-run the
-    assets job.
+  - `imcp2-session-canister-verify.yml`, a dist `build-global-jobs` custom job
+    (`dist-workspace.toml`, wired into `v-release.yml`), rebuilds them for the `vX.Y.Z` release
+    before `host` creates it, and fails unless the module equals the one the `rc-X.Y.Z-N`
+    prerelease on the same commit carries, its bytes checked against its checksum; `host` runs
+    only once it has succeeded. No such prerelease fails it too, and no release is created:
+    complete the candidate's upload (re-run its publish job), then re-run the release's failed
+    jobs. `imcp2-session-canister-assets.yml`, a `post-announce-jobs` custom job, attaches the
+    files it built once the release exists.
 - **`deploy-session-canister.yml`** (`workflow_dispatch`: `tag`, `target` staging or prod, `mode`
   deploy or admin, `method`, `argument`), in two jobs:
   - `release` has no environment and a read-only token. It checks the inputs, reads the release's
@@ -2345,8 +2349,8 @@ Not part of this work; recorded so the wiring stays additive.
   reproducibility check), `deploy-session-canister.sh` (the workflow's deploy and admin modes, also
   runnable by hand against a local replica).
 - **`.github/workflows/`:** `ci.yml` (`canister`, `e2e-shared-sessions`), `deploy-candidate.yml`
-  (`session-canister`, `publish`), `imcp2-session-canister-assets.yml` (with
-  `dist-workspace.toml` and `v-release.yml`), `deploy-session-canister.yml`, and `deploy-native.yml`
+  (`session-canister`, `publish`), `imcp2-session-canister-verify.yml` and
+  `imcp2-session-canister-assets.yml` (with `dist-workspace.toml` and `v-release.yml`), `deploy-session-canister.yml`, and `deploy-native.yml`
   with `deploy/native/deploy.sh` (the drop-in).
 - **`docs/shared-sessions-operations.md`:** the runbook.
 - **`src/shared/`:**

@@ -112,7 +112,7 @@ or an owner can settle: a measurement, an ownership decision, a threshold.
   sudo env -i IMCP2_SHARED_CANISTER_ID=<CANISTER_ID> \
     IMCP2_SHARED_KEYS_FILE=/etc/imcp2/keys \
     IMCP2_SHARED_IDENTITY_PEM_FILE=/etc/imcp2/identity.pem \
-    /root/imcp2 shared-config-check
+    "$d/imcp2" shared-config-check
   ```
 
   Run it after changing either file and before `sudo systemctl restart imcp2`: the files are read
@@ -169,18 +169,21 @@ Environment=IMCP2_SHARED_KEYS_FILE=%d/keys IMCP2_SHARED_IDENTITY_PEM_FILE=%d/ide
   (`>> shipping binary (sha256 …)`, in that run's log), `<DIGEST>` below:
 
   ```sh
-  sudo install -m 700 -o root -g root /opt/imcp2/imcp2 /root/imcp2
-  echo '<DIGEST>  /root/imcp2' | sudo sha256sum --check --strict || sudo rm -f /root/imcp2
+  d="$(sudo mktemp -d /root/imcp2-check.XXXXXXXX)"
+  sudo install -m 700 -o root -g root /opt/imcp2/imcp2 "$d/imcp2"
+  echo "<DIGEST>  $d/imcp2" | sudo sha256sum --check --strict || sudo rm -rf "$d"
   ```
 
-  The comparison is the gate. `sha256sum` prints `/root/imcp2: OK`; on any other digest it prints
-  `FAILED` and the copy is removed, so every command of this runbook that runs `/root/imcp2` fails
-  (`No such file or directory`) instead of running it, even when pasted in one block with these two
+  The comparison is the gate. `sha256sum` prints `…/imcp2: OK`; on any other digest it prints
+  `FAILED` and the copy is removed, so every command of this runbook that runs `"$d/imcp2"` fails
+  (`No such file or directory`) instead of running it, even when pasted in one block with these
   lines. Then stop, and find out why: a deploy you did not count (use its digest), or a replaced
   binary, which means a compromised service ([8.6](#86-stolen-node-identity)). Taking the copy first
   and checking it after closes the window: whatever was swapped in before the copy fails the digest.
-  Remove it afterwards with `sudo rm /root/imcp2`, or leave it for the next check (the next deploy
-  changes the digest, so copy and check again then).
+  Each check takes a directory of its own (root's, from `mktemp`), as the deploy does, so a check
+  run at the same time cannot put its copy where this one checked the digest and is about to run
+  it. Remove the directory afterwards with `sudo rm -rf "$d"`; the commands below that use it end
+  with that.
 - **The credentials are read when the service starts.** After changing either file, check it with
   the command of 2.1, and restart only if that passes (a restart onto a bad file is an exit loop):
 
@@ -188,7 +191,8 @@ Environment=IMCP2_SHARED_KEYS_FILE=%d/keys IMCP2_SHARED_IDENTITY_PEM_FILE=%d/ide
   sudo env -i IMCP2_SHARED_CANISTER_ID=<CANISTER_ID> \
     IMCP2_SHARED_KEYS_FILE=/etc/imcp2/keys \
     IMCP2_SHARED_IDENTITY_PEM_FILE=/etc/imcp2/identity.pem \
-    /root/imcp2 shared-config-check && sudo systemctl restart imcp2
+    "$d/imcp2" shared-config-check && sudo systemctl restart imcp2
+  sudo rm -rf "$d"
   ```
 
   Neither file ever goes in the repository or a GitHub secret.
@@ -509,13 +513,15 @@ sudo install -d -m 700 -o root -g root /etc/imcp2
 sudo install -m 600 -o root -g root keys.txt /etc/imcp2/keys
 sudo install -m 600 -o root -g root node-<NAME>.pem /etc/imcp2/identity.pem   # identity: once per node
 shred -u keys.txt node-<NAME>.pem
-sudo install -m 700 -o root -g root /opt/imcp2/imcp2 /root/imcp2
-echo '<DIGEST>  /root/imcp2' | sudo sha256sum --check --strict || sudo rm -f /root/imcp2   # 2.2
+d="$(sudo mktemp -d /root/imcp2-check.XXXXXXXX)"                          # 2.2
+sudo install -m 700 -o root -g root /opt/imcp2/imcp2 "$d/imcp2"
+echo "<DIGEST>  $d/imcp2" | sudo sha256sum --check --strict || sudo rm -rf "$d"
 sudo env -i IMCP2_SHARED_CANISTER_ID=<CANISTER_ID> \
   IMCP2_SHARED_KEYS_FILE=/etc/imcp2/keys \
   IMCP2_SHARED_IDENTITY_PEM_FILE=/etc/imcp2/identity.pem \
-  /root/imcp2 shared-config-check \
+  "$d/imcp2" shared-config-check \
   && sudo systemctl restart imcp2         # 2.1; the restart only when sharing is on
+sudo rm -rf "$d"
 curl -s http://127.0.0.1:8000/metrics | grep '^imcp2_shared_key_info'
 ```
 
@@ -543,9 +549,11 @@ root-owned copy of the binary checked against the last deploy's digest (2.2, *Ru
 as root*); on a mismatch the copy is removed and the last line runs nothing:
 
 ```sh
-sudo install -m 700 -o root -g root /opt/imcp2/imcp2 /root/imcp2
-echo '<DIGEST>  /root/imcp2' | sudo sha256sum --check --strict || sudo rm -f /root/imcp2   # 2.2
-sudo env IMCP2_SHARED_KEYS_FILE=/etc/imcp2/keys /root/imcp2 shared-key-check
+d="$(sudo mktemp -d /root/imcp2-check.XXXXXXXX)"                          # 2.2
+sudo install -m 700 -o root -g root /opt/imcp2/imcp2 "$d/imcp2"
+echo "<DIGEST>  $d/imcp2" | sudo sha256sum --check --strict || sudo rm -rf "$d"
+sudo env IMCP2_SHARED_KEYS_FILE=/etc/imcp2/keys "$d/imcp2" shared-key-check
+sudo rm -rf "$d"
 ```
 
 It reads only the keyring, from `IMCP2_SHARED_KEYS_FILE` or `IMCP2_SHARED_KEYS` by the server's
@@ -1445,6 +1453,15 @@ Steps:
        for the length of step 5.
      - The fence holds however short it is, so the load balancer need not block anything. What
        matters is the end: restore the list only once every revocation purge is `done` (step 5).
+     - **What a replayed purge cannot remove:** a session created and revoked between `T_snap`
+       and the load. The restored store does not hold it, so the replay leaves no tombstone for
+       it, and once a node resyncs its mirror holds none either: a lying query replica that kept
+       the sealed record can replay it, and its token then works until the grant expires or II
+       reports the grant gone (design record 9.2). Where such a revocation must hold (a stolen
+       identity's sessions, say), retire the kid those sessions were sealed under as well (the
+       emergency rotation, 4.6), and keep the shared paths blocked at the load balancer until
+       every node reports that kid `retired` in `imcp2_shared_key_info` (4.4): a record under a
+       retired kid opens on no node.
      - Without revocations, the plain list is enough.
    - **`install_code` may be rate limited** right after the restore (`Canister … is rate limited
      because it executed too many instructions in the previous install_code messages`). The
