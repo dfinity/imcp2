@@ -31,7 +31,9 @@ Section numbers are kept stable so that code comments can cite them ("design §4
 ## Summary
 
 Several imcp2 processes, behind a load balancer that is not sticky, serve one user's sign-in and
-tool calls interchangeably. They share Internet Identity (II) sessions through **one ICP canister**:
+tool calls interchangeably; the hosted deploy tools are the exception, their tickets, bundles and
+running deploys staying in one process (the runbook's 5.2 says how to route them). They share
+Internet Identity (II) sessions through **one ICP canister**:
 
 - **The canister stores each granted session sealed.** The record holds the session key S under a
   deployment keyring that only the imcp2 nodes have. The canister never sees inside it. Records
@@ -1981,12 +1983,12 @@ replica, `a_stopped_canister_leaves_a_node_unavailable_not_broken` checks the fi
 
 | Condition | register / authorize | redeem | token | `/mcp`, mirrored | `/mcp`, not mirrored |
 |---|---|---|---|---|---|
-| Canister down, stopped or frozen (upgrade windows included; a frozen canister rejects queries too) | ok | "retry" | 503 within 8 s | ok | 503 |
+| Canister down, stopped or frozen (upgrade windows included; a frozen canister rejects queries too) | ok | "couldn't save" (the put fails after II's yes) | 503 within 8 s | ok | 503 |
 | Node not authorized, or a fresh start while the canister is down | authorize → `temporarily_unavailable` | 503 | 503 | 503 | 503; not ready, so the load balancer skips the node |
 | Wrong key on this node (`Mismatch` for one kid) | seals under another Verified kid, else authorize → `temporarily_unavailable` | ok under another Verified kid, else 503 | a code under the mismatched kid: 503; others ok | a token under the mismatched kid: 503 (`kid_drift`), never 401; others ok | the same |
 | Lying query replica | | | | removals delayed up to 5 min (after a snapshot load, a record created and removed since the snapshot can be replayed until its grant ends, 9.2); nothing removed early | positives AEAD- and binding-checked; negatives replicated |
 | Adopted cache full of active sessions | ok | ok | 503 | 503 if not adopted | 503 |
-| Store at capacity, default idle | ok | "retry" (`CapacityExceeded`) | ok | ok | ok |
+| Store at capacity, default idle | ok | "couldn't save" (`CapacityExceeded`) | ok | ok | ok |
 | Snapshot load | ok | ok | ok; a code stored before the load's detection → `invalid_grant` ("code expired") → new sign-in | ok after resync; a lost session, or one signed in after the snapshot (back unconsumed) → 401 → re-auth | same |
 
 ## 11. Testing

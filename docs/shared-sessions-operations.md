@@ -520,7 +520,8 @@ sudo env -i IMCP2_SHARED_CANISTER_ID=<CANISTER_ID> \
   IMCP2_SHARED_KEYS_FILE=/etc/imcp2/keys \
   IMCP2_SHARED_IDENTITY_PEM_FILE=/etc/imcp2/identity.pem \
   "$d/imcp2" shared-config-check \
-  && sudo systemctl restart imcp2         # 2.1; the restart only when sharing is on
+  && systemctl show imcp2 -p DropInPaths --value | grep -q 'imcp2\.service\.d/shared\.conf' \
+  && sudo systemctl restart imcp2         # 2.1; restarts only once the drop-in is installed
 sudo rm -rf "$d"
 curl -s http://127.0.0.1:8000/metrics | grep '^imcp2_shared_key_info'
 ```
@@ -773,8 +774,10 @@ With several nodes:
     the node that issued it, and `/oauth/authorize` on another node answers `invalid_client`.
   - **Except for deploys.** The hosted deploy tools keep their upload tickets, bundles and
     running deploys in the process that minted the ticket, and sharing does not change that. A
-    deployment that serves them keeps every hop of a deploy (the mint, the upload `PUT`,
-    `icp_deploy` and its cancellation) on one node: affinity for the MCP endpoint, or one node.
+    deployment that serves them sends every hop of a deploy (the mint, the upload `PUT`,
+    `icp_deploy` and its cancellation) to one node, and affinity for the MCP endpoint is not
+    enough: the upload is a `curl` the agent runs, perhaps from another machine, carrying only its
+    ticket. Route the MCP endpoint and the upload path to one fixed upstream, or run one node.
   - **Staging has one host,** so there is nothing to merge there.
 
 ### 5.3 Disable
@@ -970,8 +973,11 @@ Run the workflow with `tag` = the release to install, `target`, `mode` = `deploy
 - **A prod deploy of an `rc-*` tag** is allowed, with a warning.
 
 **When something fails after the stop,** the job starts the canister again, on whatever module it
-then runs. A failed upgrade keeps the previous module. If the summary says the canister could
-**not** be started again:
+then runs. A failed upgrade keeps the previous module. A run whose runner is lost after the stop
+(its machine gone, or the run cancelled or timed out before the job could act) starts nothing:
+the canister stays stopped, which the alert on `imcp2_shared_up` 0 on every node catches (8.1).
+If the summary says the canister could **not** be started again, or the run has no final
+summary at all:
 
 ```sh
 icp canister start <CANISTER_ID> -n ic
@@ -1041,7 +1047,7 @@ What clients see, per condition:
 
 | Condition | register, authorize | redeem | token | `/mcp`, mirrored | `/mcp`, not mirrored |
 |---|---|---|---|---|---|
-| Canister stopped, frozen or down (upgrade windows too) | ok | "retry" | 503 (within 8 s) | ok | 503 |
+| Canister stopped, frozen or down (upgrade windows too) | ok | "couldn't save" (503) | 503 (within 8 s) | ok | 503 |
 | Node not allow-listed, or started while the canister was down | authorize redirects with `temporarily_unavailable` | 503 | 503 | 503 | 503; not ready, so the load balancer skips it |
 | Wrong key on this node (`Mismatch` for one kid) | sealed under another verified kid; with none, authorize redirects with `temporarily_unavailable` | ok under another verified kid, else 503 | a code under the mismatched kid: 503; others ok | a token under the mismatched kid: 503 (`kid_drift`), never 401; others ok | the same |
 | Adopted-session cache full of active sessions | ok | ok | 503 | 503 if not adopted | 503 |
@@ -1460,8 +1466,9 @@ Steps:
        reports the grant gone (design record 9.2). Where such a revocation must hold (a stolen
        identity's sessions, say), retire the kid those sessions were sealed under as well (the
        emergency rotation, 4.6), and keep the shared paths blocked at the load balancer until
-       every node reports that kid `retired` in `imcp2_shared_key_info` (4.4): a record under a
-       retired kid opens on no node.
+       every node that still holds that kid reports it `retired` in `imcp2_shared_key_info`
+       (4.4); a node whose keyring no longer holds it cannot open a record under it at all. A
+       record under a retired kid then opens on no node.
      - Without revocations, the plain list is enough.
    - **`install_code` may be rate limited** right after the restore (`Canister … is rate limited
      because it executed too many instructions in the previous install_code messages`). The
