@@ -42,10 +42,16 @@ github-attestations = true
 #     has no setting for extra prose in;
 #   * imcp2-local-mcpb builds, attests and attaches the Claude Desktop bundle;
 #   * imcp2-session-canister-assets attaches the session canister's module,
-#     its .sha256, its .did and build-info.txt, rebuilt reproducibly and
-#     checked against the candidate's.
+#     its .sha256, its .did and build-info.txt, as imcp2-session-canister-verify
+#     (below) rebuilt and checked them.
 # After editing this list, regenerate v-release.yml with `dist generate`.
 post-announce-jobs = ["./imcp2-local-install-note", "./imcp2-local-mcpb", "./imcp2-session-canister-assets"]
+# Jobs `host` waits for, and runs only if they succeeded, before it creates
+# the release: imcp2-session-canister-verify rebuilds the session canister and
+# checks it against the candidate's, so a release whose canister does not
+# check out is never created (its files are attached after the announcement,
+# by imcp2-session-canister-assets above).
+build-global-jobs = ["./imcp2-session-canister-verify"]
 # The bundle workflow attests what it builds, which needs an OIDC token and
 # write access to attestations beyond this workflow's default
 # `contents: write`. This grants the union; inside, the job that builds gets

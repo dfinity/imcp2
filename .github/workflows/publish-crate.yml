@@ -207,11 +207,14 @@ jobs:
           gh release download "$RC" --dir "$dir" \
             --pattern imcp2-session-canister.wasm.gz \
             --pattern imcp2-session-canister.wasm.gz.sha256
-          ( cd "$dir" && sha256sum --check --strict imcp2-session-canister.wasm.gz.sha256 ) || {
-            echo "::error::the module $RC published does not match its own checksum; nothing is published" >&2
-            exit 1
-          }
+          # Hashed by its own path, not through `sha256sum --check`, which
+          # hashes whatever file the checksum names.
           staged="$(cut -d' ' -f1 "$dir/imcp2-session-canister.wasm.gz.sha256")"
+          module="$(sha256sum "$dir/imcp2-session-canister.wasm.gz" | cut -d' ' -f1)"
+          if [ "$module" != "$staged" ]; then
+            echo "::error::the module $RC published ($module) does not match its own checksum ($staged); nothing is published" >&2
+            exit 1
+          fi
           # GIT_SHA defaults to the checkout's HEAD: the tagged commit.
           scripts/build-session-canister-docker.sh "$RUNNER_TEMP/rebuilt"
           built="$(cut -d' ' -f1 "$RUNNER_TEMP/rebuilt/imcp2-session-canister.wasm.gz.sha256")"
