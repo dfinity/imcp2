@@ -82,6 +82,10 @@ const NANOS_PER_SEC: u64 = 1_000_000_000;
 /// client's retry lands well within its own patience.
 const RETRY_AFTER_S: &str = "5";
 
+/// The most a browser must keep of one cookie, its name, value and attributes
+/// together (RFC 6265 §6.1); a longer one may be dropped whole.
+const MAX_SET_COOKIE_LEN: usize = 4096;
+
 /// The most redeems this node tracks at once (see [`Redemptions`]), as many as
 /// connects the per-process flow keeps pending.
 const MAX_REDEMPTIONS: usize = imcp2_core::identities::MAX_PENDING_CONNECTS;
@@ -405,6 +409,24 @@ pub(super) fn start_connect(
     let Some(set_cookie) = connect_set_cookie(store, &cookie, CONNECT_TTL) else {
         return refuse_to_client(store, handle, headers, q, "cookie");
     };
+    // The strings' cap leaves room for a short mount path in the cookie's
+    // `Path`; a long one leaves less. A cookie the browser drops would let the
+    // sign-in run to II and fail only at redeem, so it is refused here.
+    if set_cookie.len() > MAX_SET_COOKIE_LEN {
+        let total = connect.redirect_uri.len() + connect.client_state.len();
+        return signin_error(
+            headers,
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            &format!(
+                "redirect_uri and state are too long together ({total} bytes) for this \
+                 server's sign-in cookie ({} bytes, max {MAX_SET_COOKIE_LEN})",
+                set_cookie.len()
+            ),
+            SIGNIN_HEADLINE,
+            MALFORMED_DIAGNOSTIC,
+        );
+    }
     let reg_pubkey = ed25519_pubkey_b64(&keys::x_seed(&connect.connect_secret));
     let mut resp = redirect_302(&ii_mcp_url(store, &keys::format_sid(&sid_uuid), &reg_pubkey));
     resp.headers_mut().insert(header::SET_COOKIE, set_cookie);
@@ -942,11 +964,22 @@ mod tests {
         ns: [u8; 16],
         registrar: Registrar,
     ) -> AuthStore {
+        store_at("/mcp", ids, shared, ns, registrar)
+    }
+
+    /// [`store_with`], mounted at `path`.
+    fn store_at(
+        path: &str,
+        ids: Identities,
+        shared: SharedSessions,
+        ns: [u8; 16],
+        registrar: Registrar,
+    ) -> AuthStore {
         AuthStore::new(
             ids,
             auth::SharedClients(auth::ClientStore::with(HashMap::new(), std::env::temp_dir())),
             "https://mcp.shared.test".into(),
-            "/mcp".into(),
+            path.into(),
             false,
             false,
         )
@@ -1257,6 +1290,34 @@ mod tests {
         }
         assert_eq!(unavailable_count(&registry, "authorize", "no_sealing_kid"), 2.0);
         assert!(store.authz.read().await.is_empty());
+    }
+
+    // The whole cookie, its `Path` included, must fit what a browser keeps:
+    // under a long mount path, strings within their own cap can still make a
+    // cookie too long, and the sign-in is refused before it goes to II.
+    #[tokio::test]
+    async fn authorize_refuses_a_cookie_too_long_for_its_mount_path() {
+        let flow = Flow::start(Pacing::Manual).await;
+        let node = flow.node();
+        let long_redirect = format!("http://127.0.0.1:33418/{}", "r".repeat(1_350));
+        let id = dcr::encode_client_id(std::slice::from_ref(&long_redirect)).unwrap();
+        let state = "s".repeat(MAX_CONNECT_STRINGS_LEN - long_redirect.len());
+        for (path, fits) in [("/mcp".to_string(), true), (format!("/{}", "m".repeat(500)), false)] {
+            let stub = Registrar::Stub(flow.stub.clone());
+            let store = store_at(&path, node.ids.clone(), node.shared.clone(), node.ns, stub);
+            let mut query = authorize_query(&id, &long_redirect, &state);
+            query.resource = Some(store.issuer());
+            let resp = authorize(&store, query).await;
+            if fits {
+                assert_eq!(resp.status(), StatusCode::FOUND, "under {path}");
+                let set_cookie = header_str(&resp, header::SET_COOKIE).unwrap();
+                assert!(set_cookie.len() <= MAX_SET_COOKIE_LEN, "{}", set_cookie.len());
+            } else {
+                let (status, error, desc) = oauth_error(resp).await;
+                assert_eq!((status, error.as_str()), (StatusCode::BAD_REQUEST, "invalid_request"));
+                assert!(desc.contains("sign-in cookie"), "{desc}");
+            }
+        }
     }
 
     // Shared authorize runs after every usual check, and refuses what its

@@ -143,6 +143,52 @@ fi
 echo ">> staging $REMOTE_DIR"
 $SSH "sudo install -d -o \$(id -un) -g \$(id -gn) $REMOTE_DIR"
 
+# What a run leaves behind if it stops: the binary it staged but did not
+# install (removed), and the host's deploy lock (released).
+staged=""
+lock_pid=""
+lock_dir=""
+cleanup() {
+  if [ -n "$staged" ]; then
+    $SSH "rm -f $staged" || true
+  fi
+  if [ -n "$lock_pid" ]; then
+    exec 9>&-
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      kill -0 "$lock_pid" 2>/dev/null || break
+      sleep 1
+    done
+    kill "$lock_pid" 2>/dev/null || true
+  fi
+  if [ -n "$lock_dir" ]; then
+    rm -rf "$lock_dir"
+  fi
+}
+trap cleanup EXIT
+
+# One deploy at a time on this host, from staging the binary to the checks
+# after the restart. Two that overlapped could interleave their steps, and
+# leave one's binary running under the other's drop-in, which only the other's
+# binary was checked against (a rollback from before sharing would then run
+# unshared). The lock is flock's, on the host, held by a remote command that
+# lives as long as this run keeps its stdin open: it is released when this run
+# exits, however it exits, or when its connection drops. A deploy that finds
+# it taken waits up to 15 minutes.
+lock_dir="$(mktemp -d)"
+mkfifo "$lock_dir/stdin"
+$SSH "flock -w 900 $REMOTE_DIR/.deploy.lock sh -c 'echo held; exec cat >/dev/null'" \
+  <"$lock_dir/stdin" >"$lock_dir/answer" &
+lock_pid=$!
+exec 9>"$lock_dir/stdin"
+echo ">> taking the host's deploy lock ($REMOTE_DIR/.deploy.lock)"
+until grep -qx held "$lock_dir/answer" 2>/dev/null; do
+  if ! kill -0 "$lock_pid" 2>/dev/null; then
+    echo "ERROR: could not take the deploy lock on $HOST within 15 minutes: another deploy holds it, or flock is missing there. Nothing has been changed." >&2
+    exit 1
+  fi
+  sleep 1
+done
+
 # Only the binary: every asset the server serves (landing page, favicon,
 # privacy policy, support, terms, connect-error page, the skill:// bundle) is
 # compiled into it with `include_str!`, so there is nothing to place beside it.
@@ -151,11 +197,11 @@ $SSH "sudo install -d -o \$(id -un) -g \$(id -gn) $REMOTE_DIR"
 # and would restart into, exactly what it had. The name is this run's own
 # (mktemp), so a deploy that overlaps this one cannot replace the file between
 # this run's check and its install, and have it install a binary it never
-# checked, or one still being written; the install is a rename, so whichever
-# run installs last leaves a whole, checked binary. The file is removed if the
-# run stops before installing it, and so is the fixed-name imcp2.new earlier
-# deploys staged. Mode 755 whatever the login's umask: the check below runs this
-# file as root, so no group may write it.
+# checked, or one still being written (the host's deploy lock above keeps runs
+# apart as well). The file is removed if the run stops before installing it,
+# and so is the fixed-name imcp2.new earlier deploys staged. Mode 755 whatever
+# the login's umask: the check below runs this file as root, so no group may
+# write it.
 # Logged, so that whoever later runs this binary as root by hand can first check
 # a root-owned copy against it (runbook 2.2): the file the service runs belongs
 # to the service's user, which could replace it.
@@ -170,7 +216,7 @@ case "$new_bin" in
   "$REMOTE_DIR"/imcp2.new.*) ;;
   *) echo "ERROR: could not make a staging file in $REMOTE_DIR on $HOST (got '$new_bin')." >&2; exit 1 ;;
 esac
-trap '$SSH "rm -f $new_bin" || true' EXIT
+staged="$new_bin"
 $SSH "cat > $new_bin && chmod 755 $new_bin" < "$repo_root/build-out/imcp2"
 # Status dashboard (Node tool): shipped as source — it has no build step.
 tar -C "$repo_root" -cf - monitoring | $SSH "tar -C $REMOTE_DIR -xf -"
@@ -205,10 +251,13 @@ if [ -n "$shared_canister_id" ]; then
     *) echo "ERROR: could not make a directory for the check on $HOST (got '$check_dir')." >&2; exit 1 ;;
   esac
   check_bin="$check_dir/imcp2"
-  copied="$($SSH "sudo install -m 700 -o root -g root $new_bin $check_bin && sudo sha256sum $check_bin" | cut -d' ' -f1)"
+  # A copy or digest that fails reads as no digest, which the check below
+  # refuses with its message, rather than stopping the run here.
+  copied="$($SSH "sudo install -m 700 -o root -g root $new_bin $check_bin && sudo sha256sum $check_bin" | cut -d' ' -f1)" ||
+    copied=""
   if [ "$copied" != "$shipped" ]; then
     $SSH "sudo rm -rf $check_dir" || true
-    trap - EXIT # kept, as evidence
+    staged="" # kept, as evidence
     echo "ERROR: $new_bin on $HOST (sha256 ${copied:-unreadable}) is not the binary this deploy shipped ($shipped). Nothing has been installed, and the file is left in place: find out what changed it before deploying again." >&2
     exit 1
   fi
@@ -238,7 +287,7 @@ fi
 # process keeps its own (now unlinked) copy until the restart below.
 echo ">> installing binary"
 $SSH "mv -f $new_bin $REMOTE_DIR/imcp2"
-trap - EXIT
+staged=""
 
 echo ">> rendering + installing units and Caddyfile, then (re)starting services"
 # MCP_SERVE_BETA is set (to "1") only for the staging deployment, so /mcp-beta
