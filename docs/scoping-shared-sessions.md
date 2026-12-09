@@ -1,6 +1,6 @@
 # Shared sessions across imcp2 processes: design record
 
-Status: **implemented**, for release 0.9.0, in review: dfinity/imcp2#235 (the API crate), #290 (the
+Status: **implemented**, for release 0.20.0, in review: dfinity/imcp2#235 (the API crate), #290 (the
 canister), #291 (the engine) and #244 (these docs), to merge in that order. Not yet run on staging.
 
 - **Implemented and reconciled here:** the canister's contract (`crates/imcp2-session-api`), the
@@ -16,9 +16,10 @@ canister), #291 (the engine) and #244 (these docs), to merge in that order. Not 
   assets, the deploy workflow and the staging host's systemd drop-in (12); and the runbook
   (`docs/shared-sessions-operations.md`).
 - **Verified locally only:** the in-process and multi-instance suites (11), on the code as rebased
-  onto 0.8.0, and the PocketIC suite (9 tests, none skipped) against the module built from it,
-  PocketIC 15.0.0 and II `release-2026-07-17`. A smoke run of two binaries and the canister on a
-  local PocketIC last ran before the interface review and that rebase, and is due again.
+  onto `main` at 0.9.0, and the PocketIC suite (9 tests, none skipped) against the module built
+  from it, PocketIC 15.0.0 and II `release-2026-07-17`. A smoke run of two binaries and the
+  canister on a local PocketIC last ran before the interface review and that rebase, and is due
+  again.
 
 A `TODO(reconcile)` comment remains only where something cannot be known from the code: a
 measurement on staging, an ownership decision, or a sign-off.
@@ -90,7 +91,7 @@ These were settled before the design.
 | Scope | **imcp2 only.** New crates live in this workspace. ic-gateway is a follow-up note (14). |
 | Unconfigured behaviour | **As today**, except the DCR id decoder (3.6). |
 
-**What ships in 0.9.0:**
+**What ships in 0.20.0:**
 
 - `imcp2-session-api`: published, types only.
 - `imcp2-session-canister`: not published. It ships as a reproducible wasm release asset.
@@ -2173,7 +2174,7 @@ principal icp reports.
   Actions stay pinned by commit SHA.
 - **Versioning.**
   - The new crates move in lockstep with the workspace version.
-  - Every crate is at 0.9.0, and the lockstep version checks of `publish-crate.yml` and
+  - Every crate is at 0.20.0, and the lockstep version checks of `publish-crate.yml` and
     `deploy-candidate.yml` cover all five.
   - `imcp2-session-api` is published with the others (`cargo publish --workspace` uploads it
     before `imcp2`), once a placeholder has been published by hand and its trusted publisher
@@ -2296,7 +2297,7 @@ principal icp reports.
 
 Not part of this work; recorded so the wiring stays additive.
 
-1. **Bump to imcp2 0.9.0 or later with sharing off** for one release, so that any rollback target
+1. **Bump to imcp2 0.20.0 or later with sharing off** for one release, so that any rollback target
    can decode `imcp2_dcr1.` ids (runbook 5.1).
 2. **Add `McpCli` flags:** `--mcp-shared-canister-id`, `--mcp-shared-ic-identity` (per node),
    `--mcp-shared-keys-file`, `--mcp-shared-mirror-cap`, `--mcp-shared-adopted-cap`.

@@ -1,6 +1,6 @@
 # Shared sessions: operations runbook
 
-Status: **draft**, for release 0.9.0, in review (dfinity/imcp2#244).
+Status: **draft**, for release 0.20.0, in review (dfinity/imcp2#244).
 
 This runbook is for the on-call engineer who runs imcp2 on the staging and production hosts and
 operates the session canister. It assumes you know `icp` (the ICP CLI) and systemd, but not this
@@ -684,9 +684,9 @@ If the key leaked with a host, the node's identity leaked too: also follow the r
    canister. Its shared-session passages (`docs/icp-mcp-privacy-policy-draft.md`, marked *NEEDS
    LEGAL/PRODUCT SIGN-OFF*) need legal and product sign-off, and the served page must say what
    they decided before any deployment it covers turns sharing on.
-2. **Ship 0.9.0 with sharing off first,** and run it for at least one release.
+2. **Ship 0.20.0 with sharing off first,** and run it for at least one release.
    - Every release you might roll back to must already decode `imcp2_dcr1.` client ids, which
-     0.9.0 and later do even with sharing off.
+     0.20.0 and later do even with sharing off.
    - An older binary does not know these ids, so the clients that registered while sharing was on
      would have to register again.
 3. **Create the canister** (3), with every node's principal on the allow-list.
@@ -798,9 +798,9 @@ the node as well:
   before writers, so the earlier release reads every value the later one wrote.
   - A value in a format a node cannot read answers 503 (reason `newer_format`), never 401.
   - Records live at most 31 days.
-- **Never roll back below 0.9.0 once sharing has been on.** Those binaries do not know
+- **Never roll back below 0.20.0 once sharing has been on.** Those binaries do not know
   `imcp2_dcr1.` client ids.
-- **`imcp2_dcr1.` ids keep working** on any 0.9.0 or later binary, with sharing on or off.
+- **`imcp2_dcr1.` ids keep working** on any 0.20.0 or later binary, with sharing on or off.
 
 ## 6. Configuration changes
 
