@@ -146,12 +146,16 @@ $SSH "sudo install -d -o \$(id -un) -g \$(id -gn) $REMOTE_DIR"
 # Only the binary: every asset the server serves (landing page, favicon,
 # privacy policy, support, terms, connect-error page, the skill:// bundle) is
 # compiled into it with `include_str!`, so there is nothing to place beside it.
-# It lands BESIDE the binary the service runs, as imcp2.new, and replaces it
-# only once the checks below have passed: until then the host runs, and would
-# restart into, exactly what it had. A leftover imcp2.new from a deploy that
-# stopped there is replaced (rm -f first, so nothing is written into a file
-# that may be open). Mode 755 whatever the login's umask: the check below runs
-# this file as root, so no group may write it.
+# It lands BESIDE the binary the service runs, as imcp2.new.<random>, and
+# replaces it only once the checks below have passed: until then the host runs,
+# and would restart into, exactly what it had. The name is this run's own
+# (mktemp), so a deploy that overlaps this one cannot replace the file between
+# this run's check and its install, and have it install a binary it never
+# checked, or one still being written; the install is a rename, so whichever
+# run installs last leaves a whole, checked binary. The file is removed if the
+# run stops before installing it, and so is the fixed-name imcp2.new earlier
+# deploys staged. Mode 755 whatever the login's umask: the check below runs this
+# file as root, so no group may write it.
 # Logged, so that whoever later runs this binary as root by hand can first check
 # a root-owned copy against it (runbook 2.2): the file the service runs belongs
 # to the service's user, which could replace it.
@@ -161,8 +165,13 @@ else
   shipped="$(shasum -a 256 "$repo_root/build-out/imcp2" | cut -d' ' -f1)"
 fi
 echo ">> shipping binary (sha256 $shipped)"
-new_bin="$REMOTE_DIR/imcp2.new"
-$SSH "rm -f $new_bin && cat > $new_bin && chmod 755 $new_bin" < "$repo_root/build-out/imcp2"
+new_bin="$($SSH "rm -f $REMOTE_DIR/imcp2.new && mktemp $REMOTE_DIR/imcp2.new.XXXXXXXX")"
+case "$new_bin" in
+  "$REMOTE_DIR"/imcp2.new.*) ;;
+  *) echo "ERROR: could not make a staging file in $REMOTE_DIR on $HOST (got '$new_bin')." >&2; exit 1 ;;
+esac
+trap '$SSH "rm -f $new_bin" || true' EXIT
+$SSH "cat > $new_bin && chmod 755 $new_bin" < "$repo_root/build-out/imcp2"
 # Status dashboard (Node tool): shipped as source — it has no build step.
 tar -C "$repo_root" -cf - monitoring | $SSH "tar -C $REMOTE_DIR -xf -"
 
@@ -179,9 +188,9 @@ if [ -n "$shared_canister_id" ]; then
   # errors never quote a key, so its output is safe in a public Actions log.
   # `env -i`: those variables and nothing else, as in the drop-in.
   #
-  # Root runs a ROOT-OWNED copy, never imcp2.new itself: $REMOTE_DIR belongs to
-  # the deploy user, which is also the UID the internet-facing imcp2.service
-  # runs as, so a compromised service could swap imcp2.new between the upload
+  # Root runs a ROOT-OWNED copy, never the staged file itself: $REMOTE_DIR belongs
+  # to the deploy user, which is also the UID the internet-facing imcp2.service
+  # runs as, so a compromised service could swap the staged file between the upload
   # and this check and have root run its code with the keys readable (the same
   # boundary as the dashboard's root-owned copy below). Root takes the copy,
   # and its digest must be the shipped binary's, so whatever was swapped in
@@ -199,7 +208,8 @@ if [ -n "$shared_canister_id" ]; then
   copied="$($SSH "sudo install -m 700 -o root -g root $new_bin $check_bin && sudo sha256sum $check_bin" | cut -d' ' -f1)"
   if [ "$copied" != "$shipped" ]; then
     $SSH "sudo rm -rf $check_dir" || true
-    echo "ERROR: $new_bin on $HOST (sha256 ${copied:-unreadable}) is not the binary this deploy shipped ($shipped). Nothing has been installed: find out what changed it before deploying again." >&2
+    trap - EXIT # kept, as evidence
+    echo "ERROR: $new_bin on $HOST (sha256 ${copied:-unreadable}) is not the binary this deploy shipped ($shipped). Nothing has been installed, and the file is left in place: find out what changed it before deploying again." >&2
     exit 1
   fi
   if ! $SSH "sudo env -i IMCP2_SHARED_CANISTER_ID=$shared_canister_id IMCP2_SHARED_KEYS_FILE=/etc/imcp2/keys IMCP2_SHARED_IDENTITY_PEM_FILE=/etc/imcp2/identity.pem $check_bin shared-config-check"; then
@@ -228,6 +238,7 @@ fi
 # process keeps its own (now unlinked) copy until the restart below.
 echo ">> installing binary"
 $SSH "mv -f $new_bin $REMOTE_DIR/imcp2"
+trap - EXIT
 
 echo ">> rendering + installing units and Caddyfile, then (re)starting services"
 # MCP_SERVE_BETA is set (to "1") only for the staging deployment, so /mcp-beta
@@ -406,8 +417,11 @@ sleep 6
 $SSH "systemctl is-active imcp2 caddy imcp-status; ss -tlnp 2>/dev/null | grep -E ':(80|443|8000|8137)\b' || true"
 
 # The drop-in is what turns sharing on or off, so confirm systemd runs imcp2
-# with exactly the state this deploy asked for.
-if $SSH "systemctl show imcp2 -p DropInPaths --value" | grep -q 'imcp2\.service\.d/shared\.conf'; then
+# with exactly the state this deploy asked for. Read whole, then matched: piped
+# into grep -q under pipefail, ssh could die of the closed pipe after a match
+# and turn it into a miss.
+drop_ins="$($SSH "systemctl show imcp2 -p DropInPaths --value")"
+if grep -q 'imcp2\.service\.d/shared\.conf' <<<"$drop_ins"; then
   shared_loaded=1
 else
   shared_loaded=""
