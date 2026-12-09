@@ -60,7 +60,7 @@
 #             admin_retire_kid or admin_purge_sessions.
 #   argument  admin only: the method's whole Candid argument, e.g.
 #               admin_update_config   (record { idle_timeout_secs = opt 604800 })
-#               admin_update_config   (record {})   after a snapshot load
+#               admin_update_config   (record {})   re-arms the purge timer, changes nothing
 #               admin_set_key_check   (record { kid = 2 : nat8; check = blob "\0a\0b..." })
 #                                     (exactly what `imcp2 shared-key-check` prints;
 #                                     add `; replace = opt true` to replace a check)
