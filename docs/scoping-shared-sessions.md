@@ -1749,9 +1749,10 @@ runs the planned one across four servers (11).
    the snapshot, or an empty one to fence every node while revocations are replayed (runbook 8.10,
    step 3). The restored list would otherwise admit again an identity removed since. The upgrade
    also re-arms the timer with an immediate run, which a load alone does not (4.7): its history
-   probe sees the `load_snapshot`, bumps `epoch` and sets `idle_floor_at = now`. Without the
-   upgrade, `admin_update_config(record {})` re-arms it. A run whose probe fails skips the idle
-   purge, and the next run probes again.
+   probe sees the `load_snapshot`, bumps `epoch` and sets `idle_floor_at = now`. The upgrade is
+   not optional: `admin_update_config(record {})` would re-arm the timer too, but only once the
+   canister runs, under the restored list. A run whose probe fails skips the idle purge, and the
+   next run probes again.
 2. Right away, the operator replays the key checks and retirements made since the snapshot from
    the admin journal (`admin_set_key_check`, `admin_retire_kid`; idempotent for this reason), and
    starts again the purges that revoked sessions since (by `opened_by` for a stolen identity, by

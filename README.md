@@ -1425,7 +1425,11 @@ sessions** lift both limits. Several processes, behind a load balancer that need
 sticky, share their OAuth and Internet Identity sessions through one ICP canister, the
 **session canister** (`crates/imcp2-session-canister`, shipped as a reproducibly built
 wasm with every release). Any process can then serve any hop of a sign-in and every
-later request.
+later request, with one exception: a hosted deploy ([Deploying a project
+bundle](#deploying-a-project-bundle)) keeps its upload ticket, its bundle and the running
+deploy in the process that minted the ticket. A deployment that serves the deploy tools
+keeps every hop of a deploy (the mint, the `PUT`, `icp_deploy` and its cancellation) on
+one process: the load balancer's affinity for the MCP endpoint, or a single process.
 
 **When to use it:** to run more than one process for one public origin, or to redeploy
 without signing users out. With sharing off (the default), imcp2 behaves as before; the

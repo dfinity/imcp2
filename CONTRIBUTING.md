@@ -349,10 +349,16 @@ workspace (`imcp2`, `imcp2-core`, `imcp2-local`, `imcp2-session-api`,
   its `.sha256`, `imcp2_session.did`, `build-info.txt`), built reproducibly from
   the tagged commit by `deploy-candidate.yml`, and the `vX.Y.Z` release carries
   the same files (`imcp2-session-canister-assets.yml`, run from `v-release.yml`),
-  rebuilt and attached unless they differ from the candidate's on the same commit
-  (no candidate there is only a warning). Nothing installs
-  it: `deploy-session-canister.yml` does, by hand, after rebuilding it from the
-  tag to the same digest (see `docs/shared-sessions-operations.md`).
+  rebuilt and attached only if they match the module the candidate on the same
+  commit published, its bytes checked against its own checksum. A candidate
+  without those files is not promotable: `publish-crate.yml` refuses the
+  `vX.Y.Z` tag until the candidate's prerelease carries all four beside the
+  binary, and the assets job fails, attaching nothing, when no candidate on the
+  commit carries a module. After a candidate upload that stopped part-way,
+  re-run that candidate's publish job to complete it, then re-run the failed
+  jobs of the release. Nothing installs it: `deploy-session-canister.yml` does,
+  by hand, after rebuilding it from the tag to the same digest, and only for a
+  tag whose commit is on `main` (see `docs/shared-sessions-operations.md`).
 - **`imcp2-session-api`** is a dependency of `imcp2` from 0.20.0, so it must
   reach crates.io first; `cargo publish --workspace` uploads it before `imcp2`.
   It does not exist on crates.io yet, and a trusted publisher can only be

@@ -763,6 +763,10 @@ With several nodes:
     sharing on, nothing registers into the file, so the union is kept whole.
   - **Only then drop the affinity.** Until every node has the union, a legacy id works only on
     the node that issued it, and `/oauth/authorize` on another node answers `invalid_client`.
+  - **Except for deploys.** The hosted deploy tools keep their upload tickets, bundles and
+    running deploys in the process that minted the ticket, and sharing does not change that. A
+    deployment that serves them keeps every hop of a deploy (the mint, the upload `PUT`,
+    `icp_deploy` and its cancellation) on one node: affinity for the MCP endpoint, or one node.
   - **Staging has one host,** so there is nothing to merge there.
 
 ### 5.3 Disable
@@ -922,7 +926,8 @@ from `get_status` first.
 ### 6.4 Purge timer
 
 - **`purge_interval_secs`** sets how often the timer runs. It also bounds how long a snapshot
-  load can go unnoticed when `admin_update_config(record {})` is not run after it.
+  load can go unnoticed when nothing re-arms the timer after it (8.10, step 3's upgrade, or
+  `admin_update_config(record {})`).
 - **`purge_batch`** bounds the removals per run, and so the instructions one run may spend. When a
   run uses its whole budget with work left, another follows at once. A removal costs about 0.4 M
   instructions (measured in PocketIC), so the default 2000 is about 0.8 B a run, and the maximum
@@ -1454,10 +1459,12 @@ Steps:
      `restores_detected`.
    - A run whose probe fails skips the idle purge (nothing is judged idle on the snapshot's
      stale activity times), and the next run, within `purge_interval_secs`, probes again.
-   - If step 3's upgrade was skipped, run the workflow right away: admin mode, `tag` = the
-     snapshot's release, method `admin_update_config`, argument `(record {})`. It re-arms the
-     timer and schedules a run at once; without it, the next run comes only when the timer set
-     before the load fires.
+   - **Step 3's upgrade is not optional.** It is the only way to replace the snapshot's
+     allow-list before the canister serves anything: a stopped canister takes no calls, and once
+     it runs, the restored list admits again an identity removed since, and the sessions the
+     load brought back are served until the revocations are replayed. So if the canister was
+     started without it, stop it again and do step 3. `admin_update_config(record {})` re-arms
+     the timer as the upgrade does, but changes no list: it is no substitute for step 3.
 5. **Replay the key checks, retirements and revocation purges right away,** before the checks
    below: the `admin_set_key_check` and `admin_retire_kid` entries of step 2, oldest first, with
    the same argument, and `tag` = the release now installed. They are idempotent. A purge job the
