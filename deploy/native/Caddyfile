@@ -8,10 +8,10 @@
   # keep-alive connections close after 120s.
   #
   # The body timeout is set by the one large body this server takes: a deploy
-  # bundle `PUT` to {mcp_path}/deploy/upload, up to 128 MiB by default. Ten
+  # bundle `PUT` to {mcp_path}/deploy/upload, up to 256 MiB by default. Ten
   # minutes is the app's own cap on that upload (it also gives up after 30s
   # without a byte), and lets an archive at the cap arrive over about
-  # 1.8 Mbit/s upstream; at the 30s this used to be, it needed 36 Mbit/s. The
+  # 3.6 Mbit/s upstream; at the 30s this used to be, it needed 72 Mbit/s. The
   # timeout is the server's, not a route's, so it is as long for every other
   # request too; what bounds those is their size (the app caps an MCP request
   # body at 4 MiB by default, $MCP_MAX_REQUEST_BODY).

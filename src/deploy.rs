@@ -182,7 +182,7 @@ pub struct DeployConfig {
 }
 
 impl Default for DeployConfig {
-    /// Two deploys at once, archives of 128 MiB, bundles of 512 MiB, three
+    /// Two deploys at once, archives of 256 MiB, bundles of 1024 MiB, three
     /// of those in all, and sync plugins held to the icp CLI's own limits.
     fn default() -> Self {
         Self {

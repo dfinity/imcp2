@@ -188,8 +188,8 @@ also serves the deploy tools (see the repository README, "Deploying a project
 bundle"): deploy directories and uploaded bundles go under the unit's state
 directory (`/var/lib/imcp2/deploys`), `MCP_DEPLOY_MAX_CONCURRENT` (default 2) caps
 the deploys running at once (across `/mcp` and `/mcp-beta` together),
-`MCP_DEPLOY_MAX_UPLOAD_BYTES` (default 128 MiB) an uploaded archive,
-`MCP_DEPLOY_MAX_EXTRACTED_BYTES` (default 512 MiB) what it extracts to — an
+`MCP_DEPLOY_MAX_UPLOAD_BYTES` (default 256 MiB) an uploaded archive,
+`MCP_DEPLOY_MAX_EXTRACTED_BYTES` (default 1024 MiB) what it extracts to — an
 upload is extracted as it arrives and stopped at either — and
 `MCP_DEPLOY_MAX_STORED_BYTES` (default three bundles' worth: one for each
 deploy at once, and one more) every extracted bundle held at once. A bundle's
@@ -207,8 +207,8 @@ its next step and answers with the canisters it had created before the unit's
 `TimeoutStopSec` runs out, and the ids of one that was killed anyway stay under
 `deploys/imcp2-deploy-*/.icp/data/mappings/` for seven days. Caddy's `read_body 10m` is sized for the upload `PUT`: it is the
 app's own cap on an upload (the app gives up on a body itself: thirty seconds
-without a byte, ten minutes in all), and an archive at the default cap of 128 MiB needs roughly
-1.8 Mbit/s upstream to arrive in time. Raising it further buys nothing, since the app's ten minutes is fixed; the timeout
+without a byte, ten minutes in all), and an archive at the default cap of 256 MiB needs roughly
+3.6 Mbit/s upstream to arrive in time. Raising it further buys nothing, since the app's ten minutes is fixed; the timeout
 is the server's, so every other request body has as long to arrive, bounded by its size. Every deploy's events are in the unit's log at `info`
 under a `deploy` span with the session id (`journalctl -u imcp2 | grep
 'session="<id>"'` is one run's record), as are uploads received and taken.
