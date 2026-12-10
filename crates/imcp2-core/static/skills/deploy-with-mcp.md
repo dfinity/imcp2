@@ -284,12 +284,12 @@ Three consequences are worth holding on to, because the deploy reports
   you: on a first deploy `canister_ids` is empty.
 - **Passing `subnet` does not move an app that is already deployed.** The
   subnet governs creation only; a canister named in `canister_ids` is
-  upgraded where it already stands. A later `subnet` on a fully mapped
-  deploy moves nothing, but it is not ignored either: it is checked for
-  being a principal, and for falling on the same side of the Cloud
-  Engine / public line as the mapped canisters, so a malformed one or one
-  on the wrong side fails the deploy. Pass the engine's subnet or none at
-  all; `no_create: true` also takes it out of the decision.
+  upgraded where it already stands. A later `subnet` moves nothing, but it
+  is not ignored either: it must parse as a principal, and it must name the
+  same place the mapped canisters are on — this engine, or the public
+  Internet Computer along with them. One that does neither fails the deploy
+  even on a fully mapped call that would never have used it. Pass this
+  engine's subnet, or none at all.
 - **A public `subnet` is billed like no `subnet` at all.** The deploy
   creates where you named, whatever that is: it asks whether that subnet
   is a Cloud Engine, and when it is a real subnet that is not one it buys
@@ -337,16 +337,26 @@ A deploy to mainnet signs at `https://cli.id.ai` instead. Internet Identity
 derives one principal per origin, so these are different identities. Which
 one a deploy uses follows from where the whole deploy lands, not from
 `subnet` alone: the subnet it would create on, and the subnet each canister
-already in `canister_ids` sits on. All on engine subnets and it signs as the
-console identity — so a mapped app on an engine keeps that identity even
+already in `canister_ids` sits on. All on one engine's subnet and it signs
+as the console identity — so a mapped app on an engine keeps that identity even
 when the call passes no `subnet`, which it need not once the app exists.
 None on an engine and it signs as the `cli.id.ai` one. Both are stable
 across reconnects.
 
-A deploy that would span both is **refused before anything is created**: no
-one identity can upgrade canisters the `cli.id.ai` principal controls and
-also create on an engine that knows the console one. Deploy the engine's
-canisters and the rest separately.
+**One bundle, one engine.** An app bundle goes to a single Cloud Engine, or
+to the public Internet Computer, and to nothing else. A deploy that would
+span both is **refused before anything is created**: no one identity can
+upgrade canisters the `cli.id.ai` principal controls and also create on an
+engine that knows the console one. So is a deploy spanning *two engines* —
+the console principal is the same at every engine, so that one would
+otherwise go through unnoticed and leave one app half on each, enrolled
+twice and owned by neither. Either way, split the app into one bundle per
+engine and deploy each on its own.
+
+The rule is about where the app lands, not about what this particular call
+does. A `subnet` that contradicts the mapping is refused even when the call
+would never have used it — a fully mapped upgrade with the wrong `subnet` is
+a mistake worth stopping, and dropping `subnet` is the fix.
 
 | Deploy path | Principal | How to get it |
 | --- | --- | --- |

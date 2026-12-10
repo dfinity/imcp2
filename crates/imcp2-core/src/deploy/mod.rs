@@ -239,8 +239,11 @@ pub struct DeployBundleArgs {
     /// one they own the engine with, and one landing wholly off them as their
     /// `cli.id.ai` identity. That is judged on this subnet AND on where each
     /// canister in `canister_ids` already sits, so a mapped engine app keeps
-    /// the console identity with no `subnet` passed, and a deploy that would
-    /// span both is refused before anything is created.
+    /// the console identity with no `subnet` passed. A bundle belongs to ONE
+    /// engine or to the public Internet Computer: a deploy spanning both, or
+    /// spanning two engines, is refused before anything is created, and so
+    /// is a `subnet` contradicting the mapping on a call that would never
+    /// have used it.
     /// It governs only the canisters a deploy CREATES: one already
     /// in `canister_ids` is upgraded where it stands, so passing this later
     /// does not move a misplaced app. `skill://deploy-with-mcp` has the Cloud
@@ -621,14 +624,11 @@ fn resolve_console_origin(env: Result<String, std::env::VarError>) -> String {
 
 /// Where a deploy's identity has to work, named for a refusal: the subnet
 /// it will create on, and each canister it will upgrade where that canister
-/// already is. `engine` is whether that place is a Cloud Engine's subnet.
+/// already is. `engine` is the Cloud Engine's subnet when that place is on
+/// one, and `None` for the public Internet Computer.
 struct Target {
     what: String,
-    engine: bool,
-    /// The subnet the deploy would create on, rather than a canister that
-    /// already exists. Only this one can be dropped from the deploy by
-    /// leaving `subnet` out.
-    creating: bool,
+    engine: Option<Principal>,
 }
 
 /// The origin the deploy derives its identity at.
@@ -642,13 +642,21 @@ struct Target {
 ///
 /// - Nothing to create on and nothing mapped: an ordinary first deploy to
 ///   the Internet Computer, [`CLI_ORIGIN`], asking the network nothing.
-/// - Every target on engine subnets: [`CONSOLE_ORIGIN`]. A mapped app on an
-///   engine stays on the console identity even when the call passes no
-///   `subnet`, which it need not once the app exists.
+/// - Every target on ONE engine's subnet: [`CONSOLE_ORIGIN`]. A mapped app
+///   on an engine stays on the console identity even when the call passes
+///   no `subnet`, which it need not once the app exists.
 /// - No target on an engine subnet: [`CLI_ORIGIN`].
 /// - Some of each: refused, before anything is created. No one identity can
 ///   upgrade canisters the `cli.id.ai` principal controls and also create on
 ///   an engine that knows the console one.
+/// - Targets on two engines: refused likewise. The console principal is the
+///   same at every engine, so this one would go through unnoticed, leaving
+///   one app half on each — two enrolments, two owners, neither in charge.
+///
+/// So a bundle belongs to one Cloud Engine or to the public Internet
+/// Computer. That is the whole rule, and it holds whether or not this
+/// particular call would create anything: a `subnet` that contradicts the
+/// mapping is a mistake worth stopping even when it would go unused.
 ///
 /// A subnet is an engine's by the subnet type the Internet Computer itself
 /// reports, which is what the deploy keys on when it routes creation to an
@@ -661,88 +669,83 @@ struct Target {
 /// of everyone who deployed to one before this, so a guess at it would
 /// create canisters under a principal the user's next deploy cannot upgrade.
 async fn deploy_origin(
-    no_create: bool,
     subnet: Option<Principal>,
     canister_ids: &BTreeMap<String, Principal>,
 ) -> Result<String, String> {
-    // `no_create` creates nothing, so the subnet it would have created on is
-    // not a place this identity has to work and cannot disagree with the
-    // mapping. (A deploy whose bundle is fully mapped creates nothing either,
-    // but which canisters the bundle holds is not known until it is unpacked,
-    // which is after the identity exists. The refusal below names that case.)
-    let subnet = subnet.filter(|_| !no_create);
     if subnet.is_none() && canister_ids.is_empty() {
         return Ok(CLI_ORIGIN.to_string());
     }
     let agent = run::mainnet_agent(Arc::new(ic_agent::identity::AnonymousIdentity))?;
     let mut targets = Vec::new();
     if let Some(subnet) = subnet {
-        let engine = is_engine_subnet(&agent, subnet).await?;
-        targets.push(Target {
-            what: format!("the subnet {subnet} to create on"),
-            engine,
-            creating: true,
-        });
+        let engine = engine_subnet(&agent, subnet).await?;
+        targets.push(Target { what: format!("the subnet {subnet} to create on"), engine });
     }
     for (name, canister) in canister_ids {
         let on = agent
             .get_subnet_by_canister(canister)
             .await
             .map_err(|e| format!("cannot tell which subnet '{name}' ({canister}) is on: {e}"))?;
-        let engine = is_engine_subnet(&agent, on.id()).await?;
-        targets.push(Target { what: format!("'{name}' ({canister})"), engine, creating: false });
+        let engine = engine_subnet(&agent, on.id()).await?;
+        targets.push(Target { what: format!("'{name}' ({canister})"), engine });
     }
     origin_for(&targets)
 }
 
 /// The origin [`deploy_origin`]'s targets call for, or the refusal when they
 /// do not agree.
+///
+/// A bundle belongs to one Cloud Engine, or to the public Internet Computer,
+/// and to nothing else: an identity that can do one cannot do the other, and
+/// two engines are two enrolments and two owners' worth of control over one
+/// app. Anything else is refused whole, before a canister is created.
 fn origin_for(targets: &[Target]) -> Result<String, String> {
-    let named = |engine: bool| {
-        targets
-            .iter()
-            .filter(|t| t.engine == engine)
-            .map(|t| t.what.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
+    let named = |pick: &dyn Fn(&Target) -> bool| {
+        targets.iter().filter(|t| pick(t)).map(|t| t.what.as_str()).collect::<Vec<_>>().join(", ")
     };
-    match (targets.iter().any(|t| t.engine), targets.iter().any(|t| !t.engine)) {
-        (true, false) => Ok(console_origin()),
-        (true, true) => {
-            // A subnet that creates nothing is inert, and a deploy whose
-            // bundle is fully mapped creates nothing — but the bundle is
-            // unpacked after this runs, so say what to do rather than guess.
-            let inert = if targets.iter().any(|t| t.creating) {
-                " If this deploy creates nothing — every canister in the bundle is already in \
-                 `canister_ids` — the subnet is never used: leave `subnet` out, or set \
-                 `no_create`, and it runs as upgrades where each canister already stands."
-            } else {
-                ""
-            };
-            Err(format!(
-                "this deploy spans a Cloud Engine and the public Internet Computer, and one \
-                 identity cannot do both: {} on an engine, {} not. An engine's canisters are \
-                 controlled by the identity that owns the engine in the Open Cloud console, and \
-                 the rest by the cli.id.ai identity, so nothing was created. Deploy the two \
-                 separately.{inert}",
-                named(true),
-                named(false)
-            ))
-        }
-        // Nothing on an engine, and the no-target case the caller already
-        // answered: the Internet Computer, as before any of this.
-        (false, _) => Ok(CLI_ORIGIN.to_string()),
+    let mut engines: Vec<Principal> = targets.iter().filter_map(|t| t.engine).collect();
+    engines.sort();
+    engines.dedup();
+    let public = targets.iter().any(|t| t.engine.is_none());
+    match (engines.as_slice(), public) {
+        // Nothing on an engine, the no-target case included: the Internet
+        // Computer, as before any of this.
+        ([], _) => Ok(CLI_ORIGIN.to_string()),
+        ([_], false) => Ok(console_origin()),
+        ([engine], true) => Err(format!(
+            "this deploy spans the Cloud Engine on subnet {engine} and the public Internet \
+             Computer, and one identity cannot do both: {} on the engine, {} not. An engine's \
+             canisters are controlled by the identity that owns the engine in the Open Cloud \
+             console, and the rest by the cli.id.ai identity, so nothing was created. A bundle \
+             goes to one engine or to the public Internet Computer — split it in two and deploy \
+             each on its own.",
+            named(&|t: &Target| t.engine.is_some()),
+            named(&|t: &Target| t.engine.is_none())
+        )),
+        (several, _) => Err(format!(
+            "this deploy spans {} Cloud Engines, on subnets {}, and a bundle belongs to one \
+             engine: {}. Each engine enrols its own developers and controls what it creates, so \
+             one app spread over two is owned by neither; nothing was created. Deploy each \
+             engine's canisters from its own bundle.",
+            several.len(),
+            several.iter().map(|s| s.to_text()).collect::<Vec<_>>().join(" and "),
+            named(&|t: &Target| t.engine.is_some())
+        )),
     }
 }
 
-/// Whether `subnet` is a Cloud Engine's, by the subnet type the Internet
-/// Computer reports for it.
-async fn is_engine_subnet(agent: &ic_agent::Agent, subnet: Principal) -> Result<bool, String> {
+/// `subnet` when it is a Cloud Engine's, by the subnet type the Internet
+/// Computer reports for it, and `None` when it is a public one.
+async fn engine_subnet(
+    agent: &ic_agent::Agent,
+    subnet: Principal,
+) -> Result<Option<Principal>, String> {
     let info = agent
         .get_subnet_by_id(&subnet)
         .await
         .map_err(|e| format!("cannot read the type of subnet {subnet}: {e}"))?;
-    Ok(matches!(info.subnet_type(), Some(ic_agent::agent::SubnetType::CloudEngine)))
+    Ok(matches!(info.subnet_type(), Some(ic_agent::agent::SubnetType::CloudEngine))
+        .then_some(subnet))
 }
 
 #[tool_router(vis = "pub")]
@@ -1043,11 +1046,10 @@ impl IcDeployTools {
         // asked before the identity is minted. Both waits are the network's
         // and both sit under the stop above.
         let subnet = request.subnet;
-        let no_create = request.no_create;
         let canister_ids = request.canister_ids.clone();
         let identities = self.identities.clone();
         let starting = async move {
-            let origin = deploy_origin(no_create, subnet, &canister_ids).await?;
+            let origin = deploy_origin(subnet, &canister_ids).await?;
             RefreshingIdentity::start(identities, sid, origin).await
         };
         let identity = match until(&stop, starting).await {
@@ -1380,12 +1382,18 @@ fn schema_for_output<T: schemars::JsonSchema + std::any::Any>() -> Arc<rmcp::mod
 mod tests {
     use super::*;
 
-    fn target(what: &str, engine: bool) -> Target {
-        Target { what: what.to_string(), engine, creating: false }
+    /// A subnet id to stand for one engine or another in the tests below.
+    /// Which real subnet it is does not matter — only that two are distinct.
+    fn subnet(n: u8) -> Principal {
+        Principal::from_slice(&[n; 8])
     }
 
-    fn creating(what: &str, engine: bool) -> Target {
-        Target { what: what.to_string(), engine, creating: true }
+    fn on_engine(what: &str, engine: Principal) -> Target {
+        Target { what: what.to_string(), engine: Some(engine) }
+    }
+
+    fn on_public(what: &str) -> Target {
+        Target { what: what.to_string(), engine: None }
     }
 
     // A deploy with nothing to create on and nothing mapped is an ordinary
@@ -1393,19 +1401,7 @@ mod tests {
     // and asks the network nothing to find that out.
     #[tokio::test]
     async fn a_deploy_with_no_subnet_and_no_mapping_signs_at_the_cli_origin() {
-        assert_eq!(deploy_origin(false, None, &BTreeMap::new()).await.unwrap(), CLI_ORIGIN);
-    }
-
-    // `no_create` creates nothing, so the subnet it would have created on is
-    // not a place the identity has to work. With nothing mapped either there
-    // is nothing left to ask the network about, which is also why this test
-    // can name a subnet without one.
-    #[tokio::test]
-    async fn no_create_drops_the_subnet_from_the_decision() {
-        let subnet =
-            Principal::from_text("gkkl3-q5m2s-ikakf-5fkjw-ajvk7-pu7iw-chzhh-ydd6t-htskz-zrszi-tqe")
-                .unwrap();
-        assert_eq!(deploy_origin(true, Some(subnet), &BTreeMap::new()).await.unwrap(), CLI_ORIGIN);
+        assert_eq!(deploy_origin(None, &BTreeMap::new()).await.unwrap(), CLI_ORIGIN);
     }
 
     // Everything on an engine — whether that is a subnet to create on, an
@@ -1413,10 +1409,11 @@ mod tests {
     // the engine's owner controls what they deploy to it.
     #[test]
     fn targets_all_on_an_engine_sign_at_the_console() {
+        let e = subnet(1);
         for targets in [
-            vec![creating("the subnet to create on", true)],
-            vec![target("'backend'", true)],
-            vec![creating("the subnet to create on", true), target("'backend'", true)],
+            vec![on_engine("the subnet to create on", e)],
+            vec![on_engine("'backend'", e)],
+            vec![on_engine("the subnet to create on", e), on_engine("'backend'", e)],
         ] {
             assert_eq!(origin_for(&targets).unwrap(), console_origin());
         }
@@ -1427,7 +1424,7 @@ mod tests {
     // rather than left out.
     #[test]
     fn targets_off_an_engine_sign_at_the_cli_origin() {
-        let targets = vec![creating("the subnet to create on", false), target("'backend'", false)];
+        let targets = vec![on_public("the subnet to create on"), on_public("'backend'")];
         assert_eq!(origin_for(&targets).unwrap(), CLI_ORIGIN);
     }
 
@@ -1437,25 +1434,36 @@ mod tests {
     // rather than halfway through.
     #[test]
     fn a_deploy_spanning_an_engine_and_the_public_ic_is_refused_naming_both() {
-        let targets = vec![creating("the subnet S to create on", true), target("'legacy'", false)];
+        let e = subnet(1);
+        let targets = vec![on_engine("the subnet S to create on", e), on_public("'legacy'")];
         let why = origin_for(&targets).unwrap_err();
         assert!(why.contains("the subnet S to create on"), "{why}");
         assert!(why.contains("'legacy'"), "{why}");
+        assert!(why.contains(&e.to_text()), "the engine is named: {why}");
         assert!(why.contains("nothing was created"), "{why}");
-        // A creation target is in the mix, so the way out of a `subnet` that
-        // was never going to be used is in the message.
-        assert!(why.contains("leave `subnet` out"), "{why}");
+        assert!(why.contains("split it in two"), "{why}");
     }
 
-    // ... and is not, when there is no creation target to drop: two mapped
-    // canisters in different places cannot be fixed by dropping `subnet`, so
-    // offering that would send the agent after a non-fix.
+    // Two engines are two enrolments and two owners' worth of control over
+    // one app, and the console principal is the same at both, so nothing
+    // downstream would catch it. A bundle belongs to ONE engine.
     #[test]
-    fn a_mapping_split_across_both_is_refused_without_the_subnet_advice() {
-        let targets = vec![target("'backend'", true), target("'frontend'", false)];
+    fn a_deploy_spanning_two_engines_is_refused_naming_both_subnets() {
+        let (a, b) = (subnet(1), subnet(2));
+        let targets = vec![on_engine("'backend'", a), on_engine("'frontend'", b)];
         let why = origin_for(&targets).unwrap_err();
+        assert!(why.contains("spans 2 Cloud Engines"), "{why}");
+        assert!(why.contains(&a.to_text()) && why.contains(&b.to_text()), "{why}");
+        assert!(why.contains("'backend'") && why.contains("'frontend'"), "{why}");
         assert!(why.contains("nothing was created"), "{why}");
-        assert!(!why.contains("leave `subnet` out"), "{why}");
+    }
+
+    // The same engine named twice is one engine, not two.
+    #[test]
+    fn two_targets_on_one_engine_are_not_two_engines() {
+        let e = subnet(1);
+        let targets = vec![on_engine("'backend'", e), on_engine("'frontend'", e)];
+        assert_eq!(origin_for(&targets).unwrap(), console_origin());
     }
 
     // The override exists for a staging console, and an unset or blank
@@ -1574,6 +1582,9 @@ mod tests {
             // older canister's creator was a different identity.
             "exactly one controller",
             "Read that as *at creation*",
+            // The rule that makes the rest of it statable: a bundle goes to
+            // one engine or to the public IC, never both and never two.
+            "One bundle, one engine",
         ] {
             assert!(body.contains(needle), "the skill must mention `{needle}`");
         }
