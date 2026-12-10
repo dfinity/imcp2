@@ -33,6 +33,29 @@
 > fronting layer logs and where, is operator knowledge this repository does
 > not hold — reconcile those sections with the operators and legal before
 > republishing.
+> a deployment can now share sign-ins through an Internet Computer canister the
+> deployment operates, across several servers or for one
+> (`docs/scoping-shared-sessions.md`). With it enabled, an encrypted session
+> record (the session signing key, sealed under a key only the deployment's
+> operators hold, on its servers and in a protected master copy, and which the
+> canister never receives; no user principal, anchor, client identifier or redirect
+> address) is stored in that canister until the grant expires (at most 30
+> days) or the configured idle purge removes it (each at the canister's next
+> cleanup after that point, normally within minutes), and sessions survive restarts
+> of the Service. Sections "How signing in works", 1, 2, 3 and 4 carry proposed
+> wording for that case, each passage marked "NEEDS LEGAL/PRODUCT SIGN-OFF".
+> Decide with legal and product whether the policy describes it before any
+> deployment the policy covers enables it, and keep the served page unchanged
+> until then. Facts for the review: the canister keeps one pre-upgrade
+> snapshot, a copy of the records present when it was taken: every attempt to
+> upgrade the canister that reaches its install takes one, whether the upgrade
+> then succeeds or fails, replacing the one before. An operator may also take a
+> snapshot by hand for maintenance, which holds the records present then until
+> it is deleted, by the next upgrade at the latest (an upgrade either replaces
+> it or refuses to run beside it). A deleted record leaves a marker without the
+> encrypted content (record identifier, timestamps, reason) until ten minutes
+> after the grant's expiry; and the records sit on the nodes of one Internet
+> Computer subnet, whose locations the network's governance sets.
 
 ---
 
@@ -91,6 +114,16 @@ connection stops them in the two steps described in section 7. Separately,
 your AI assistant holds an OAuth access token that lets it reach the
 Service; that token's lifetime is capped by the same authorization.
 
+<!-- NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions. Proposed paragraph qualifying "the Service's key never leaves the Service" above. -->
+**[NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions]** Where the Service shares
+sign-ins through a canister ("shared sessions", whether it runs one server or
+several), the session signing key also leaves the server that generated it,
+but only encrypted, with a key that only we hold (on the Service's servers,
+with a protected master copy) and that the canister never receives: it is
+stored in an Internet Computer canister we operate, so that your session
+survives restarts and any of the Service's servers can serve it (see "Session
+and authorization data" in section 1).
+
 On the Internet Identity consent screen you make two explicit choices: how
 long the connection lasts (from 10 minutes up to 30 days), and its access
 level:
@@ -139,6 +172,30 @@ started it, protecting you against session-fixation attacks, and is not used
 for tracking. Legal basis: our legitimate interest in securing the sign-in,
 and it is strictly necessary for a function you requested.
 
+<!-- NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions. Proposed paragraph; the facts are in docs/scoping-shared-sessions.md, 9.1. -->
+**[NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions]** Where the Service shares
+sign-ins through a canister ("shared sessions", whether it runs one server or
+several), each session is also stored as an encrypted record in a canister (an application on the Internet
+Computer) that we operate for the Service. The record holds the session
+signing key with the session's identifier, its expiry, its access level and
+when it was created, encrypted with a key that only we hold, on the
+Service's servers and in a protected master copy; the canister and the
+network's nodes never receive that key, and cannot read the record. It does not
+contain your Internet Identity anchor, your identity at any application, or
+anything about your assistant (no client identifier and no redirect
+address). Alongside it the canister keeps unencrypted technical data: a
+random record identifier, timestamps (created, used to complete the sign-in,
+expiry, and, only if an inactivity limit is configured, approximate last
+activity), one-way values that make each authorization code single-use,
+and which of our servers stored it. Because the sessions live there, they
+survive restarts of the Service. Purpose and legal basis: as above.
+
+<!-- NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions. Proposed sentence on what the cookie carries in that mode. -->
+**[NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions]** With shared sessions the
+cookie carries the pending sign-in itself, encrypted (including your
+assistant's redirect address and a secret the sign-in is derived from), for
+at most ten minutes, and is cleared when the sign-in completes.
+
 **Requests and their results**: the requests your assistant makes
 (application and canister identifiers, method names, query and call
 arguments) and **the results returned for them**. Both can contain arbitrary
@@ -179,6 +236,18 @@ access tokens. A registration describes assistant software rather than you,
 but we treat it as pseudonymous personal data, because a redirect address can
 identify an organisation, a deployment, or a device. Legal basis: performance
 of the service you requested.
+<!-- NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions. Proposed sentence; registrations are not stored in that mode. A code is not stored durably: the server that ran the sign-in keeps the redirect carrying it (encrypted code, redirect URI, client state) in memory for ten minutes from the sign-in step, until its next minute's cleanup (the redeem cache, `RedemptionState::Minted` in src/auth/shared_flow.rs). An issued access token stays in the issuing server's memory for about seven minutes (the token exchange's replay cache, docs/scoping-shared-sessions.md 6.7): CACHE_TTL plus a cleanup interval, plus the cleanup's own delays (the server's scheduling and canister calls, a backward clock step, and a full fetch of the session feed that server runs meanwhile, its start or a resync after a snapshot load, about 2 s per 1000 stored sessions). -->
+**[NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions]** With shared sessions, a
+new registration is not stored: the client identifier the Service returns
+carries the redirect address itself, unencrypted. Authorization codes and
+access tokens are encrypted values your assistant holds. Neither is stored
+durably, but each is kept briefly in the memory of the server that issued
+it, so that a repeated step gets the same answer. A code is kept within the
+address the server sent your assistant back to (with that redirect address
+and your assistant's state value) for about ten minutes after the sign-in
+step. An access token is kept, still encrypted, for about seven minutes
+(somewhat longer if that server is slow to clean up, for instance while it
+rebuilds its copy of the session records). Both are then discarded.
 
 **Technical logs**: see section 5 for exactly what these contain. Purposes:
 operating, securing, and debugging the Service, and abuse prevention. Legal
@@ -209,6 +278,11 @@ countries, and reach it through public API boundary nodes (`icp-api.io`).
 Internet Identity (`id.ai`) authenticates you. These are part of the Internet
 Computer and are governed by its DAO, the Network Nervous System, rather than
 operated by DFINITY Foundation.
+<!-- NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions. Proposed sentence; the canister's node operators are a new holder of (encrypted) session data. -->
+**[NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions]** With shared sessions,
+the nodes of the network's subnet that hosts our session canister also hold
+the encrypted session records described in section 1. Their operators cannot
+read them without the key, which we hold and the canister never receives.
 
 **The applications you choose.** A question or action you direct at an
 application carries your request and your per-application identity to that
@@ -268,16 +342,25 @@ reads use the Internet Computer's shared anonymous principal, which
 identifies no one. This processing is inherent to the network's design and
 applies to every request, so take it into account when deciding which
 applications to direct the Service at.
+<!-- NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions. Proposed paragraph; a transfer we choose (where the canister runs), unlike requests the user directs. -->
+**[NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions]** With shared sessions, the
+encrypted session records of section 1 are held by the nodes of one Internet
+Computer subnet, chosen by us, whose locations the network's governance sets
+and which may include countries without an adequate level of data
+protection. The records are encrypted with a key that we hold (on the
+Service's servers, with a protected master copy) and that never reaches the
+canister or its subnet's nodes.
 
 ### 4. Data Retention
 
 | Category | Retained |
 |---|---|
-| Session and authorization data (signing key, access level, duration) | In volatile memory only, never written to disk. Discarded when the duration you chose elapses (at most 30 days) or when the Service restarts, whichever comes first. |
+| Session and authorization data (signing key, access level, duration) | In volatile memory only, never written to disk. Discarded when the duration you chose elapses (at most 30 days) or when the Service restarts, whichever comes first. **[NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions]** With shared sessions, see the next row instead: a restart no longer discards a session. |
+| **[NEEDS LEGAL/PRODUCT SIGN-OFF]** Encrypted session records (shared sessions only; section 1) <!-- NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions. Proposed row; facts in docs/scoping-shared-sessions.md 4.6, 6.2, 13 item 16. --> | In our session canister on the Internet Computer, encrypted. Due for deletion when the duration you chose elapses (at most 30 days), or earlier if an inactivity limit is configured and the session goes unused for that long plus a margin, because activity is recorded coarsely: about 2% of the limit, but at least five and at most 360 minutes, and five minutes more (a one-hour limit falls due after 70 minutes). A sign-in that is never completed is due after six minutes. The canister deletes what is due at its next cleanup, normally within minutes, later while a backlog or an outage of the canister holds cleanup up. A session deleted before its expiry leaves a marker without its encrypted content (record identifier, timestamps, reason) until ten minutes after that expiry. A copy of the canister's state, taken before each attempt to upgrade its software (whether or not the upgrade then succeeds), is kept until the next such attempt replaces it, and includes the records present then. A copy an operator takes by hand for maintenance is kept until it is deleted, by the next upgrade at the latest. Each of our servers also keeps a copy of the records in memory, encrypted. A server decrypts each record it copies, to check it, then erases the decrypted signing key at once and keeps only the session's identifier, its expiry, its access level and a one-way value derived from the key; it keeps the signing key itself, in memory, only for a session used there. The copy and that key go at the session's expiry, when the server restarts, or, for a session deleted earlier, once that server learns of the deletion from the canister: normally within minutes, but a server that cannot reach the canister keeps them until the session's expiry. One exception: when you approve a connection but your assistant never completes it, the canister deletes the incomplete sign-in after six minutes without telling the servers, and the server that handled your approval keeps the signing key in memory until the duration you chose elapses or it restarts. |
 | Requests and results | Processed transiently; not retained after the call completes. |
 | Per-application connection material (application domain, account number, per-application key, signed authorization) | In memory, per session; an entry is replaced when refreshed and all are discarded when the session ends or the Service restarts. The signed authorization itself expires at most five minutes after issue. |
-| Authorization codes and access tokens | In memory only; codes expire after two minutes, tokens no later than the session duration you chose. |
-| Connection (OAuth) registrations | Stored on disk so an assistant can reconnect across restarts. There is currently **no time limit**: a registration is kept until it is displaced once the store reaches its cap of 10,000, which for a rarely-used deployment can mean indefinitely. |
+| Authorization codes and access tokens | In memory only; codes expire after two minutes, tokens no later than the session duration you chose. **[NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions]** With shared sessions neither is stored durably. A code is kept only in the memory of the server that ran the sign-in, within the redirect that carried it (with the redirect address and the assistant's state value), for about ten minutes after the sign-in step; an access token only in the memory of the server that issued it, still encrypted, for about seven minutes after issue (somewhat longer if that server is slow to clean up, for instance while it rebuilds its copy of the session records). Both so that a repeated step gets the same answer, and both go sooner if that server restarts; the same expiries apply. |
+| Connection (OAuth) registrations | Stored on disk so an assistant can reconnect across restarts. There is currently **no time limit**: a registration is kept until it is displaced once the store reaches its cap of 10,000, which for a rarely-used deployment can mean indefinitely. **[NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions]** With shared sessions, new registrations are not stored (section 1). |
 | Technical logs | Up to three months, then deleted. |
 | Aggregated operational metrics | Held in memory only, never written to disk: gauges are computed on demand, and the status dashboard keeps its most recent health report in memory until the next one replaces it or the process restarts. |
 
@@ -287,6 +370,10 @@ signing key and the per-application connection material stay in memory until
 the duration you originally chose elapses or the Service restarts. We intend
 to discard them as soon as a revocation is observed; until that ships, the
 table above describes the actual behaviour.
+<!-- NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions. Proposed sentence; a restart no longer discards the record in that mode. -->
+**[NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions]** With shared sessions, the
+encrypted session record also stays in our canister until that duration
+elapses (or an inactivity limit removes it), whatever restarts happen.
 
 ### 5. What Our Logs Contain
 
