@@ -1487,6 +1487,165 @@ mod tests {
         assert!(answer["error"].is_null(), "{answer}");
     }
 
+    /// What a client of a protocol version before 2026-07-28 is answered,
+    /// where the MCP SDK rather than this crate decides it: the version an
+    /// `initialize` settles on and what it declares, no session handed out
+    /// (the transport is stateless), and the envelope of each reply, which
+    /// carries nothing a later version added, whether or not the request
+    /// names its version in the header a client sends after the handshake.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_hosted_endpoint_answers_in_the_shapes_a_client_knows() {
+        use serde_json::json;
+        async fn ask(
+            app: &Router,
+            bearer: &str,
+            version: Option<&str>,
+            body: String,
+        ) -> (StatusCode, serde_json::Value) {
+            let mut request = Request::post("/")
+                .header("host", "mcp.example.com")
+                .header("authorization", bearer)
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream");
+            if let Some(version) = version {
+                request = request.header("mcp-protocol-version", version);
+            }
+            let resp = app.clone().oneshot(request.body(Body::from(body)).unwrap()).await.unwrap();
+            let status = resp.status();
+            let body = text(resp).await;
+            (status, serde_json::from_str(&body).unwrap_or(serde_json::Value::String(body)))
+        }
+        fn keys(value: &serde_json::Value) -> Vec<&str> {
+            let mut keys: Vec<&str> =
+                value.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+            keys.sort_unstable();
+            keys
+        }
+        let (_dir, server) = server();
+        let bearer = format!("Bearer {}", server.store.test_bearer().await);
+        let app = server.mcp_router();
+
+        // A version the server knows is echoed; any other is answered with
+        // the latest of them.
+        for (asked, settled) in [
+            ("2024-11-05", "2024-11-05"),
+            ("2025-03-26", "2025-03-26"),
+            ("2025-06-18", "2025-06-18"),
+            ("2025-11-25", "2025-11-25"),
+            ("2099-01-01", "2025-11-25"),
+        ] {
+            let params = json!({
+                "protocolVersion": asked,
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "0" },
+            });
+            let resp = post(&app, &bearer, rpc("initialize", params)).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{asked}");
+            assert!(content_type(&resp).starts_with("application/json"), "{asked}");
+            assert!(resp.headers().get("mcp-session-id").is_none(), "{asked}: no session");
+            let answer: serde_json::Value = serde_json::from_str(&text(resp).await).unwrap();
+            assert_eq!(keys(&answer), ["id", "jsonrpc", "result"], "{answer}");
+            let result = &answer["result"];
+            assert_eq!(result["protocolVersion"], settled, "{asked}");
+            assert_eq!(
+                result["capabilities"],
+                json!({ "logging": {}, "resources": {}, "tools": {} }),
+                "{asked}"
+            );
+            assert_eq!(
+                keys(result),
+                ["capabilities", "instructions", "protocolVersion", "serverInfo"],
+                "{asked}"
+            );
+        }
+
+        for version in [None, Some("2025-06-18"), Some("2025-11-25")] {
+            let result = |(status, answer): (StatusCode, serde_json::Value)| {
+                assert_eq!(status, StatusCode::OK, "{version:?}: {answer}");
+                assert_eq!(keys(&answer), ["id", "jsonrpc", "result"], "{version:?}: {answer}");
+                answer["result"].clone()
+            };
+            let error = |(status, answer): (StatusCode, serde_json::Value)| {
+                assert_eq!(status, StatusCode::OK, "{version:?}: {answer}");
+                assert_eq!(keys(&answer), ["error", "id", "jsonrpc"], "{version:?}: {answer}");
+                answer["error"].clone()
+            };
+            let call = |name: &str, arguments: serde_json::Value| {
+                rpc("tools/call", json!({ "name": name, "arguments": arguments }))
+            };
+            let read = |uri: &str| rpc("resources/read", json!({ "uri": uri }));
+
+            let listed = result(ask(&app, &bearer, version, rpc("tools/list", json!({}))).await);
+            assert_eq!(keys(&listed), ["tools"], "{version:?}");
+            // Each entry too: what the SDK writes for a tool or a resource.
+            for tool in listed["tools"].as_array().unwrap() {
+                assert_eq!(
+                    keys(tool),
+                    ["annotations", "description", "inputSchema", "name", "outputSchema"],
+                    "{version:?}: {}",
+                    tool["name"]
+                );
+            }
+            let resources =
+                result(ask(&app, &bearer, version, rpc("resources/list", json!({}))).await);
+            assert_eq!(keys(&resources), ["resources"], "{version:?}");
+            for resource in resources["resources"].as_array().unwrap() {
+                assert_eq!(keys(resource), ["name", "uri"], "{version:?}: {resource}");
+            }
+            let templates = result(
+                ask(&app, &bearer, version, rpc("resources/templates/list", json!({}))).await,
+            );
+            assert_eq!(templates, json!({ "resourceTemplates": [] }), "{version:?}");
+            let read_back = result(ask(&app, &bearer, version, read("oql://usage")).await);
+            assert_eq!(keys(&read_back), ["contents"], "{version:?}");
+            assert_eq!(keys(&read_back["contents"][0]), ["mimeType", "text", "uri"], "{version:?}");
+            let pong = result(ask(&app, &bearer, version, rpc("ping", json!({}))).await);
+            assert_eq!(pong, json!({}), "{version:?}");
+
+            // A tool's reply, an error it reports, and the protocol errors
+            // for what is not there.
+            let guide =
+                result(ask(&app, &bearer, version, call("candid_syntax_guide", json!({}))).await);
+            assert_eq!(keys(&guide), ["content", "isError", "structuredContent"], "{version:?}");
+            assert_eq!(guide["isError"], false, "{version:?}");
+            let refused =
+                result(ask(&app, &bearer, version, call("get_canister_candid", json!({}))).await);
+            assert_eq!(
+                refused,
+                json!({
+                    "content": [{
+                        "type": "text",
+                        "text": "failed to deserialize parameters: missing field `canister_id`",
+                    }],
+                    "isError": true,
+                }),
+                "{version:?}"
+            );
+            let unknown = error(ask(&app, &bearer, version, call("no_such_tool", json!({}))).await);
+            assert_eq!(unknown, json!({ "code": -32602, "message": "tool not found" }));
+            let missing = error(ask(&app, &bearer, version, read("nope://x")).await);
+            assert_eq!(
+                missing,
+                json!({
+                    "code": -32002,
+                    "message": "resource_not_found",
+                    "data": { "uri": "nope://x" },
+                })
+            );
+
+            // A notification is accepted, with nothing to say.
+            let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+            let (status, said) = ask(&app, &bearer, version, initialized.to_string()).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{version:?}: {said}");
+            assert_eq!(said, json!(""), "{version:?}");
+        }
+
+        // A version the server does not know, named in the header, is refused.
+        let (status, said) =
+            ask(&app, &bearer, Some("1999-01-01"), rpc("tools/list", json!({}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{said}");
+    }
+
     /// A stopping server takes no upload: the `PUT` is refused as the
     /// server's doing, something to try again, and nothing of it is kept.
     #[tokio::test(flavor = "multi_thread")]

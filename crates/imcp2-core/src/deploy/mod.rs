@@ -1522,6 +1522,43 @@ mod tests {
         }
     }
 
+    // The deploy tools' outputSchemas follow the core surface's rule (see
+    // its test of the same probe), generated here by a helper of their own.
+    #[test]
+    fn output_schemas_require_only_what_a_reply_cannot_do_without() {
+        /// The probe's own doc comment.
+        #[derive(Serialize, schemars::JsonSchema)]
+        struct Probe {
+            /// Always there.
+            always: String,
+            maybe: Option<String>,
+            #[serde(default)]
+            defaulted: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            skipped: Option<u8>,
+        }
+        let schema = serde_json::Value::Object((*schema_for_output::<Probe>()).clone());
+        assert_eq!(
+            schema,
+            serde_json::json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {
+                    "always": { "description": "Always there.", "type": "string" },
+                    "maybe": { "type": ["string", "null"] },
+                    "defaulted": { "default": false, "type": "boolean" },
+                    "skipped": {
+                        "format": "uint8",
+                        "maximum": 255,
+                        "minimum": 0,
+                        "type": ["integer", "null"]
+                    }
+                },
+                "required": ["always"]
+            })
+        );
+    }
+
     // Deploying to a Cloud Engine differs from deploying to the public IC in
     // one argument and in what it costs, and nothing but these strings tells
     // an agent so: the surface has no engine-shaped tool, no engine field and
