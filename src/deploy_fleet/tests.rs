@@ -36,7 +36,6 @@ fn timing() -> Timing {
         commit_wait: Duration::from_secs(10),
         upload_idle: imcp2_core::deploy::UPLOAD_IDLE,
         upload_time: imcp2_core::deploy::UPLOAD_TIME,
-        refresh: Duration::from_secs(60),
         copy_buffer: 8 * 1024 * 1024,
         drain: imcp2_core::deploy::STOP_GRACE + Duration::from_secs(5),
     }
@@ -201,11 +200,19 @@ impl Fleets {
         }
     }
 
-    /// Stop node `i`'s peer listener: the other nodes can no longer reach it.
+    /// Stop node `i`'s peer listener: the other nodes can no longer reach it,
+    /// though it can still reach them.
     async fn cut_off(&self, i: usize) {
         self.stops[i].cancel();
         // Until the accept loop has seen it and dropped the listener.
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    /// Cut node `i` off both ways: [`Self::cut_off`], and every request it
+    /// sends fails too.
+    async fn isolate(&self, i: usize) {
+        self.fleets[i].isolate();
+        self.cut_off(i).await;
     }
 
     /// A deploy of `upload_id` sent to `node`, as a request: its answer
@@ -744,8 +751,9 @@ async fn an_upload_the_home_refuses_disturbs_no_copy() {
 }
 
 // A copy pinned to a deploy by its `taken` asks the node running it, rather
-// than waiting out the upload: a runner cut off, which never says it handed
-// the upload back, is waited out for the fence, and then the copy deploys.
+// than waiting out the upload: a runner cut off both ways, which never says
+// it handed the upload back and sends no more `taken`, is waited out for the
+// fence, and then the copy deploys.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_copy_pinned_to_a_runner_cut_off_waits_out_the_fence_alone() {
     let (_silent, ic_url) = silent_ic();
@@ -765,7 +773,7 @@ async fn a_copy_pinned_to_a_runner_cut_off_waits_out_the_fence_alone() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    f.cut_off(rank[0]).await;
+    f.isolate(rank[0]).await;
     let refused = f.deploy(rank[3], &session, &upload_id).await;
     assert!(refused.contains("unreachable") && refused.contains("retry in"), "{refused}");
     tokio::time::sleep(fence + Duration::from_millis(500)).await;
@@ -2119,4 +2127,49 @@ async fn a_copy_that_arrives_different_is_left_out() {
             assert!(text.contains(line), "{field}: {line}:\n{text}");
         }
     }
+}
+
+// A runner keeps telling the other holders `taken` well within the fence, and
+// each one that reaches a holder restarts its count for the runner. So a copy
+// that cannot reach the runner (its peer port alone cut, while it can still
+// send, and its client connected straight to it) never waits it out and
+// deploys the upload a second time, however long the run lasts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_runner_its_copies_cannot_reach_keeps_them_waiting_while_it_runs() {
+    let fence = Duration::from_secs(2);
+    let (_silent, ic_url) = silent_ic();
+    let f = Fleets::with("3", Some(ic_url), Timing { fence, ..timing() }).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let upload_id = f.uploaded(rank[3], &session).await;
+
+    // Straight to the home, so cutting its peer port does not end the call.
+    let running = f.d.send(rank[0], f.deploy_request(&session, &upload_id));
+    let running = tokio::spawn(async move { text(running.await).await });
+    f.until_running(rank[0], 1, "the deploy runs at the home").await;
+    f.cut_off(rank[0]).await;
+
+    // Retried for three fences, the copies keep refusing: a copy that took
+    // it would run against the silent IC, and its answer would never come.
+    let until = std::time::Instant::now() + 3 * fence;
+    while std::time::Instant::now() < until {
+        let refused =
+            tokio::time::timeout(Duration::from_secs(5), f.deploy(rank[3], &session, &upload_id))
+                .await
+                .expect("a copy deployed the upload while the home still runs it");
+        assert!(refused.contains("retry in"), "{refused}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let mut want = vec![0; NODES];
+    want[rank[0]] = 1;
+    assert_eq!(f.running(), want, "only the home runs it");
+    running.abort();
+}
+
+// With the default figures, two `taken` reach a holder well within the fence,
+// even when the first one's reply takes as long as a response head may.
+#[test]
+fn the_default_taken_refresh_stays_within_the_fence() {
+    let t = Timing::default();
+    assert!(t.refresh() + t.head < t.fence, "{t:?}");
 }

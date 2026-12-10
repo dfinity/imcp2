@@ -121,8 +121,6 @@ pub(crate) struct Timing {
     /// which a relay holds a forwarded upload to as well.
     pub(crate) upload_idle: Duration,
     pub(crate) upload_time: Duration,
-    /// How often a running deploy says `taken` to the other holders.
-    pub(crate) refresh: Duration,
     /// How far a copy may fall behind the client, in bytes, before it is
     /// cut off: a copy never slows the upload.
     pub(crate) copy_buffer: usize,
@@ -145,10 +143,22 @@ impl Default for Timing {
             commit_wait: Duration::from_secs(10),
             upload_idle: imcp2_core::deploy::UPLOAD_IDLE,
             upload_time: imcp2_core::deploy::UPLOAD_TIME,
-            refresh: Duration::from_secs(60),
             copy_buffer: 8 * 1024 * 1024,
             drain: imcp2_core::deploy::STOP_GRACE + Duration::from_secs(5),
         }
+    }
+}
+
+impl Timing {
+    /// How often a running deploy says `taken` to the other holders, counted
+    /// from the last reply: a third of the fence (20 s by default). Each
+    /// `taken` that reaches a holder restarts its count for this node
+    /// (`Health::heard_from`), so a holder that this node can reach, but that
+    /// cannot reach it, never sees it unreachable for the fence while the
+    /// deploy runs: by default two `taken` arrive at most 35 s apart, the
+    /// refresh and a reply as slow as `head`.
+    pub(crate) fn refresh(&self) -> Duration {
+        self.fence / 3
     }
 }
 
@@ -223,6 +233,10 @@ pub struct Fleet {
     /// the node relaying it (see [`Self::stop_call`]); set when the process's
     /// deploy state joins the fleet.
     call_stopper: OnceLock<CallStopper>,
+    /// Tests only: every request this node sends fails, as from a node cut
+    /// off from the peer channel both ways (see [`Self::isolate`]).
+    #[cfg(test)]
+    isolated: std::sync::atomic::AtomicBool,
 }
 
 /// Stops a deploy call by session and request id (its JSON text), for its
@@ -295,7 +309,16 @@ impl Fleet {
             sending: copies::Sending::default(),
             handed_back: std::sync::atomic::AtomicBool::new(false),
             call_stopper: OnceLock::new(),
+            #[cfg(test)]
+            isolated: std::sync::atomic::AtomicBool::new(false),
         }))
+    }
+
+    /// Tests only: fail every request this node sends from now on, as a node
+    /// whose outbound peer connections are cut fails them.
+    #[cfg(test)]
+    pub(crate) fn isolate(&self) {
+        self.isolated.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// This node's name.
@@ -564,6 +587,10 @@ impl Fleet {
         let Some(client) = self.clients.get(to) else {
             return Err(PeerError::Connect(format!("`{to}` is not a peer")));
         };
+        #[cfg(test)]
+        if self.isolated.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(PeerError::Connect(format!("cut off from `{to}`")));
+        }
         let (mut parts, body) = request.into_parts();
         if parts.uri.authority().is_none() {
             let path = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");

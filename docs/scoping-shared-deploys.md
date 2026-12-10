@@ -460,7 +460,7 @@ The node that takes an upload for a deploy tells the other holders
 
 | Message | Sent when | The other holders |
 |---|---|---|
-| `taken`, with the session | the deploy starts, and every 60 s while it runs | keep the copy, pinned: it lapses `UPLOAD_TTL` (5 min) after the last `taken`, not after the upload. Whether they hold a copy or not, they start no other deploy of the session meanwhile (§7.4) |
+| `taken`, with the session | the deploy starts, and every 20 s while it runs | keep the copy, pinned: it lapses `UPLOAD_TTL` (5 min) after the last `taken`, not after the upload. Whether they hold a copy or not, they start no other deploy of the session meanwhile (§7.4) |
 | `done` | the deploy ended other than by its node's stop: deployed, failed, cancelled, or its client went | remove the copy. The upload is used up, as on a single node |
 | `handed back` | the node is stopping: at once for each upload waiting there, and for each deploy its stop interrupted once that deploy has ended | may deploy the copy (§7.4), for `UPLOAD_TTL` |
 
@@ -473,10 +473,13 @@ done: the stop marks the upload store stopping before it interrupts the deploys.
 holder that learns from `taken` that another node runs the upload does not deploy its own copy
 until `handed back`.
 
-A message is sent again until it is delivered or the copy lapses, and `taken` is sent every 60 s
-anyway. A copy that never got `done` may be deployed again, but only once the holders above it
-are gone (§7.4). That is a second run of a deploy the session asked for again, as if it had
-uploaded the bundle again.
+A message is sent again until it is delivered or the copy lapses, and `taken` is sent every 20 s
+anyway, a third of the fence (§7.4): each one that reaches a holder restarts its count for the
+sender, so a holder the runner can reach but that cannot reach the runner never waits it out
+while the deploy runs. Two `taken` arrive at most 35 s apart, the refresh and a reply as slow as
+a response head may be (15 s). A copy that never got `done` may be deployed again, but only once
+the holders above it are gone (§7.4). That is a second run of a deploy the session asked for
+again, as if it had uploaded the bundle again.
 
 ### 7.4 Deploying from a copy
 
@@ -527,9 +530,11 @@ the deploy:
 
 So by the time a copy is deployed, the home's run has ended. The fence does not cover:
 - a home process paused for longer than that (a frozen VM) that then resumes mid-deploy;
-- a home whose peer port alone is cut off while a client connected straight to it (not through
-  another node) keeps its deploy's stream open, and sends the same deploy again through another
-  node: its first run goes on, and after the fence a copy runs the second.
+- a home cut off from the peer channel both ways (it can neither be reached nor reach the other
+  holders) while a client connected straight to it (not through another node) keeps its deploy's
+  stream open, and sends the same deploy again through another node: its first run goes on, and
+  after the fence a copy runs the second. A home whose peer port alone is cut keeps restarting
+  the copies' count with its `taken` (§7.3), so they wait for as long as it runs.
 
 The per-session lease (§8) would close both.
 
@@ -558,7 +563,7 @@ peer channel as a stop at the client's word (`POST /peer/v1/calls/stop`), again 
 confirms it.
 
 A holder whose `taken` did not reach another holder (unreachable as the deploy began) tells it
-again within seconds while the deploy runs, not only at the next minute's refresh, so that a
+again within seconds while the deploy runs, not only at the next refresh, so that a
 home back from a cut hears of the run before it could start its own.
 
 ### 7.6 What the copies cover
@@ -586,8 +591,8 @@ home back from a cut hears of the run before it could start its own.
 
 ### 7.8 What remains
 
-- A home paused for longer than the fence, or cut off from its peers alone while a client still
-  reaches it (§7.4).
+- A home paused for longer than the fence, or cut off from its peers both ways while a client
+  still reaches it (§7.4).
 - Copies are not made again. An upload outlives restarts only while one of its holders has not
   restarted, so a roll of every node loses the uploads still waiting when their last holder
   restarts.
@@ -617,7 +622,8 @@ home back from a cut hears of the run before it could start its own.
 - Around a membership change, one session can briefly have two chains on two nodes, so two
   concurrent deploys of the same project could each create canisters (the #291 concern).
 - A home paused for longer than the fence of §7.4 can resume a deploy while a copy runs it too,
-  and so can a home cut off from its peers alone whose client sends the deploy again elsewhere.
+  and so can a home cut off from its peers both ways whose client sends the deploy again
+  elsewhere.
 
 The later hardening for both needs no change now:
 - a per-session deploy lease in the session canister: a small record with expiry, an additive
@@ -716,6 +722,8 @@ These are independent of routing, and needed for the sizes in question either wa
   - a deploy at the home removes the copies, and the id deploys nowhere again;
   - a stopping home hands back, and a copy deploys at once;
   - a home cut off is waited out for the fence (shortened in the test), then a copy deploys;
+  - a home running a deploy whose peer port alone is cut keeps the copies waiting with its
+    `taken`, for three fences, and the default refresh and response head stay within the fence;
   - a restarted home lets the first copy deploy;
   - a reordered id still deploys at the home;
   - a deploy cut short by its home stopping is retried from a copy;
@@ -763,7 +771,7 @@ These are independent of routing, and needed for the sizes in question either wa
    on at the next home, from where it stopped? Copies cover every later moment (§7.6).
 3. **When the per-session lease (§8) becomes worth its interface change:** first sign of duplicate
    canisters, or before production enables sharing? It now closes two residual risks: the
-   membership change, and the home paused or cut off from its peers alone.
+   membership change, and the home paused or cut off from its peers both ways.
 4. **Failure domains:** should the peers list carry a zone per node, so that copies go to other
    hosts or data centers first?
 5. **The fence's figures:** the keepalive (10 s and 10 s) and the 60 s wait are tunables. A

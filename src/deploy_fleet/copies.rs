@@ -736,9 +736,9 @@ impl Fleet {
                     };
                     let pause = if told {
                         retry = TAKEN_RETRY_FIRST;
-                        fleet.timing.refresh
+                        fleet.timing.refresh()
                     } else {
-                        let pause = retry.min(fleet.timing.refresh);
+                        let pause = retry.min(fleet.timing.refresh());
                         retry = (retry * 2).min(TAKEN_RETRY_MAX);
                         pause
                     };
