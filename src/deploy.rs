@@ -1342,9 +1342,11 @@ async fn upload(State(mcp): State<Arc<DeployMcp>>, request: Request) -> Response
                         .into_response();
                 }
             };
+            // A node that refuses this one's key (421) cannot take the upload
+            // either, and no other holds its ticket.
             return match forwarded {
-                Ok(response) => response,
-                Err(_) => deploy_fleet::unavailable(&format!(
+                Ok(response) if response.status() != StatusCode::MISDIRECTED_REQUEST => response,
+                Ok(_) | Err(_) => deploy_fleet::unavailable(&format!(
                     "the node holding this upload ticket ({node}) is unavailable; call \
                      {UPLOAD_TOOL} for a new ticket and upload again"
                 )),

@@ -2007,3 +2007,59 @@ async fn a_stopping_listener_refuses_new_connections_while_others_drain() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(tokio::net::TcpStream::connect(address).await.is_err(), "the socket is closed");
 }
+
+// ---- Fourteenth review -----------------------------------------------------
+
+// The listener judges each request's key by its bytes, under any kid still
+// accepted that holds them: with the same key under kids 1 and 2 (a peer may
+// have been named under kid 1 at the handshake while it presented kid 2),
+// retiring kid 1 keeps the connection serving. A key no longer accepted at
+// all gets 421, so the node that sent the request tries another.
+#[tokio::test]
+async fn the_listener_judges_each_request_by_the_peer_keys_bytes() {
+    use crate::shared::keys::KeyCheckList;
+    // TEST-ONLY bytes 0x00..=0x1f, under both kids.
+    let key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+    let keyring = crate::shared::SealingKeys::parse(&format!("1:{key},2:{key}")).expect("keyring");
+    let checks = |retired: &[u8]| KeyCheckList {
+        version: 1,
+        checks: [1u8, 2].iter().map(|&kid| (kid, keyring.key_check(kid).expect("held"))).collect(),
+        retired: retired.iter().copied().collect(),
+    };
+    let names = ["node-a".to_string(), "node-b".to_string()];
+    let list = Arc::new(std::sync::Mutex::new(Some(Arc::new(checks(&[])))));
+    let source = list.clone();
+    let keys = crate::shared::PeerKeys::new(
+        &keyring,
+        "node-a",
+        &names,
+        Arc::new(move || source.lock().expect("lock").clone()),
+    )
+    .expect("keys");
+    let b = crate::shared::PeerKeys::new(&keyring, "node-b", &names, Arc::new(|| None)).unwrap();
+    let spki: Arc<[u8]> = Arc::from(b.own_spki(1).expect("b's key under kid 1"));
+    let peers = "node-a=https://127.0.0.1:1,node-b=https://127.0.0.1:2";
+    let config = FleetConfig::parse(peers, "node-a", "127.0.0.1:0", Some("1")).expect("config");
+    let fleet = Fleet::with_keys(config, keys, PUBLIC_URL, timing()).expect("fleet");
+    let guard = Arc::new(listener::Guard {
+        fleet,
+        mounts: vec![PROD.path.to_string()],
+        host: axum::http::HeaderValue::from_static("mcp.test"),
+    });
+    let app = Router::new()
+        .route("/peer/v1/health", axum::routing::get(|| async { StatusCode::OK }))
+        .layer(axum::middleware::from_fn_with_state(guard, listener::guard));
+    let call = |spki: Arc<[u8]>| {
+        let app = app.clone();
+        async move {
+            let mut request = Request::get("/peer/v1/health").body(Body::empty()).unwrap();
+            request.extensions_mut().insert(PeerIdentity { name: "node-b".into(), spki });
+            tower::ServiceExt::oneshot(app, request).await.unwrap().status()
+        }
+    };
+    assert_eq!(call(spki.clone()).await, StatusCode::OK);
+    *list.lock().unwrap() = Some(Arc::new(checks(&[1])));
+    assert_eq!(call(spki.clone()).await, StatusCode::OK, "still accepted under kid 2");
+    *list.lock().unwrap() = Some(Arc::new(checks(&[1, 2])));
+    assert_eq!(call(spki).await, StatusCode::MISDIRECTED_REQUEST, "refused: try another node");
+}

@@ -189,6 +189,12 @@ impl PeerKeys {
     }
 
     /// The kid of the key this node presents now ([`Self::presented`]).
+    /// This node's own public key (SPKI) under `kid`, as a peer sees it.
+    #[cfg(test)]
+    pub(crate) fn own_spki(&self, kid: u8) -> Option<Vec<u8>> {
+        Some(self.own_key(kid)?.cert.first()?.as_ref().to_vec())
+    }
+
     pub(crate) fn presented_kid(&self) -> Option<u8> {
         self.0.keys.sealing_kid(self.list().as_deref())
     }

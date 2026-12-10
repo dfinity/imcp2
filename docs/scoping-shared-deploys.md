@@ -236,8 +236,11 @@ TLS 1.3 only, raw public keys on both sides, client authentication required.
   retirements: it neither presents a key nor accepts one, exactly as it seals nothing then. A
   forward to it fails, the node is marked down, and its hops are served elsewhere.
 - **No resumption.** TLS session resumption would skip the verifiers, so it is off on both
-  sides; and since a connection outlives the key checks it was made under, the peer listener
-  re-checks the caller's kid on every request.
+  sides; and since a connection outlives the key checks it was made under, each side keeps the
+  key the other proved itself with and judges it again by its bytes, under any kid that holds
+  them and is still accepted: the listener on every request, the client on every reuse. A key
+  no longer accepted gets 421 at the listener, so the node that sent the request tries another
+  (an upload, whose ticket names that node, gets 503: ask for a new ticket).
 
 The candidate set is small (a few kids times a few names), so checking means comparing against
 precomputed keys. They are recomputed when the key checks change.
@@ -692,7 +695,8 @@ These are independent of routing, and needed for the sizes in question either wa
   connect and learn each other's names; a server answering as another node, a client key
   outside the list, and either end on another keyring are refused; nodes on different kids
   mid-rotation connect, and a retired kid is refused; a node without key checks takes no part;
-  the same key under two kids survives retiring one.
+  the same key under two kids survives retiring one, and the listener judges each request by the
+  peer key's bytes (421 once it is no longer accepted).
 - **Multi-node tests** (`src/deploy_fleet/tests.rs`: four servers on the memory canister, each
   with a real peer listener on `127.0.0.1:0`; client requests reach a node in process, the
   forwards cross real TLS):

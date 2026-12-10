@@ -84,11 +84,13 @@ const HOP_BY_HOP: [HeaderName; 5] = [
     HeaderName::from_static("proxy-connection"),
 ];
 
-/// The node a request came from, as the peer listener's handshake proved it.
+/// The node a request came from, as the peer listener's handshake proved it,
+/// and the key it proved it with: each request judges that key afresh
+/// against the key checks of the moment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PeerIdentity {
     pub(crate) name: String,
-    pub(crate) kid: u8,
+    pub(crate) spki: Arc<[u8]>,
 }
 
 /// The durations a fleet works by. Tests shorten them.

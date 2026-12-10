@@ -58,7 +58,9 @@ impl std::fmt::Display for PeerError {
 /// request on the connection once that one is retired.
 struct Open {
     sender: SendRequest<Body>,
-    kid: u8,
+    /// The key the peer proved itself with, judged again on each reuse by its
+    /// bytes, under any kid that holds them and is still accepted.
+    peer_spki: Vec<u8>,
     own_kid: u8,
 }
 
@@ -119,8 +121,8 @@ impl PeerClient {
         timing: &Timing,
     ) -> Result<SendRequest<Body>, PeerError> {
         let mut open = self.open.lock().await;
-        if let Some(Open { sender, kid, own_kid }) = open.as_mut() {
-            let accepted = keys.still_accepted(*kid) && keys.still_accepted(*own_kid);
+        if let Some(Open { sender, peer_spki, own_kid }) = open.as_mut() {
+            let accepted = keys.identify(peer_spki).is_some() && keys.still_accepted(*own_kid);
             if !sender.is_closed() && accepted && sender.ready().await.is_ok() {
                 return Ok(sender.clone());
             }
@@ -160,11 +162,11 @@ impl PeerClient {
         if connection.alpn_protocol() != Some(ALPN_H2) {
             return Err(PeerError::Handshake("the peer did not agree to HTTP/2".into()));
         }
-        let kid = connection
+        let peer_spki = connection
             .peer_certificates()
             .and_then(|keys_seen| keys_seen.first())
-            .and_then(|spki| keys.identify(spki.as_ref()))
-            .map(|(_, kid)| kid)
+            .filter(|spki| keys.identify(spki.as_ref()).is_some())
+            .map(|spki| spki.as_ref().to_vec())
             .ok_or_else(|| PeerError::Handshake("the peer's key is not accepted".into()))?;
         let (sender, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
             .timer(TokioTimer::new())
@@ -183,7 +185,7 @@ impl PeerClient {
                 tracing::debug!(peer = %name, error = %e, "peer connection closed");
             }
         });
-        Ok(Open { sender, kid, own_kid })
+        Ok(Open { sender, peer_spki, own_kid })
     }
 }
 

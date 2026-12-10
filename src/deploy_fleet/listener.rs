@@ -21,11 +21,11 @@ use crate::deploy::UPLOAD_PATH;
 use crate::shared::peer_tls::ALPN_H2;
 
 /// What the guard checks requests against.
-struct Guard {
-    fleet: Arc<Fleet>,
+pub(super) struct Guard {
+    pub(super) fleet: Arc<Fleet>,
     /// The MCP mounts served (`/mcp`, `/mcp-beta`, or `""` for the root).
-    mounts: Vec<String>,
-    host: HeaderValue,
+    pub(super) mounts: Vec<String>,
+    pub(super) host: HeaderValue,
 }
 
 impl Guard {
@@ -43,15 +43,25 @@ impl Guard {
     }
 }
 
-async fn guard(State(guard): State<Arc<Guard>>, mut request: Request, next: Next) -> Response {
+pub(super) async fn guard(
+    State(guard): State<Arc<Guard>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
     let Some(caller) = request.extensions().get::<PeerIdentity>().cloned() else {
         return StatusCode::FORBIDDEN.into_response();
     };
-    // A connection outlives the key checks it was made under: a kid retired
-    // since is refused here, request by request.
-    if !guard.fleet.keys.still_accepted(caller.kid) {
-        tracing::warn!(peer = %caller.name, kid = caller.kid, "peer request under a retired kid");
-        return (StatusCode::FORBIDDEN, "the peer key's kid is retired").into_response();
+    // A connection outlives the key checks it was made under, so the key it
+    // was made with is judged again, request by request, by its bytes: under
+    // any kid that holds them and is still accepted (a keyring may hold the
+    // same bytes under two kids, which each side may have named differently
+    // at the handshake). A key no longer accepted here gets 421, so the node
+    // that sent the request tries another rather than pass on a refusal.
+    let accepted = guard.fleet.keys.identify(&caller.spki);
+    if accepted.is_none_or(|(name, _)| name != caller.name) {
+        tracing::warn!(peer = %caller.name, "peer request under a key no longer accepted");
+        return (StatusCode::MISDIRECTED_REQUEST, "the peer's key is no longer accepted here")
+            .into_response();
     }
     if !guard.allows(request.method(), request.uri().path()) {
         return StatusCode::NOT_FOUND.into_response();
@@ -124,15 +134,16 @@ pub(super) async fn serve(
             if connection.alpn_protocol() != Some(ALPN_H2) {
                 return;
             }
-            let Some((name, kid)) = connection
+            let Some((spki, name)) = connection
                 .peer_certificates()
                 .and_then(|keys| keys.first())
-                .and_then(|spki| fleet.keys.identify(spki.as_ref()))
+                .and_then(|spki| Some((spki, fleet.keys.identify(spki.as_ref())?.0)))
             else {
                 return;
             };
+            let spki: Arc<[u8]> = Arc::from(spki.as_ref());
             let service =
-                TowerToHyperService::new(app.layer(Extension(PeerIdentity { name, kid })));
+                TowerToHyperService::new(app.layer(Extension(PeerIdentity { name, spki })));
             let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
             // Adaptive flow-control windows: hyper's fixed defaults (1 MiB a
             // connection, shared by every upload and copy to this node) would
