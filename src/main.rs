@@ -87,9 +87,9 @@ fn require_resource() -> bool {
 ///   * `$MCP_DEPLOY_MAX_CONCURRENT` deploys at once across sessions and
 ///     endpoints (default 2);
 ///   * `$MCP_DEPLOY_MAX_UPLOAD_BYTES` per uploaded archive, compressed
-///     (default 128 MiB);
+///     (default 256 MiB);
 ///   * `$MCP_DEPLOY_MAX_EXTRACTED_BYTES` per bundle as extracted, which is
-///     what the server keeps of it (default 512 MiB);
+///     what the server keeps of it (default 1024 MiB);
 ///   * `$MCP_DEPLOY_MAX_STORED_BYTES` for every bundle the server has at
 ///     once, extracted (default: one bundle for each deploy at once, and one
 ///     more). A cap that is not set is held to one that is: the archive's
@@ -828,10 +828,10 @@ mod tests {
         const MIB: usize = 1024 * 1024;
         let config = super::deploy_config_from([None; 4]).unwrap();
         assert_eq!(config.concurrent, 2);
-        assert_eq!((config.max_upload_bytes, config.max_extracted_bytes), (128 * MIB, 512 * MIB));
+        assert_eq!((config.max_upload_bytes, config.max_extracted_bytes), (256 * MIB, 1024 * MIB));
         // Two running and one more.
-        assert_eq!(config.stored_bytes(), 3 * 512 * MIB as u64);
-        assert_eq!(config.limits().extracted_bytes, 512 * MIB as u64);
+        assert_eq!(config.stored_bytes(), 3 * 1024 * MIB as u64);
+        assert_eq!(config.limits().extracted_bytes, 1024 * MIB as u64);
 
         let config =
             super::deploy_config_from([Some("3"), Some("1000"), Some(" 5000 "), None]).unwrap();

@@ -91,12 +91,12 @@ use crate::deploy::host::{self, AllowedPlugins, BundleLimits, ExtractError, VetE
 /// The default cap on an uploaded archive, compressed, in bytes: a real
 /// bundle is a manifest, a few modules and a frontend's assets, well inside
 /// this.
-pub const DEFAULT_MAX_UPLOAD_BYTES: usize = 128 * 1024 * 1024;
+pub const DEFAULT_MAX_UPLOAD_BYTES: usize = 256 * 1024 * 1024;
 /// The default cap on what an uploaded bundle extracts to, and on what its
 /// deploy's directory comes to, in bytes: room for a bundle that extracts to
-/// 256 MB and the copy of each canister's module its deploy keeps beside it,
+/// 512 MiB and the copy of each canister's module its deploy keeps beside it,
 /// which for a bundle that is mostly modules is as much again.
-pub const DEFAULT_MAX_EXTRACTED_BYTES: usize = 512 * 1024 * 1024;
+pub const DEFAULT_MAX_EXTRACTED_BYTES: usize = 1024 * 1024 * 1024;
 /// The default budget for every bundle a store has at once, as a multiple of
 /// what one may extract to: a server sets its own from how many deploys it
 /// runs at once (one arriving or waiting besides).
