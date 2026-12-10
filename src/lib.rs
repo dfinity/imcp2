@@ -343,10 +343,15 @@ impl McpServer {
         // defaults require). The one exception is a deploy call, which
         // reports progress before its result (see [`deploy`]).
         let transport = StreamableHttpServerConfig::default()
-            .with_stateful_mode(false)
+            .with_legacy_session_mode(false)
             .with_json_response(true)
             .with_cancellation_token(self.ct.child_token())
-            .with_allowed_hosts(self.allowed_hosts());
+            .with_allowed_hosts(self.allowed_hosts())
+            // The transport caps a request body too, at 4 MiB by default:
+            // held to this endpoint's cap, which the layer in front of it has
+            // already enforced, as a lower cap of its own would hold every
+            // call to less than the server was configured to take.
+            .with_max_request_body_bytes(self.max_request_body);
         // The endpoint has an open route next to the gated one: the bundle
         // upload, authenticated by its ticket.
         let (mcp_service, open_routes) = self.deploy_mcp_routers(&self.deploy, transport);

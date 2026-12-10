@@ -12,8 +12,8 @@
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, ContentBlock, ListResourcesResult, ListToolsResult,
-    PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResult, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListResourcesResult,
+    ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse, Tool,
 };
 use rmcp::service::RequestContext;
 use rmcp::{schemars, tool, tool_router, ErrorData as McpError, RoleServer, ServerHandler};
@@ -127,10 +127,11 @@ fn ok_structured<T: serde::Serialize>(text: String, value: &T) -> CallToolResult
 }
 
 /// Same panic-at-router-construction posture as the core surface: a
-/// non-object output schema is a programming error.
+/// non-object output schema is a programming error. Generated as the core
+/// surface's are, with rmcp's `schema_for_input`, for the reason given there.
 fn schema_for_output<T: schemars::JsonSchema + std::any::Any>(
 ) -> std::sync::Arc<rmcp::model::JsonObject> {
-    rmcp::handler::server::tool::schema_for_output::<T>().unwrap_or_else(|e| {
+    rmcp::handler::server::tool::schema_for_input::<T>().unwrap_or_else(|e| {
         panic!("output schema for `{}` must be object-rooted: {e}", std::any::type_name::<T>())
     })
 }
@@ -261,7 +262,7 @@ impl LocalServer {
 }
 
 impl ServerHandler for LocalServer {
-    fn get_info(&self) -> rmcp::model::ServerInfo {
+    fn get_info(&self) -> rmcp::model::ServerConfig {
         let mut info = self.tools.get_info();
         info.server_info.name = "imcp2-local".into();
         info.server_info.version = env!("CARGO_PKG_VERSION").into();
@@ -303,7 +304,7 @@ impl ServerHandler for LocalServer {
         &self,
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
+    ) -> Result<CallToolResponse, McpError> {
         if Self::tool_router().has_route(&request.name) {
             let tcc = ToolCallContext::new(self, request, context);
             Self::tool_router().call(tcc).await
@@ -328,7 +329,7 @@ impl ServerHandler for LocalServer {
         &self,
         request: ReadResourceRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> Result<ReadResourceResult, McpError> {
+    ) -> Result<ReadResourceResponse, McpError> {
         self.tools.read_resource(request, context).await
     }
 }
@@ -585,7 +586,7 @@ mod tests {
         // The server identifies as imcp2-local and teaches the login flow in
         // its instructions, on top of core's own text.
         let info = client.peer_info().expect("initialized");
-        assert_eq!(info.server_info.name, "imcp2-local");
+        assert_eq!(info.server_info.as_ref().expect("serverInfo").name, "imcp2-local");
         let instructions = info.instructions.as_deref().unwrap_or_default();
         assert!(instructions.contains("SIGNING IN"), "login guidance must be taught");
         assert!(instructions.contains("textual Candid"), "core guidance must survive the merge");

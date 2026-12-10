@@ -1330,9 +1330,10 @@ fn err(text: String) -> CallToolResult {
 }
 
 /// Same panic-at-router-construction posture as the core surface: a
-/// non-object output schema is a programming error.
+/// non-object output schema is a programming error. Generated as the core
+/// surface's are, with rmcp's `schema_for_input`, for the reason given there.
 fn schema_for_output<T: schemars::JsonSchema + std::any::Any>() -> Arc<rmcp::model::JsonObject> {
-    rmcp::handler::server::tool::schema_for_output::<T>().unwrap_or_else(|e| {
+    rmcp::handler::server::tool::schema_for_input::<T>().unwrap_or_else(|e| {
         panic!("output schema for `{}` must be object-rooted: {e}", std::any::type_name::<T>())
     })
 }

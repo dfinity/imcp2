@@ -21,9 +21,9 @@ use rmcp::model::SetLevelRequestParams;
 use rmcp::{
     handler::server::tool::ToolCallContext,
     model::{
-        CallToolRequestParams, CallToolResult, ListResourcesResult, ListToolsResult,
-        PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResult, Resource,
-        ResourceContents, ServerInfo, Tool,
+        CallToolRequestParams, CallToolResponse, ListResourcesResult, ListToolsResult,
+        PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
+        ReadResourceResult, Resource, ResourceContents, ServerConfig, Tool,
     },
     service::RequestContext,
     ErrorData as McpError, RoleServer, ServerHandler,
@@ -109,7 +109,7 @@ impl<H: ServerHandler> WithDeploy<H> {
 }
 
 impl<H: ServerHandler> ServerHandler for WithDeploy<H> {
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         let mut info = self.inner.get_info();
         // A running deploy reports each phase mid-call: as progress when the
         // request carried a token, else as a logging message, which a client
@@ -153,7 +153,7 @@ impl<H: ServerHandler> ServerHandler for WithDeploy<H> {
         &self,
         request: CallToolRequestParams,
         mut context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
+    ) -> Result<CallToolResponse, McpError> {
         if self.deploy_tool(&request.name).is_some() {
             context.extensions.insert(LogMessages(self.log_messages.clone()));
             let tcc = ToolCallContext::new(&self.deploy, request, context);
@@ -190,9 +190,11 @@ impl<H: ServerHandler> ServerHandler for WithDeploy<H> {
         &self,
         request: ReadResourceRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> Result<ReadResourceResult, McpError> {
+    ) -> Result<ReadResourceResponse, McpError> {
         if let Some(md) = request.uri.strip_prefix("skill://").and_then(skill_document) {
-            return Ok(ReadResourceResult::new(vec![ResourceContents::text(md, request.uri)]));
+            return Ok(
+                ReadResourceResult::new(vec![ResourceContents::text(md, request.uri)]).into()
+            );
         }
         self.inner.read_resource(request, context).await
     }

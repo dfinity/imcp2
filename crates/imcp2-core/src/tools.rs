@@ -1884,7 +1884,7 @@ impl ServerHandler for IcTools {
         &self,
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
+    ) -> Result<CallToolResponse, McpError> {
         // A miss produces the router's standard "tool not found"
         // (invalid-params) error — the same shape any unknown tool name gets.
         let tcc = ToolCallContext::new(&self.canister, request, context);
@@ -1895,8 +1895,8 @@ impl ServerHandler for IcTools {
         IcCanisterTools::tool_router().get(name).cloned()
     }
 
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().enable_resources().build())
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().enable_resources().build())
             .with_server_info(Implementation::from_build_env())
             .with_instructions(SERVER_INSTRUCTIONS.to_string())
     }
@@ -1930,14 +1930,14 @@ impl ServerHandler for IcTools {
                 format!("IC skill reference: {name} / {file}"),
             ));
         }
-        Ok(ListResourcesResult { resources, next_cursor: None, meta: None })
+        Ok(ListResourcesResult::with_all_items(resources))
     }
 
     async fn read_resource(
         &self,
         request: ReadResourceRequestParams,
         _ctx: RequestContext<RoleServer>,
-    ) -> Result<ReadResourceResult, McpError> {
+    ) -> Result<ReadResourceResponse, McpError> {
         // Every resource is served from content compiled into this binary —
         // the skills from the reviewed bundle, the candid/OQL references from
         // their static documents.
@@ -1946,7 +1946,8 @@ impl ServerHandler for IcTools {
             // is one of its companion documents, which its own links point at.
             return match skills::bundled_skill_document(path) {
                 Some(md) => {
-                    Ok(ReadResourceResult::new(vec![ResourceContents::text(md, request.uri)]))
+                    Ok(ReadResourceResult::new(vec![ResourceContents::text(md, request.uri)])
+                        .into())
                 }
                 None => Err(McpError::resource_not_found(
                     "resource_not_found",
@@ -1971,7 +1972,7 @@ impl ServerHandler for IcTools {
                 ))
             }
         };
-        Ok(ReadResourceResult::new(vec![ResourceContents::text(body, request.uri)]))
+        Ok(ReadResourceResult::new(vec![ResourceContents::text(body, request.uri)]).into())
     }
 }
 
@@ -2088,9 +2089,16 @@ fn format_accounts(target: &IdentityTarget, accounts: &[identities::AccountInfo]
 /// validation: a non-object schema is a programming error (every tool output
 /// type is a struct), so it panics at router-construction time rather than
 /// forcing an `.expect(…)` at each of the ~19 call sites.
+///
+/// The generator is rmcp's `schema_for_input`, not its `schema_for_output`:
+/// since rmcp 3.9 the latter describes what `T` serializes to instead of what
+/// it deserializes from, which lists every field without a
+/// `skip_serializing_if` as required. `schema_for_input` is the generator
+/// rmcp 2's `schema_for_output` was (the object-root check included), so the
+/// published schemas stay as they were.
 fn schema_for_output<T: schemars::JsonSchema + std::any::Any>(
 ) -> std::sync::Arc<rmcp::model::JsonObject> {
-    rmcp::handler::server::tool::schema_for_output::<T>().unwrap_or_else(|e| {
+    rmcp::handler::server::tool::schema_for_input::<T>().unwrap_or_else(|e| {
         panic!("output schema for `{}` must be object-rooted: {e}", std::any::type_name::<T>())
     })
 }
