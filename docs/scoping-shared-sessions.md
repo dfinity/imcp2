@@ -1765,7 +1765,11 @@ runs the planned one across four servers (11).
    gets its allow-list back (the list the latest entry since the snapshot set; `authorized`
    replaces the whole list) only once every one of those purges reports `purge_job.done`: a purge
    started is not a purge finished, and a node let in before then would mirror sessions it has
-   not removed yet.
+   not removed yet. The shared paths are then blocked at the load balancer from just before the
+   list comes back until every node reports the new epoch and `synced` (step 3): the resync drops
+   the mirror's tombstones, the node is ready again before its rebuild reaches the replayed
+   purges' tombstones, and meanwhile a lying query replica (9.2) could answer a read-through with
+   a genuine record one of those purges removed.
    The load restored the snapshot's allow-list, which admits again a node identity removed since
    (a stolen one, 9.2), and the snapshot's key list, in which a kid published since is
    unpublished. A node whose keyring holds only such kids (a rotation finished since) has no

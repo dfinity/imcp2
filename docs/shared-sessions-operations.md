@@ -365,14 +365,19 @@ download the canister's state in a snapshot.
 Work in a directory that holds the release's module; no icp project is needed:
 
 ```sh
-mkdir session-canister-<TARGET> && cd session-canister-<TARGET>
-gh release download <TAG> --repo dfinity/imcp2 \
-  --pattern 'imcp2-session-canister.wasm.gz*' --pattern imcp2_session.did
-sha256sum -c imcp2-session-canister.wasm.gz.sha256   # macOS: shasum -a 256 -c
-icp cycles balance -n ic        # fund it with: icp cycles mint --cycles 20t -n ic (from ICP)
-icp canister create --detached -n ic --cycles 20t --subnet <SUBNET_ID>   # prints <CANISTER_ID>
+mkdir session-canister-<TARGET> && cd session-canister-<TARGET> &&
+  gh release download <TAG> --repo dfinity/imcp2 \
+    --pattern 'imcp2-session-canister.wasm.gz*' --pattern imcp2_session.did &&
+  sha256sum -c imcp2-session-canister.wasm.gz.sha256 &&
+  icp cycles balance -n ic &&
+  icp canister create --detached -n ic --cycles 20t --subnet <SUBNET_ID>
 ```
 
+- **Each command runs only if the one before it succeeded,** even when the block is pasted whole:
+  a failed download or digest check stops it before the canister is created and the cycles spent.
+  On macOS, use `shasum -a 256 -c` in place of `sha256sum -c`.
+- **The balance.** Fund the identity first if it is short:
+  `icp cycles mint --cycles 20t -n ic` (from ICP). The create prints `<CANISTER_ID>`.
 - **The subnet.** Leave `--subnet` out for an application subnet the IC picks.
 - **The fee.** `--cycles` includes the creation fee, so the canister starts slightly below 20 T.
 - **Use a release's module.** Then the workflow's admin mode can name that release.
@@ -743,8 +748,11 @@ rebuilds its mirror from the canister.
 With several nodes:
 
 - **Give every process that serves the same MCP route the same OAuth issuer and II canister.**
-  The two define a server's namespace (`SHA-256("imcp2/ns/v1\0" ‖ ii_canister ‖ 0 ‖ issuer)`):
-  processes that differ in either are ready, yet refuse each other's cookies, codes and tokens.
+  The two define a server's namespace, `SHA-256("imcp2/ns/v1\0" ‖ ii_canister ‖ "\0" ‖
+  issuer)[..16]`: the first 16 bytes of the digest, where `ii_canister` is the II canister's
+  principal bytes and `issuer` is `{public_url}{mcp_path}`. That is the value
+  `get_status.per_namespace` shows and a purge's `namespace` filter takes. Processes that differ
+  in either are ready, yet refuse each other's cookies, codes and tokens.
 - Enable them all together, after the key check is published.
 - Point the load balancer's upstream selection for the MCP routes at `/ready/shared`
   ([9.3](#93-readyshared)), **keeping its affinity** (or the single upstream) until the merge
@@ -1459,8 +1467,17 @@ Steps:
      - Each node keeps serving its mirror until it notices the refusal, within about 30 s. From
        then on it is not ready and answers 503 on the shared paths, an outage of the shared paths
        for the length of step 5.
-     - The fence holds however short it is, so the load balancer need not block anything. What
-       matters is the end: restore the list only once every revocation purge is `done` (step 5).
+     - While the fence holds, the load balancer need not block anything. What matters is the
+       end: restore the list only once every revocation purge is `done` (step 5), and **block
+       the shared paths at the load balancer before you restore it.**
+     - **Why the block.** Once the list is back, each node reads the new epoch and resyncs: it
+       drops its mirror, the pre-load tombstones with it, and fetches the feed again from the
+       start. It is ready again as soon as the canister stops refusing it, before that rebuild
+       has reached the replayed purges' tombstones. Meanwhile a token the mirror does not hold is
+       looked up with a query, and a lying query replica can answer with the genuine record a
+       revocation purge removed: the node would serve that token until its rebuild reaches the
+       tombstone. Readiness alone does not show the rebuild is done. Lift the block only once
+       every serving node reports the new epoch and `shared.synced = true` (step 7).
      - **What a replayed purge cannot remove:** a session created and revoked between `T_snap`
        and the load. The restored store does not hold it, so the replay leaves no tombstone for
        it, and once a node resyncs its mirror holds none either: a lying query replica that kept
@@ -1498,8 +1515,10 @@ Steps:
    before `T_snap` and `done = false`), and refuses a new purge with `PurgeInProgress` until it
    is `done`: wait for it first. Then start the revocation purges step 2 picked, one at a time
    (wait for `purge_job.done` in `get_status` before the next). If step 3 fenced the canister,
-   restore the allow-list last, once they are done: `admin_update_config` with
-   `(record { authorized = opt vec { … } })` and the list step 3 would have used (Appendix B).
+   restore the allow-list last, once they are done, and with the shared paths blocked at the load
+   balancer until step 7 shows every node synced (step 3, *Why the block*): `admin_update_config`
+   with `(record { authorized = opt vec { … } })` and the list step 3 would have used
+   (Appendix B).
    - **Until then, a key rotation finished since `T_snap` takes every node down.** The restored
      key list is the snapshot's, so a kid published since is `unpublished` in it. A node that
      holds no kid the snapshot verified has no sealing kid (4.1): at its next replicated fetch,
@@ -1534,7 +1553,8 @@ Steps:
    - `imcp2_shared_ready` is 1 (a node that dropped before step 5 is back within about 35 s of
      it), and `shared.synced` is `true` again once the rebuild is done. A fenced canister keeps
      every node not ready until step 5 restores the list; then they come back with no restart
-     (8.3).
+     (8.3). After a fence, lift the load balancer's block on the shared paths only once every
+     serving node shows the new epoch and `shared.synced = true`.
 8. **Replay the rest** of step 2's entries (the rest of the configuration, other purges), oldest
    first, with the same method and argument (an `admin_update_config` entry without its `authorized`
    field, which step 3 or 5 restored; one that set nothing else is done), and `tag` = the release
