@@ -16,7 +16,12 @@
 //!   spanning two would be signed acceptably at both and leave the app half
 //!   on each.
 //!
-//! The second is why [`OneEngine`] exists rather than a bare [`Principal`].
+//! A deploy that can create anything must also KNOW where every target is:
+//! see [`Target::existing`]. Only when nothing can be created is a subnet
+//! whose type the Internet Computer does not certify safe to read as the
+//! public Internet Computer.
+//!
+//! The second reason above is why [`OneEngine`] exists rather than a bare [`Principal`].
 //! Its field is private to this module and [`Destination::of`] is the only
 //! thing that builds one, so holding an `OneEngine` anywhere downstream is
 //! itself the evidence that every target of that deploy was checked and
@@ -66,10 +71,43 @@ impl Target {
         }
     }
 
-    /// A canister the deploy will upgrade where it already stands, on
-    /// `engine`'s subnet or, for `None`, on the public Internet Computer.
-    pub(super) fn existing(name: &str, canister: Principal, engine: Option<Principal>) -> Self {
-        Self { what: format!("'{name}' ({canister})"), engine }
+    /// A canister the deploy will upgrade where it already stands, `on`
+    /// the subnet it is on, or the refusal when a deploy that could create
+    /// does not know what kind of subnet that is.
+    ///
+    /// An absent type is not fatal the way it is for [`Self::creating`] —
+    /// when nothing can be created, the worst a wrong guess costs is an
+    /// `install_code` refused for want of controller rights, which changes
+    /// nothing and can be run again once the subnet certifies its type.
+    ///
+    /// But a deploy that CAN create may create *here*. Given no `subnet` of
+    /// its own it creates where the canisters it already has are, taking
+    /// the subnet of the first of them (`icp-project`'s
+    /// `operations::create::get_subnet`). An engine read as public is then
+    /// not a refused upgrade but canisters created on that engine as the
+    /// `cli.id.ai` identity, which no later deploy there can upgrade. So a
+    /// deploy that can create anything must know every target's type.
+    pub(super) fn existing(
+        name: &str,
+        canister: Principal,
+        on: Principal,
+        engine: Option<bool>,
+        can_create: bool,
+    ) -> Result<Self, String> {
+        let what = format!("'{name}' ({canister})");
+        match engine {
+            Some(engine) => Ok(Self { what, engine: engine.then_some(on) }),
+            None if !can_create => Ok(Self { what, engine: None }),
+            None => Err(format!(
+                "cannot tell whether {what} is on a Cloud Engine: the Internet Computer \
+                 certified no type for subnet {on}, which a subnet below certification version \
+                 25 does not. Nothing was created. A deploy given no `subnet` of its own \
+                 creates where the canisters it already has are, so carrying on could create on \
+                 an engine as the identity that cannot upgrade what it made there. Set \
+                 `no_create` to upgrade what exists without creating anything, or deploy again \
+                 once that subnet reports its type."
+            )),
+        }
     }
 }
 
@@ -329,6 +367,55 @@ mod tests {
         // A type that IS certified decides as it always did.
         assert_eq!(Target::creating(s, Some(true)).unwrap().engine, Some(s));
         assert_eq!(Target::creating(s, Some(false)).unwrap().engine, None);
+    }
+
+    // A mapped canister whose subnet type is unknown is only safe to read
+    // as public when nothing can be created: with no `subnet` of its own a
+    // deploy creates where its existing canisters are, so an engine read as
+    // public would be created on under an identity that cannot upgrade what
+    // it made there.
+    #[test]
+    fn an_unknown_mapped_type_fails_a_deploy_that_could_create() {
+        let (c, s) = (subnet(7), subnet(1));
+        let why = Target::existing("backend", c, s, None, true).unwrap_err();
+        assert!(why.contains("'backend'"), "{why}");
+        assert!(why.contains(&s.to_text()), "the subnet is named: {why}");
+        assert!(why.contains("certification version 25"), "{why}");
+        assert!(why.to_lowercase().contains("nothing was created"), "{why}");
+        assert!(why.contains("`no_create`"), "the way through is named: {why}");
+
+        // Nothing can be created, so the worst a wrong guess costs is an
+        // `install_code` refused for want of controller rights.
+        assert_eq!(Target::existing("backend", c, s, None, false).unwrap().engine, None);
+        // A certified type decides the same either way.
+        for can_create in [true, false] {
+            let t = Target::existing("backend", c, s, Some(true), can_create).unwrap();
+            assert_eq!(t.engine, Some(s));
+            let t = Target::existing("backend", c, s, Some(false), can_create).unwrap();
+            assert_eq!(t.engine, None);
+        }
+    }
+
+    // The scenario the two reviews landed on, as the targets
+    // `deploy_destination` would build for it: a mapped backend whose
+    // subnet type is absent, no explicit `subnet`, and a frontend still to
+    // create. The frontend would inherit the backend's subnet, so reading
+    // that subnet as public is what puts engine canisters under
+    // `cli.id.ai`. It must refuse, and refuse before a `Destination`
+    // exists — nothing is signed, so nothing is created.
+    #[test]
+    fn a_partly_mapped_deploy_refuses_rather_than_create_on_an_unknown_subnet() {
+        let (backend, on) = (subnet(7), subnet(1));
+        // No `Target` for the frontend: it does not exist yet, which is
+        // the whole reason its subnet is inherited from the backend.
+        let built: Result<Vec<Target>, String> =
+            vec![Target::existing("backend", backend, on, None, true)].into_iter().collect();
+        let why = built.unwrap_err();
+        assert!(why.to_lowercase().contains("nothing was created"), "{why}");
+        // And the inconsistency both reviews named is gone: an unknown type
+        // refuses the same whether it arrives through `subnet` or through
+        // the mapping.
+        assert!(Target::creating(on, None).is_err());
     }
 
     // The destination is what the deploy logs and what refusals name, so it

@@ -650,6 +650,7 @@ fn resolve_console_origin(env: Result<String, std::env::VarError>) -> String {
 /// of everyone who deployed to one before this, so a guess at it would
 /// create canisters under a principal the user's next deploy cannot upgrade.
 async fn deploy_destination(
+    no_create: bool,
     subnet: Option<Principal>,
     canister_ids: &BTreeMap<String, Principal>,
 ) -> Result<Destination, String> {
@@ -666,14 +667,11 @@ async fn deploy_destination(
             .get_subnet_by_canister(canister)
             .await
             .map_err(|e| format!("cannot tell which subnet '{name}' ({canister}) is on: {e}"))?;
-        // An unreported type is read as public for a canister that ALREADY
-        // EXISTS. Being wrong there costs an `install_code` refused for want
-        // of controller rights: the deploy stops, having changed nothing, and
-        // the user can run it again once the subnet certifies its type. That
-        // is not worth failing every mapped deploy over while a certification
-        // version is still rolling out.
-        let engine = is_engine_subnet(&agent, on.id()).await?.unwrap_or(false);
-        targets.push(Target::existing(name, *canister, engine.then(|| on.id())));
+        // An unreported type is tolerable here only when nothing can be
+        // created: `Target::existing` has why, and `no_create` is the only
+        // thing that rules creation out before the bundle is unpacked.
+        let engine = is_engine_subnet(&agent, on.id()).await?;
+        targets.push(Target::existing(name, *canister, on.id(), engine, !no_create)?);
     }
     let destination = Destination::of(&targets)?;
     tracing::info!(%destination, "deploy destination");
@@ -993,10 +991,11 @@ impl IcDeployTools {
         // asked before the identity is minted. Both waits are the network's
         // and both sit under the stop above.
         let subnet = request.subnet;
+        let no_create = request.no_create;
         let canister_ids = request.canister_ids.clone();
         let identities = self.identities.clone();
         let starting = async move {
-            let destination = deploy_destination(subnet, &canister_ids).await?;
+            let destination = deploy_destination(no_create, subnet, &canister_ids).await?;
             RefreshingIdentity::start(identities, sid, destination.origin()).await
         };
         let identity = match until(&stop, starting).await {
