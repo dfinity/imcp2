@@ -231,12 +231,16 @@ gh workflow run deploy-session-canister.yml --ref main \
 - **The release job's summary** shows the digest it verified.
 - **The apply job's summary** records the method, argument, target, canister, release, requester,
   approvers and result.
-- **Finding the release installed now.** An `rc-X.Y.Z-N` and the `vX.Y.Z` promoted from it carry
-  the same module, so either tag names it. To find it, read the title of the last successful
-  deploy run, or compare the module hash with the releases' `.sha256` assets:
+- **Finding the release installed now.** Read the module hash, and name the release whose
+  `imcp2-session-canister.wasm.gz.sha256` holds the same digest. An `rc-X.Y.Z-N` and the
+  `vX.Y.Z` promoted from it carry the same module, so either tag names it. The last successful
+  deploy run's title is only a hint: a deploy that fails after its install (its hash check or
+  smoke test) leaves its new module running, so go by the hash.
 
   ```sh
   icp canister status <CANISTER_ID> -n ic --public   # "Module hash:"
+  gh release download <TAG> --repo dfinity/imcp2 \
+    --pattern imcp2-session-canister.wasm.gz.sha256 --output -
   ```
 
 **The admin journal.** Every `admin_*` call goes through this workflow, so that its run history
@@ -1373,16 +1377,22 @@ use it to roll back code (7.2).
   so the next purge run would come whenever the timer set before the load fires, up to a pre-load
   purge interval (an hour at most) away. Step 3 re-arms it.
 
-**Which snapshot.** The deploy job keeps exactly one snapshot, taken just before the last upgrade.
+**Which snapshot.** The deploy job keeps exactly one snapshot, replaced by every deploy attempt
+that gets as far as its upgrade: taken just before the install, whether the attempt then
+succeeds or fails (a failed install, hash check or smoke test).
 
-- Its id and time are in that deploy run's summary: *Snapshot (taken before the upgrade)*.
-- It carries the module that was installed then: **loading it also rolls the code back** to the
-  release before that deploy.
+- **Read its id and time from the canister** (`icp canister snapshot list`, step 1), not from the
+  last successful run: a later attempt that failed may have replaced it. The *Snapshot (taken
+  before the upgrade)* row is written only once an attempt succeeds, and has no time.
+- **Find the attempt that took it,** failed ones included: its log says `snapshot <id> taken`
+  with that id. That attempt's *Module before* row, written before the stop, names the module
+  the snapshot holds.
+- It carries that module: **loading it also rolls the code back** to that release.
 
 Steps:
 
-1. **Note the snapshot's time** `T_snap`, and the release whose module it holds (the deploy run's
-   *Module before*):
+1. **Note the snapshot's id and time** `T_snap`, and the release whose module it holds (the
+   *Module before* of the attempt whose log says `snapshot <id> taken`, as above):
 
    ```sh
    icp canister snapshot list <CANISTER_ID> -n ic
