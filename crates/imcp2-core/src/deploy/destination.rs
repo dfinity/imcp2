@@ -21,6 +21,11 @@
 //! whose type the Internet Computer does not certify safe to read as the
 //! public Internet Computer.
 //!
+//! **One engine, one account.** A deploy on an engine must sign as the
+//! anchor's UNNAMED Internet Identity account at the console origin, not
+//! as whichever account the user has made their default there: see
+//! [`Destination::accepts_account`].
+//!
 //! The second reason above is why [`OneEngine`] exists rather than a bare [`Principal`].
 //! Its field is private to this module and [`Destination::of`] is the only
 //! thing that builds one, so holding an `OneEngine` anywhere downstream is
@@ -149,6 +154,45 @@ impl Destination {
                 Ok(Self::Engine(OneEngine(engine)))
             }
         }
+    }
+
+    /// **Precondition: a deploy on a Cloud Engine signs as the anchor's
+    /// unnamed account.** `account` is the account Internet Identity
+    /// resolved this deploy's delegation to, as
+    /// `Identities::delegated_identity_default_now` reports it: `None` for
+    /// the unnamed account, `Some(n)` for a named one.
+    ///
+    /// Internet Identity resolves an MCP delegation asking for no
+    /// particular account to the anchor's *configured default* at that
+    /// origin (`mcp_prepare_delegation`'s `account_number.or_else(..)`),
+    /// which the user sets and can change. Two consequences, and the
+    /// second is the one that bites:
+    ///
+    /// - The ICP CLI asks the same question a different way
+    ///   (`prepare_account_delegation` with no account number, which is
+    ///   the unnamed account's own key and is not resolved against that
+    ///   config), so with a default configured the two sign as DIFFERENT
+    ///   principals at one origin, and a CLI upgrade of what this created
+    ///   fails.
+    /// - The default is mutable. Canisters created under a named default
+    ///   stop being upgradeable by anyone the moment the user points that
+    ///   default elsewhere, and on an engine, where the creating identity
+    ///   is the only controller, nothing can undo it.
+    ///
+    /// The unnamed account is the one account at an origin that no setting
+    /// can move, so an engine deploy is held to it. There is no way to ASK
+    /// for it — it is keyed by the absent account number that the config
+    /// overrides — so this checks what II resolved and refuses rather than
+    /// signs. Off an engine the deploy does not create anything whose only
+    /// controller it becomes, so the rule does not apply.
+    pub(super) fn accepts_account(self, account: Option<u64>) -> Result<(), String> {
+        let (Self::Engine(engine), Some(account)) = (self, account) else {
+            return Ok(());
+        };
+        Err(format!(
+            "this deploy lands on the Cloud Engine on subnet {}, and Internet Identity resolved              it to account {account} at the Open Cloud console — a named account you have made              your default there, not the unnamed one. Nothing was created. A canister created on              an engine answers to the identity that created it and to nobody else, so creating              under a default would leave the app unupgradeable the moment you point that default              at another account, and the ICP CLI, which always signs as the unnamed account,              could never upgrade it at all. Clear the default account for the console at Internet              Identity so it resolves to your unnamed account again, then deploy once more.",
+            engine.subnet()
+        ))
     }
 
     /// The origin the deploy derives its Internet Identity at. A Cloud
@@ -416,6 +460,37 @@ mod tests {
         // refuses the same whether it arrives through `subnet` or through
         // the mapping.
         assert!(Target::creating(on, None).is_err());
+    }
+
+    // An engine takes the unnamed account and nothing else. Internet
+    // Identity hands the MCP path whichever account the user configured as
+    // their default, so this is the only place that difference can be
+    // caught: there is no way to ask for the unnamed one instead.
+    #[test]
+    fn an_engine_refuses_a_named_default_account() {
+        let engine = Destination::of(&[on_engine("'app'", subnet(4))]).unwrap();
+        let why = engine.accepts_account(Some(3)).unwrap_err();
+        assert!(why.contains("account 3"), "{why}");
+        assert!(why.contains(&subnet(4).to_string()), "{why}");
+        assert!(why.to_lowercase().contains("nothing was created"), "{why}");
+        // The way through is the user's to take, so the refusal says it.
+        assert!(why.contains("Clear the default account"), "{why}");
+    }
+
+    #[test]
+    fn an_engine_accepts_the_unnamed_account() {
+        let engine = Destination::of(&[on_engine("'app'", subnet(4))]).unwrap();
+        assert_eq!(engine.accepts_account(None), Ok(()));
+    }
+
+    // Off an engine the deploy creates nothing whose only controller it
+    // becomes, and the user pays for what it does create, so which of their
+    // accounts they deploy as is their business.
+    #[test]
+    fn the_public_internet_computer_takes_any_account() {
+        let public = Destination::of(&[on_public("'app'")]).unwrap();
+        assert_eq!(public.accepts_account(None), Ok(()));
+        assert_eq!(public.accepts_account(Some(3)), Ok(()));
     }
 
     // The destination is what the deploy logs and what refusals name, so it

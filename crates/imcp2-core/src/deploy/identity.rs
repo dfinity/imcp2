@@ -21,6 +21,7 @@ use std::{
     time::Duration,
 };
 
+use super::destination::Destination;
 use crate::identities::{Identities, RECONNECT_MSG};
 use candid::Principal;
 use ic_agent::{
@@ -46,8 +47,12 @@ pub struct RefreshingIdentity {
 }
 
 impl RefreshingIdentity {
-    /// Derive the session's default identity at `origin` now, and keep it
-    /// fresh until the returned handle is dropped. The account that
+    /// Derive the session's default identity at `destination`'s origin now,
+    /// check that account is one the destination accepts
+    /// ([`Destination::accepts_account`] — an engine takes only the unnamed
+    /// one), and keep it fresh until the returned handle is dropped. The
+    /// refusal comes before any identity exists, so a deploy it stops has
+    /// signed nothing. The account that
     /// derivation resolves to is the one refreshed from then on: the default
     /// is the user's to change, and a deploy must finish as the principal it
     /// started as.
@@ -71,14 +76,15 @@ impl RefreshingIdentity {
     /// change mid-deploy has every later refresh refused
     /// ([`Self::refresh_with`]) — the deploy keeps the delegation it holds
     /// and fails once that expires, rather than signing as anyone else.
-    pub async fn start(
+    pub(super) async fn start(
         identities: Identities,
         session_id: String,
-        origin: impl Into<String>,
+        destination: Destination,
     ) -> Result<Arc<Self>, String> {
-        let origin = origin.into();
+        let origin = destination.origin();
         let (initial, account) =
             identities.delegated_identity_default_now(&session_id, &origin).await?;
+        destination.accepts_account(account)?;
         let this = Arc::new(Self::over(Arc::new(initial))?);
         let weak = Arc::downgrade(&this);
         tokio::spawn(refresh_loop(weak, identities, session_id, origin, account));

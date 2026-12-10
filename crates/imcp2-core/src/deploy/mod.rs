@@ -587,8 +587,13 @@ impl Drop for DeployClaim {
 /// The derivation origin of the identity the deploy tools act as: the one the
 /// icp CLI's `icp identity link web` (with no `--app`) signs in at. Internet
 /// Identity derives one principal per anchor per origin, so a delegation at
-/// this origin for the user's default account is the principal that link
-/// gives the CLI.
+/// this origin is the principal that link gives the CLI — for the anchor's
+/// UNNAMED account, which is the one the CLI asks for and the one a
+/// delegation here resolves to unless the user has configured a different
+/// default account for this origin. A deploy off an engine is not held to
+/// it the way [`destination::Destination::accepts_account`] holds an engine
+/// deploy: it creates nothing whose only controller it becomes, and the
+/// user pays cycles for what it does create.
 pub const CLI_ORIGIN: &str = "https://cli.id.ai";
 
 /// The derivation origin a Cloud Engine deploy acts as: the console the user
@@ -996,7 +1001,7 @@ impl IcDeployTools {
         let identities = self.identities.clone();
         let starting = async move {
             let destination = deploy_destination(no_create, subnet, &canister_ids).await?;
-            RefreshingIdentity::start(identities, sid, destination.origin()).await
+            RefreshingIdentity::start(identities, sid, destination).await
         };
         let identity = match until(&stop, starting).await {
             Some(Ok(id)) => id,
@@ -1447,6 +1452,9 @@ mod tests {
             // The rule that makes the rest of it statable: a bundle goes to
             // one engine or to the public IC, never both and never two.
             "One bundle, one engine",
+            // And which console account it signs as: the unnamed one, the
+            // only one at an origin that no setting can move.
+            "**unnamed**",
         ] {
             assert!(body.contains(needle), "the skill must mention `{needle}`");
         }

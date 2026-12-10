@@ -333,13 +333,21 @@ https://opencloud.org` gives the icp CLI. So for the engine's **owner there
 is nothing to enrol**: owning it in the console is the enrolment, and the
 CLI picks the app up later with no origin override.
 
-That holds as long as the account that owns the engine is the one
-`get_app_principal` reports at `https://opencloud.org` — its **default**
-account there, which is also the account `icp identity link web` picks. A
-deploy has no way to ask for another one. If you signed in to the console
-with a different account at that origin and own the engine with it, you are
-not the owner as far as a deploy is concerned: enrol the reported principal
-as a developer, and it deploys from then on.
+That holds as long as the account that owns the engine is the **unnamed**
+account at `https://opencloud.org` — the one you have there unless you set
+some other account as your default for that origin in Internet Identity. An
+engine deploy is held to the unnamed account and refuses rather than sign as
+any other, so if you have set a default there, the deploy stops before
+creating anything and tells you to clear it. Two reasons: `icp identity link
+web --auth https://opencloud.org` always picks the unnamed account, so
+anything created under another one the CLI could never upgrade; and a
+default is yours to change, while a canister on an engine answers to its
+creator alone, so changing it later would strand the app with no way back.
+
+If you signed in to the console with a *named* account at that origin and own
+the engine with it, you are not the owner as far as a deploy is concerned:
+enrol the principal `get_app_principal` reports as a developer, and it
+deploys from then on.
 
 A deploy to mainnet signs at `https://cli.id.ai` instead. Internet Identity
 derives one principal per origin, so these are different identities. Which
