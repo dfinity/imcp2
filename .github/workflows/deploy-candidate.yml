@@ -179,9 +179,13 @@ jobs:
       # The staging host is arm64 (Graviton). Build natively for it.
       arch: arm64
       build_runs_on: '"ubuntu-24.04-arm"'
-      # validate-ref's normalized output on a dispatch; on a tag push it is skipped,
-      # its output is empty, and github.ref (already refs/tags/rc-*) is used.
-      ref: ${{ needs.validate-ref.outputs.ref || github.ref }}
+      # validate-ref's normalized output on a dispatch. On a tag push it is
+      # skipped, its output is empty, and the push's own commit is used: the one
+      # `verify` accepted and the session-canister job builds. Not github.ref,
+      # which would resolve the tag again: a tag moved meanwhile would deploy
+      # another commit, and the prerelease would pair this commit's canister
+      # with that commit's binary.
+      ref: ${{ needs.validate-ref.outputs.ref || github.sha }}
     secrets:
       DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
       DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
