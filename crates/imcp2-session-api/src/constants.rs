@@ -177,8 +177,14 @@ pub const MAX_TOUCH_BATCH: usize = 2_000;
 pub const DEFAULT_PURGE_INTERVAL_SECS: u32 = 60;
 /// Shortest configurable purge interval.
 pub const MIN_PURGE_INTERVAL_SECS: u32 = 10;
-/// Longest configurable purge interval. Short next to [`ABANDON_AFTER`] and the
-/// idle slack, so removals never lag far behind their deadlines.
+/// Longest configurable purge interval. Removals run only when the timer fires,
+/// so one can lag its deadline ([`ABANDON_AFTER`], an idle deadline, a grant
+/// expiry) by up to an interval, and longer while the purge has a backlog
+/// (`get_status`'s `purge_backlog_secs`). An idle session stays usable for that
+/// lag, until its removal reaches the backends through the change feed. The
+/// others do not: a consume past [`CONSUME_WINDOW`] is refused whether or not
+/// its record is still there, and a token dies on every backend at its grant
+/// expiry.
 pub const MAX_PURGE_INTERVAL_SECS: u32 = 3_600;
 
 /// Default number of removals per purge firing (bounds its instruction count).

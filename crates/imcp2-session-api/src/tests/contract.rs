@@ -1,8 +1,12 @@
-//! The Rust types and method names against the hand-written `.did`.
+//! The Rust types against the hand-written `.did`: every named type of the
+//! `.did` and the install argument, and what `icp canister call` sends for a
+//! purge filter.
 //!
 //! Structural equality (`candid::types::subtype::equal`) is stricter than
-//! subtyping both ways: field and variant names, their types, `opt`-ness and
-//! the arity of every method must all match exactly.
+//! subtyping both ways: field and variant names, their types and `opt`-ness
+//! must all match exactly. The methods (their names and signatures) are not
+//! checked here but where they are implemented: the canister compares the
+//! interface it exports (`candid::export_service!`) with this `.did`.
 
 use std::collections::{BTreeSet, HashSet};
 
