@@ -984,7 +984,7 @@ fn check_bundle_within<'a>(
             }
         }
     }
-    let mut verified = Verified { hashes: BTreeMap::new(), wasm_left: wasm_in_all, wasm_in_all };
+    let mut verified = Verified::new(wasm_in_all, MAX_WASM_BYTES, MAX_MODULE_FILE_BYTES);
     // What the deploy's directory will hold: the bundle, and a copy of its
     // module for each canister.
     let mut directory = bundle_bytes;
@@ -1081,9 +1081,24 @@ struct Verified {
     wasm_left: u64,
     /// What they may expand to in all, for the refusal to name.
     wasm_in_all: u64,
+    /// The most a canister's module may be, as it is or expanded
+    /// ([`MAX_WASM_BYTES`]; a field so a test can reach it with small files).
+    module_bytes: u64,
+    /// The largest file that is read whole ([`MAX_MODULE_FILE_BYTES`]).
+    module_file_bytes: u64,
 }
 
 impl Verified {
+    fn new(wasm_in_all: u64, module_bytes: u64, module_file_bytes: u64) -> Self {
+        Self {
+            hashes: BTreeMap::new(),
+            wasm_left: wasm_in_all,
+            wasm_in_all,
+            module_bytes,
+            module_file_bytes,
+        }
+    }
+
     /// The sha256 of the file at `path` under `dir`, read and hashed on first
     /// sight — when a gzip-compressed one is also held to [`MAX_WASM_BYTES`]
     /// expanded, its expansion counted against the sum, and the
@@ -1105,9 +1120,10 @@ impl Verified {
         path: &Utf8Path,
         named: Named,
     ) -> Result<String, Unsupported> {
+        let (module, file) = (self.module_bytes, self.module_file_bytes);
         let too_large = || {
             Unsupported(format!(
-                "the wasm '{path}' is larger than {MAX_WASM_BYTES} bytes, the most a module can be"
+                "the wasm '{path}' is larger than {module} bytes, the most a module can be"
             ))
         };
         let on_disk = locate(fs, &dir.join(path))?;
@@ -1118,9 +1134,9 @@ impl Verified {
                 Ok(hash.clone())
             };
         }
-        let (hash, expanded, over) = match read_within(&on_disk, MAX_MODULE_FILE_BYTES)? {
+        let (hash, expanded, over) = match read_within(&on_disk, file)? {
             Some(bytes) => {
-                let expanded = gunzipped_within(path, &bytes, MAX_WASM_BYTES)?;
+                let expanded = gunzipped_within(path, &bytes, module)?;
                 // Bounded above, so the extractor's own gunzip is bounded too.
                 if let Some(interface) = extract_candid_service(&bytes) {
                     guard_candid_text(
@@ -1131,13 +1147,11 @@ impl Verified {
                 }
                 // A gzip-compressed file is held to the limit by what it
                 // expands to, above; a plain one by what it is.
-                let over = !bytes.starts_with(&GZIP_MAGIC) && bytes.len() as u64 > MAX_WASM_BYTES;
+                let over = !bytes.starts_with(&GZIP_MAGIC) && bytes.len() as u64 > module;
                 (hex::encode(Sha256::digest(&bytes)), expanded, over)
             }
             None if named == Named::Module => return Err(too_large()),
-            None => {
-                (sha256_of(&on_disk)?, gunzipped_file_within(&on_disk, path, MAX_WASM_BYTES)?, true)
-            }
+            None => (sha256_of(&on_disk)?, gunzipped_file_within(&on_disk, path, module)?, true),
         };
         if over && named == Named::Module {
             return Err(too_large());
@@ -2424,6 +2438,61 @@ mod tests {
         let err = gunzipped_within(path, &gz, 1024).unwrap_err();
         assert!(err.0.contains("expands past 1024"), "{err}");
         assert_eq!(gunzipped_within(path, b"\0asm plain", 1).unwrap(), 0);
+    }
+
+    // What the verifier does with a file turns on what the manifest names
+    // it as. A canister's module is held to the most a module can be — as it
+    // is where it is plain, by what it expands to where it is gzip-compressed,
+    // whose file may be larger — and a sync plugin is not: a large one is
+    // hashed all the same, read through. A file first seen as a plugin is
+    // still refused as a module.
+    #[test]
+    fn a_module_is_held_to_the_module_limit_and_a_plugin_is_not() {
+        // No compression and a flush every fifty bytes: a valid gzip stream
+        // larger than the 900 bytes it expands to.
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
+        for chunk in [7u8; 900].chunks(50) {
+            encoder.write_all(chunk).unwrap();
+            encoder.flush().unwrap();
+        }
+        let padded = encoder.finish().unwrap();
+        assert!((1001..=2000).contains(&padded.len()), "{}", padded.len());
+
+        let (_dir, into) = scratch();
+        let fs = extract_bundle(
+            &archive(&[
+                ("icp.yaml", b"canisters: []"),
+                ("fits.wasm", &[1u8; 1000]),
+                ("plain.wasm", &[2u8; 1500]),
+                ("seen.wasm", &[3u8; 1500]),
+                ("large.wasm", &[4u8; 3000]),
+                ("padded.wasm.gz", &padded),
+            ]),
+            &into,
+        )
+        .unwrap();
+        // A module of 1000 bytes, and files of 2000 read whole.
+        let mut verified = Verified::new(1 << 20, 1000, 2000);
+        let root = Utf8Path::new("");
+        let mut sha256 = |path: &str, named| {
+            verified.sha256(&fs, root, Utf8Path::new(path), named).map_err(|e| e.0)
+        };
+        let of = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
+
+        assert_eq!(sha256("fits.wasm", Named::Module).unwrap(), of(&[1u8; 1000]));
+        assert_eq!(sha256("padded.wasm.gz", Named::Module).unwrap(), of(&padded));
+        for over in ["plain.wasm", "large.wasm"] {
+            let err = sha256(over, Named::Module).unwrap_err();
+            assert!(err.contains("larger than 1000 bytes"), "{over}: {err}");
+        }
+        // As plugins both pass, the one too large to hold read through; and
+        // what was seen as a plugin is no more a module for it.
+        for (path, bytes) in [("seen.wasm", vec![3u8; 1500]), ("large.wasm", vec![4u8; 3000])] {
+            assert_eq!(sha256(path, Named::Plugin).unwrap(), of(&bytes), "{path}");
+            let err = sha256(path, Named::Module).unwrap_err();
+            assert!(err.contains("larger than 1000 bytes"), "{path}: {err}");
+            assert_eq!(sha256(path, Named::Plugin).unwrap(), of(&bytes), "{path}");
+        }
     }
 
     // A file is held to a limit before it is read: one larger is told apart
