@@ -463,8 +463,8 @@ The node that takes an upload for a deploy tells the other holders
 | Message | Sent when | The other holders |
 |---|---|---|
 | `taken`, with the session | the deploy starts, and every 20 s while it runs | keep the copy, pinned: it lapses `UPLOAD_TTL` (5 min) after the last `taken`, not after the upload. Whether they hold a copy or not, they start no other deploy of the session meanwhile (§7.4) |
-| `done` | the deploy ended other than by its node's stop: deployed, failed, cancelled, or its client went | remove the copy. The upload is used up, as on a single node |
-| `handed back` | the node is stopping: at once for each upload waiting there, and for each deploy its stop interrupted once that deploy has ended | may deploy the copy (§7.4), for `UPLOAD_TTL` |
+| `done` | the deploy ended other than by a stop: deployed, failed, cancelled, or its client went | remove the copy. The upload is used up, as on a single node |
+| `handed back` | the node is stopping: at once for each upload waiting there, and for each deploy its stop interrupted once that deploy has ended. Or the node relaying a deploy stopped it, asking for the hand-back (§6, *Shutdown*): once that deploy has ended, though the node running it goes on | may deploy the copy (§7.4), for `UPLOAD_TTL` |
 
 Every node of a fleet remembers each upload it took or a newer one replaced, running or done, for
 as long as a copy of it may live, an upload whose id names no copy included: a copy whose commit went unconfirmed still
@@ -587,9 +587,10 @@ home back from a cut hears of the run before it could start its own.
 - **Disk and budget.** Each node also holds copies of other nodes' uploads, about `copies` times
   what it holds alone. Size `MCP_DEPLOY_MAX_STORED_BYTES` for that (§11).
 - **CPU.** Each copy is extracted and vetted where it is kept.
-- **Time.** An upload is answered once its copies have committed, at most 10 s after the home is
-  done. A copy normally keeps pace: the link between nodes is faster than the client's link to the
-  fleet.
+- **Time.** An upload is answered once its copies have committed: by default at most 10 s after
+  the home is done (`commit_wait`), and up to 7.5 s more (half a response head) when a refused
+  commit has the kept copies sent their narrowed commit (§7.2, step 5), 17.5 s in all. A copy
+  normally keeps pace: the link between nodes is faster than the client's link to the fleet.
 
 ### 7.8 What remains
 

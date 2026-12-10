@@ -6,9 +6,12 @@
 //!
 //! The holders tell each other what becomes of the upload: `taken` while a
 //! deploy of it runs (pinning the copies to that run), `done` when that run
-//! ended on a node not stopping (the upload is used up), `handed back` when a
-//! node stops (its waiting uploads, and the deploys its stop cut short, are
-//! the others' to deploy). A holder below deploys its copy only when each
+//! ended other than by a stop (the upload is used up), `handed back` when it
+//! is the others' to deploy: a node that stops hands back its waiting uploads
+//! and the deploys its stop cut short, and a node not stopping hands back a
+//! deploy that the node relaying it stopped (asking for the hand-back, see
+//! [`imcp2_core::deploy::HandBack`]) once that deploy has ended. A holder
+//! below deploys its copy only when each
 //! holder above it has handed it back, answers that it knows nothing of it
 //! (it restarted), or has been unreachable for [`super::Timing::fence`]: long
 //! enough that a home cut off from the network while running the deploy has
