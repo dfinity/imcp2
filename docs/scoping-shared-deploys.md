@@ -740,14 +740,15 @@ These are independent of routing, and needed for the sizes in question either wa
   - a holder that gives no usable answer is said so, not waited out as unreachable, and so is
     one that stalls its answer's body;
   - a stopping listener refuses new connections while others drain;
+  - a copy that arrives different (its hash, extracted size or archive size) is left out,
+    withdrawn and counted;
   - a node that stalls an upload's answer body is given up on, and a stalled mint answer cannot
     hold a stopping relay;
   - a copy not committed yet is refused, not passed over;
   - a stopping relay's drain deadline runs from its stop;
   - a copy whose commit went unanswered waits on its home's run, and a home back from a cut hears
     the run of such a copy.
-- **Not covered by a test:** a copy that arrives different (nothing in process makes one), and
-  the keep-alive timing on a real partition.
+- **Not covered by a test:** the keep-alive timing on a real partition.
 - **The existing suites stay green with the settings unset** (no behaviour change).
 
 ## 14. Open questions

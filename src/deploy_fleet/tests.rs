@@ -2063,3 +2063,54 @@ async fn the_listener_judges_each_request_by_the_peer_keys_bytes() {
     *list.lock().unwrap() = Some(Arc::new(checks(&[1, 2])));
     assert_eq!(call(spki).await, StatusCode::MISDIRECTED_REQUEST, "refused: try another node");
 }
+
+// ---- Fifteenth review ------------------------------------------------------
+
+// A copy whose receipt differs from the home's (its hash, its extracted size
+// or its archive size, each on its own) is never committed: the upload goes
+// on without it, the id and the kept copy's list leave it out, it is
+// withdrawn, and it is counted as mismatched.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_that_arrives_different_is_left_out() {
+    for field in ["sha256", "bytes", "archive_bytes"] {
+        let mut f = Fleets::new("3").await;
+        let session = f.d.sign_in(0, 0, 0).await;
+        let rank = f.ranking(&session);
+        f.serve_through(rank[1], move |request, next: axum::middleware::Next| async move {
+            if !is_copy_put(&request) {
+                return next.run(request).await;
+            }
+            let (parts, body) = next.run(request).await.into_parts();
+            let bytes = axum::body::to_bytes(body, 64 * 1024).await.expect("a receipt");
+            let mut receipt: Value = serde_json::from_slice(&bytes).expect("JSON");
+            receipt[field] = match field {
+                "sha256" => json!("0".repeat(64)),
+                _ => json!(receipt[field].as_u64().expect("a size") + 1),
+            };
+            let mut response = Response::from_parts(parts, Body::from(receipt.to_string()));
+            response.headers_mut().remove(header::CONTENT_LENGTH);
+            response
+        })
+        .await;
+        let registry = prometheus::Registry::new();
+        f.fleets[rank[0]].report_to(FleetMetrics::register(&registry).unwrap());
+
+        let answer = f.upload(rank[3], &session).await;
+        let upload_id = answer["upload_id"].as_str().expect("the upload goes on").to_string();
+        let key = upload_key(&upload_id).to_string();
+        let kept = vec![name(rank[0]), name(rank[2])];
+        assert_eq!(upload_id, format!("{}.{key}", kept.join(".")), "{field}");
+        assert_eq!(answer["copies"], 2, "{field}: {answer}");
+        let view = f.fleets[rank[2]].store().unwrap().copy_view(&key, &session.sid);
+        assert_eq!(view.expect("the copy kept").holders, kept, "{field}");
+        f.until_state(rank[1], &key, HolderState::Unknown, "the copy is withdrawn").await;
+        let mut text = String::new();
+        prometheus::TextEncoder::new().encode_utf8(&registry.gather(), &mut text).unwrap();
+        for line in [
+            r#"imcp2_deploy_replica_total{outcome="mismatched"} 1"#,
+            r#"imcp2_deploy_replica_total{outcome="committed"} 1"#,
+        ] {
+            assert!(text.contains(line), "{field}: {line}:\n{text}");
+        }
+    }
+}
