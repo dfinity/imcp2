@@ -1,0 +1,177 @@
+# Verifies the session canister a `vX.Y.Z` release will carry, before the
+# release exists: the module is rebuilt from the tagged commit with the
+# reproducible build (scripts/build-session-canister-docker.sh) and checked
+# against the candidate this tag promotes. A `vX.Y.Z` tag points at an
+# `rc-X.Y.Z-N` tag's commit, whose prerelease carries the module that was
+# staged; its bytes must match its own checksum, and the rebuild must agree
+# with it byte for byte, as with its imcp2_session.did when it carries one.
+# A difference fails the run, and so does finding no candidate on the commit
+# whose prerelease is whole: the staging binary and the canister's module,
+# checksum, interface and build-info.txt, the same promotion gate
+# publish-crate.yml applies. deploy-candidate.yml uploads them together once
+# the staging deploy succeeded, so a missing one means that upload stopped
+# part-way (re-run the candidate's publish job, then this workflow's failed
+# jobs).
+#
+# Hung off `global-artifacts-jobs` in dist-workspace.toml, so that dist's `host`
+# job, which creates the GitHub release and attaches the local binaries,
+# waits for it and runs only if it succeeded: a release whose canister does
+# not check out is never created. The files it builds are handed to
+# imcp2-session-canister-assets.yml, which attaches them once the release
+# exists. publish-crate.yml makes the same checks before the crates go out.
+#
+# It compiles the canister, which runs the build scripts of its whole
+# dependency tree, so it gets a read-only token. dist runs build-global jobs
+# on pull requests too, where nothing is released: there it does nothing.
+name: imcp2 session canister verify
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+
+jobs:
+  build:
+    # Only for a release tag: on a pull request there is no candidate.
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      PLAN: ${{ inputs.plan }}
+    steps:
+      # Pinned to a commit SHA, as every other action in this pipeline is.
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+
+      # GIT_SHA defaults to the checkout's HEAD: the tagged commit.
+      - name: Build the session canister
+        shell: bash
+        run: scripts/build-session-canister-docker.sh session-canister-out
+
+      - name: Check against the promoted candidate's module
+        shell: bash
+        env:
+          # Read-only here: it only reads the candidates' prereleases.
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="$(printf '%s' "$PLAN" | jq -er '.announcement_tag')"
+          version="${tag#v}"
+          head="$(git rev-parse HEAD)"
+          built="$(cut -d' ' -f1 session-canister-out/imcp2-session-canister.wasm.gz.sha256)"
+          echo "built $built from $head for $tag"
+
+          # Listed first, so that a failing API call fails the step rather than
+          # reading as "no candidate". Every page is read: the candidate this
+          # tag promotes can be older than the newest 100 releases. Paged by
+          # hand, as .github/scripts/pr-gates.sh does: `gh api --paginate` has
+          # been seen to stop after the first page without saying so.
+          prereleases=""
+          page=1
+          while :; do
+            chunk="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100&page=$page")"
+            prereleases+="$(jq -r '.[] | select(.prerelease) | .tag_name' <<<"$chunk")"$'\n'
+            [ "$(jq length <<<"$chunk")" -eq 100 ] || break
+            page=$((page + 1))
+          done
+          checked=""
+          complete=""
+          for rc in $(grep -Ex "rc-${version//./\\.}-[0-9]+" <<<"$prereleases" || true); do
+            # The commits API peels an annotated tag to its commit. A
+            # prerelease outlives its tag if the tag is deleted: a tag that no
+            # longer exists (404) names no candidate, and is skipped, as
+            # publish-crate.yml, which lists the tags themselves, never sees
+            # it. Any other failure fails the step, so that an outage cannot
+            # hide a candidate.
+            if ! commit="$(gh api "repos/$GITHUB_REPOSITORY/commits/$rc" --jq .sha \
+                2>"$RUNNER_TEMP/commit.err")"; then
+              grep -q "HTTP 404" "$RUNNER_TEMP/commit.err" && continue
+              cat "$RUNNER_TEMP/commit.err" >&2
+              exit 1
+            fi
+            [ "$commit" = "$head" ] || continue
+            dir="$RUNNER_TEMP/$rc"
+            # Whether the prerelease carries the module is read first, so that a
+            # download failing for any other reason (a 503, a timeout) fails the
+            # step rather than reading as "nothing to compare with".
+            assets="$(gh release view "$rc" --repo "$GITHUB_REPOSITORY" \
+              --json assets --jq '.assets[].name')"
+            # The promotion gate publish-crate.yml applies: a candidate whose
+            # prerelease carries the staging binary (uploaded only after its
+            # staging deploy succeeded) and the canister's four files. One is
+            # needed; the modules of the others are still checked below.
+            missing=""
+            for asset in imcp2-linux-arm64 imcp2-session-canister.wasm.gz \
+                imcp2-session-canister.wasm.gz.sha256 imcp2_session.did build-info.txt; do
+              grep -qxF "$asset" <<<"$assets" || missing+=" $asset"
+            done
+            if [ -z "$missing" ]; then
+              complete="$rc"
+            else
+              echo "$rc points at this commit but its prerelease lacks:$missing"
+            fi
+            if ! grep -qxF imcp2-session-canister.wasm.gz.sha256 <<<"$assets"; then
+              echo "$rc points at this commit but its prerelease carries no session canister"
+              continue
+            fi
+            # A checksum without its module is a candidate part-uploaded, not
+            # one without a canister: it fails here as in publish-crate.yml.
+            if ! grep -qxF imcp2-session-canister.wasm.gz <<<"$assets"; then
+              echo "::error::$rc carries the session canister's checksum but not the module; complete its upload (re-run its publish job), then re-run this workflow's failed jobs" >&2
+              exit 1
+            fi
+            # The module itself, not only its checksum's text: a module missing
+            # or replaced beside an intact checksum must not pass. The
+            # interface too, when the candidate carries one: it types the
+            # admin calls on what it deployed, and a deploy refuses one that
+            # is not the tag's (deploy-session-canister.yml).
+            gh release download "$rc" --repo "$GITHUB_REPOSITORY" \
+              --pattern imcp2-session-canister.wasm.gz \
+              --pattern imcp2-session-canister.wasm.gz.sha256 --dir "$dir"
+            if grep -qxF imcp2_session.did <<<"$assets"; then
+              gh release download "$rc" --repo "$GITHUB_REPOSITORY" \
+                --pattern imcp2_session.did --dir "$dir"
+              if ! cmp -s "$dir/imcp2_session.did" session-canister-out/imcp2_session.did; then
+                echo "::error::the imcp2_session.did $rc published is not the interface rebuilt for $tag; no release is created" >&2
+                exit 1
+              fi
+            fi
+            # Hashed by its own path, not through `sha256sum --check`, which
+            # hashes whatever file the checksum names.
+            staged="$(cut -d' ' -f1 "$dir/imcp2-session-canister.wasm.gz.sha256")"
+            module="$(sha256sum "$dir/imcp2-session-canister.wasm.gz" | cut -d' ' -f1)"
+            if [ "$module" != "$staged" ]; then
+              echo "::error::the module $rc published ($module) does not match its own checksum ($staged); no release is created" >&2
+              exit 1
+            fi
+            if [ "$staged" != "$built" ]; then
+              echo "::error::the module rebuilt for $tag ($built) differs from the one $rc published ($staged); the canister build is not reproducible across these runs, so no release is created" >&2
+              exit 1
+            fi
+            echo "matches the module $rc published"
+            checked="$rc"
+          done
+          if [ -z "$checked" ]; then
+            echo "::error::no rc-${version}-N prerelease on this commit carries a session canister to compare with, so no release is created; complete the candidate's upload (re-run its publish job), then re-run this workflow's failed jobs" >&2
+            exit 1
+          fi
+          if [ -z "$complete" ]; then
+            echo "::error::$tag does not promote a deployed candidate: no rc-${version}-N prerelease on this commit carries the staging binary and all four of the session canister's files, so no release is created; complete the candidate's upload (re-run its publish job, or cut a candidate and let its deploy finish), then re-run this workflow's failed jobs" >&2
+            exit 1
+          fi
+          echo "promotes $complete, whose staging deploy succeeded"
+
+      - name: Hand the files to the release-assets job
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: imcp2-session-canister
+          path: session-canister-out/
+          if-no-files-found: error
+          # A re-run of this job replaces its earlier upload.
+          overwrite: true

@@ -1,0 +1,53 @@
+# Attaches the session canister's release files to a `vX.Y.Z` release:
+# imcp2-session-canister.wasm.gz, its .sha256, imcp2_session.did and
+# build-info.txt, the same four a candidate's prerelease carries
+# (deploy-candidate.yml).
+#
+# Hung off `post-announce-jobs` in dist-workspace.toml: dist knows nothing of
+# canisters, and the release has to exist before anything can be attached to
+# it. `dist generate` keeps wiring this job into v-release.yml.
+#
+# The files are the ones imcp2-session-canister-verify.yml built and checked
+# against the candidate's module earlier in the same run, before the release
+# was created; nothing is compiled here. deploy-session-canister.yml installs
+# from either release only after rebuilding the module to the same digest.
+#
+# It holds the write access and runs nothing but pinned actions and `gh`.
+name: imcp2 session canister release assets
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      PLAN: ${{ inputs.plan }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      # From this run's imcp2-session-canister-verify.yml.
+      - name: Fetch the files
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: imcp2-session-canister
+          path: session-canister-out
+
+      - name: Attach to the release
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$(printf '%s' "$PLAN" | jq -er '.announcement_tag')"
+          ( cd session-canister-out && sha256sum --check --strict imcp2-session-canister.wasm.gz.sha256 )
+          # --clobber so a re-run replaces the assets rather than failing on them.
+          gh release upload "$tag" \
+            session-canister-out/imcp2-session-canister.wasm.gz \
+            session-canister-out/imcp2-session-canister.wasm.gz.sha256 \
+            session-canister-out/imcp2_session.did \
+            session-canister-out/build-info.txt \
+            --repo "$GITHUB_REPOSITORY" --clobber

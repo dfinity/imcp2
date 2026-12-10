@@ -1,0 +1,26 @@
+[package]
+name = "imcp2-session-canister"
+version = "0.9.0"
+edition = "2021"
+description = "The imcp2 session canister: the shared store of sealed OAuth and Internet Identity sessions."
+license = "Apache-2.0"
+repository = "https://github.com/dfinity/imcp2"
+# Shipped as a reproducibly built wasm release asset, never through crates.io.
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+imcp2-session-api = { workspace = true }
+candid = { workspace = true }
+serde = { workspace = true }
+serde_bytes = { workspace = true }
+ic-cdk = { workspace = true }
+ic-cdk-timers = { workspace = true }
+ic-stable-structures = { workspace = true }
+# consume_code checks SHA-256(code_proof) against the stored code_lock.
+sha2 = { workspace = true }
+
+[dev-dependencies]
+candid_parser = { workspace = true }
