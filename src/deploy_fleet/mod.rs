@@ -711,12 +711,20 @@ impl Fleet {
                     _ = tokio::time::sleep(every) => {}
                 }
                 let Some(fleet) = fleet.upgrade() else { return };
-                for name in fleet.health.failing() {
-                    let probe = axum::http::Request::get(format!("{PEER_PATH_PREFIX}health"))
-                        .body(Body::empty())
-                        .expect("a probe");
-                    let _ = fleet.send(&name, probe, Some(fleet.timing.connect)).await;
-                }
+                // All at once: one after another, a pass over many peers that
+                // do not answer would take a connect timeout each, and could
+                // outlast their down mark, so that they were tried again by
+                // requests before the next pass.
+                let probes = fleet.health.failing().into_iter().map(|name| {
+                    let fleet = fleet.clone();
+                    async move {
+                        let probe = axum::http::Request::get(format!("{PEER_PATH_PREFIX}health"))
+                            .body(Body::empty())
+                            .expect("a probe");
+                        let _ = fleet.send(&name, probe, Some(fleet.timing.connect)).await;
+                    }
+                });
+                futures_util::future::join_all(probes).await;
             }
         });
     }

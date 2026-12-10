@@ -148,6 +148,14 @@ pub(crate) struct CopiedUpload {
 /// the store lives in the fleet.
 struct Events(Weak<Fleet>);
 
+/// `received`, with the time since `stored_at` taken off what it says is
+/// left of the upload's life: the home's copy lapses that long after it was
+/// stored, whatever the copies took to commit.
+fn spent_since(mut received: Received, stored_at: tokio::time::Instant) -> Received {
+    received.expires_in = received.expires_in.saturating_sub(stored_at.elapsed());
+    received
+}
+
 impl UploadEvents for Events {
     fn taken(&self, key: &str, session: &str, holders: &[String]) {
         if let Some(fleet) = self.0.upgrade() {
@@ -158,6 +166,12 @@ impl UploadEvents for Events {
     fn ended(&self, key: &str, holders: &[String], by_stop: bool) {
         if let Some(fleet) = self.0.upgrade() {
             fleet.on_ended(key, holders, by_stop);
+        }
+    }
+
+    fn handed_back(&self, key: &str, holders: &[String]) {
+        if let Some(fleet) = self.0.upgrade() {
+            fleet.tell(key, holders, HolderMessage::HandedBack);
         }
     }
 }
@@ -309,6 +323,9 @@ impl Fleet {
             })));
         let reader = tokio_util::io::StreamReader::new(stream);
         let received = admitted.receive(reader).await;
+        // The upload's life runs from here, where it was stored: what the
+        // copies take to commit is spent from the time the answer gives.
+        let stored_at = tokio::time::Instant::now();
         // The copies' bodies end here, whatever the extraction left unread.
         let (hash, cut) = {
             let mut tap = lock(&tap);
@@ -440,6 +457,7 @@ impl Fleet {
                 self.withdraw(&key, &targets);
                 self.count_copies(1);
                 let upload_id = format!("{}.{key}", self.own());
+                let received = spent_since(received, stored_at);
                 return Ok(CopiedUpload { upload_id, copies: 1, received });
             }
         }
@@ -451,6 +469,7 @@ impl Fleet {
         self.withdraw(&key, &left_out);
         self.count_copies(holders.len());
         let upload_id = format!("{}.{key}", holders.join("."));
+        let received = spent_since(received, stored_at);
         Ok(CopiedUpload { upload_id, copies: holders.len(), received })
     }
 
@@ -763,7 +782,9 @@ impl Fleet {
     }
 
     /// Hand back every upload with copies waiting here, as the node stops.
-    /// Once: a second stop has nothing more to say.
+    /// Once: a second stop has nothing more to say. The uploads of a session
+    /// whose deploy still runs here go once it has ended
+    /// ([`Uploads::hand_back_waiting`], [`UploadEvents::handed_back`]).
     pub(crate) fn hand_back(self: &Arc<Self>) {
         if self.handed_back.swap(true, Ordering::SeqCst) {
             return;

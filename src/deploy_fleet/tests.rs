@@ -2173,3 +2173,57 @@ fn the_default_taken_refresh_stays_within_the_fence() {
     let t = Timing::default();
     assert!(t.refresh() + t.head < t.fence, "{t:?}");
 }
+
+// An upload's life runs from when its home stored it, before its copies
+// commit: the time the answer gives is what is left of it by then, not the
+// whole of it. Here a copy takes two seconds to confirm its commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_uploads_answer_counts_the_commit_against_its_life() {
+    let mut f = Fleets::new("3").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    f.serve_through(rank[1], move |request, next: axum::middleware::Next| async move {
+        let commit = request.method() == axum::http::Method::POST
+            && request.uri().path().ends_with("/commit");
+        if commit {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        next.run(request).await
+    })
+    .await;
+
+    let answer = f.upload(rank[3], &session).await;
+    assert_eq!(answer["copies"], 3, "{answer}");
+    let left = answer["expires_in_secs"].as_u64().expect("a lifetime");
+    let whole = imcp2_core::deploy::UPLOAD_TTL.as_secs();
+    assert!(left <= whole - 2, "{left} of {whole} s left after a 2 s commit");
+}
+
+// The peers marked down are probed all at once: a pass over several that
+// never answer takes one connect timeout, not one each, so each failure is
+// kept current within the down mark however many there are.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_peers_down_are_probed_at_once() {
+    let f = Fleets::with("1", None, timing()).await;
+    let registry = prometheus::Registry::new();
+    f.fleets[0].report_to(FleetMetrics::register(&registry).unwrap());
+    for i in 1..NODES {
+        f.hang(i).await;
+    }
+    for i in 1..NODES {
+        f.fleets[0].health.failed(&name(i));
+    }
+    // A pass under way when they were marked may hold only some of them; the
+    // next holds all, and ends a connect timeout after it starts. Probed one
+    // after another, at most two of the probes would have failed by then.
+    tokio::time::sleep(timing().probe + 2 * timing().connect + Duration::from_millis(600)).await;
+    let mut text = String::new();
+    prometheus::TextEncoder::new().encode_utf8(&registry.gather(), &mut text).unwrap();
+    let failed: u64 = text
+        .lines()
+        .filter(|l| l.starts_with("imcp2_deploy_peer_failures_total"))
+        .filter_map(|l| l.rsplit(' ').next()?.parse::<f64>().ok())
+        .map(|v| v as u64)
+        .sum();
+    assert!(failed >= (NODES - 1) as u64, "{failed} probes failed:\n{text}");
+}

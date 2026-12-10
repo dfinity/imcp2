@@ -353,7 +353,9 @@ Keys follow the keyring's kids:
   - Otherwise a forward runs as long as the request it carries: a deploy is bounded by its own
     stop logic, not by the proxy.
 - **A node marked down** is probed every 10 s (`GET /peer/v1/health`) until it answers, which
-  keeps the fence's measure of how long it has been unreachable current.
+  keeps the fence's measure of how long it has been unreachable current. All of them are probed
+  at once, so a pass takes one connect timeout however many there are, and ends well within the
+  30 s down mark.
 - **Shutdown.** A forwarding node that is stopping stops the deploys it relays as it stops its
   own: it asks each one's node to stop that call over the peer channel (`POST
   /peer/v1/calls/stop`, authenticated by the channel, so the client's bearer need not still be
@@ -464,7 +466,7 @@ The node that takes an upload for a deploy tells the other holders
 |---|---|---|
 | `taken`, with the session | the deploy starts, and every 20 s while it runs | keep the copy, pinned: it lapses `UPLOAD_TTL` (5 min) after the last `taken`, not after the upload. Whether they hold a copy or not, they start no other deploy of the session meanwhile (§7.4) |
 | `done` | the deploy ended other than by a stop: deployed, failed, cancelled, or its client went | remove the copy. The upload is used up, as on a single node |
-| `handed back` | the node is stopping: at once for each upload waiting there, and for each deploy its stop interrupted once that deploy has ended. Or the node relaying a deploy stopped it, asking for the hand-back (§6, *Shutdown*): once that deploy has ended, though the node running it goes on | may deploy the copy (§7.4), for `UPLOAD_TTL` |
+| `handed back` | the node is stopping: at once for each upload waiting there (one whose session still has a deploy running there once that deploy has ended, see *One deploy per session* in §7.4), and for each deploy its stop interrupted once that deploy has ended. Or the node relaying a deploy stopped it, asking for the hand-back (§6, *Shutdown*): once that deploy has ended, though the node running it goes on | may deploy the copy (§7.4), for `UPLOAD_TTL` |
 
 Every node of a fleet remembers each upload it took or a newer one replaced, running or done, for
 as long as a copy of it may live, an upload whose id names no copy included: a copy whose commit went unconfirmed still
@@ -521,7 +523,11 @@ asks every run it heard of, that upload's included: a copy left out unconfirmed 
 Each node's run of each upload is kept and asked on its own, so a `taken` that comes late, after its deploy ended, cannot hide another node's
 run that goes on. So a home that restarted while a copy runs the session's deploy, and then
 receives a new upload of the session, does not run both at once, as one node would not. It does
-not cover a node that never heard the `taken` (§8, residual risk).
+not cover a node that never heard the `taken` (§8, residual risk). One way to reach that is closed
+at the stop: a stopping node hands back a session's waiting upload only once every deploy of that
+session running there has ended, and says it holds it meanwhile. Handed back at once, a holder of
+the new upload that the running one had no copy on, and so never told `taken`, could deploy it
+while the first deploy was still ending.
 
 **Why 60 s.** The wait is the fence against a home that is cut off from the network while it runs
 the deploy:
@@ -589,8 +595,10 @@ home back from a cut hears of the run before it could start its own.
 - **CPU.** Each copy is extracted and vetted where it is kept.
 - **Time.** An upload is answered once its copies have committed: by default at most 10 s after
   the home is done (`commit_wait`), and up to 7.5 s more (half a response head) when a refused
-  commit has the kept copies sent their narrowed commit (§7.2, step 5), 17.5 s in all. A copy
-  normally keeps pace: the link between nodes is faster than the client's link to the fleet.
+  commit has the kept copies sent their narrowed commit (§7.2, step 5), 17.5 s in all. The
+  upload's life runs from when the home stored it, so the `expires_in_secs` the answer gives is
+  what is left of `UPLOAD_TTL` by then. A copy normally keeps pace: the link between nodes is
+  faster than the client's link to the fleet.
 
 ### 7.8 What remains
 
@@ -702,7 +710,8 @@ These are independent of routing, and needed for the sizes in question either wa
   `cryptography` package for the public key); the fingerprints; the settings
   (`deploy_fleet::config`, `shared_setup`); the peers' health; rendezvous stability (adding a
   node moves only the sessions it now ranks first); the store's copies, holder states,
-  messages, events and hand-back, a stopping store's naming and commits, and an older copy
+  messages, events and hand-back, a stopping store's naming and commits, a stopping store holding
+  a session's waiting upload until that session's deploy there has ended, and an older copy
   refused in favour of a newer upload (`uploads.rs`).
 - **Handshake tests** (`peer_tls.rs`, rustls over an in-memory duplex): two named peers
   connect and learn each other's names; a server answering as another node, a client key
@@ -727,6 +736,8 @@ These are independent of routing, and needed for the sizes in question either wa
   - a home cut off is waited out for the fence (shortened in the test), then a copy deploys;
   - a home running a deploy whose peer port alone is cut keeps the copies waiting with its
     `taken`, for three fences, and the default refresh and response head stay within the fence;
+  - the peers marked down are probed at once, and an upload's answer counts the time its copies
+    took to commit against the life it gives;
   - a restarted home lets the first copy deploy;
   - a reordered id still deploys at the home;
   - a deploy cut short by its home stopping is retried from a copy;

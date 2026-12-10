@@ -186,6 +186,10 @@ struct State {
     /// The greatest [`Upload::generation`] given or seen here: the next
     /// upload let in on a ticket has a greater one, whatever the clock says.
     generation: u64,
+    /// The sessions with a deploy running from this store, and how many. A
+    /// stopping store hands back a session's waiting upload only once these
+    /// have ended ([`Uploads::hand_back_waiting`]).
+    running: HashMap<String, usize>,
 }
 
 /// A deploy call's word that its stop is not its client's (the node relaying
@@ -378,6 +382,10 @@ pub trait UploadEvents: Send + Sync {
     /// The deploy of `key` ended: cut short by this node stopping when
     /// `by_stop`, and otherwise in any way that uses the upload up.
     fn ended(&self, key: &str, holders: &[String], by_stop: bool);
+    /// The upload `key`, held by `holders` and waiting here, is handed back:
+    /// this store is stopping, and the last deploy of its session that ran
+    /// from here has ended ([`Uploads::hand_back_waiting`]).
+    fn handed_back(&self, key: &str, holders: &[String]);
 }
 
 /// A ticket just minted, and how long it is good for.
@@ -502,6 +510,9 @@ pub struct TakenUpload {
     /// The upload's key, and its holders when it has copies elsewhere.
     key: String,
     holders: Vec<String>,
+    /// The session it was taken for, when counted in [`State::running`] until
+    /// the deploy ends: in a fleet, where a stop hands uploads back.
+    running_for: Option<String>,
     /// The call's word to hand the upload back when the deploy ends.
     hand_back: HandBack,
 }
@@ -526,6 +537,9 @@ impl std::fmt::Debug for TakenUpload {
 
 impl Drop for TakenUpload {
     fn drop(&mut self) {
+        // The session's waiting uploads that a stop held back while this
+        // deploy ran, once it was the session's last here: handed back below.
+        let mut waited = Vec::new();
         // What became of the upload is remembered for any holder that asks,
         // in a fleet (one whose commit went unconfirmed asks too, though not
         // named here), and the holders of one with copies are told.
@@ -537,12 +551,28 @@ impl Drop for TakenUpload {
                 let taken =
                     if by_stop { Taken::HandedBack { until } } else { Taken::Done { until } };
                 state.taken.insert(self.key.clone(), taken);
+                if let Some(session) = &self.running_for {
+                    if let Some(count) = state.running.get_mut(session) {
+                        *count -= 1;
+                        if *count == 0 {
+                            state.running.remove(session);
+                        }
+                    }
+                    if self.store.stopping.is_cancelled() {
+                        waited = hand_back_waiting_in(&mut state, Some(session));
+                    }
+                }
                 by_stop
             };
             if self.holders.len() > 1 {
                 if let Some(events) = self.store.events.get() {
                     events.ended(&self.key, &self.holders, by_stop);
                 }
+            }
+        }
+        if let Some(events) = self.store.events.get() {
+            for (key, holders) in &waited {
+                events.handed_back(key, holders);
             }
         }
         // Gone already when the deploy moved it in, which is the usual case:
@@ -1233,6 +1263,10 @@ impl Uploads {
                 state.taken.insert(upload_id.to_string(), Taken::Running);
             }
             let holders = upload.holders.clone();
+            let in_fleet = holders.len() > 1 || self.inner.node.get().is_some();
+            if in_fleet {
+                *state.running.entry(session.to_string()).or_default() += 1;
+            }
             let taken = TakenUpload {
                 dir: upload.dir,
                 bytes,
@@ -1240,6 +1274,7 @@ impl Uploads {
                 store: self.inner.clone(),
                 key: upload_id.to_string(),
                 holders,
+                running_for: in_fleet.then(|| session.to_string()),
                 hand_back,
             };
             Ok((taken, std::mem::take(lapsed)))
@@ -1290,14 +1325,20 @@ impl Uploads {
     /// (this node first): it has copies on the others. Once this store is
     /// stopping, an upload named with copies is handed back as it is named,
     /// as it would have been had it been waiting at the stop
-    /// ([`Self::hand_back_waiting`]), which passes over what this hands back.
+    /// ([`Self::hand_back_waiting`]), which passes over what this hands back;
+    /// or, while a deploy of its session still runs from here, once that
+    /// deploy has ended, as a waiting one is.
     pub fn set_holders(&self, key: &str, holders: Vec<String>) -> NamedHolders {
         self.locked(|state, _| {
-            let Some(upload) = state.uploads.get_mut(upload_key(key)) else {
+            let State { uploads, running, .. } = state;
+            let Some(upload) = uploads.get_mut(upload_key(key)) else {
                 return NamedHolders::Gone;
             };
             upload.holders = holders;
-            if self.inner.stopping.is_cancelled() && upload.holders.len() > 1 {
+            if self.inner.stopping.is_cancelled()
+                && upload.holders.len() > 1
+                && !running.contains_key(&upload.session)
+            {
                 upload.handed_back = true;
                 return NamedHolders::HandedBack;
             }
@@ -1419,19 +1460,37 @@ impl Uploads {
     /// each is marked so (what [`Self::state_of`] answers), and returned with
     /// its holders, for the server to tell them. One handed back already is
     /// not returned again: its holders have been told.
+    ///
+    /// Except the uploads of a session whose deploy still runs from here:
+    /// handed back, its holders could deploy one at once, while that deploy
+    /// is still ending, and a holder that never heard its `taken` (one the
+    /// running upload had no copy on) would not wait for it. Each stays held
+    /// (what a holder asking hears) until the last such deploy has ended, and
+    /// is then handed back ([`UploadEvents::handed_back`]).
     pub fn hand_back_waiting(&self) -> Vec<(String, Vec<String>)> {
-        self.locked(|state, _| {
-            state
-                .uploads
-                .iter_mut()
-                .filter(|(_, u)| !u.pending && !u.handed_back && u.holders.len() > 1)
-                .map(|(key, u)| {
-                    u.handed_back = true;
-                    (key.clone(), u.holders.clone())
-                })
-                .collect()
-        })
+        self.locked(|state, _| hand_back_waiting_in(state, None))
     }
+}
+
+/// Mark handed back, and return with their holders, the uploads with copies
+/// waiting in `state` (of `session` only, when given) whose session has no
+/// deploy running from this store.
+fn hand_back_waiting_in(state: &mut State, session: Option<&str>) -> Vec<(String, Vec<String>)> {
+    let State { uploads, running, .. } = state;
+    uploads
+        .iter_mut()
+        .filter(|(_, u)| {
+            !u.pending
+                && !u.handed_back
+                && u.holders.len() > 1
+                && session.is_none_or(|s| u.session == s)
+                && !running.contains_key(&u.session)
+        })
+        .map(|(key, u)| {
+            u.handed_back = true;
+            (key.clone(), u.holders.clone())
+        })
+        .collect()
 }
 
 /// How an upload arrives: on a ticket, or as a copy from its home.
@@ -1675,6 +1734,13 @@ pub(crate) mod tests {
         fn ended(&self, key: &str, holders: &[String], by_stop: bool) {
             let how = if by_stop { "handed back" } else { "done" };
             self.0.lock().unwrap().push(format!("{how} {} {}", &key[..4], holders.join(",")));
+        }
+        fn handed_back(&self, key: &str, holders: &[String]) {
+            self.0.lock().unwrap().push(format!(
+                "waiting handed back {} {}",
+                &key[..4],
+                holders.join(",")
+            ));
         }
     }
 
@@ -2000,6 +2066,50 @@ pub(crate) mod tests {
         let ticket = uploads.mint("u").await.ticket;
         let second = uploads.admit(&ticket, &Uploads::new_key(), None).unwrap().generation();
         assert!(second > first);
+    }
+
+    // A stopping store holds back the hand-back of a session's waiting
+    // upload while a deploy of that session still runs from it, whether the
+    // upload was named before the stop (`s`) or after it (`u`), and hands it
+    // back once that deploy has ended. Handed back at once, a holder that
+    // never heard that deploy's `taken` could start a second deploy of the
+    // session while the first was still ending. Other sessions' go at once.
+    #[tokio::test]
+    async fn a_stopping_store_hands_back_a_sessions_upload_once_its_deploy_has_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let uploads =
+            Uploads::with_budget(dir.path().join("uploads"), limits(1 << 20, 1 << 20), 8 << 20);
+        let told = Arc::new(Told::default());
+        uploads.observed_by(told.clone());
+        let mut taken = Vec::new();
+        for session in ["s", "u"] {
+            let running = put(&uploads, session, bundle(10)).await.unwrap().upload_id;
+            assert_eq!(uploads.set_holders(&running, holders()), NamedHolders::Waiting);
+            taken.push(uploads.take(&running, session).await.unwrap());
+        }
+        let before = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
+        assert_eq!(uploads.set_holders(&before, holders()), NamedHolders::Waiting);
+        let after = put(&uploads, "u", bundle(10)).await.unwrap().upload_id;
+        let other = put(&uploads, "t", bundle(10)).await.unwrap().upload_id;
+        assert_eq!(uploads.set_holders(&other, holders()), NamedHolders::Waiting);
+
+        uploads.stop();
+        assert_eq!(uploads.hand_back_waiting(), vec![(other.clone(), holders())]);
+        assert_eq!(uploads.set_holders(&after, holders()), NamedHolders::Waiting);
+        for key in [&before, &after] {
+            assert_eq!(uploads.state_of(key), HolderState::Held, "held while its deploy runs");
+        }
+        told.0.lock().unwrap().clear();
+
+        drop(taken.remove(0));
+        assert_eq!(uploads.state_of(&before), HolderState::HandedBack);
+        assert_eq!(uploads.state_of(&after), HolderState::Held, "`u`'s deploy still runs");
+        drop(taken.remove(0));
+        assert_eq!(uploads.state_of(&after), HolderState::HandedBack);
+        let told = told.0.lock().unwrap().clone();
+        assert!(told.contains(&format!("waiting handed back {} a,b,c", &before[..4])), "{told:?}");
+        assert!(told.contains(&format!("waiting handed back {} a,b,c", &after[..4])), "{told:?}");
+        assert!(uploads.hand_back_waiting().is_empty(), "told once");
     }
 
     // Once a store is stopping, an upload named with copies is handed back
