@@ -494,6 +494,42 @@ mod tests {
         assert!(!why.contains("  "), "runs of spaces in a refusal: {why}");
     }
 
+    // The configuration the rule exists for: the account that owns the
+    // engine is the original UNNAMED one at the console, and the user has
+    // since made a second, named account their default there.
+    //
+    // Internet Identity resolves an MCP delegation naming no account to
+    // that configured default (`mcp_prepare_delegation`'s
+    // `account_number.or_else(|| default_account_number(..))`), so what
+    // comes back is the named account, `Some(n)`. The principal wanted is
+    // the unnamed account's: `Account::calculate_seed` derives an account
+    // with no number from the ANCHOR and the origin, which is the seed
+    // `icp identity link web --app opencloud.org` signs at, while a named
+    // account with no `seed_from_anchor` derives from its own number and
+    // is a different principal.
+    //
+    // So the deploy must not sign here, and this pins that it does not.
+    // What it cannot yet pin is the deploy signing as the unnamed account
+    // regardless of the default: Internet Identity exposes no way to ask
+    // for that account. `AccountInfo.account_number` is `opt
+    // AccountNumber`, null for "unreserved default account", so null is
+    // the unnamed account's only name in the API and null is exactly what
+    // the default overrides. Requesting it needs an II change; until then
+    // the reachable guarantee is that a wrong principal is never signed
+    // with, which is this.
+    #[test]
+    fn an_unnamed_owner_with_a_named_default_does_not_sign_as_the_default() {
+        let engine = Destination::of(&[on_engine("'app'", subnet(4))]).unwrap();
+        // II resolved the delegation to the named account it has been told
+        // is the default.
+        let why = engine.accepts_account(Some(2)).unwrap_err();
+        assert!(why.contains("account 2"), "{why}");
+        assert!(why.to_lowercase().contains("nothing was created"), "{why}");
+        // And the deploy is told how to get its own account back without
+        // being left to guess.
+        assert!(why.contains("Clear the default account"), "{why}");
+    }
+
     #[test]
     fn an_engine_accepts_the_unnamed_account() {
         let engine = Destination::of(&[on_engine("'app'", subnet(4))]).unwrap();
