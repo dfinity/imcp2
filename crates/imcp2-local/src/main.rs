@@ -8,10 +8,13 @@
 //!
 //! On top of the core surface it serves `icp_deploy` (from
 //! `imcp2_core::deploy`): deploying an icp project bundle through the icp CLI's own
-//! project library, as the user's default II account at `https://cli.id.ai`
-//! — the principal `icp identity link web` links the CLI to, so `icp` and
-//! this tool deploy as the same controller when the CLI's selected identity
-//! is that link (a local key or another account is another principal).
+//! project library, as the user's default II account at the origin the
+//! target calls for — `https://opencloud.org` when the deploy creates on a
+//! Cloud Engine's subnet, `https://cli.id.ai` otherwise. Each is the
+//! principal `icp identity link web` links the CLI to (with and without
+//! `--auth`), so `icp` and this tool deploy as the same controller when the
+//! CLI's selected identity is that link at that origin (a local key,
+//! another account, or a link at the other origin is another principal).
 //! A deploy's working directory lives under the OS's local data directory
 //! (`imcp2-local/deploys/`) until the deploy returns, so one cut off mid-way
 //! leaves the ids it created where the README says to look.

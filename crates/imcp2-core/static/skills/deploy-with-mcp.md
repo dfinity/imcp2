@@ -322,39 +322,43 @@ anything.
 
 ### Enrolment
 
-The identity that deploys is the user's Internet Identity account at
-`https://cli.id.ai`, and it must hold a role on the engine before it can
-create canisters there. It is **not** the same principal as the one the user
-signs in with at the Open Cloud console, so owning the engine in the console
-does not by itself enrol the deploy identity. The principal is stable across
-reconnects, so this is a one-time step per engine per user, done by the user
-in their console.
+A deploy to a Cloud Engine signs as the user's Internet Identity account at
+the **Open Cloud console**, `https://opencloud.org` — the same principal
+they own the engine with, and the same one `icp identity link web --auth
+https://opencloud.org` gives the icp CLI. So for the engine's **owner there
+is nothing to enrol**: owning it in the console is the enrolment, and the
+CLI picks the app up later with no origin override.
 
-Which principal depends on how you will deploy, and the two are different
-identities. Enrolling the wrong one succeeds and then fails at the first call:
+A deploy to mainnet signs at `https://cli.id.ai` instead. Internet Identity
+derives one principal per origin, so these are different identities, and
+which one a deploy uses follows from `subnet`: an engine's subnet puts it on
+the console identity, anything else on the `cli.id.ai` one. Both are stable
+across reconnects.
 
-| Deploy path | Principal to enrol | How to get it |
+| Deploy path | Principal | How to get it |
 | --- | --- | --- |
-| `icp_deploy` (this tool) | the `cli.id.ai` principal | `get_app_principal` with `derivation_origin: "https://cli.id.ai"` |
+| `icp_deploy` to a Cloud Engine | the console principal | `get_app_principal` with `derivation_origin: "https://opencloud.org"` |
+| `icp_deploy` to mainnet | the `cli.id.ai` principal | `get_app_principal` with `derivation_origin: "https://cli.id.ai"` |
 | the engine operator's `proxy` | the operator-origin principal | `get_app_principal` at `https://<engine_operator_id>.icp.net` |
 
-The operator-origin principal is also what operator reads and app management
-need, whichever path deployed the app, so an agent that deploys with
-`icp_deploy` and then manages the app wants both. An authorisation failure
-after a successful enrolment does not mean the principal rotated — check you
-enrolled the one for the path you are on.
-
-Get the principal before you do either of these, and get it the right way:
+Enrolment is still a step for anyone who is **not** the engine's owner: a
+developer deploying to someone else's engine is enrolled by that owner, by
+their console principal, one time per engine. Get it the right way:
 
 ```json
-{ "derivation_origin": "https://cli.id.ai" }
+{ "derivation_origin": "https://opencloud.org" }
 ```
 
-`get_app_principal` with that origin and the default account returns the
-principal that deploys. Do not use a session or login principal in its place
-— `auth_status` on the local server reports the signed-in session, which is a
-different principal at a different origin. Enrolling that one looks like it
-worked and leaves deploys unauthorised.
+Do not use a session or login principal in its place — `auth_status` on the
+local server reports the signed-in session, which is a different principal
+at a different origin. Enrolling that one looks like it worked and leaves
+deploys unauthorised.
+
+An authorisation failure after a successful enrolment does not mean the
+principal rotated — check you enrolled the one for the path you are on. The
+operator-origin principal is a third identity again, and operator reads
+(`canisterStatus` and the rest) need it enrolled whichever path deployed the
+app.
 
 Enrolment can be checked without acting as that identity, if the operator
 exposes a read-only query that takes a principal — the console calls this a
@@ -366,10 +370,13 @@ not the deploy's: on an engine subnet the deploy asks the registry which
 operator serves it and relays that operator's refusal unchanged. Upgrading a
 canister that already exists is a separate matter and does not go through
 the operator at all — it is `install_code` on that canister as the deploy
-principal, so that identity needs controller rights on it. Whether a
-canister the engine created lists it among the controllers is the operator's
-choice too; read `canister_status` or the console rather than assuming
-either way.
+principal, so that identity needs controller rights on it. It has them: the
+engine makes the identity that created a canister its **only** controller.
+That is the isolation — a developer reaches the canisters they deployed to
+the engine and no one else's — and it is why the origin a deploy signs at
+decides who can upgrade the app afterwards. Neither the operator nor the
+engine's owner is a controller of a canister another developer created, so
+neither can upgrade it or relay a management call for it through `proxy`.
 
 ### When the bundle cannot be uploaded
 
@@ -386,8 +393,10 @@ create and install through it instead of deploying a bundle.
 
 Three things to know before taking it:
 
-- It acts as the **operator-origin** principal, not the `cli.id.ai` one, so
-  it needs its own enrolment (see the table above).
+- It acts as the **operator-origin** principal, not the console one, so it
+  needs its own enrolment (see the table above), and what it creates is
+  controlled by that principal rather than the one `icp_deploy` would have
+  used.
 - It relays management-canister calls only. It does not sync an asset
   canister's frontend files, so a project with a frontend is not fully
   deployed by it.

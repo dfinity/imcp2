@@ -10,13 +10,17 @@
 //! upgraded in place; every phase of `icp deploy` runs — including the sync
 //! steps that upload a frontend canister's assets.
 //!
-//! Calls are signed as the user's default Internet Identity account at
-//! [`CLI_ORIGIN`] (`https://cli.id.ai`), the origin `icp identity link web`
-//! links an `icp` identity to. When the CLI's selected identity is such a
-//! link to the same account, the two deploy as the same principal: the
-//! canisters are the ones `icp` lists and controls, and the cycles are the
-//! same balance. The CLI can also use a local key (`icp identity new`) or a
-//! link to another account, and those are other principals sharing neither.
+//! Calls are signed as the user's default Internet Identity account at the
+//! origin the deploy's target calls for, which `icp identity link web`
+//! links an `icp` identity to as well: [`CONSOLE_ORIGIN`] for a deploy
+//! creating on a Cloud Engine's subnet (`--auth https://opencloud.org`),
+//! and [`CLI_ORIGIN`] for every other deploy (no `--auth`). When the CLI's
+//! selected identity is such a link to the same account at the same origin,
+//! the two deploy as the same principal: the canisters are the ones `icp`
+//! lists and controls, and the cycles are the same balance. The CLI can
+//! also use a local key (`icp identity new`), a link to another account, or
+//! a link at the other origin, and those are other principals sharing
+//! neither.
 //!
 //! One deploy runs at a time per session: two at once for the same project,
 //! each with the mapping as it was before either, would create two sets of
@@ -65,7 +69,11 @@ use std::{
 
 use crate::{identities::Identities, SessionResolver};
 use camino::{Utf8Path, Utf8PathBuf};
-use candid::Principal;
+use candid::{Decode, Encode, Principal};
+use icp_canister_interfaces::engine_canister::{
+    engine_canister_id, GetEngineOperatorBySubnetArgs, GetEngineOperatorBySubnetResult,
+    GET_ENGINE_OPERATOR_BY_SUBNET_METHOD,
+};
 #[allow(deprecated)]
 use rmcp::model::{LoggingLevel, LoggingMessageNotificationParam};
 use rmcp::{
@@ -229,7 +237,11 @@ pub struct DeployBundleArgs {
     /// billed exactly like omitting it and reports `deployed`; a principal that
     /// names no subnet fails the deploy, and another engine's subnet reaches
     /// that engine's operator, which refuses an identity it has no enrolment
-    /// for. It governs only the canisters a deploy CREATES: one already
+    /// for. It also decides WHO WILL CONTROL the app: an engine's subnet has
+    /// the deploy sign as the user's Open Cloud console identity, the one they
+    /// own the engine with, and anything else as their `cli.id.ai` identity —
+    /// and the engine makes whoever created a canister its only controller.
+    /// It governs only the canisters a deploy CREATES: one already
     /// in `canister_ids` is upgraded where it stands, so passing this later
     /// does not move a misplaced app. `skill://deploy-with-mcp` has the Cloud
     /// Engine procedure.
@@ -572,6 +584,97 @@ impl Drop for DeployClaim {
 /// gives the CLI.
 pub const CLI_ORIGIN: &str = "https://cli.id.ai";
 
+/// The derivation origin a Cloud Engine deploy acts as: the console the user
+/// administers their engine at.
+///
+/// An engine's canisters are controlled by whoever created them, and only by
+/// them. Signing here makes that the principal the user owns the engine with
+/// in the console — the same one `icp identity link web --auth
+/// <console-origin>` gives the CLI — so the owner controls what they deploy
+/// to their own engine, the CLI picks the app up with no origin override,
+/// and owning the engine is itself the enrolment. A second developer
+/// deploying to the same engine signs as *their* console principal, so each
+/// still controls only what they deployed.
+pub const CONSOLE_ORIGIN: &str = "https://opencloud.org";
+
+/// Environment variable that overrides [`CONSOLE_ORIGIN`], for a console
+/// that is not the main one (a staging deployment). Mirrors the
+/// `ENGINE_CANISTER_ID` override, and must be set to match it: a staging
+/// registry and the production console would derive a principal the engine
+/// has never heard of.
+pub const CONSOLE_ORIGIN_ENV: &str = "OPENCLOUD_CONSOLE_ORIGIN";
+
+/// [`CONSOLE_ORIGIN`], or the [`CONSOLE_ORIGIN_ENV`] override when it is set
+/// to something other than whitespace.
+pub fn console_origin() -> String {
+    resolve_console_origin(std::env::var(CONSOLE_ORIGIN_ENV))
+}
+
+/// [`console_origin`] with the environment read out, so the precedence can
+/// be tested without touching the process environment.
+fn resolve_console_origin(env: Result<String, std::env::VarError>) -> String {
+    match env {
+        Ok(value) if !value.trim().is_empty() => value.trim().to_string(),
+        _ => CONSOLE_ORIGIN.to_string(),
+    }
+}
+
+/// The origin the deploy derives its identity at, for a deploy creating on
+/// `subnet`.
+///
+/// A Cloud Engine deploy signs at the console ([`CONSOLE_ORIGIN`]) and every
+/// other deploy at [`CLI_ORIGIN`], so which one this is turns on whether
+/// `subnet` is an engine's. `subnet` may name a public subnet as readily as
+/// an engine's, and the two are told apart only by asking the engine
+/// registry, which is what the deploy itself does later to find the operator
+/// that creates the canisters.
+///
+/// The question is asked anonymously, before there is an identity to ask it
+/// with. An answer that does not arrive leaves the deploy at `CLI_ORIGIN`,
+/// which is where it signed before this existed: on a public subnet that is
+/// right, and on an engine's it costs the deploy nothing it had — the engine
+/// refuses a principal it has no enrolment for, and says so.
+async fn deploy_origin(subnet: Option<Principal>) -> String {
+    let Some(subnet) = subnet else { return CLI_ORIGIN.to_string() };
+    origin_for(subnet, engine_operator_for(subnet).await)
+}
+
+/// The origin an engine lookup's answer calls for: the console where the
+/// registry named an operator for the subnet, and [`CLI_ORIGIN`] where it
+/// named none or could not be asked.
+fn origin_for(subnet: Principal, operator: Result<Option<Principal>, String>) -> String {
+    match operator {
+        Ok(Some(_)) => console_origin(),
+        Ok(None) => CLI_ORIGIN.to_string(),
+        Err(why) => {
+            tracing::warn!(
+                "cannot tell whether {subnet} is a cloud engine's subnet ({why}); deploying as \
+                 the {CLI_ORIGIN} identity"
+            );
+            CLI_ORIGIN.to_string()
+        }
+    }
+}
+
+/// The engine-operator the registry has for `subnet`, or `None` where no
+/// live engine runs it. Anonymous: the registry answers this to anyone, and
+/// the deploy has no identity yet when it asks.
+async fn engine_operator_for(subnet: Principal) -> Result<Option<Principal>, String> {
+    let registry = engine_canister_id()?;
+    let agent = run::mainnet_agent(Arc::new(ic_agent::identity::AnonymousIdentity))?;
+    let args = Encode!(&GetEngineOperatorBySubnetArgs { subnet_id: Some(subnet) })
+        .map_err(|e| format!("cannot encode the registry query: {e}"))?;
+    let reply = agent
+        .query(&registry, GET_ENGINE_OPERATOR_BY_SUBNET_METHOD)
+        .with_arg(args)
+        .call()
+        .await
+        .map_err(|e| format!("the engine registry {registry} did not answer: {e}"))?;
+    let result = Decode!(&reply, GetEngineOperatorBySubnetResult)
+        .map_err(|e| format!("the engine registry {registry} answered unreadably: {e}"))?;
+    Ok(result.engine_operator_id)
+}
+
 #[tool_router(vis = "pub")]
 impl IcDeployTools {
     pub fn new(identities: Identities, session: SessionResolver) -> Self {
@@ -865,7 +968,16 @@ impl IcDeployTools {
         // deaf to a stop, would hold a stopping server with it.
         let stop = ctx.ct.child_token();
         let _link = link_stops(client_gone(&ctx).into_iter().chain(self.stopping.clone()), &stop);
-        let starting = RefreshingIdentity::start(self.identities.clone(), sid, CLI_ORIGIN);
+        // Which origin the identity is derived at turns on whether the
+        // deploy is creating on a Cloud Engine's subnet, so the registry is
+        // asked before the identity is minted. Both waits are the network's
+        // and both sit under the stop above.
+        let subnet = request.subnet;
+        let identities = self.identities.clone();
+        let starting = async move {
+            let origin = deploy_origin(subnet).await;
+            RefreshingIdentity::start(identities, sid, origin).await
+        };
         let identity = match until(&stop, starting).await {
             Some(Ok(id)) => id,
             Some(Err(e)) => return rejected(e),
@@ -1196,6 +1308,61 @@ fn schema_for_output<T: schemars::JsonSchema + std::any::Any>() -> Arc<rmcp::mod
 mod tests {
     use super::*;
 
+    /// A subnet principal, for the origin tests: which one it is never
+    /// matters, only what the registry says about it.
+    fn a_subnet() -> Principal {
+        Principal::from_text("gkkl3-q5m2s-ikakf-5fkjw-ajvk7-pu7iw-chzhh-ydd6t-htskz-zrszi-tqe")
+            .expect("a subnet principal")
+    }
+
+    // A deploy that names no subnet is a mainnet deploy, and signs where it
+    // always has — the registry is not asked at all.
+    #[tokio::test]
+    async fn a_deploy_with_no_subnet_signs_at_the_cli_origin() {
+        assert_eq!(deploy_origin(None).await, CLI_ORIGIN);
+    }
+
+    // The engine's subnet is the whole of the difference: an operator in the
+    // registry's answer puts the deploy on the console identity, so the
+    // engine's owner controls what they deploy to it.
+    #[test]
+    fn a_subnet_the_registry_gives_an_operator_for_signs_at_the_console() {
+        let operator = Principal::from_text("76ufr-daaaa-aaadx-qaaaa-cai").expect("an operator");
+        assert_eq!(origin_for(a_subnet(), Ok(Some(operator))), console_origin());
+    }
+
+    // A public subnet id is as legal in `subnet` as an engine's, and must
+    // keep signing at the CLI origin: a mainnet app's controller does not
+    // change because the subnet was named rather than left out.
+    #[test]
+    fn a_subnet_with_no_engine_signs_at_the_cli_origin() {
+        assert_eq!(origin_for(a_subnet(), Ok(None)), CLI_ORIGIN);
+    }
+
+    // The registry is asked anonymously and may not answer. Guessing the
+    // console there would hand the deploy a principal the engine may not
+    // know; falling back is where the deploy signed before this existed.
+    #[test]
+    fn an_unanswered_registry_leaves_the_deploy_at_the_cli_origin() {
+        assert_eq!(origin_for(a_subnet(), Err("no answer".into())), CLI_ORIGIN);
+    }
+
+    // The override exists for a staging console, and an unset or blank
+    // variable is not an override.
+    #[test]
+    fn the_console_origin_takes_an_override_and_ignores_a_blank_one() {
+        assert_eq!(
+            resolve_console_origin(Ok("https://staging.example".into())),
+            "https://staging.example"
+        );
+        assert_eq!(
+            resolve_console_origin(Ok("  https://trimmed.example  ".into())),
+            "https://trimmed.example"
+        );
+        assert_eq!(resolve_console_origin(Ok("   ".into())), CONSOLE_ORIGIN);
+        assert_eq!(resolve_console_origin(Err(std::env::VarError::NotPresent)), CONSOLE_ORIGIN);
+    }
+
     fn args(json: serde_json::Value) -> DeployBundleArgs {
         serde_json::from_value(json).expect("valid args")
     }
@@ -1286,6 +1453,13 @@ mod tests {
             // "one payment is then not the whole bill", the guide has the
             // agent tell the user to split a payment that would have done.
             "not what a payment can carry",
+            // A Cloud Engine deploy signs as the console identity, so the
+            // owner has nothing to enrol and the CLI needs no override.
+            CONSOLE_ORIGIN,
+            "nothing to enrol",
+            // And what the engine creates is controlled by that identity
+            // alone, which is why the origin decides who can upgrade later.
+            "only** controller",
         ] {
             assert!(body.contains(needle), "the skill must mention `{needle}`");
         }

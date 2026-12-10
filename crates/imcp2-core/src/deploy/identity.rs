@@ -52,21 +52,24 @@ impl RefreshingIdentity {
     /// is the user's to change, and a deploy must finish as the principal it
     /// started as.
     ///
-    /// The unnamed account has no number to ask for, so a deploy that
-    /// started as it asks for the default again at each refresh. That is
-    /// the same account wherever the default cannot be changed, which is so
-    /// at the origin the deploy tools sign in at
-    /// ([`crate::deploy::CLI_ORIGIN`]): the user cannot change the default
-    /// account there. At an origin where they could, a change mid-deploy
-    /// would have every later refresh refused (see
-    /// [`Self::refresh_with`]).
+    /// A numbered account is asked for by number at each refresh, so the
+    /// deploy holds the account it started as whatever the user does with
+    /// their default meanwhile. The unnamed account has no number to ask
+    /// for, so a deploy that started as it asks for the default again each
+    /// time. At [`crate::deploy::CLI_ORIGIN`] that is always the same
+    /// account, the user having no way to change the default there. At a
+    /// console origin ([`crate::deploy::console_origin`]) they do, and a
+    /// change mid-deploy has every later refresh refused
+    /// ([`Self::refresh_with`]) — the deploy keeps the delegation it holds
+    /// and fails once that expires, rather than signing as anyone else.
     pub async fn start(
         identities: Identities,
         session_id: String,
-        origin: &'static str,
+        origin: impl Into<String>,
     ) -> Result<Arc<Self>, String> {
+        let origin = origin.into();
         let (initial, account) =
-            identities.delegated_identity_resolved(&session_id, origin, None).await?;
+            identities.delegated_identity_resolved(&session_id, &origin, None).await?;
         let this = Arc::new(Self::over(Arc::new(initial))?);
         let weak = Arc::downgrade(&this);
         tokio::spawn(refresh_loop(weak, identities, session_id, origin, account));
@@ -113,13 +116,13 @@ async fn refresh_loop(
     identity: Weak<RefreshingIdentity>,
     identities: Identities,
     session_id: String,
-    origin: &'static str,
+    origin: String,
     account: Option<u64>,
 ) {
     loop {
         tokio::time::sleep(REFRESH_EVERY).await;
         let Some(identity) = identity.upgrade() else { return };
-        match identities.delegated_identity(&session_id, origin, account).await {
+        match identities.delegated_identity(&session_id, &origin, account).await {
             Ok(fresh) => {
                 if let Err(e) = identity.refresh_with(Arc::new(fresh)) {
                     tracing::warn!("deploy identity not refreshed: {e}");
