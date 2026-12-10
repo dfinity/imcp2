@@ -1162,11 +1162,14 @@ enum Named {
     Plugin,
 }
 
-/// The largest file a canister's module can be: [`MAX_WASM_BYTES`], and what
-/// gzip adds to data it cannot compress — five bytes for each 64 KiB block
-/// and its header and trailer, well inside a thousandth — since the limit is
-/// on what a compressed module expands to, not on its file.
-const MAX_MODULE_FILE_BYTES: u64 = MAX_WASM_BYTES + MAX_WASM_BYTES / 1024;
+/// The largest file a canister's module can be, which is what is read whole:
+/// twice [`MAX_WASM_BYTES`]. The limit on a module is on what a compressed
+/// one expands to, not on its file, and gzip has no bound of its own on how
+/// much larger than its contents a valid stream may be (an encoder that
+/// stores its blocks and flushes often adds five bytes a flush); a file
+/// twice what it expands to is past what any encoder in use writes, and two
+/// of these at once are well inside what a server has.
+const MAX_MODULE_FILE_BYTES: u64 = 2 * MAX_WASM_BYTES;
 
 /// The bytes of the file at `on_disk`, where it is at most `limit` of them,
 /// and `None` where it is more: its size is asked before a byte of it is
