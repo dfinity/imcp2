@@ -1989,3 +1989,21 @@ async fn a_holder_that_stalls_its_answer_body_is_said_so() {
     assert!(why.contains("no usable answer") && why.contains("stalled"), "{why}");
     assert!(!why.contains("unreachable"), "{why}");
 }
+
+// ---- Thirteenth review -----------------------------------------------------
+
+// A stopping peer listener closes its socket before it waits for the
+// connections it has to finish: a peer connecting meanwhile is refused at
+// once, rather than left to time out on a handshake that never comes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopping_listener_refuses_new_connections_while_others_drain() {
+    let f = Fleets::new("1").await;
+    let address = f.fleets[0].config().listen;
+    // A connection that never starts its handshake, which the listener waits
+    // out (the connect timeout) before it returns.
+    let _held = tokio::net::TcpStream::connect(address).await.expect("accepted");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    f.stops[0].cancel();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(tokio::net::TcpStream::connect(address).await.is_err(), "the socket is closed");
+}

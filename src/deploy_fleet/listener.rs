@@ -158,5 +158,9 @@ pub(super) async fn serve(
             }
         });
     }
+    // Closed before the streams drain: a peer that connects now is refused
+    // at once, and tries the next node, rather than wait out a handshake
+    // that never comes.
+    drop(listener);
     while connections.join_next().await.is_some() {}
 }

@@ -246,7 +246,9 @@ precomputed keys. They are recomputed when the key checks change.
 
 Keys follow the keyring's kids:
 - **During a rotation** (runbook 4.1–4.6), nodes whose sealing kids differ still connect, because
-  each side accepts every kid it holds that is not retired.
+  each side accepts every kid it holds that is not retired. A keyring holding the same key bytes
+  under two kids derives the same peer keys for both: a key is recognized under any of them still
+  accepted, so retiring one does not refuse the other.
 - **Once a kid is retired,** keys derived from it are refused everywhere, in the same ~35 s that
   values sealed under it are.
 - **A node whose identity the canister refuses** takes no part: it no longer learns retirements,
@@ -366,8 +368,10 @@ Keys follow the keyring's kids:
   never answer cannot hold the drain; the deadline holds over a mint's answer body too, as over a
   relayed deploy's. A node checks that it is not stopping where it mints the ticket, and a mint a
   peer forwards is answered whole: a node that began to stop by then answers 421, so the peer
-  mints at the next node rather than hand out a ticket whose upload would be refused. A node's peer listener, stopping, lets the streams it
-  carries finish (bounded) before the MCP services behind it are shut down.
+  mints at the next node rather than hand out a ticket whose upload would be refused. A node's
+  peer listener, stopping, closes its socket first, so a peer connecting meanwhile is refused at
+  once and tries the next node, and lets the streams it carries finish (bounded) before the MCP
+  services behind it are shut down.
 
 ## 7. Copies of each upload
 
@@ -687,7 +691,8 @@ These are independent of routing, and needed for the sizes in question either wa
 - **Handshake tests** (`peer_tls.rs`, rustls over an in-memory duplex): two named peers
   connect and learn each other's names; a server answering as another node, a client key
   outside the list, and either end on another keyring are refused; nodes on different kids
-  mid-rotation connect, and a retired kid is refused; a node without key checks takes no part.
+  mid-rotation connect, and a retired kid is refused; a node without key checks takes no part;
+  the same key under two kids survives retiring one.
 - **Multi-node tests** (`src/deploy_fleet/tests.rs`: four servers on the memory canister, each
   with a real peer listener on `127.0.0.1:0`; client requests reach a node in process, the
   forwards cross real TLS):
@@ -730,6 +735,7 @@ These are independent of routing, and needed for the sizes in question either wa
   - a late `taken` for the same upload hides no run of it;
   - a holder that gives no usable answer is said so, not waited out as unreachable, and so is
     one that stalls its answer's body;
+  - a stopping listener refuses new connections while others drain;
   - a node that stalls an upload's answer body is given up on, and a stalled mint answer cannot
     hold a stopping relay;
   - a copy not committed yet is refused, not passed over;

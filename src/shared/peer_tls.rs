@@ -201,10 +201,13 @@ impl PeerKeys {
     }
 
     /// The configured node and kid whose key `spki` is, if keys under that kid
-    /// are accepted now.
+    /// are accepted now. A keyring may hold the same key bytes under two kids,
+    /// which derive the same peer keys: any of them still accepted will do,
+    /// so that retiring one does not refuse the other.
     pub(crate) fn identify(&self, spki: &[u8]) -> Option<(String, u8)> {
-        let node = self.0.nodes.iter().find(|n| n.spki == spki)?;
-        self.still_accepted(node.kid).then(|| (node.name.clone(), node.kid))
+        let node =
+            self.0.nodes.iter().filter(|n| n.spki == spki).find(|n| self.still_accepted(n.kid))?;
+        Some((node.name.clone(), node.kid))
     }
 
     /// The configuration of a connection to node `target`, presenting the
@@ -513,6 +516,22 @@ mod tests {
         fn set(&self, list: KeyCheckList) {
             *self.list.lock().expect("lock") = Some(Arc::new(list));
         }
+    }
+
+    // A keyring may hold the same key bytes under two kids, which derive the
+    // same peer keys: with one of them retired, a key under the other is
+    // still recognized, and the nodes still connect.
+    #[tokio::test]
+    async fn the_same_key_under_two_kids_survives_retiring_one() {
+        // TEST-ONLY bytes 0x00..=0x1f, under both kids.
+        let key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        let keyring = SealingKeys::parse(&format!("1:{key},2:{key}")).expect("keyring");
+        let list = checks(&keyring, &[2], &[1]);
+        let a = Node::new(&keyring, "node-a", Some(list.clone()));
+        let b = Node::new(&keyring, "node-b", Some(list));
+        let presented = a.keys.presented_kid().expect("a kid to present");
+        assert_eq!(presented, 2);
+        assert_eq!(handshake(&a, "node-b", &b).await, Ok("node-a".to_string()));
     }
 
     /// Run one handshake: `client` connecting to the node it believes is
