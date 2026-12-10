@@ -1055,7 +1055,8 @@ struct Verified {
 
 impl Verified {
     /// The sha256 of the file at `path` under `dir`, read and hashed on first
-    /// sight — when a gzip-compressed one is also held to [`MAX_WASM_BYTES`]
+    /// sight, where it is no larger than a module can be
+    /// ([`read_module_within`]) — when a gzip-compressed one is also held to [`MAX_WASM_BYTES`]
     /// expanded, its expansion counted against the sum, and the
     /// `candid:service` interface a module carries held to what the library
     /// can parse.
@@ -1069,8 +1070,7 @@ impl Verified {
         if let Some(hash) = self.hashes.get(&on_disk) {
             return Ok(hash.clone());
         }
-        let bytes =
-            std::fs::read(&on_disk).map_err(|e| Unsupported(format!("'{on_disk}': {e}")))?;
+        let bytes = read_module_within(&on_disk, path, MAX_WASM_BYTES)?;
         let expanded = gunzipped_within(path, &bytes, MAX_WASM_BYTES)?;
         if expanded > self.wasm_left {
             return Err(Unsupported(format!(
@@ -1089,6 +1089,36 @@ impl Verified {
         self.hashes.insert(on_disk, hash.clone());
         Ok(hash)
     }
+}
+
+/// The bytes of the module or plugin at `on_disk`, where it is at most `limit`
+/// of them: the file is read whole, to be hashed and to have its interface
+/// looked at, so its size is asked before a byte of it is held. A bundle may
+/// extract to ten times what a module can be, and a file of that size named
+/// as a module would otherwise be on the heap, once for each deploy checking
+/// one, before any later check refused it. The read is bounded too, should
+/// the file grow after it was asked.
+fn read_module_within(
+    on_disk: &Utf8Path,
+    path: &Utf8Path,
+    limit: u64,
+) -> Result<Vec<u8>, Unsupported> {
+    let cannot = |e: std::io::Error| Unsupported(format!("'{on_disk}': {e}"));
+    let too_large = || {
+        Unsupported(format!(
+            "the wasm '{path}' is larger than {limit} bytes, the most a module can be"
+        ))
+    };
+    let file = std::fs::File::open(on_disk).map_err(cannot)?;
+    if file.metadata().map_err(cannot)?.len() > limit {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes).map_err(cannot)?;
+    if bytes.len() as u64 > limit {
+        return Err(too_large());
+    }
+    Ok(bytes)
 }
 
 /// Hold the bytes a sync step's `files:` declare to `budget`, counting a
@@ -2330,6 +2360,19 @@ mod tests {
         let err = gunzipped_within(path, &gz, 1024).unwrap_err();
         assert!(err.0.contains("expands past 1024"), "{err}");
         assert_eq!(gunzipped_within(path, b"\0asm plain", 1).unwrap(), 0);
+    }
+
+    // A module is held to its limit before it is read: a file larger than a
+    // module can be is refused by its size, not read whole and refused later.
+    #[test]
+    fn a_module_larger_than_a_module_can_be_is_refused_unread() {
+        let (_dir, into) = scratch();
+        let on_disk = into.join("backend.wasm");
+        std::fs::write(&on_disk, [0u8; 4096]).unwrap();
+        let path = Utf8Path::new("backend.wasm");
+        assert_eq!(read_module_within(&on_disk, path, 4096).unwrap().len(), 4096);
+        let err = read_module_within(&on_disk, path, 4095).unwrap_err();
+        assert!(err.0.contains("larger than 4095 bytes"), "{err}");
     }
 
     // The confined filesystem serves what the archive carried, by any spelling
