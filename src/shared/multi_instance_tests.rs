@@ -80,21 +80,21 @@ use super::test_vectors;
 use crate::{McpConfig, McpServer};
 
 /// The deployment's public origin.
-const PUBLIC_URL: &str = "https://mcp.shared.test";
+pub(crate) const PUBLIC_URL: &str = "https://mcp.shared.test";
 /// The `Host` the load balancer forwards: the MCP transport's DNS-rebinding
 /// check admits only it (and loopback).
-const HOST: &str = "mcp.shared.test";
+pub(crate) const HOST: &str = "mcp.shared.test";
 /// The redirect every test client registers (on the hosted allow-list).
 const REDIRECT: &str = "https://claude.ai/api/mcp/auth_callback";
 
 /// One MCP server instance of the deployment: its II and its mount path.
 /// Every node runs [`PROD`], and with [`Spec::beta`] also [`BETA`], both from
 /// the node's one engine, as the staging binary serves them.
-struct Mount {
+pub(crate) struct Mount {
     /// The instance label.
     name: &'static str,
     /// Where the server's MCP router is nested.
-    path: &'static str,
+    pub(crate) path: &'static str,
     /// Where its II's connect links point.
     ii_url: &'static str,
     /// Its II canister.
@@ -103,7 +103,7 @@ struct Mount {
 
 /// The instance most tests use. With [`PUBLIC_URL`] its issuer is
 /// [`ISSUER`], so its namespace is [`test_ns`].
-const PROD: Mount = Mount {
+pub(crate) const PROD: Mount = Mount {
     name: "test",
     path: "/mcp",
     ii_url: "https://ii.test",
@@ -142,8 +142,17 @@ impl Mount {
     /// node's state directory `dir`: one II, one public URL, one mount path,
     /// so one namespace.
     fn config(&self, dir: &std::path::Path) -> McpConfig {
+        self.config_at(dir, None)
+    }
+
+    /// [`Self::config`], its agent calling the IC at `ic_url` when given.
+    fn config_at(&self, dir: &std::path::Path, ic_url: Option<&str>) -> McpConfig {
+        let agent = match ic_url {
+            Some(url) => crate::Agent::builder().with_url(url).build().expect("an agent"),
+            None => test_agent(),
+        };
         McpConfig {
-            agent: test_agent(),
+            agent,
             instance: self.instance(),
             public_url: PUBLIC_URL.into(),
             mcp_path: self.path.into(),
@@ -156,7 +165,7 @@ impl Mount {
 }
 
 /// The nodes, by index.
-const NODES: usize = 4;
+pub(crate) const NODES: usize = 4;
 const A: usize = 0;
 const B: usize = 1;
 const C: usize = 2;
@@ -210,33 +219,36 @@ impl Pacer for SuitePacer {
 // ---- The deployment ----------------------------------------------------------
 
 /// How to build a [`Deployment`].
-struct Spec {
+pub(crate) struct Spec {
     /// The cap of every server's session cache.
-    adopted_cap: usize,
+    pub(crate) adopted_cap: usize,
     /// A keyring for some nodes (by index) instead of the fleet's.
-    node_keys: Vec<(usize, SealingKeys)>,
+    pub(crate) node_keys: Vec<(usize, SealingKeys)>,
     /// Whether every node also serves [`BETA`].
-    beta: bool,
+    pub(crate) beta: bool,
+    /// Where the servers call the IC (Internet Identity, and a deploy's
+    /// calls), when not at the default address nothing listens on.
+    pub(crate) ic_url: Option<String>,
 }
 
 impl Default for Spec {
     fn default() -> Self {
-        Self { adopted_cap: 1_000, node_keys: Vec::new(), beta: false }
+        Self { adopted_cap: 1_000, node_keys: Vec::new(), beta: false, ic_url: None }
     }
 }
 
 /// One node: a process with its engine and its servers.
-struct Node {
+pub(crate) struct Node {
     /// The identity it calls the canister as.
     principal: Principal,
     keys: SealingKeys,
-    shared: SharedSessions,
+    pub(crate) shared: SharedSessions,
     /// The [`PROD`] server.
-    server: McpServer,
+    pub(crate) server: McpServer,
     /// The [`BETA`] server, with [`Spec::beta`].
     beta: Option<McpServer>,
     /// The servers' routers, composed as the binary serves them.
-    app: Router,
+    pub(crate) app: Router,
     /// The process's state directory, of its own as on every host (a server
     /// locks the one it runs over). Each start gets a fresh one: shared mode
     /// keeps nothing there that a restart would need.
@@ -246,7 +258,7 @@ struct Node {
 impl Node {
     /// The startup the sync loop does first: the key checks, then the full
     /// replicated fetch of the change feed.
-    async fn start(&self) {
+    pub(crate) async fn start(&self) {
         let engine = self.shared.inner();
         engine.fetch_key_checks().await.expect("startup: the key checks");
         engine.replicated_fetch().await.expect("startup: the replicated fetch");
@@ -291,7 +303,7 @@ impl Node {
 
 /// Four nodes over one canister, one clock, one II and one pacer. See the
 /// [module docs](self).
-struct Deployment {
+pub(crate) struct Deployment {
     clock: MockClock,
     canister: MemoryCanister,
     pacer: Arc<SuitePacer>,
@@ -299,7 +311,8 @@ struct Deployment {
     ii: Arc<StubRegistrar>,
     adopted_cap: usize,
     beta: bool,
-    nodes: Vec<Node>,
+    ic_url: Option<String>,
+    pub(crate) nodes: Vec<Node>,
 }
 
 impl Deployment {
@@ -321,6 +334,7 @@ impl Deployment {
             ii,
             adopted_cap: spec.adopted_cap,
             beta: spec.beta,
+            ic_url: spec.ic_url,
             nodes: Vec::new(),
         };
         for i in 0..NODES {
@@ -336,7 +350,7 @@ impl Deployment {
     }
 
     /// [`Self::new`], every node started.
-    async fn started(spec: Spec) -> Self {
+    pub(crate) async fn started(spec: Spec) -> Self {
         let deployment = Self::new(spec);
         for node in &deployment.nodes {
             node.start().await;
@@ -361,7 +375,7 @@ impl Deployment {
         // beta, when served, as its sibling.
         let state = tempfile::tempdir().expect("a state directory");
         let server = McpServer::with_shared_sessions_and_registrar(
-            PROD.config(state.path()),
+            PROD.config_at(state.path(), self.ic_url.as_deref()),
             &shared,
             Registrar::Stub(self.ii.clone()),
         )
@@ -377,7 +391,7 @@ impl Deployment {
     /// Restart node `i`: its server shuts down, its process goes with
     /// everything it held in memory, and a new one starts on the same
     /// identity and keyring, with nothing (not started either).
-    fn restart(&mut self, i: usize) {
+    pub(crate) fn restart(&mut self, i: usize) {
         self.restart_with(i, self.nodes[i].keys.clone());
     }
 
@@ -401,7 +415,7 @@ impl Deployment {
     }
 
     /// `request`, as the load balancer forwards it to `node`.
-    fn send(
+    pub(crate) fn send(
         &self,
         node: usize,
         request: Request<Body>,
@@ -546,7 +560,7 @@ impl Deployment {
     }
 
     /// [`Self::sign_in_on`] [`PROD`].
-    async fn sign_in(&self, authorize: usize, redeem: usize, token: usize) -> Session {
+    pub(crate) async fn sign_in(&self, authorize: usize, redeem: usize, token: usize) -> Session {
         self.sign_in_on(&PROD, authorize, redeem, token).await
     }
 
@@ -608,7 +622,7 @@ fn principal_of(i: usize) -> Principal {
 /// A node's servers' routers, composed as the binary serves them: each
 /// server's MCP router at its mount and its discovery documents, the first
 /// (the default instance) also at the root, and the origin-global documents.
-fn app(servers: &[&McpServer]) -> Router {
+pub(crate) fn app(servers: &[&McpServer]) -> Router {
     let mut router = Router::new();
     for server in servers {
         router = router
@@ -776,9 +790,9 @@ struct Pending {
 }
 
 /// A signed-in client: its session and access token.
-struct Session {
-    sid: String,
-    token: String,
+pub(crate) struct Session {
+    pub(crate) sid: String,
+    pub(crate) token: String,
 }
 
 /// The pinned callback page's POST of II's delivery to the redeem endpoint
@@ -813,12 +827,12 @@ fn get(path: &str) -> Request<Body> {
 
 // ---- Reading answers ---------------------------------------------------------
 
-async fn json(resp: Response) -> Value {
+pub(crate) async fn json(resp: Response) -> Value {
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("a body");
     serde_json::from_slice(&bytes).unwrap_or(Value::Null)
 }
 
-async fn text(resp: Response) -> String {
+pub(crate) async fn text(resp: Response) -> String {
     let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("a body");
     String::from_utf8(bytes.to_vec()).expect("UTF-8")
 }

@@ -1432,10 +1432,13 @@ wasm with every release). Any process can then serve any hop of a sign-in and ev
 later request, with one exception: a hosted deploy ([Deploying a project
 bundle](#deploying-a-project-bundle)) keeps its upload ticket, its bundle and the running
 deploy in the process that minted the ticket. A deployment that serves the deploy tools
-sends every hop of a deploy (the mint, the `PUT`, `icp_deploy` and its cancellation) to
-one process. Affinity for the MCP endpoint is not enough: the upload is a `curl` the
-agent runs, perhaps from another machine, carrying only its ticket. Route the MCP
-endpoint and the upload path to one fixed upstream, or run a single process.
+from several processes configures a deploy fleet ([Deploys across several
+processes](#deploys-across-several-processes)), which routes each hop to that process.
+Without one, it sends every hop of a deploy (the mint, the `PUT`, `icp_deploy` and its
+cancellation) to one process. Affinity for the MCP endpoint is not enough then: the
+upload is a `curl` the agent runs, perhaps from another machine, carrying only its
+ticket. Route the MCP endpoint and the upload path to one fixed upstream, or run a
+single process.
 
 **When to use it:** to run more than one process for one public origin, or to redeploy
 without signing users out. With sharing off (the default), imcp2 behaves as before; the
@@ -1595,6 +1598,52 @@ canister, the sync rules, the security analysis), and the operations runbook,
 [`docs/shared-sessions-operations.md`](docs/shared-sessions-operations.md) (creating the
 canister, keys and rotation, enabling and rolling back, incidents, monitoring). The
 staging host's wiring is in [`deploy/native/README.md`](deploy/native/README.md).
+
+### Deploys across several processes
+
+Shared sessions let any process serve any request, but a hosted deploy is three requests
+that need state one process holds: the ticket `icp_deploy_upload` mints, the bundle the
+`PUT` brings, and the deploy `icp_deploy` runs. A **deploy fleet** routes them, so a
+deploy works whichever process the load balancer picks for each:
+
+- **Each session has a home,** the process with the highest rendezvous score for its id
+  among those up. The mint goes there; tickets and upload ids name the process that
+  holds them (`<name>.<hex>`), and the `PUT` and the deploy go where their id says, so
+  they reach the state even if the home moved in between. A cancellation not found
+  where it lands goes to every process.
+- **Each upload has copies.** The home streams the archive, as it arrives, to the next
+  processes in the session's ranking (two more by default), and the upload id names the
+  processes holding it. If the home is down, restarted or stopping, the deploy runs from
+  a copy, with no new upload. That covers a deploy a restart cut short too: the stopping
+  process hands it back once it has ended, and a retry with the same `bundle_upload` and
+  the returned `canister_ids` runs from a copy. A copy is deployed only once every
+  holder above it has handed the upload back, restarted, or been unreachable for 60 s,
+  long enough for a home cut off from the network to have stopped a deploy it was
+  running. Copies are best effort: a process down, full or slow gets none, and an
+  upload is never refused for want of them.
+- **The hops travel over a peer channel:** mutual TLS 1.3 between the processes, each
+  end authenticated by a raw public key derived from the deployment keyring (RFC 7250),
+  over HTTP/2 with keep-alive pings, on a listener of its own. There is nothing more to
+  provision: a key retired in the canister is refused on the channel too. The process a
+  hop reaches still checks the bearer token or the ticket itself.
+
+The bundled binary turns it on, with sharing on, with these variables (`imcp2 --help`):
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `IMCP2_DEPLOY_PEERS` | Every process's peer listener, `name=https://host:port,…`, this one included. Names are `[a-z0-9-]{1,32}` and the same on every process. | unset: no fleet |
+| `IMCP2_DEPLOY_SELF` | This process's name in that list. | with the peers |
+| `IMCP2_DEPLOY_PEER_LISTEN` | The address the peer listener binds, such as `0.0.0.0:8443`. | with the peers |
+| `IMCP2_DEPLOY_UPLOAD_COPIES` | How many processes hold each upload, the home included; 1 keeps no copies. | 3 |
+
+The first three are set together. `imcp2 shared-config-check` checks them with the rest and
+prints the fleet and this process's peer-key fingerprint under each kid, the one the
+other processes see. Copies take room: each process holds copies of the others' uploads,
+so size `MCP_DEPLOY_MAX_STORED_BYTES` for about `IMCP2_DEPLOY_UPLOAD_COPIES` times what
+one process holds alone. `/metrics` gains `imcp2_deploy_forwarded_total`,
+`imcp2_deploy_peer_failures_total`, `imcp2_deploy_peers_up`, `imcp2_deploy_upload_copies`,
+`imcp2_deploy_replica_total` and `imcp2_deploy_failover_total`. The design, with its
+failure cases, is [`docs/scoping-shared-deploys.md`](docs/scoping-shared-deploys.md).
 
 ## Domain identities (on demand)
 

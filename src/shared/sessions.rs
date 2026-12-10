@@ -51,6 +51,7 @@ use super::exchange::{ExchangeCache, Pacer, TokioPacer, CACHE_CAP, EXCHANGE_DEAD
 use super::keys::{at_bind, format_sid, record_key, KeyCheckList, SealingKeys};
 use super::metrics::{kid_state_label, CallMode, SharedMetrics};
 use super::mirror::{lock, Generation, Mirror, SingleFlight, UpsertRefused, VerifiedClaims};
+use super::peer_tls::{PeerKeys, PeerTlsError};
 use super::resolve::{QueryLookup, ReplicatedLookup, Resolution};
 use super::seal::{self, Nonce, OpenError, Opened, Purpose, SealError};
 use super::sync::{self as feed, Health, Heard, SyncState};
@@ -450,6 +451,18 @@ impl SharedSessions {
     #[cfg(test)]
     pub(crate) fn keys(&self) -> &SealingKeys {
         &self.0.keys
+    }
+
+    /// The keys of the deploy peer channel for node `own` of the fleet whose
+    /// nodes are `names`: derived from the keyring, and judged against the key
+    /// checks as this engine fetches them. None while the canister refuses
+    /// this node's identity: it no longer learns retirements, so its view of
+    /// the kids may be stale (a leaked kid retired since would still be
+    /// accepted), and it takes no part in the fleet, as it seals nothing.
+    pub(crate) fn peer_keys(&self, own: &str, names: &[String]) -> Result<PeerKeys, PeerTlsError> {
+        let inner = self.0.clone();
+        let list = move || if inner.identity_refused() { None } else { inner.key_list() };
+        PeerKeys::new(&self.0.keys, own, names, Arc::new(list))
     }
 
     /// The canister's key checks as last fetched, `None` until the first

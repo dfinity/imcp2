@@ -43,6 +43,10 @@ const PUT_OP_LABEL: &[u8] = b"imcp2/put/v1";
 const CODE_PROOF_INFO: &[u8] = b"imcp2/code-proof/v1";
 const AT_BIND_INFO: &[u8] = b"imcp2/at-bind/v1";
 const EXCHANGE_LABEL: &[u8] = b"imcp2/exchange/v1";
+/// HKDF info prefix of a node's key on the deploy peer channel, followed by the
+/// node's name (`src/shared/peer_tls.rs`). The NUL ends the label: no name
+/// holds one.
+const PEER_TLS_INFO: &[u8] = b"imcp2/peer-tls/v1\0";
 
 /// Prefix of a session id, as the legacy connect flow mints them
 /// (`sess-{uuid}`), so a shared-mode connect `state` looks the same to II.
@@ -253,6 +257,16 @@ impl SealingKeys {
     pub(crate) fn nonce_subkey(&self, kid: u8, purpose: Purpose) -> Option<Zeroizing<[u8; 32]>> {
         let entry = self.entry(kid)?;
         Some(hkdf_32(&entry.key[..], Some(SEALED_SALT), &[NONCE_SUBKEY_INFO, purpose.label()]))
+    }
+
+    /// The Ed25519 seed of node `name`'s key on the deploy peer channel under
+    /// `kid`: `HKDF-SHA256(ikm = key, salt = empty, info = "imcp2/peer-tls/v1\0"
+    /// ‖ name)`. Every node holding the keyring derives every node's key, so a
+    /// fleet's peers list needs no pinned keys; the label keeps these keys apart
+    /// from every sealing subkey.
+    pub(crate) fn peer_tls_seed(&self, kid: u8, name: &str) -> Option<Zeroizing<[u8; 32]>> {
+        let entry = self.entry(kid)?;
+        Some(hkdf_32(&entry.key[..], None, &[PEER_TLS_INFO, name.as_bytes()]))
     }
 
     fn entry(&self, kid: u8) -> Option<&Entry> {

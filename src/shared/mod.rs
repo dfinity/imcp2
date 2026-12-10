@@ -108,7 +108,8 @@ pub(crate) mod memory_canister;
 pub(crate) mod metrics;
 pub(crate) mod mirror;
 #[cfg(test)]
-mod multi_instance_tests;
+pub(crate) mod multi_instance_tests;
+pub(crate) mod peer_tls;
 pub(crate) mod registrar;
 pub(crate) mod resolve;
 pub(crate) mod seal;
@@ -117,8 +118,9 @@ mod sync;
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]
-mod test_vectors;
+pub(crate) mod test_vectors;
 pub(crate) mod touch;
 
 pub use keys::{KeysError, SealingKeys};
+pub use peer_tls::{peer_key_fingerprint, PeerKeys, PeerTlsError};
 pub use sessions::{KidStatus, SharedSessions, SharedSessionsConfig, SharedStatus};

@@ -105,7 +105,8 @@ use axum::{
 };
 use futures_util::{StreamExt, TryStreamExt};
 use imcp2_core::deploy::{
-    ClientGone, DeploySlots, IcDeployTools, ReceiveError, Uploads, WithDeploy, TICKET_HEADER,
+    ClientGone, DeploySlots, HandBack, IcDeployTools, ReceiveError, Received, Uploads, WithDeploy,
+    DEPLOY_TOOL, TICKET_HEADER, UPLOAD_TOOL,
 };
 use rmcp::transport::{
     streamable_http_server::{session::local::LocalSessionManager, tower::StreamableHttpService},
@@ -118,6 +119,7 @@ pub use imcp2_core::deploy::PluginLimits;
 
 use crate::{
     auth,
+    deploy_fleet::{self, Fleet, PeerIdentity, Route},
     metrics::deploy::{DeployMetrics, Upload},
     tools::IcTools,
     McpServer,
@@ -239,6 +241,9 @@ pub struct Deploys {
     /// `{state_dir}/deploys`: each deploy's working directory, and `uploads`.
     dir: std::path::PathBuf,
     stopping: CancellationToken,
+    /// When [`Self::stop`] was first called: the drain deadline of the calls
+    /// a stopping node routes runs from then, not from when each notices.
+    stopped_at: Arc<std::sync::OnceLock<tokio::time::Instant>>,
     /// The lock on `dir` that makes this process its one owner; released
     /// when the last clone goes.
     _owned: Arc<std::fs::File>,
@@ -248,6 +253,11 @@ pub struct Deploys {
     /// Where deploys and uploads are counted, once a [`crate::metrics::Metrics`]
     /// has been made over a server with this state; until then, nowhere.
     metrics: Reporting,
+    /// The deploy calls running in this process, whichever endpoint or
+    /// listener they came through: a cancellation is looked for here.
+    in_flight: InFlight,
+    /// The fleet this process deploys in, once [`Self::join_fleet`] says so.
+    fleet: Arc<OnceLock<Arc<Fleet>>>,
 }
 
 /// The collectors a process's deploy state reports to, set once (see
@@ -335,10 +345,42 @@ impl Deploys {
             plugin_limits: config.plugin_limits,
             dir,
             stopping: CancellationToken::new(),
+            stopped_at: Arc::default(),
             _owned: owned,
             sweeping: Arc::default(),
             metrics: Reporting::default(),
+            in_flight: InFlight::default(),
+            fleet: Arc::default(),
         })
+    }
+
+    /// Deploy as a node of `fleet` (`docs/scoping-shared-deploys.md`): each
+    /// session's deploy hops go to its home over the peer channel, tickets
+    /// and upload ids name their node, and a cancellation not found here goes
+    /// to every node. Call it before the routers are made (they read it
+    /// then), once; a second fleet is ignored. Every endpoint of the process
+    /// shares it, as it shares this state.
+    pub fn join_fleet(&self, fleet: Arc<Fleet>) {
+        // Claimed first: a second fleet is turned away before it is given
+        // the store or the calls, which stay the first one's.
+        if self.fleet.set(fleet.clone()).is_err() {
+            tracing::warn!("this process deploys in a fleet already: a second one is ignored");
+            return;
+        }
+        self.uploads.name_node(fleet.own());
+        fleet.attach(self.uploads.clone());
+        // A peer relaying a call that runs here stops it over the peer
+        // channel: for its client, or as it stops itself, when the upload is
+        // handed back rather than used up.
+        let in_flight = self.in_flight.clone();
+        fleet.stop_calls_with(Arc::new(move |session: &str, request: &str, by_client: bool| {
+            stop_named(&in_flight, session, request, !by_client)
+        }));
+    }
+
+    /// The fleet this process deploys in, if it is in one.
+    pub fn fleet(&self) -> Option<&Arc<Fleet>> {
+        self.fleet.get()
     }
 
     /// The lock on the state directory this owns, for what else keeps
@@ -397,8 +439,16 @@ impl Deploys {
     /// with its deploys untold, whether or not its embedder drains; one
     /// that does drain calls this first, for the answers to be sent.
     pub fn stop(&self) {
-        self.stopping.cancel();
+        let _ = self.stopped_at.set(tokio::time::Instant::now());
+        // The store first: a deploy the cancellation below ends must find it
+        // stopping, or it records its upload used up rather than handed back,
+        // and its copies would refuse the retry.
         self.uploads.stop();
+        self.stopping.cancel();
+        // In a fleet, the uploads waiting here are the other holders' now.
+        if let Some(fleet) = self.fleet() {
+            fleet.hand_back();
+        }
     }
 
     /// Start the periodic sweep that keeps the deploy directory bounded on
@@ -479,22 +529,37 @@ pub(crate) struct DeployMcp {
     /// free, would clear as leftovers.
     _owned: Arc<std::fs::File>,
     metrics: Reporting,
-    /// The deploy calls running: see [`InFlight`].
+    /// The deploy calls running in the process: see [`InFlight`].
     in_flight: InFlight,
+    /// Cancelled when the server is stopping ([`Deploys::stop`]).
+    stopping: CancellationToken,
+    /// When it began to stop ([`Deploys::stop`]).
+    stopped_at: Arc<std::sync::OnceLock<tokio::time::Instant>>,
+    /// The fleet the process deploys in, if any.
+    fleet: Option<Arc<Fleet>>,
+    /// The MCP mount this endpoint is served at (`/mcp`), which a forward
+    /// puts back before the path the router sees.
+    mcp_path: String,
     /// The most of a request body the dispatch buffers to read the method
     /// and tool name: the endpoint's own cap
     /// ([`McpServer::with_max_request_body`]), which the layer in front of
     /// the dispatch has already held the body to. A cap of its own here
     /// would be a second, lower limit on every call, deploy or not.
     max_request_body: usize,
+    /// The `Host` and `Origin` allow-lists of the endpoint's transport, which
+    /// the dispatch applies before it routes a hop anywhere: a forward
+    /// carries neither header to the node it goes to.
+    allowed_hosts: Vec<String>,
+    allowed_origins: Vec<String>,
 }
 
 /// The deploy calls whose response is still being sent, each by the session
 /// that made it and the JSON-RPC id it was made under — what a
 /// `notifications/cancelled` names — with the token that stops it.
 /// Each entry carries the number its call was given, so that a call gives up
-/// its own place and not one a later call under the same id took.
-type InFlight = Arc<Mutex<HashMap<(String, String), (u64, CancellationToken)>>>;
+/// its own place and not one a later call under the same id took, and the
+/// call's [`HandBack`], for a relaying node's stop.
+type InFlight = Arc<Mutex<HashMap<(String, String), (u64, CancellationToken, HandBack)>>>;
 
 /// Numbers the deploy calls [`InFlight`] keeps.
 static NEXT_CALL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -548,14 +613,22 @@ impl McpServer {
                 transport,
             )
         };
+        let (allowed_hosts, allowed_origins) =
+            (transport.allowed_hosts.clone(), transport.allowed_origins.clone());
         let mcp = Arc::new(DeployMcp {
             json: service(transport.clone().with_json_response(true)),
             sse: service(transport.with_json_response(false)),
             uploads,
             _owned: deploys._owned.clone(),
             metrics: deploys.metrics.clone(),
-            in_flight: InFlight::default(),
+            in_flight: deploys.in_flight.clone(),
+            stopping: deploys.stopping.clone(),
+            stopped_at: deploys.stopped_at.clone(),
+            fleet: deploys.fleet().cloned(),
+            mcp_path: self.mcp_path.clone(),
             max_request_body: self.max_request_body,
+            allowed_hosts,
+            allowed_origins,
         });
         (
             Router::new().fallback(dispatch).with_state(mcp.clone()),
@@ -564,8 +637,46 @@ impl McpServer {
     }
 }
 
-/// Hand a deploy call to the SSE transport, with its response body watched
-/// for the client going away, and everything else to the JSON transport.
+/// What a JSON-RPC message is, as far as a fleet's routing goes.
+#[derive(Debug, PartialEq, Eq)]
+enum Hop {
+    /// A `tools/call` of `icp_deploy_upload`, which mints a ticket.
+    Mint,
+    /// A `tools/call` of `icp_deploy`, with the `bundle_upload` it names.
+    Deploy(Option<String>),
+    /// A `notifications/cancelled`.
+    Cancel,
+    /// Anything else.
+    Other,
+}
+
+/// What the JSON-RPC message in `body` is.
+fn hop_of(body: &[u8]) -> Hop {
+    let Ok(message) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return Hop::Other;
+    };
+    match message["method"].as_str() {
+        Some("tools/call") => match message["params"]["name"].as_str() {
+            // Trimmed as the tool trims it, so routing, the fence and the
+            // deploy all read the same id.
+            Some(DEPLOY_TOOL) => Hop::Deploy(
+                message["params"]["arguments"]["bundle_upload"]
+                    .as_str()
+                    .map(|id| id.trim().to_string()),
+            ),
+            Some(UPLOAD_TOOL) => Hop::Mint,
+            _ => Hop::Other,
+        },
+        Some("notifications/cancelled") => Hop::Cancel,
+        _ => Hop::Other,
+    }
+}
+
+/// Route a request to the MCP endpoint. In a fleet, a deploy hop that
+/// arrived from a client goes where its state is (`docs/scoping-shared-deploys.md`
+/// §4.4): a mint to the session's home, a deploy to the node its upload id
+/// names, and a cancellation not found here to every node. A hop that arrived
+/// from a peer is served here, and nothing else is taken from a peer.
 async fn dispatch(State(mcp): State<Arc<DeployMcp>>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     let bytes = match axum::body::to_bytes(body, mcp.max_request_body).await {
@@ -573,7 +684,26 @@ async fn dispatch(State(mcp): State<Arc<DeployMcp>>, request: Request) -> Respon
         Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response(),
     };
     let post = parts.method == Method::POST;
-    let deploy_call = post && is_deploy_call(&bytes);
+    let hop = if post { hop_of(&bytes) } else { Hop::Other };
+    let from_peer = parts.extensions.get::<PeerIdentity>().is_some();
+    // A request the transport would turn away for its `Host` or `Origin` is
+    // handed to it here, and goes no further: neither header reaches the
+    // node a hop is forwarded to (whose listener puts the public host
+    // back), and a cancellation would otherwise act before the transport
+    // looked.
+    if !from_peer && !rebinding::admits(&parts, &mcp.allowed_hosts, &mcp.allowed_origins) {
+        let session = parts.extensions.get::<auth::AuthedSession>().map(|s| s.session_id.clone());
+        return serve_here(&mcp, parts, bytes, false, session).await;
+    }
+    if from_peer && hop == Hop::Other {
+        return (StatusCode::FORBIDDEN, "the peer listener serves the deploy hops alone")
+            .into_response();
+    }
+    // A stopping node would refuse the upload its ticket names: the peer
+    // mints at the next node instead.
+    if from_peer && hop == Hop::Mint && mcp.uploads.is_stopping() {
+        return (StatusCode::MISDIRECTED_REQUEST, "this node is stopping").into_response();
+    }
     // Who is asking, as the bearer gate in front of this established: a
     // cancellation reaches only the calls of the session that sends it.
     let session = parts.extensions.get::<auth::AuthedSession>().map(|s| s.session_id.clone());
@@ -581,50 +711,492 @@ async fn dispatch(State(mcp): State<Arc<DeployMcp>>, request: Request) -> Respon
         // The transport acknowledges a notification and drops it, so the
         // deploy a cancellation names is stopped here, before it goes on.
         if let Some(session) = &session {
-            cancel_named(&mcp.in_flight, session, &bytes);
+            let found = cancel_named(&mcp.in_flight, session, &bytes);
+            if let (false, false, Hop::Cancel, Some(fleet)) = (found, from_peer, &hop, &mcp.fleet) {
+                fleet.broadcast_cancel(&parts, &mcp.mcp_path, bytes.clone());
+            }
         }
     }
-    let mut request = Request::from_parts(parts, Body::from(bytes.clone()));
+    if let (false, Some(fleet), Some(sid)) = (from_peer, &mcp.fleet, &session) {
+        match &hop {
+            Hop::Mint => return mint_at_home(&mcp, fleet, sid, parts, bytes).await,
+            Hop::Deploy(Some(id)) => {
+                return deploy_at_holder(&mcp, fleet, sid, id, parts, bytes).await;
+            }
+            _ => {}
+        }
+    }
+    // A deploy a peer sends here is this node's to run only if the fence
+    // says so; otherwise it answers 421, and the peer tries the next holder.
+    if let (true, Some(fleet), Some(sid), Hop::Deploy(Some(id))) =
+        (from_peer, &mcp.fleet, &session, &hop)
+    {
+        // Kept among the calls while the fence is asked, so a cancellation
+        // that comes meanwhile stops it before it begins.
+        let call = Call::track(&mcp, Some(sid.clone()), &bytes);
+        let verdict = tokio::select! {
+            verdict = fleet.verdict(id, sid) => verdict,
+            _ = call.stop.cancelled() => return cancelled_before_it_began(&bytes),
+        };
+        match verdict {
+            deploy_fleet::copies::Verdict::Serve => {
+                return serve_call(&mcp, parts, bytes, call).await;
+            }
+            deploy_fleet::copies::Verdict::NotHere => {
+                let why = format!("{} does not hold this upload", fleet.own());
+                return (StatusCode::GONE, why).into_response();
+            }
+            deploy_fleet::copies::Verdict::Refuse(why) => {
+                return (StatusCode::MISDIRECTED_REQUEST, why).into_response();
+            }
+        }
+    }
+    if from_peer && hop == Hop::Mint {
+        return mint_for_peer(&mcp, parts, bytes, session).await;
+    }
+    serve_here(&mcp, parts, bytes, matches!(hop, Hop::Deploy(_)), session).await
+}
+
+/// A mint a peer forwards here, answered whole (a ticket, a few hundred
+/// bytes): a ticket minted as this node began to stop names an upload it
+/// would refuse, so a node stopping by the time the answer is complete
+/// answers 421 instead, and the peer mints at the next node, as it does for a
+/// node stopping when the mint came. So does an answer that does not
+/// complete within a head timeout.
+async fn mint_for_peer(
+    mcp: &DeployMcp,
+    parts: axum::http::request::Parts,
+    bytes: axum::body::Bytes,
+    session: Option<String>,
+) -> Response {
+    let response = serve_here(mcp, parts, bytes, false, session).await;
+    let (head, body) = response.into_parts();
+    let within = mcp.fleet.as_ref().map_or(Duration::from_secs(15), |fleet| fleet.timing.head);
+    let read = tokio::time::timeout(within, axum::body::to_bytes(body, 64 * 1024)).await;
+    match read {
+        _ if mcp.uploads.is_stopping() => {
+            (StatusCode::MISDIRECTED_REQUEST, "this node is stopping").into_response()
+        }
+        Ok(Ok(bytes)) => Response::from_parts(head, Body::from(bytes)),
+        Ok(Err(_)) | Err(_) => {
+            (StatusCode::MISDIRECTED_REQUEST, "this node could not mint a ticket").into_response()
+        }
+    }
+}
+
+/// Mint a ticket at the session's home: the first node in its ranking that
+/// answers and is not stopping. This one is never down to itself, so it
+/// mints when every node above it is down, unless it is stopping too.
+///
+/// Once this server is stopping, the nodes still to ask share one deadline,
+/// the one a relayed deploy has: one that answers in time still mints, but
+/// nodes that never answer cannot hold the drain past it.
+async fn mint_at_home(
+    mcp: &DeployMcp,
+    fleet: &Arc<Fleet>,
+    sid: &str,
+    parts: axum::http::request::Parts,
+    bytes: axum::body::Bytes,
+) -> Response {
+    let mut cut = drain_deadline(mcp, fleet.timing.drain);
+    for name in fleet.mint_candidates(sid) {
+        if name == fleet.own() {
+            // Stopping here (a mint already under way when the stop came):
+            // the upload its ticket names would be refused, so the next node
+            // mints.
+            if mcp.uploads.is_stopping() {
+                continue;
+            }
+            return serve_here(mcp, parts, bytes, false, Some(sid.to_string())).await;
+        }
+        let body = Body::from(bytes.clone());
+        let forwarded = tokio::select! {
+            forwarded = fleet.forward(&name, Route::Mint, &parts, &mcp.mcp_path, body) => forwarded,
+            () = &mut cut => break,
+        };
+        match forwarded {
+            // Stopping there: the next node mints.
+            Ok(response) if response.status() == StatusCode::MISDIRECTED_REQUEST => {}
+            Ok(response) => return until_cut(response, cut),
+            Err(_) => {}
+        }
+    }
+    tool_error(
+        &bytes,
+        &format!(
+            "no server can take an upload now: they are stopping or unavailable. Call \
+             {UPLOAD_TOOL} again shortly."
+        ),
+    )
+}
+
+/// Run a deploy where its upload is: at the nodes the id names, in order, up
+/// ones first, each once. A node that cannot be reached, does not hold the
+/// upload (410), or holds it but may not deploy it now (421, with why)
+/// passes it to the next; when none takes it, the call answers why, a
+/// holder's refusal ("retry later") before any node that could not be
+/// reached or no longer has it. An id that names no node of the fleet is
+/// looked for here, and judged here like any other: a copy deploys only as
+/// the fence allows, whatever the id names.
+async fn deploy_at_holder(
+    mcp: &DeployMcp,
+    fleet: &Arc<Fleet>,
+    sid: &str,
+    upload_id: &str,
+    parts: axum::http::request::Parts,
+    bytes: axum::body::Bytes,
+) -> Response {
+    let mut holders = fleet.in_order(&deploy_fleet::copies::holders_of(upload_id));
+    if holders.is_empty() {
+        holders.push(fleet.own().to_string());
+    }
+    // Kept among the calls from now on, while the holders are asked and the
+    // deploy is relayed: a cancellation that comes meanwhile finds it.
+    let call = Call::track(mcp, Some(sid.to_string()), &bytes);
+    // Once this server is stopping, it starts no holder's attempt, and the
+    // one under way has until a deploy stopped here would have ended to
+    // answer and to stream its answer back: one deadline, for the routing
+    // and the relaying, so that holders which never answer cannot hold the
+    // drain past it.
+    let mut cut = drain_deadline(mcp, fleet.timing.drain);
+    let mut refusal: Option<String> = None;
+    let mut unreachable: Option<String> = None;
+    for (i, name) in holders.iter().enumerate() {
+        if call.stop.is_cancelled() {
+            return cancelled_before_it_began(&bytes);
+        }
+        if mcp.stopping.is_cancelled() {
+            return stopping_before_it_began(&bytes);
+        }
+        if name == fleet.own() {
+            let last = i + 1 == holders.len();
+            let verdict = tokio::select! {
+                verdict = fleet.verdict(upload_id, sid) => verdict,
+                _ = call.stop.cancelled() => return cancelled_before_it_began(&bytes),
+                () = &mut cut => return stopping_before_it_began(&bytes),
+            };
+            match verdict {
+                deploy_fleet::copies::Verdict::Serve => {
+                    return serve_call(mcp, parts, bytes, call).await;
+                }
+                // The deploy itself says there is no such upload, unless
+                // another holder may still have it.
+                deploy_fleet::copies::Verdict::NotHere
+                    if last && refusal.is_none() && unreachable.is_none() =>
+                {
+                    return serve_call(mcp, parts, bytes, call).await;
+                }
+                deploy_fleet::copies::Verdict::NotHere => continue,
+                deploy_fleet::copies::Verdict::Refuse(reason) => {
+                    refusal = Some(reason);
+                    continue;
+                }
+            }
+        }
+        let body = Body::from(bytes.clone());
+        // A stop of the call while this node waits for `name`, or relays its
+        // answer, goes on to `name`.
+        let watch = watch_relayed(mcp, fleet, name, &bytes, sid, &call.stop);
+        let forwarded = tokio::select! {
+            forwarded = fleet.forward(name, Route::Deploy, &parts, &mcp.mcp_path, body) => {
+                forwarded
+            }
+            // `name` was told to stop the call, if it has begun it there.
+            () = &mut cut => return stopping_before_it_answered(&bytes, name),
+        };
+        match forwarded {
+            // Held there, and not that node's to deploy now: why, read as
+            // the call may still be stopped and the drain still runs out.
+            Ok(response) if response.status() == StatusCode::MISDIRECTED_REQUEST => {
+                let why = tokio::select! {
+                    why = refusal_of(response, name) => why,
+                    _ = call.stop.cancelled() => return cancelled_before_it_began(&bytes),
+                    () = &mut cut => return stopping_before_it_began(&bytes),
+                };
+                refusal = Some(why);
+            }
+            // Not held there.
+            Ok(response) if response.status() == StatusCode::GONE => {}
+            Ok(response) => return relayed(response, watch, call.registered, cut),
+            Err(_) => {
+                unreachable
+                    .get_or_insert(format!("the node holding this upload ({name}) is unavailable"));
+            }
+        }
+    }
+    let why = refusal.or(unreachable).unwrap_or_else(|| {
+        "this upload is no longer held anywhere: it was deployed already, or it expired".into()
+    });
+    tool_error(
+        &bytes,
+        &format!(
+            "{why}. Call {UPLOAD_TOOL} and upload the bundle again (or, if this says to, retry \
+             later with the same bundle_upload)."
+        ),
+    )
+}
+
+/// A deploy call kept among the process's calls from the moment it is routed
+/// (see [`InFlight`]): a cancellation that lands here finds it while its
+/// holders are asked, while it is relayed, and while it runs.
+struct Call {
+    /// Stops the call: as its client going away does when it runs here, and
+    /// passed on to the node it is relayed to.
+    stop: CancellationToken,
+    /// Whether its deploy, if it runs here, hands its upload back when it
+    /// ends: a relaying node's stop of the call says so.
+    hand_back: HandBack,
+    registered: Option<Registered>,
+}
+
+impl Call {
+    fn track(mcp: &DeployMcp, session: Option<String>, bytes: &[u8]) -> Self {
+        let (stop, hand_back) = (CancellationToken::new(), HandBack::default());
+        let registered =
+            session.and_then(|session| register(&mcp.in_flight, session, bytes, &stop, &hand_back));
+        Self { stop, hand_back, registered }
+    }
+}
+
+/// The answer to a deploy call stopped before it reached a node that runs it.
+fn cancelled_before_it_began(body: &[u8]) -> Response {
+    tool_error(body, "the deploy was cancelled before it began: nothing was deployed")
+}
+
+/// The answer to a deploy call this server will not route, as it stops.
+fn stopping_before_it_began(body: &[u8]) -> Response {
+    tool_error(
+        body,
+        "this server is stopping, and nothing was deployed: call icp_deploy again with the same \
+         bundle_upload, and another server will take it",
+    )
+}
+
+/// The answer to a deploy call whose holder `name` had not answered when
+/// this server's time to stop ran out.
+fn stopping_before_it_answered(body: &[u8], name: &str) -> Response {
+    tool_error(
+        body,
+        &format!(
+            "this server stopped before the node holding this upload ({name}) answered: if the \
+             deploy began there, it was stopped. Call icp_deploy again with the same \
+             bundle_upload shortly"
+        ),
+    )
+}
+
+/// Resolves `drain` after the server began to stop: by when a deploy or a
+/// mint this server relays must have answered, and streamed its answer back.
+/// Measured from the stop itself ([`Deploys::stop`]), not from when this
+/// call notices it: a call that notices late gets no fresh `drain` of its
+/// own, so the calls together cannot hold the process past it.
+fn drain_deadline(
+    mcp: &DeployMcp,
+    drain: Duration,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    let (stopping, stopped_at) = (mcp.stopping.clone(), mcp.stopped_at.clone());
+    Box::pin(async move {
+        stopping.cancelled().await;
+        let from = stopped_at.get().copied().unwrap_or_else(tokio::time::Instant::now);
+        tokio::time::sleep_until(from + drain).await;
+    })
+}
+
+/// How long a relaying node waits before it stops a call again that the
+/// node it relays to has not confirmed stopping.
+const STOP_CALL_RETRY: Duration = Duration::from_millis(250);
+
+/// Watch the call that is being forwarded to `peer`, until the returned
+/// guard drops: a stop of the call (its client's cancellation), or this
+/// server's stop, is passed on as a stop of that call over the peer channel
+/// ([`Fleet::stop_call`]), which needs no bearer (the client's may have been
+/// retired since). This server's stop also has `peer` hand the upload back
+/// to its copies when the deploy ends, for a retry, rather than use it up.
+/// The stop is sent again until `peer` confirms it, as long as the call is
+/// forwarded: `peer` keeps the call only once it has checked the bearer, so
+/// a stop that comes before then finds nothing there.
+fn watch_relayed(
+    mcp: &DeployMcp,
+    fleet: &Arc<Fleet>,
+    peer: &str,
+    bytes: &[u8],
+    sid: &str,
+    stop: &CancellationToken,
+) -> tokio_util::sync::DropGuard {
+    let done = CancellationToken::new();
+    let guard = done.clone().drop_guard();
+    let Some(request) = request_id(bytes) else { return guard };
+    let (fleet, peer, sid) = (fleet.clone(), peer.to_string(), sid.to_string());
+    let (stop, stopping) = (stop.clone(), mcp.stopping.clone());
+    tokio::spawn(async move {
+        let by_client = tokio::select! {
+            _ = done.cancelled() => return,
+            _ = stop.cancelled() => true,
+            _ = stopping.cancelled() => false,
+        };
+        let confirmed = async {
+            while !fleet.stop_call(&peer, &sid, &request, by_client).await {
+                tokio::time::sleep(STOP_CALL_RETRY).await;
+            }
+        };
+        tokio::select! {
+            () = confirmed => {
+                tracing::info!(peer, by_client, "the node running a relayed deploy stopped it");
+            }
+            _ = done.cancelled() => {
+                tracing::info!(peer, by_client, "a relayed deploy ended before its stop was confirmed");
+            }
+        }
+    });
+    guard
+}
+
+/// A deploy that a peer runs, its answer streamed back through `response`,
+/// watched by `watch` and kept among the calls by `registered` until the
+/// stream goes, or `cut` resolves: once this server is stopping, the stream
+/// ends at the latest when a deploy stopped here would have ended, so a peer
+/// that never confirms its stop cannot hold the drain.
+fn relayed(
+    response: Response,
+    watch: tokio_util::sync::DropGuard,
+    registered: Option<Registered>,
+    cut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+) -> Response {
+    let (parts, body) = response.into_parts();
+    let guard = (watch, registered);
+    let stream = futures_util::stream::unfold(
+        (body.into_data_stream().take_until(cut), guard),
+        |(mut data, guard)| async move { data.next().await.map(|item| (item, (data, guard))) },
+    );
+    Response::from_parts(parts, Body::from_stream(stream))
+}
+
+/// `response`, its body ended once `cut` (the drain deadline) fires: a peer
+/// that sends the head and then stalls the body cannot hold the drain past
+/// it, as [`relayed`] does for a deploy's answer.
+fn until_cut(
+    response: Response,
+    cut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+) -> Response {
+    let (parts, body) = response.into_parts();
+    Response::from_parts(parts, Body::from_stream(body.into_data_stream().take_until(cut)))
+}
+
+/// The reason the 421 of holder `name` gives, as its text: the whole of it
+/// within [`REFUSAL_READ`], or a reason of this node's.
+async fn refusal_of(response: Response, name: &str) -> String {
+    let read = axum::body::to_bytes(response.into_body(), 64 * 1024);
+    match tokio::time::timeout(REFUSAL_READ, read).await {
+        Ok(Ok(bytes)) => String::from_utf8_lossy(&bytes).trim().to_string(),
+        Ok(Err(_)) | Err(_) => format!("{name} holds it, but may not deploy it now; retry later"),
+    }
+}
+
+/// How long a holder's refusal (421) has to arrive whole once its head has:
+/// a few hundred bytes, which a holder that stalls them must not make the
+/// routing wait on.
+const REFUSAL_READ: Duration = Duration::from_secs(5);
+
+/// The answer to the tool call in `body` that it failed, saying `text`: what
+/// the tool itself answers with when it refuses.
+fn tool_error(body: &[u8], text: &str) -> Response {
+    let id = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .map(|message| message["id"].clone())
+        .unwrap_or(serde_json::Value::Null);
+    Json(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": { "content": [{ "type": "text", "text": text }], "isError": true },
+    }))
+    .into_response()
+}
+
+/// Hand a deploy call to the SSE transport, with its response body watched
+/// for the client going away, and everything else to the JSON transport.
+async fn serve_here(
+    mcp: &DeployMcp,
+    parts: axum::http::request::Parts,
+    bytes: axum::body::Bytes,
+    deploy_call: bool,
+    session: Option<String>,
+) -> Response {
     if !deploy_call {
+        let request = Request::from_parts(parts, Body::from(bytes));
         return mcp.json.handle(request).await.into_response();
     }
-    let gone = CancellationToken::new();
-    request.extensions_mut().insert(ClientGone(gone.clone()));
     // Kept by session and request id while the call runs, for a
     // cancellation to find; a call without either can be stopped only by
     // its client going away.
-    let registered = session.and_then(|session| register(&mcp.in_flight, session, &bytes, &gone));
+    let call = Call::track(mcp, session, &bytes);
+    serve_call(mcp, parts, bytes, call).await
+}
+
+/// Run the deploy call `call` here: its stop is its client going away.
+async fn serve_call(
+    mcp: &DeployMcp,
+    parts: axum::http::request::Parts,
+    bytes: axum::body::Bytes,
+    call: Call,
+) -> Response {
+    let mut request = Request::from_parts(parts, Body::from(bytes));
+    request.extensions_mut().insert(ClientGone(call.stop.clone()));
+    request.extensions_mut().insert(call.hand_back.clone());
     let response = mcp.sse.handle(request).await;
-    cancel_on_drop(response.into_response(), gone, registered)
+    cancel_on_drop(response.into_response(), call.stop, call.registered)
 }
 
 /// Keep the deploy call in `body`, made by `session`, in `in_flight` with
-/// `stop`, for a cancellation to find; `None` for a call with no id.
+/// `stop` and `hand_back`, for a stop to find; `None` for a call with no id.
 fn register(
     in_flight: &InFlight,
     session: String,
     body: &[u8],
     stop: &CancellationToken,
+    hand_back: &HandBack,
 ) -> Option<Registered> {
     let key = (session, request_id(body)?);
     // A second call under an id still running is the client's mistake: a
     // cancellation naming the id then stops the later one.
     let call = NEXT_CALL.fetch_add(1, Ordering::Relaxed);
-    in_flight.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), (call, stop.clone()));
+    in_flight
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key.clone(), (call, stop.clone(), hand_back.clone()));
     Some(Registered { in_flight: in_flight.clone(), key, call })
 }
 
 /// If `body` is a `notifications/cancelled` from `session`, stop the deploy
-/// call of that session's it names, if one is running.
-fn cancel_named(in_flight: &InFlight, session: &str, body: &[u8]) {
-    let Some(id) = cancelled_request(body) else { return };
-    let key = (session.to_string(), id);
-    let stop =
-        in_flight.lock().unwrap_or_else(|e| e.into_inner()).get(&key).map(|(_, stop)| stop.clone());
-    if let Some(stop) = stop {
-        tracing::info!(session, request = %key.1, "deploy cancelled by the client");
-        stop.cancel();
+/// call of that session's it names, if one is running, and say whether one
+/// was.
+fn cancel_named(in_flight: &InFlight, session: &str, body: &[u8]) -> bool {
+    let Some(request) = cancelled_request(body) else { return false };
+    stop_named(in_flight, session, &request, false)
+}
+
+/// Stop the deploy call of `session` under the request id `request` (its
+/// JSON text), if one is kept, and say whether one was. With `hand_back`,
+/// the stop is a relaying node's stop, not the client's: the call's upload
+/// is handed back to its other holders when its deploy ends here, rather
+/// than used up, even if the deploy has yet to take it. That is the call's
+/// own word ([`HandBack`]): another call naming the same upload, such as a
+/// retry refused while this one runs, leaves it be.
+fn stop_named(in_flight: &InFlight, session: &str, request: &str, hand_back: bool) -> bool {
+    let key = (session.to_string(), request.to_string());
+    let found = in_flight
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .map(|(_, stop, call_hand_back)| (stop.clone(), call_hand_back.clone()));
+    let Some((stop, call_hand_back)) = found else { return false };
+    if hand_back {
+        call_hand_back.ask();
+        tracing::info!(session, request, "deploy stopped: its relay is stopping");
+    } else {
+        tracing::info!(session, request, "deploy cancelled by the client");
     }
+    stop.cancel();
+    true
 }
 
 /// A deploy call's place in [`InFlight`], given up when its response body
@@ -640,7 +1212,7 @@ struct Registered {
 impl Drop for Registered {
     fn drop(&mut self) {
         let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-        if in_flight.get(&self.key).is_some_and(|(call, _)| *call == self.call) {
+        if in_flight.get(&self.key).is_some_and(|(call, _, _)| *call == self.call) {
             in_flight.remove(&self.key);
         }
     }
@@ -666,11 +1238,9 @@ fn cancelled_request(body: &[u8]) -> Option<String> {
 }
 
 /// Whether `body` is a JSON-RPC `tools/call` of `icp_deploy`.
+#[cfg(test)]
 fn is_deploy_call(body: &[u8]) -> bool {
-    let Ok(message) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return false;
-    };
-    message["method"] == "tools/call" && message["params"]["name"] == "icp_deploy"
+    matches!(hop_of(body), Hop::Deploy(_))
 }
 
 /// `response` with its body wrapped so that dropping the body — the client
@@ -699,6 +1269,17 @@ struct Uploaded {
     bytes: u64,
     archive_bytes: u64,
     expires_in_secs: u64,
+    /// In a fleet holding copies: how many nodes hold the upload, this one
+    /// included.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    copies: Option<usize>,
+}
+
+/// How an upload's body is received: here alone, or here and copied to the
+/// next nodes as it arrives.
+enum Arrival<R> {
+    Here(R),
+    Copied(Arc<Fleet>, String, Body),
 }
 
 /// Counts an upload as a body that never arrived if it is dropped before
@@ -725,6 +1306,53 @@ impl Drop for Abandoned {
 /// ended — at the byte that passes a limit, or the entry a bundle never
 /// carries — with the rest unread.
 async fn upload(State(mcp): State<Arc<DeployMcp>>, request: Request) -> Response {
+    // In a fleet the ticket names the node that minted it, which is where
+    // the bundle goes; one that came from a peer is served here.
+    if let (Some(fleet), false) = (&mcp.fleet, request.extensions().get::<PeerIdentity>().is_some())
+    {
+        let node = request
+            .headers()
+            .get(TICKET_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|ticket| ticket.trim().split_once('.'))
+            .map(|(node, _)| node.to_string())
+            .filter(|node| node != fleet.own() && fleet.is_node(node));
+        if let Some(node) = node {
+            let (parts, body) = request.into_parts();
+            // The client's body failing fails the forward too, through no
+            // fault of the node it goes to: that is not held against it.
+            let failed = Arc::new(AtomicBool::new(false));
+            let seen = failed.clone();
+            let body = Body::from_stream(body.into_data_stream().map(move |item| {
+                if item.is_err() {
+                    seen.store(true, Ordering::SeqCst);
+                }
+                item
+            }));
+            let blame = move || !failed.load(Ordering::SeqCst);
+            let mount = &mcp.mcp_path;
+            // Given up on as the server stops, as an upload received here
+            // is: a client trickling its body cannot hold the drain.
+            let forwarded = tokio::select! {
+                forwarded = fleet.forward_with(&node, Route::Upload, &parts, mount, body, blame) => {
+                    forwarded
+                }
+                _ = mcp.stopping.cancelled() => {
+                    return (StatusCode::SERVICE_UNAVAILABLE, ReceiveError::Stopping.to_string())
+                        .into_response();
+                }
+            };
+            // A node that refuses this one's key (421) cannot take the upload
+            // either, and no other holds its ticket.
+            return match forwarded {
+                Ok(response) if response.status() != StatusCode::MISDIRECTED_REQUEST => response,
+                Ok(_) | Err(_) => deploy_fleet::unavailable(&format!(
+                    "the node holding this upload ticket ({node}) is unavailable; call \
+                     {UPLOAD_TOOL} for a new ticket and upload again"
+                )),
+            };
+        }
+    }
     let count = |outcome: Upload| {
         if let Some(metrics) = mcp.metrics.0.get() {
             metrics.upload(outcome);
@@ -744,23 +1372,47 @@ async fn upload(State(mcp): State<Arc<DeployMcp>>, request: Request) -> Response
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok());
-    let reader = tokio_util::io::StreamReader::new(
-        request.into_body().into_data_stream().map_err(std::io::Error::other),
-    );
+    // In a fleet holding copies, a bundle whose ticket is good is copied to
+    // the next nodes as it arrives.
+    let copying = mcp
+        .fleet
+        .as_ref()
+        .filter(|fleet| fleet.copies() > 1)
+        .and_then(|fleet| Some((fleet.clone(), mcp.uploads.ticket_session(&ticket)?)));
+    let reader = match copying {
+        Some((fleet, sid)) => Arrival::Copied(fleet, sid, request.into_body()),
+        None => Arrival::Here(tokio_util::io::StreamReader::new(
+            request.into_body().into_data_stream().map_err(std::io::Error::other),
+        )),
+    };
     // A request abandoned mid-body never returns from the receive: its
     // future is dropped where it waits. That is a body that did not arrive,
     // and is counted as one, by the guard, unless the receive answers.
     let abandoned = Abandoned(Some(mcp.metrics.clone()));
-    let received = mcp.uploads.receive(&ticket, declared, reader).await;
+    let received = match reader {
+        Arrival::Copied(fleet, sid, body) => {
+            fleet.receive_with_copies(&ticket, &sid, declared, body).await.map(|copied| {
+                let id = copied.upload_id;
+                (Received { upload_id: id, ..copied.received }, Some(copied.copies))
+            })
+        }
+        Arrival::Here(reader) => mcp.uploads.receive(&ticket, declared, reader).await.map(|r| {
+            let id = match &mcp.fleet {
+                Some(fleet) => format!("{}.{}", fleet.own(), r.upload_id),
+                None => r.upload_id,
+            };
+            (Received { upload_id: id, ..r }, None)
+        }),
+    };
     abandoned.answered();
     count(match &received {
-        Ok(received) => {
+        Ok((received, _)) => {
             Upload::Accepted { archive_bytes: received.archive_bytes, bytes: received.bytes }
         }
         Err(ReceiveError::UnknownTicket) => Upload::BadTicket,
         Err(ReceiveError::TooLarge(_)) => Upload::TooLarge,
         Err(ReceiveError::ExtractsTooLarge(_)) => Upload::ExtractsTooLarge,
-        Err(ReceiveError::Busy) => Upload::SessionBusy,
+        Err(ReceiveError::Busy | ReceiveError::Superseded) => Upload::SessionBusy,
         Err(ReceiveError::Full) => Upload::StoreFull,
         Err(ReceiveError::Body(_)) => Upload::BodyError,
         Err(ReceiveError::NotABundle(_)) => Upload::NotABundle,
@@ -769,13 +1421,14 @@ async fn upload(State(mcp): State<Arc<DeployMcp>>, request: Request) -> Response
         Err(ReceiveError::Stopping) => Upload::Stopping,
     });
     match received {
-        Ok(received) => (
+        Ok((received, copies)) => (
             StatusCode::CREATED,
             Json(Uploaded {
                 upload_id: received.upload_id,
                 bytes: received.bytes,
                 archive_bytes: received.archive_bytes,
                 expires_in_secs: received.expires_in.as_secs(),
+                copies,
             }),
         )
             .into_response(),
@@ -792,7 +1445,9 @@ async fn upload(State(mcp): State<Arc<DeployMcp>>, request: Request) -> Response
         Err(e @ (ReceiveError::NotABundle(_) | ReceiveError::PluginNotAllowed(_))) => {
             (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response()
         }
-        Err(e @ ReceiveError::Busy) => (StatusCode::CONFLICT, e.to_string()).into_response(),
+        Err(e @ (ReceiveError::Busy | ReceiveError::Superseded)) => {
+            (StatusCode::CONFLICT, e.to_string()).into_response()
+        }
         Err(e @ ReceiveError::Full) => {
             (StatusCode::INSUFFICIENT_STORAGE, e.to_string()).into_response()
         }
@@ -806,6 +1461,103 @@ async fn upload(State(mcp): State<Arc<DeployMcp>>, request: Request) -> Response
         Err(e @ ReceiveError::Stopping) => {
             (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response()
         }
+    }
+}
+
+/// The transport's DNS-rebinding check (rmcp's `validate_dns_rebinding_headers`,
+/// `streamable_http_server/tower.rs`), applied by the dispatch before a hop
+/// leaves this node. It follows the transport's rules exactly, so that it
+/// admits nothing the transport would refuse; what it refuses, the transport
+/// is handed, and answers as it always does.
+mod rebinding {
+    use axum::http::{header, request::Parts, uri::Authority, Uri};
+
+    /// A host and port, as the transport compares them.
+    #[derive(PartialEq)]
+    struct Authorized {
+        host: String,
+        port: Option<u16>,
+    }
+
+    fn normalized(host: &str, port: Option<u16>) -> Authorized {
+        Authorized { host: host.trim_matches('[').trim_matches(']').to_ascii_lowercase(), port }
+    }
+
+    /// The request's `Host` (or the URI's authority), as the transport reads
+    /// it; `None` when it would refuse it as malformed or missing.
+    fn host_of(uri: &Uri, parts: &Parts) -> Option<Authorized> {
+        if let Some(host) = parts.headers.get(header::HOST) {
+            let authority = Authority::try_from(host.to_str().ok()?).ok()?;
+            return Some(normalized(authority.host(), authority.port_u16()));
+        }
+        let authority = uri.authority()?;
+        Some(normalized(authority.host(), authority.port_u16()))
+    }
+
+    fn host_allowed(host: &Authorized, allowed: &[String]) -> bool {
+        if allowed.is_empty() {
+            return true;
+        }
+        allowed.iter().filter_map(|entry| parse_allowed(entry)).any(|entry| {
+            entry.host == host.host && entry.port.is_none_or(|port| host.port == Some(port))
+        })
+    }
+
+    fn parse_allowed(entry: &str) -> Option<Authorized> {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            return None;
+        }
+        match Authority::try_from(entry) {
+            Ok(authority) => Some(normalized(authority.host(), authority.port_u16())),
+            Err(_) => Some(normalized(entry, None)),
+        }
+    }
+
+    /// An `Origin` as the transport compares it: `null`, or scheme, host
+    /// and port.
+    #[derive(PartialEq)]
+    enum Origin {
+        Null,
+        Tuple(String, String, Option<u16>),
+    }
+
+    fn parse_origin(value: &str) -> Option<Origin> {
+        let value = value.trim();
+        if value.is_empty() {
+            return None;
+        }
+        if value.eq_ignore_ascii_case("null") {
+            return Some(Origin::Null);
+        }
+        let uri = Uri::try_from(value).ok()?;
+        let scheme = uri.scheme_str()?.to_ascii_lowercase();
+        let authority = uri.authority()?;
+        let host = normalized(authority.host(), None).host;
+        Some(Origin::Tuple(scheme, host, authority.port_u16()))
+    }
+
+    fn origin_allowed(parts: &Parts, allowed: &[String]) -> bool {
+        if allowed.is_empty() {
+            return true;
+        }
+        let Some(origin) = parts.headers.get(header::ORIGIN) else { return true };
+        let Some(origin) = origin.to_str().ok().and_then(parse_origin) else { return false };
+        allowed.iter().filter_map(|entry| parse_origin(entry)).any(|entry| {
+            match (&entry, &origin) {
+                (Origin::Null, Origin::Null) => true,
+                (Origin::Tuple(s, h, p), Origin::Tuple(os, oh, op)) => {
+                    s == os && h == oh && (p.is_none() || p == op)
+                }
+                _ => false,
+            }
+        })
+    }
+
+    /// Whether the transport would admit `parts` by its `Host` and `Origin`.
+    pub(super) fn admits(parts: &Parts, hosts: &[String], origins: &[String]) -> bool {
+        host_of(&parts.uri, parts).is_some_and(|host| host_allowed(&host, hosts))
+            && origin_allowed(parts, origins)
     }
 }
 
@@ -1152,6 +1904,22 @@ mod tests {
     async fn call(app: &Router, bearer: &str, tool: &str, arguments: serde_json::Value) -> String {
         let call = serde_json::json!({ "name": tool, "arguments": arguments });
         text(post(app, bearer, rpc("tools/call", call)).await).await
+    }
+
+    /// A server that began to stop mints no ticket: the upload it would name
+    /// is refused anyway.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopping_server_mints_no_ticket() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server_in(dir.path());
+        let bearer = format!("Bearer {}", server.store.test_bearer().await);
+        let app = server.mcp_router();
+        server.deploys().stop();
+        let minted = call(&app, &bearer, "icp_deploy_upload", serde_json::json!({})).await;
+        let minted: serde_json::Value = serde_json::from_str(&minted).unwrap();
+        assert_eq!(minted["result"]["isError"], true, "{minted}");
+        let text = minted["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("stopping"), "{text}");
     }
 
     /// Two endpoints of one process, as the binary serves production and
@@ -1663,9 +2431,15 @@ mod tests {
             .to_string()
         };
         let in_flight = InFlight::default();
+        let hand_back = HandBack::default();
         let stop = CancellationToken::new();
-        let registered =
-            register(&in_flight, "alice".into(), call(serde_json::json!(7)).as_bytes(), &stop);
+        let registered = register(
+            &in_flight,
+            "alice".into(),
+            call(serde_json::json!(7)).as_bytes(),
+            &stop,
+            &hand_back,
+        );
         assert!(registered.is_some());
 
         cancel_named(&in_flight, "mallory", cancel(serde_json::json!(7)).as_bytes());
@@ -1677,6 +2451,7 @@ mod tests {
         assert!(!stop.is_cancelled(), "only a cancellation cancels");
         cancel_named(&in_flight, "alice", cancel(serde_json::json!(7)).as_bytes());
         assert!(stop.is_cancelled());
+        assert!(!hand_back.asked(), "the client's cancellation uses the upload up");
 
         drop(registered);
         assert!(in_flight.lock().unwrap().is_empty(), "the place is given up");
@@ -1685,15 +2460,40 @@ mod tests {
         // one's goes, and is the one a cancellation stops.
         let (first, second) = (CancellationToken::new(), CancellationToken::new());
         let body = call(serde_json::json!("a"));
-        let earlier = register(&in_flight, "alice".into(), body.as_bytes(), &first);
-        let later = register(&in_flight, "alice".into(), body.as_bytes(), &second);
+        let earlier =
+            register(&in_flight, "alice".into(), body.as_bytes(), &first, &HandBack::default());
+        let later =
+            register(&in_flight, "alice".into(), body.as_bytes(), &second, &HandBack::default());
         drop(earlier);
         cancel_named(&in_flight, "alice", cancel(serde_json::json!("a")).as_bytes());
         assert!(second.is_cancelled() && !first.is_cancelled());
         drop(later);
         assert!(in_flight.lock().unwrap().is_empty());
 
-        assert!(register(&in_flight, "alice".into(), b"{\"method\":\"x\"}", &first).is_none());
+        assert!(register(
+            &in_flight,
+            "alice".into(),
+            b"{\"method\":\"x\"}",
+            &first,
+            &HandBack::default()
+        )
+        .is_none());
+
+        // A relaying node's stop asks the call it names for a hand-back, and
+        // the word stays with that call: another call's place going (a retry
+        // of the same upload, refused) or its own (its response gone first)
+        // does not take it back from the deploy that holds it.
+        let (running, retry) = (HandBack::default(), HandBack::default());
+        let (a, b) = (call(serde_json::json!(1)), call(serde_json::json!(2)));
+        let first_call =
+            register(&in_flight, "alice".into(), a.as_bytes(), &CancellationToken::new(), &running);
+        let retried =
+            register(&in_flight, "alice".into(), b.as_bytes(), &CancellationToken::new(), &retry);
+        assert!(stop_named(&in_flight, "alice", "1", true));
+        drop(retried);
+        drop(first_call);
+        assert!(running.asked() && !retry.asked());
+        assert!(!stop_named(&in_flight, "alice", "1", true), "its place is given up");
     }
 
     // The deploy tools work in UTF-8 paths alone: a state directory whose

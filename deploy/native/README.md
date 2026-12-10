@@ -443,11 +443,12 @@ sudo env -i IMCP2_SHARED_CANISTER_ID=<canister id> \
   /usr/local/libexec/imcp2-check.XXXXXXXX/imcp2 shared-config-check
 ```
 
-`shared-config-check` runs every check imcp2 makes on its shared-sessions
-configuration at start, before it binds, then stops, with no network call. It
-prints the canister id, the node's principal and the keyring's fingerprints (all
-public), or the `Error:` line a start would print, naming the variable and never
-quoting a key. A keyring entry cut short, or an identity that is encrypted, on
+`shared-config-check` runs every check imcp2 makes on its shared-sessions and
+deploy fleet configuration at start, before it binds, then stops, with no network
+call. It prints the canister id, the node's principal, the keyring's fingerprints
+and, with a fleet configured, the peers and this node's peer-key fingerprint per
+kid (all public), or the `Error:` line a start would print, naming the variable
+and never quoting a key. A keyring entry cut short, or an identity that is encrypted, on
 another curve (P-256) or otherwise unusable, fails the deploy here, while the old
 process still serves: nothing is installed, and the host keeps running, and would
 restart into, its old binary and drop-in. Only once the check passes does the
@@ -535,6 +536,18 @@ What else to know on the host:
   liveness check: a node stays ready through a canister outage on purpose.
 - **Stopping** waits at most 5 s after the drain to send pending activity reports
   to the canister, inside `TimeoutStopSec=30`.
+- **A deploy fleet needs more nodes than this host.** To make it one node of a
+  fleet (runbook 6.5), add the `IMCP2_DEPLOY_PEERS`, `IMCP2_DEPLOY_SELF` and
+  `IMCP2_DEPLOY_PEER_LISTEN` lines in another file of `imcp2.service.d/`, add them
+  to the check command above, and open the peer port to the other nodes directly,
+  not through Caddy: the peer listener terminates its own TLS, keyed by the
+  keyring. A stopping node then waits longer, one stage after the other: the public
+  drain, which a deploy it relays to another node can hold open for up to 25 s; up
+  to 5 s for its activity reports (beside the wait for its own deploys to end); up
+  to 3 s for its hand-backs to reach the copies; then up to 3 s for its peer
+  listener to finish the answers it carries. That is up to 36 s, past
+  `TimeoutStopSec=30`, so set `TimeoutStopSec=45` under `[Service]` in the same
+  file.
 
 ### The session canister
 
