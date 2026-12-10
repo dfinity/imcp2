@@ -344,10 +344,12 @@ anything created under another one the CLI could never upgrade; and a
 default is yours to change, while a canister on an engine answers to its
 creator alone, so changing it later would strand the app with no way back.
 
-If you signed in to the console with a *named* account at that origin and own
-the engine with it, you are not the owner as far as a deploy is concerned:
-enrol the principal `get_app_principal` reports as a developer, and it
-deploys from then on.
+If you own the engine with a *named* account at that origin, you are not the
+owner as far as a deploy is concerned: enrol the unnamed account's principal
+as a developer and it deploys from then on. That is the principal
+`get_app_principal` reports at the console once no default account is set
+there — with one set, it reports that account instead, and enrolling what it
+reports would not help, because the deploy refuses before it uses it.
 
 A deploy to mainnet signs at `https://cli.id.ai` instead. Internet Identity
 derives one principal per origin, so these are different identities. Which
