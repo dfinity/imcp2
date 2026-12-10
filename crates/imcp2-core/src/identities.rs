@@ -316,9 +316,14 @@ pub(crate) fn target_origin(domain: &str) -> String {
     // Case-insensitively: an origin can arrive from configuration rather
     // than from a caller, and `HTTPS://x` left alone would split at the
     // first `/` into the scheme, yielding `https://HTTPS:` as the host.
+    // Through `get`, which answers `None` for a length that falls inside a
+    // character rather than panicking: a bare internationalized domain can
+    // reach here, and enough bytes is not the same as a boundary. A match
+    // means the first bytes are that ASCII scheme, so the index it is then
+    // cut at is one.
     let host = ["https://", "http://"]
         .into_iter()
-        .find(|s| host.len() >= s.len() && host[..s.len()].eq_ignore_ascii_case(s))
+        .find(|s| host.get(..s.len()).is_some_and(|p| p.eq_ignore_ascii_case(s)))
         .map_or(host, |s| &host[s.len()..]);
     let host = host.split(['/', '?', '#']).next().unwrap_or(host);
     let host = host.strip_suffix(":443").unwrap_or(host);
@@ -2177,6 +2182,11 @@ mod tests {
         // taken for the host.
         assert_eq!(target_origin("HTTPS://oisy.com"), "https://oisy.com");
         assert_eq!(target_origin("Http://oisy.com/app"), "https://oisy.com");
+        // A bare internationalized domain long enough to reach into a
+        // scheme's worth of bytes, but whose eighth byte is inside a
+        // character: comparing that many bytes must not cut it there.
+        assert_eq!(target_origin("abcdefgé.com"), "https://abcdefgé.com");
+        assert_eq!(target_origin("HTTPS://abcdefgé.com/x"), "https://abcdefgé.com");
         assert_eq!(target_origin("https://oisy.com/"), "https://oisy.com");
         assert_eq!(target_origin("https://oisy.com/app/x"), "https://oisy.com");
         assert_eq!(target_origin("https://oisy.com?a=1"), "https://oisy.com");
