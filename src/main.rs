@@ -93,7 +93,8 @@ fn require_resource() -> bool {
 ///   * `$MCP_DEPLOY_MAX_STORED_BYTES` for every bundle the server has at
 ///     once, extracted (default: one bundle for each deploy at once, and one
 ///     more). A cap that is not set is held to one that is: the archive's
-///     default to the bundle's, the bundle's to the store's;
+///     default to the bundle's, and the bundle's to what leaves a store that
+///     is set room for that many bundles;
 ///   * `$MCP_DEPLOY_ALLOWED_PLUGINS`, the sha256 of each sync plugin the
 ///     server runs besides the ones it knows, in hex, separated by commas or
 ///     spaces (default: none besides);
@@ -200,14 +201,17 @@ fn deploy_config_from(
         config.concurrent = deploy_concurrency(v)?;
     }
     let stored = max_stored_bytes.map(|v| bytes("MCP_DEPLOY_MAX_STORED_BYTES", v)).transpose()?;
-    // A cap that is not set gives way to one that is: its default is held to
-    // the cap above it, so setting one alone never contradicts a default.
-    // Only two values that were both set can be refused.
+    // A cap that is not set gives way to one that is, so setting one alone
+    // never contradicts a default; only two values that were both set can be
+    // refused. Under a store that is set, the bundle's default is what leaves
+    // the store room for one bundle for each deploy at once and one more —
+    // what the store's own default is of the bundle's, the other way round.
     match max_extracted_bytes {
         Some(v) => config.max_extracted_bytes = bytes("MCP_DEPLOY_MAX_EXTRACTED_BYTES", v)?,
         None => {
             if let Some(stored) = stored {
-                config.max_extracted_bytes = config.max_extracted_bytes.min(stored);
+                let share = (stored / (config.concurrent.max(1) + 1)).max(1);
+                config.max_extracted_bytes = config.max_extracted_bytes.min(share);
             }
         }
     }
@@ -837,10 +841,12 @@ mod tests {
         assert_eq!((config.max_upload_bytes, config.max_extracted_bytes), (64 * MIB, 64 * MIB));
         assert_eq!(config.stored_bytes(), 3 * 64 * MIB as u64);
         let config = super::deploy_config_from([None, None, None, Some("402653184")]).unwrap();
-        assert_eq!((config.max_upload_bytes, config.max_extracted_bytes), (128 * MIB, 384 * MIB));
+        // Two running and one more still fit in the store that was set.
+        assert_eq!((config.max_upload_bytes, config.max_extracted_bytes), (128 * MIB, 128 * MIB));
         assert_eq!(config.stored_bytes(), 384 * MIB as u64);
-        let config = super::deploy_config_from([None, None, None, Some("1000")]).unwrap();
-        assert_eq!((config.max_upload_bytes, config.max_extracted_bytes), (1000, 1000));
+        let config = super::deploy_config_from([Some("1"), None, None, Some("1000")]).unwrap();
+        assert_eq!((config.max_upload_bytes, config.max_extracted_bytes), (500, 500));
+        assert_eq!(config.stored_bytes(), 1000);
 
         let archive_over = super::deploy_config_from([None, Some("2000"), Some("1000"), None]);
         assert!(archive_over.unwrap_err().to_string().contains("at most"));

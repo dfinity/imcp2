@@ -206,7 +206,7 @@ its tables, host buffers). A blank `MCP_DEPLOY_*` value reads as unset. A restar
 its next step and answers with the canisters it had created before the unit's
 `TimeoutStopSec` runs out, and the ids of one that was killed anyway stay under
 `deploys/imcp2-deploy-*/.icp/data/mappings/` for seven days. Caddy's `read_body 30s` applies to the upload `PUT` too: an
-archive at the cap needs roughly 2 MB/s upstream to arrive in time, and the
+archive at the default cap of 128 MiB needs roughly 4.5 MB/s (36 Mbit/s) upstream to arrive in time, and the
 timeout is the knob to raise if that bites, since the app's own caps are what
 bound memory and disk (and the app gives up on a body itself: thirty seconds
 without a byte, ten minutes in all). Every deploy's events are in the unit's log at `info`
