@@ -188,8 +188,8 @@ also serves the deploy tools (see the repository README, "Deploying a project
 bundle"): deploy directories and uploaded bundles go under the unit's state
 directory (`/var/lib/imcp2/deploys`), `MCP_DEPLOY_MAX_CONCURRENT` (default 2) caps
 the deploys running at once (across `/mcp` and `/mcp-beta` together),
-`MCP_DEPLOY_MAX_UPLOAD_BYTES` (default 64 MiB) an uploaded archive,
-`MCP_DEPLOY_MAX_EXTRACTED_BYTES` (default 128 MiB) what it extracts to — an
+`MCP_DEPLOY_MAX_UPLOAD_BYTES` (default 128 MiB) an uploaded archive,
+`MCP_DEPLOY_MAX_EXTRACTED_BYTES` (default 512 MiB) what it extracts to — an
 upload is extracted as it arrives and stopped at either — and
 `MCP_DEPLOY_MAX_STORED_BYTES` (default three bundles' worth: one for each
 deploy at once, and one more) every extracted bundle held at once. A bundle's
@@ -206,7 +206,7 @@ its tables, host buffers). A blank `MCP_DEPLOY_*` value reads as unset. A restar
 its next step and answers with the canisters it had created before the unit's
 `TimeoutStopSec` runs out, and the ids of one that was killed anyway stay under
 `deploys/imcp2-deploy-*/.icp/data/mappings/` for seven days. Caddy's `read_body 30s` applies to the upload `PUT` too: an
-archive at the cap needs roughly 2 MB/s upstream to arrive in time, and the
+archive at the default cap of 128 MiB needs roughly 4.5 MB/s (36 Mbit/s) upstream to arrive in time, and the
 timeout is the knob to raise if that bites, since the app's own caps are what
 bound memory and disk (and the app gives up on a body itself: thirty seconds
 without a byte, ten minutes in all). Every deploy's events are in the unit's log at `info`
