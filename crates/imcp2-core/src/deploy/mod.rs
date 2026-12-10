@@ -626,7 +626,12 @@ pub fn console_origin() -> String {
 /// be tested without touching the process environment.
 fn resolve_console_origin(env: Result<String, std::env::VarError>) -> String {
     match env {
-        Ok(value) if !value.trim().is_empty() => value.trim().to_string(),
+        // Through the same canonicalization a principal lookup applies to a
+        // caller-supplied origin (`identities::target_origin`), so that a
+        // staging console configured as `staging.example`, with a trailing
+        // slash or with an upper-case scheme derives the principal the user
+        // enrolled rather than a neighbouring one.
+        Ok(value) if !value.trim().is_empty() => crate::identities::target_origin(value.trim()),
         _ => CONSOLE_ORIGIN.to_string(),
     }
 }
@@ -1344,6 +1349,14 @@ mod tests {
         assert_eq!(
             resolve_console_origin(Ok("  https://trimmed.example  ".into())),
             "https://trimmed.example"
+        );
+        // Canonicalized the way a principal lookup canonicalizes a
+        // caller's origin, so a staging console is the same origin on both
+        // sides and the enrolled principal is the one that signs.
+        assert_eq!(resolve_console_origin(Ok("staging.example".into())), "https://staging.example");
+        assert_eq!(
+            resolve_console_origin(Ok("HTTPS://staging.example/".into())),
+            "https://staging.example"
         );
         assert_eq!(resolve_console_origin(Ok("   ".into())), CONSOLE_ORIGIN);
         assert_eq!(resolve_console_origin(Err(std::env::VarError::NotPresent)), CONSOLE_ORIGIN);

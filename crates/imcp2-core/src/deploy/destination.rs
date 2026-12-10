@@ -174,10 +174,12 @@ impl Destination {
     ///   config), so with a default configured the two sign as DIFFERENT
     ///   principals at one origin, and a CLI upgrade of what this created
     ///   fails.
-    /// - The default is mutable. Canisters created under a named default
-    ///   stop being upgradeable by anyone the moment the user points that
-    ///   default elsewhere, and on an engine, where the creating identity
-    ///   is the only controller, nothing can undo it.
+    /// - The default is mutable. An engine gives a canister one controller
+    ///   at creation — the identity that created it — so a canister created
+    ///   under a named default stops being upgradeable by anyone the moment
+    ///   the user points that default elsewhere, and nothing can undo it.
+    ///   (A manifest's `controllers` can add others afterwards; that is the
+    ///   user's own doing and not something to rely on here.)
     ///
     /// The unnamed account is the one account at an origin that no setting
     /// can move, so an engine deploy is held to it. There is no way to ASK
@@ -190,8 +192,17 @@ impl Destination {
             return Ok(());
         };
         Err(format!(
-            "this deploy lands on the Cloud Engine on subnet {}, and Internet Identity resolved              it to account {account} at the Open Cloud console — a named account you have made              your default there, not the unnamed one. Nothing was created. A canister created on              an engine answers to the identity that created it and to nobody else, so creating              under a default would leave the app unupgradeable the moment you point that default              at another account, and the ICP CLI, which always signs as the unnamed account,              could never upgrade it at all. Clear the default account for the console at Internet              Identity so it resolves to your unnamed account again, then deploy once more.",
-            engine.subnet()
+            "this deploy lands on the Cloud Engine on subnet {}, and Internet Identity \
+             resolved it to account {account} at the Open Cloud console ({}) — a named \
+             account you have made your default there, not the unnamed one. Nothing was \
+             created. An engine gives a canister one controller at creation, the identity \
+             that created it, so creating under a default would leave the app upgradeable by \
+             nobody the moment you point that default at another account, and the ICP CLI, \
+             which always signs as the unnamed account, could never upgrade it at all. Clear \
+             the default account for that console at Internet Identity so it resolves to your \
+             unnamed account again, then deploy once more.",
+            engine.subnet(),
+            console_origin()
         ))
     }
 
@@ -249,7 +260,7 @@ fn nothing_off_the_engine(targets: &[Target], engine: Principal) -> Result<(), S
          Computer, and one identity cannot do both. On the engine: {}. Not on it: {}. A deploy \
          landing on an engine signs at the Open Cloud console origin and one landing off every \
          engine at cli.id.ai, and upgrading a canister needs whichever identity already \
-         controls it — the one that created it. Nothing was created. A bundle goes to one \
+         controls it. Nothing was created. A bundle goes to one \
          engine or to the public Internet Computer: split it in two and deploy each on its own.",
         named(targets, |t| t.engine.is_some()),
         named(targets, |t| t.engine.is_none())
@@ -473,8 +484,14 @@ mod tests {
         assert!(why.contains("account 3"), "{why}");
         assert!(why.contains(&subnet(4).to_string()), "{why}");
         assert!(why.to_lowercase().contains("nothing was created"), "{why}");
-        // The way through is the user's to take, so the refusal says it.
+        // The way through is the user's to take, so the refusal says it,
+        // and names the console it means rather than assuming production.
         assert!(why.contains("Clear the default account"), "{why}");
+        assert!(why.contains(&console_origin()), "{why}");
+        // A refusal is read by a person. A wrapped Rust literal whose line
+        // continuations were lost reads as one line with gaps in it, which
+        // no other assertion here would notice.
+        assert!(!why.contains("  "), "runs of spaces in a refusal: {why}");
     }
 
     #[test]

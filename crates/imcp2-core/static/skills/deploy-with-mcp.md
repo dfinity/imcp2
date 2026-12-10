@@ -333,6 +333,10 @@ https://opencloud.org` gives the icp CLI. So for the engine's **owner there
 is nothing to enrol**: owning it in the console is the enrolment, and the
 CLI picks the app up later with no origin override.
 
+(A deployment of this server can be pointed at a staging console instead of
+`https://opencloud.org`. Everything here then holds with that origin in its
+place, and a deploy's refusals name the console it actually signs at.)
+
 That holds as long as the account that owns the engine is the **unnamed**
 account at `https://opencloud.org` — the one you have there unless you set
 some other account as your default for that origin in Internet Identity. An

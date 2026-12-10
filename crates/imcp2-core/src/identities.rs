@@ -312,7 +312,14 @@ pub struct SessionGauges {
 /// derivation — a dapp declaring a custom derivation origin via
 /// `/.well-known/ii-alternative-origins` is NOT handled here (a known limitation).
 pub(crate) fn target_origin(domain: &str) -> String {
-    let host = domain.trim().trim_start_matches("https://").trim_start_matches("http://");
+    let host = domain.trim();
+    // Case-insensitively: an origin can arrive from configuration rather
+    // than from a caller, and `HTTPS://x` left alone would split at the
+    // first `/` into the scheme, yielding `https://HTTPS:` as the host.
+    let host = ["https://", "http://"]
+        .into_iter()
+        .find(|s| host.len() >= s.len() && host[..s.len()].eq_ignore_ascii_case(s))
+        .map_or(host, |s| &host[s.len()..]);
     let host = host.split(['/', '?', '#']).next().unwrap_or(host);
     let host = host.strip_suffix(":443").unwrap_or(host);
     for gateway in [".icp0.io", ".icp.net"] {
@@ -2166,6 +2173,10 @@ mod tests {
     #[test]
     fn target_origin_normalizes_port_path_and_slash() {
         assert_eq!(target_origin("https://oisy.com:443"), "https://oisy.com");
+        // A scheme is a scheme whatever its case; one left in place would be
+        // taken for the host.
+        assert_eq!(target_origin("HTTPS://oisy.com"), "https://oisy.com");
+        assert_eq!(target_origin("Http://oisy.com/app"), "https://oisy.com");
         assert_eq!(target_origin("https://oisy.com/"), "https://oisy.com");
         assert_eq!(target_origin("https://oisy.com/app/x"), "https://oisy.com");
         assert_eq!(target_origin("https://oisy.com?a=1"), "https://oisy.com");
