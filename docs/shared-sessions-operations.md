@@ -1572,9 +1572,15 @@ Steps:
    deploy replaces the loaded snapshot with one of the restored state.
 
 **Snapshots taken by hand.** Take them only with the canister stopped
-(`icp canister snapshot create <CANISTER_ID> -n ic`). Delete them before the next deploy,
-which refuses to run with more than one snapshot. Each snapshot is about the size of stable memory:
-about 106 MiB for an empty canister.
+(`icp canister snapshot create <CANISTER_ID> -n ic`), and with no run of this target's
+workflow in progress from the stop until the canister is started again. The workflow's own runs
+take turns (one concurrency group per target), but a snapshot taken by hand is outside that
+turn: an admin run whose apply job started before the snapshot could submit its call after the
+restart, and step 2, which counts only apply jobs started after `T_snap`, would leave that call
+out of the replay. Before you stop the canister, let the running run end, approve no waiting one
+and dispatch or re-run none until the canister runs again. Delete such snapshots before the next
+deploy, which refuses to run with more than one snapshot. Each snapshot is about the size of
+stable memory: about 106 MiB for an empty canister.
 
 ## 9. Monitoring
 
