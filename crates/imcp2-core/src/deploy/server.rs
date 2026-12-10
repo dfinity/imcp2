@@ -11,9 +11,12 @@
 //! agent does — how the bundle reaches the server — the deploy tools know
 //! themselves, so the paragraph reads from them.
 
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
+use std::{
+    borrow::Cow,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 #[allow(deprecated)]
@@ -22,7 +25,7 @@ use rmcp::{
     handler::server::tool::ToolCallContext,
     model::{
         CallToolRequestParams, CallToolResponse, ListResourcesResult, ListToolsResult,
-        PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
+        PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse,
         ReadResourceResult, Resource, ResourceContents, ServerConfig, Tool,
     },
     service::RequestContext,
@@ -124,6 +127,15 @@ impl<H: ServerHandler> ServerHandler for WithDeploy<H> {
         info
     }
 
+    /// The inner handler's: the deploy tools are served beside it, in the
+    /// protocol revisions it serves. rmcp reads this list for what discovery
+    /// advertises, for the revision an `initialize` may settle on and for
+    /// the revision a request may name, so rmcp's default here, every
+    /// revision it knows, would take clients the inner handler cannot serve.
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        self.inner.supported_protocol_versions()
+    }
+
     async fn list_tools(
         &self,
         request: Option<PaginatedRequestParams>,
@@ -197,5 +209,134 @@ impl<H: ServerHandler> ServerHandler for WithDeploy<H> {
             );
         }
         self.inner.read_resource(request, context).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use rmcp::ServiceExt;
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    use super::*;
+
+    /// The revisions [`Narrow`] serves: two of those rmcp knows.
+    const NARROW: &[ProtocolVersion] =
+        &[ProtocolVersion::V_2025_03_26, ProtocolVersion::V_2025_06_18];
+
+    /// An inner handler that serves fewer protocol revisions than rmcp knows,
+    /// and no tools of its own.
+    struct Narrow;
+
+    impl ServerHandler for Narrow {
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::default()
+        }
+
+        fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+            Cow::Borrowed(NARROW)
+        }
+
+        async fn list_tools(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ListToolsResult, McpError> {
+            Ok(ListToolsResult::default())
+        }
+    }
+
+    fn deploy_tools() -> IcDeployTools {
+        let agent = crate::Agent::builder().with_url(crate::IC_URL).build().expect("agent");
+        let identities =
+            crate::identities::Identities::new(crate::IiInstance::prod().expect("prod II"), agent);
+        IcDeployTools::new(identities, Arc::new(|_: &_| None))
+    }
+
+    /// What `handler`, served on a pipe the way stdio serves it, answers each
+    /// of `messages` that has an id, read off the pipe as lines of JSON.
+    async fn answers(handler: impl ServerHandler, messages: &[Value]) -> Vec<Value> {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let serving = tokio::spawn(async move {
+            if let Ok(server) = handler.serve(server).await {
+                let _ = server.waiting().await;
+            }
+        });
+        let (read, mut write) = tokio::io::split(client);
+        let mut lines = BufReader::new(read).lines();
+        let mut answers = Vec::new();
+        for message in messages {
+            write.write_all(format!("{message}\n").as_bytes()).await.unwrap();
+            if message.get("id").is_none() {
+                continue;
+            }
+            let line = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+                .await
+                .expect("answered")
+                .unwrap()
+                .expect("a line");
+            answers.push(serde_json::from_str(&line).expect("one message a line"));
+        }
+        drop((write, lines));
+        let _ = tokio::time::timeout(Duration::from_secs(5), serving).await;
+        answers
+    }
+
+    /// The request `_meta` a client of the per-request lifecycle sends,
+    /// naming `version`.
+    fn meta(version: &str) -> Value {
+        json!({
+            "io.modelcontextprotocol/protocolVersion": version,
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": { "name": "test", "version": "0" },
+        })
+    }
+
+    fn initialize(version: &str) -> Value {
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {
+            "protocolVersion": version,
+            "capabilities": {},
+            "clientInfo": { "name": "test", "version": "0" },
+        } })
+    }
+
+    /// The deploy tools are served in the protocol revisions the inner
+    /// handler serves, not in every revision rmcp knows. rmcp reads that list
+    /// for what discovery advertises, for the revision an `initialize` may
+    /// settle on and for the revision a request may name, so a wrapper that
+    /// kept rmcp's default would take clients the inner handler cannot serve.
+    #[tokio::test]
+    async fn the_deploy_tools_serve_the_revisions_the_inner_handler_does() {
+        assert_eq!(WithDeploy::new(Narrow, deploy_tools()).supported_protocol_versions(), NARROW);
+
+        // Discovery advertises the inner handler's revisions, and an
+        // `initialize` naming one it does not serve settles on the newest
+        // one it does, whether the one named is newer or older.
+        let discover = json!({ "jsonrpc": "2.0", "id": 1, "method": "server/discover",
+            "params": { "_meta": meta("2025-06-18") } });
+        let answered =
+            answers(WithDeploy::new(Narrow, deploy_tools()), &[discover, initialize("2025-11-25")])
+                .await;
+        let [discovered, settled] = &answered[..] else { panic!("two answers: {answered:?}") };
+        assert_eq!(
+            discovered["result"]["supportedVersions"],
+            json!(["2025-03-26", "2025-06-18"]),
+            "{discovered}"
+        );
+        assert_eq!(settled["result"]["protocolVersion"], "2025-06-18", "{settled}");
+        let answered =
+            answers(WithDeploy::new(Narrow, deploy_tools()), &[initialize("2024-11-05")]).await;
+        assert_eq!(answered[0]["result"]["protocolVersion"], "2025-06-18", "{answered:?}");
+
+        // A request that names a revision the inner handler does not serve
+        // is refused, with the revisions it does.
+        let listed = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list",
+            "params": { "_meta": meta("2025-11-25") } });
+        let answered = answers(WithDeploy::new(Narrow, deploy_tools()), &[listed]).await;
+        let refused = &answered[0]["error"];
+        assert_eq!(refused["code"], -32022, "{answered:?}");
+        assert_eq!(refused["data"]["supported"], json!(["2025-03-26", "2025-06-18"]), "{refused}");
     }
 }
