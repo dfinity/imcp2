@@ -424,7 +424,9 @@ The home makes them while the archive arrives (hop 2):
      each home's clock, so they order only one home's uploads: a copy whose home differs from
      that of the upload held is refused as well, its order unknown (its home has one copy fewer).
      An upload let in on a ticket, here, is the session's newest, and replaces any.
-   - The copy is *pending*: nothing deploys it yet.
+   - The copy is *pending*: nothing deploys it yet. It hears its holders' messages already (its
+     holders came with it), so a `done` that overtakes a delayed commit ends the copy, and the
+     commit then finds nothing to make deployable.
 3. Each peer gets an 8 MiB buffer. A peer that falls that far behind the client is cut off, so a
    copy never slows the upload.
 4. Both ends hash the archive (sha256) as it passes; nothing hashes it today.

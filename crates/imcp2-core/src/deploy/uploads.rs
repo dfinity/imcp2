@@ -1350,11 +1350,17 @@ impl Uploads {
     /// copy [`UPLOAD_TTL`] more). A hand-back is final: a holder hands back
     /// only as it stops, and what it says after is a message sent before
     /// (each goes on its own), so a `taken` from a holder gone is ignored.
+    ///
+    /// A copy still pending takes them too, its holders being known from its
+    /// arrival: a `done` that comes before a delayed commit must end the copy
+    /// rather than be lost (the holder sending it would stop there), or the
+    /// commit would make a used-up upload deployable again. A pending copy
+    /// keeps its own lapse, which no message extends.
     pub fn note(&self, key: &str, from: &str, message: HolderMessage) {
         let key = upload_key(key);
         self.locked(|state, leaving| {
             let Some(upload) = state.uploads.get_mut(key) else { return };
-            if upload.pending || !upload.holders.iter().any(|h| h == from) {
+            if !upload.holders.iter().any(|h| h == from) {
                 return;
             }
             let later = Instant::now() + UPLOAD_TTL;
@@ -1364,11 +1370,15 @@ impl Uploads {
                         return;
                     }
                     upload.pinned_by = Some(from.to_string());
-                    upload.expires = later;
+                    if !upload.pending {
+                        upload.expires = later;
+                    }
                 }
                 HolderMessage::HandedBack => {
                     upload.gone.insert(from.to_string());
-                    upload.expires = upload.expires.max(later);
+                    if !upload.pending {
+                        upload.expires = upload.expires.max(later);
+                    }
                 }
                 HolderMessage::Done => {
                     leaving.extend(remove_upload(&self.inner, state, key));
@@ -1691,6 +1701,21 @@ pub(crate) mod tests {
         uploads.receive_copy(key, session, holders(), generation, len, body).await
     }
 
+    // A holder's word reaches a copy still pending too: a `done` that comes
+    // before a delayed commit ends the copy, and the commit then finds
+    // nothing to make deployable.
+    #[tokio::test]
+    async fn a_done_before_the_commit_ends_a_pending_copy() {
+        let (_dir, uploads) = store(limits(1 << 20, 1 << 20));
+        let key = Uploads::new_key();
+        copy(&uploads, &key).await;
+        assert_eq!(uploads.state_of(&key), HolderState::Pending);
+        uploads.note(&key, "a", HolderMessage::Done);
+        assert_eq!(uploads.state_of(&key), HolderState::Done);
+        assert!(!uploads.commit(&key, holders()), "nothing left to commit");
+        assert_eq!(uploads.state_of(&key), HolderState::Done);
+    }
+
     // A committed copy takes its commit again only with fewer holders: the
     // home first still, the rest in their order, and itself among them.
     #[tokio::test]
@@ -1754,12 +1779,15 @@ pub(crate) mod tests {
         let (_dir, uploads) = store(limits(1 << 20, 1 << 20));
         let key = Uploads::new_key();
         copy(&uploads, &key).await;
+        // A pending copy hears its holders too: the pin holds once committed.
         uploads.note(&key, "a", HolderMessage::Taken);
-        assert_eq!(uploads.state_of(&key), HolderState::Pending, "a pending copy hears nothing");
+        assert_eq!(uploads.state_of(&key), HolderState::Pending, "pending still");
         uploads.commit(&key, holders());
+        assert_eq!(uploads.state_of(&key), HolderState::RunningElsewhere, "pinned while pending");
 
         uploads.note(&key, "z", HolderMessage::Taken);
-        assert_eq!(uploads.state_of(&key), HolderState::Held, "z is no holder");
+        let pinned = uploads.copy_view(&key, "s").unwrap().pinned_by;
+        assert_eq!(pinned.as_deref(), Some("a"), "z is no holder");
         uploads.note(&key, "a", HolderMessage::Taken);
         assert_eq!(uploads.state_of(&key), HolderState::RunningElsewhere);
         assert_eq!(uploads.copy_view(&key, "s").unwrap().pinned_by.as_deref(), Some("a"));
