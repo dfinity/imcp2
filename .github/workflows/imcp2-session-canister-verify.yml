@@ -4,13 +4,14 @@
 # against the candidate this tag promotes. A `vX.Y.Z` tag points at an
 # `rc-X.Y.Z-N` tag's commit, whose prerelease carries the module that was
 # staged; its bytes must match its own checksum, and the rebuild must agree
-# with it byte for byte. A difference fails the run, and so does finding no
-# candidate on the commit whose prerelease is whole: the staging binary and
-# the canister's module, checksum, interface and build-info.txt, the same
-# promotion gate publish-crate.yml applies. deploy-candidate.yml uploads them
-# together once the staging deploy succeeded, so a missing one means that
-# upload stopped part-way (re-run the candidate's publish job, then this
-# workflow's failed jobs).
+# with it byte for byte, as with its imcp2_session.did when it carries one.
+# A difference fails the run, and so does finding no candidate on the commit
+# whose prerelease is whole: the staging binary and the canister's module,
+# checksum, interface and build-info.txt, the same promotion gate
+# publish-crate.yml applies. deploy-candidate.yml uploads them together once
+# the staging deploy succeeded, so a missing one means that upload stopped
+# part-way (re-run the candidate's publish job, then this workflow's failed
+# jobs).
 #
 # Hung off `global-artifacts-jobs` in dist-workspace.toml, so that dist's `host`
 # job, which creates the GitHub release and attaches the local binaries,
@@ -82,8 +83,18 @@ jobs:
           checked=""
           complete=""
           for rc in $(grep -Ex "rc-${version//./\\.}-[0-9]+" <<<"$prereleases" || true); do
-            # The commits API peels an annotated tag to its commit.
-            commit="$(gh api "repos/$GITHUB_REPOSITORY/commits/$rc" --jq .sha)"
+            # The commits API peels an annotated tag to its commit. A
+            # prerelease outlives its tag if the tag is deleted: a tag that no
+            # longer exists (404) names no candidate, and is skipped, as
+            # publish-crate.yml, which lists the tags themselves, never sees
+            # it. Any other failure fails the step, so that an outage cannot
+            # hide a candidate.
+            if ! commit="$(gh api "repos/$GITHUB_REPOSITORY/commits/$rc" --jq .sha \
+                2>"$RUNNER_TEMP/commit.err")"; then
+              grep -q "HTTP 404" "$RUNNER_TEMP/commit.err" && continue
+              cat "$RUNNER_TEMP/commit.err" >&2
+              exit 1
+            fi
             [ "$commit" = "$head" ] || continue
             dir="$RUNNER_TEMP/$rc"
             # Whether the prerelease carries the module is read first, so that a
@@ -116,10 +127,21 @@ jobs:
               exit 1
             fi
             # The module itself, not only its checksum's text: a module missing
-            # or replaced beside an intact checksum must not pass.
+            # or replaced beside an intact checksum must not pass. The
+            # interface too, when the candidate carries one: it types the
+            # admin calls on what it deployed, and a deploy refuses one that
+            # is not the tag's (deploy-session-canister.yml).
             gh release download "$rc" --repo "$GITHUB_REPOSITORY" \
               --pattern imcp2-session-canister.wasm.gz \
               --pattern imcp2-session-canister.wasm.gz.sha256 --dir "$dir"
+            if grep -qxF imcp2_session.did <<<"$assets"; then
+              gh release download "$rc" --repo "$GITHUB_REPOSITORY" \
+                --pattern imcp2_session.did --dir "$dir"
+              if ! cmp -s "$dir/imcp2_session.did" session-canister-out/imcp2_session.did; then
+                echo "::error::the imcp2_session.did $rc published is not the interface rebuilt for $tag; no release is created" >&2
+                exit 1
+              fi
+            fi
             # Hashed by its own path, not through `sha256sum --check`, which
             # hashes whatever file the checksum names.
             staged="$(cut -d' ' -f1 "$dir/imcp2-session-canister.wasm.gz.sha256")"
