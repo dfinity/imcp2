@@ -626,6 +626,7 @@ fn resolve_console_origin(env: Result<String, std::env::VarError>) -> String {
 /// it will create on, and each canister it will upgrade where that canister
 /// already is. `engine` is the Cloud Engine's subnet when that place is on
 /// one, and `None` for the public Internet Computer.
+#[derive(Debug)]
 struct Target {
     what: String,
     engine: Option<Principal>,
@@ -678,18 +679,52 @@ async fn deploy_origin(
     let agent = run::mainnet_agent(Arc::new(ic_agent::identity::AnonymousIdentity))?;
     let mut targets = Vec::new();
     if let Some(subnet) = subnet {
-        let engine = engine_subnet(&agent, subnet).await?;
-        targets.push(Target { what: format!("the subnet {subnet} to create on"), engine });
+        targets.push(creation_target(subnet, is_engine_subnet(&agent, subnet).await?)?);
     }
     for (name, canister) in canister_ids {
         let on = agent
             .get_subnet_by_canister(canister)
             .await
             .map_err(|e| format!("cannot tell which subnet '{name}' ({canister}) is on: {e}"))?;
-        let engine = engine_subnet(&agent, on.id()).await?;
-        targets.push(Target { what: format!("'{name}' ({canister})"), engine });
+        // An unreported type is read as public for a canister that ALREADY
+        // EXISTS. Being wrong there costs an `install_code` refused for want
+        // of controller rights: the deploy stops, having changed nothing, and
+        // the user can run it again once the subnet certifies its type. That
+        // is not worth failing every mapped deploy over while a certification
+        // version is still rolling out.
+        let engine = is_engine_subnet(&agent, on.id()).await?.unwrap_or(false);
+        targets.push(Target {
+            what: format!("'{name}' ({canister})"),
+            engine: engine.then(|| on.id()),
+        });
     }
     origin_for(&targets)
+}
+
+/// The subnet a deploy would create on as a [`Target`], or the refusal when
+/// the Internet Computer did not say what kind of subnet it is.
+///
+/// Creating is the one step of a deploy that cannot be taken back. Read an
+/// engine's subnet as public here and the deploy creates canisters as the
+/// `cli.id.ai` identity on an engine that gives whoever created a canister
+/// its only controller — canisters the console identity, which every later
+/// deploy there signs as, can never upgrade. So where the type is unknown
+/// this stops rather than guesses, which is the same rule the lookups
+/// themselves follow when they fail.
+fn creation_target(subnet: Principal, engine: Option<bool>) -> Result<Target, String> {
+    match engine {
+        Some(engine) => Ok(Target {
+            what: format!("the subnet {subnet} to create on"),
+            engine: engine.then_some(subnet),
+        }),
+        None => Err(format!(
+            "cannot tell whether subnet {subnet} belongs to a Cloud Engine: the Internet \
+             Computer certified no type for it, which a subnet below certification version 25 \
+             does not. Nothing was created. Creating on a guess would put the canisters under \
+             an identity that cannot upgrade them afterwards, which no later deploy can undo, \
+             so this stops instead. Deploy again once that subnet reports its type."
+        )),
+    }
 }
 
 /// The origin [`deploy_origin`]'s targets call for, or the refusal when they
@@ -734,18 +769,19 @@ fn origin_for(targets: &[Target]) -> Result<String, String> {
     }
 }
 
-/// `subnet` when it is a Cloud Engine's, by the subnet type the Internet
-/// Computer reports for it, and `None` when it is a public one.
-async fn engine_subnet(
+/// Whether `subnet` is a Cloud Engine's, by the subnet type the Internet
+/// Computer reports for it — and `None` where it reports no type at all,
+/// which a subnet certifying below version 25 does not. Absent is not the
+/// same answer as public, and the two callers above treat it differently.
+async fn is_engine_subnet(
     agent: &ic_agent::Agent,
     subnet: Principal,
-) -> Result<Option<Principal>, String> {
+) -> Result<Option<bool>, String> {
     let info = agent
         .get_subnet_by_id(&subnet)
         .await
         .map_err(|e| format!("cannot read the type of subnet {subnet}: {e}"))?;
-    Ok(matches!(info.subnet_type(), Some(ic_agent::agent::SubnetType::CloudEngine))
-        .then_some(subnet))
+    Ok(info.subnet_type().map(|t| matches!(t, ic_agent::agent::SubnetType::CloudEngine)))
 }
 
 #[tool_router(vis = "pub")]
@@ -1442,6 +1478,21 @@ mod tests {
         assert!(why.contains(&e.to_text()), "the engine is named: {why}");
         assert!(why.contains("nothing was created"), "{why}");
         assert!(why.contains("split it in two"), "{why}");
+    }
+
+    // A subnet whose type the Internet Computer does not certify is not a
+    // public subnet — it is an unknown one, and creating under a guessed
+    // identity leaves canisters no later deploy can upgrade.
+    #[test]
+    fn a_creation_subnet_of_unknown_type_fails_the_deploy() {
+        let s = subnet(1);
+        let why = creation_target(s, None).unwrap_err();
+        assert!(why.contains(&s.to_text()), "{why}");
+        assert!(why.contains("certification version 25"), "{why}");
+        assert!(why.contains("Nothing was created"), "{why}");
+        // A type that IS certified decides as it always did.
+        assert_eq!(creation_target(s, Some(true)).unwrap().engine, Some(s));
+        assert_eq!(creation_target(s, Some(false)).unwrap().engine, None);
     }
 
     // Two engines are two enrolments and two owners' worth of control over

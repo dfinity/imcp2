@@ -897,8 +897,9 @@ fn insufficient_cycles(
             " If this app was meant for a Cloud Engine, do not ask the user to pay, and do not \
              simply correct `subnet` and deploy again: {existing} {exist}{bought}.{mapped} A \
              retargeted deploy is refused before it creates anything while the mapping still \
-             holds a canister that is not on the engine, because one identity cannot both \
-             create on an engine and upgrade what the cli.id.ai identity controls. Check where \
+             holds a canister that is not on THIS engine — whether it is on a public subnet or \
+             on another engine — because a bundle goes to one Cloud Engine or to the public \
+             Internet Computer, and no one identity straddles that. Check where \
              each canister in the mapping actually is, tell the user what exists and where, and \
              settle it with them before deploying again.{billing}"
         )
