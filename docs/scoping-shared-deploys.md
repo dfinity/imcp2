@@ -589,14 +589,15 @@ home back from a cut hears of the run before it could start its own.
 | Situation | Effect | Answer to the client |
 |---|---|---|
 | A peer refuses the connection, times out, or fails the handshake (wrong keyring, unknown name, kid drift) | Marked down for 30 s, counted in `imcp2_deploy_peer_failures_total{reason}`; `home()` skips it | Hop 1 goes to the next home. Hop 2 to that peer: 503 "the node holding your ticket is unavailable; call icp_deploy_upload again". Hop 3 goes to the next holder (§7.4) |
-| A hop names a node not in the peers list (list changed) | | 410 "upload again" |
+| A hop names a node not in the peers list (list changed) | A ticket's is looked for here; an id's names are passed over, and the upload looked for here | a ticket held nowhere here: 403; an upload held nowhere: the tool's "no such upload; upload again" |
 | The home crashes or restarts | Uploads arriving there are lost (the start removes leftover uploads). Waiting uploads and interrupted deploys survive on their copies | An arriving upload is sent again; hop 3, or the retry of an interrupted deploy, runs from a copy (§7.6) |
 | A peer making a copy falls 8 MiB behind the client, or fails | Cut off; the upload goes on with one copy fewer | none: the id lists fewer holders |
-| A copy's hash or size differs from the home's, or its commit is lost | Not in the id; the home withdraws it (`DELETE /peer/v1/replicas/<key>`), or a pending one lapses after 60 s | none |
+| A copy's hash or size differs from the home's, or its commit is refused | Not in the id; the home withdraws it (`DELETE /peer/v1/replicas/<key>`), or a pending one lapses after 60 s | none |
+| A copy's commit goes unanswered | It may hold the upload, so it stays a holder: named in the id and in every copy's list, and waited on until it answers (`unknown` once a commit that never landed lapses after 60 s) | none |
 | Fewer peers than copies are up, or have room | Fewer copies, counted in `imcp2_deploy_upload_copies` | none |
 | Every holder of an upload is gone | | "no such upload; upload again" |
-| A home that is cut off but alive runs a deploy, and the client retries | The next holder waits until the home has been unreachable for 60 s; the home's deploy has stopped by then (§7.4) | 503 "retry in N seconds" until then |
-| A holder can reach the home but the forwarding node cannot | The holder refuses to deploy its copy: the home is up | 503 "retry in N seconds" |
+| A home that is cut off but alive runs a deploy, and the client retries | The next holder waits until the home has been unreachable for 60 s; the home's deploy has stopped by then (§7.4) | a tool error (HTTP 200): "retry in N seconds", until then |
+| A holder can reach the home but the forwarding node cannot | The holder refuses to deploy its copy: the home is up | a tool error (HTTP 200): "retry in N seconds" |
 | Two nodes disagree on the peers list | No loop (§5.6). A hop may land on a node that has no such upload | 403 or "no such upload", then upload again |
 | Membership changes while a session is mid-chain | The chain's later hops follow their ids (§4.3) and still reach the nodes holding the state | none |
 | The client drops a forwarded deploy stream | Upstream dropped, `ClientGone` on the node running it | none (the client left) |
@@ -727,7 +728,8 @@ These are independent of routing, and needed for the sizes in question either wa
   - a copy whose commit goes unanswered stays a holder (counted as failed), and one whose commit
     is refused is left out of the id and the kept copies' lists;
   - a late `taken` for the same upload hides no run of it;
-  - a holder that gives no usable answer is said so, not waited out as unreachable;
+  - a holder that gives no usable answer is said so, not waited out as unreachable, and so is
+    one that stalls its answer's body;
   - a node that stalls an upload's answer body is given up on, and a stalled mint answer cannot
     hold a stopping relay;
   - a copy not committed yet is refused, not passed over;

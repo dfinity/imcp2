@@ -583,31 +583,35 @@ impl Fleet {
     async fn ask_state(&self, holder: &str, key: &str, wait: Duration) -> Asked {
         let ask =
             axum::http::Request::get(replica_path(key, "")).body(Body::empty()).expect("a request");
-        // The whole answer, body included, within `wait`.
-        let asking = async {
-            let Ok(response) = self.send(holder, ask, Some(wait)).await else {
+        let started = tokio::time::Instant::now();
+        // The head within `wait`. No head is no answer: the node is unreachable,
+        // held against its health (by `send`, or here for the time running
+        // out), which the fence reads.
+        let response = match tokio::time::timeout(wait, self.send(holder, ask, Some(wait))).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(_)) | Err(_) => {
+                self.health.failed(holder);
                 return Asked::Unreachable;
-            };
-            if response.status() != StatusCode::OK {
-                return Asked::Unusable(format!("HTTP {}", response.status().as_u16()));
-            }
-            let Ok(bytes) = axum::body::to_bytes(response.into_body(), 4096).await else {
-                return Asked::Unreachable;
-            };
-            let said = serde_json::from_slice::<Said>(&bytes).ok();
-            match said.and_then(|said| HolderState::from_label(&said.state)) {
-                Some(state) => Asked::Said(state),
-                None => Asked::Unusable("a state this node cannot read".into()),
             }
         };
-        match tokio::time::timeout(wait, asking).await {
-            Ok(Asked::Unreachable) | Err(_) => {
-                // The request failed (held against the holder by `send`), its
-                // body broke off, or the time ran out.
-                self.health.failed(holder);
-                Asked::Unreachable
+        if response.status() != StatusCode::OK {
+            return Asked::Unusable(format!("HTTP {}", response.status().as_u16()));
+        }
+        // The body within what is left. A node that sent its head answered
+        // (which cleared its failures), so a body that then breaks off, runs
+        // over or stalls is an answer this node cannot use, not an unreachable
+        // node whose fence would run down, and restart at each try.
+        let left = wait.saturating_sub(started.elapsed());
+        match tokio::time::timeout(left, axum::body::to_bytes(response.into_body(), 4096)).await {
+            Ok(Ok(bytes)) => {
+                let said = serde_json::from_slice::<Said>(&bytes).ok();
+                match said.and_then(|said| HolderState::from_label(&said.state)) {
+                    Some(state) => Asked::Said(state),
+                    None => Asked::Unusable("a state this node cannot read".into()),
+                }
             }
-            Ok(asked) => asked,
+            Ok(Err(_)) => Asked::Unusable("an answer that broke off or ran over".into()),
+            Err(_) => Asked::Unusable("an answer that stalled".into()),
         }
     }
 

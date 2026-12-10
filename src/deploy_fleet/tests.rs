@@ -1959,3 +1959,33 @@ async fn a_home_back_hears_the_run_of_a_copy_whose_commit_went_unanswered() {
     assert!(why.contains(&format!("running on {}", name(rank[1]))), "{why}");
     running.abort();
 }
+
+// ---- Twelfth review --------------------------------------------------------
+
+// A holder above that sends a 200 head and then stalls its body answered,
+// though not usably: the copy refuses with that, not as for an unreachable
+// node whose fence would restart at every try.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_holder_that_stalls_its_answer_body_is_said_so() {
+    let head = Duration::from_secs(2);
+    let mut f = Fleets::with("3", None, Timing { head, ..timing() }).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let upload_id = f.uploaded(rank[3], &session).await;
+    f.serve_through(rank[0], |request, next: axum::middleware::Next| async move {
+        let asked = request.method() == axum::http::Method::GET
+            && request.uri().path().starts_with("/peer/v1/replicas/");
+        let response = next.run(request).await;
+        if asked {
+            stalled_body(response)
+        } else {
+            response
+        }
+    })
+    .await;
+
+    let verdict = f.fleets[rank[1]].verdict(&upload_id, &session.sid).await;
+    let copies::Verdict::Refuse(why) = verdict else { panic!("deployed: {verdict:?}") };
+    assert!(why.contains("no usable answer") && why.contains("stalled"), "{why}");
+    assert!(!why.contains("unreachable"), "{why}");
+}
