@@ -243,7 +243,9 @@ TLS 1.3 only, raw public keys on both sides, client authentication required.
   (an upload, whose ticket names that node, gets 503: ask for a new ticket).
 
 The candidate set is small (a few kids times a few names), so checking means comparing against
-precomputed keys. They are recomputed when the key checks change.
+precomputed keys. They are derived once, at start, for every kid of the keyring and every name
+in the list, both fixed for the life of the process; a change of the key checks changes only
+which of them a node presents and accepts.
 
 ### 5.4 Rotation
 

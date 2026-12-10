@@ -120,10 +120,11 @@ Deploy fleet (with sharing on: routes each session's deploy to one node, and cop
   The first three are set together or not at all. The peer channel is mutual TLS keyed by
   the keyring: nothing more to provision.
 
-shared-config-check runs exactly the checks a start runs on the IMCP2_SHARED_* variables
-before it binds, reading the keyring and the identity PEM, then stops: no network call. It
-prints the canister id, this node's principal, the keyring's kids and fingerprints, and the
-deploy fleet with this node's peer-key fingerprint per kid, and exits 0; a configuration a start would refuse exits 1 with the same `Error:` line (it names
+shared-config-check runs exactly the checks a start runs on the IMCP2_SHARED_* and
+IMCP2_DEPLOY_* variables before it binds, reading the keyring and the identity PEM, then
+stops: no network call. It prints the canister id, this node's principal, the keyring's kids
+and fingerprints, and the deploy fleet with this node's peer-key fingerprint per kid, and
+exits 0; a configuration a start would refuse exits 1 with the same `Error:` line (it names
 the variable, never a key). With sharing off it says so and exits 0. Run it after changing
 the configuration or its files, and before restarting onto them.
 

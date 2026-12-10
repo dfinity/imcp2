@@ -443,11 +443,12 @@ sudo env -i IMCP2_SHARED_CANISTER_ID=<canister id> \
   /usr/local/libexec/imcp2-check.XXXXXXXX/imcp2 shared-config-check
 ```
 
-`shared-config-check` runs every check imcp2 makes on its shared-sessions
-configuration at start, before it binds, then stops, with no network call. It
-prints the canister id, the node's principal and the keyring's fingerprints (all
-public), or the `Error:` line a start would print, naming the variable and never
-quoting a key. A keyring entry cut short, or an identity that is encrypted, on
+`shared-config-check` runs every check imcp2 makes on its shared-sessions and
+deploy fleet configuration at start, before it binds, then stops, with no network
+call. It prints the canister id, the node's principal, the keyring's fingerprints
+and, with a fleet configured, the peers and this node's peer-key fingerprint per
+kid (all public), or the `Error:` line a start would print, naming the variable
+and never quoting a key. A keyring entry cut short, or an identity that is encrypted, on
 another curve (P-256) or otherwise unusable, fails the deploy here, while the old
 process still serves: nothing is installed, and the host keeps running, and would
 restart into, its old binary and drop-in. Only once the check passes does the

@@ -104,10 +104,11 @@ or an owner can settle: a measurement, an ownership decision, a threshold.
   that is a restart every 3 s: read `journalctl -u imcp2`.
 - **`imcp2 shared-config-check` runs the same checks without starting.** It reads the same
   variables and both files through the very code a start uses, then stops, with no network call.
-  It prints the canister id, the node's principal (the one the allow-list must hold) and the
-  keyring's kids and fingerprints, and exits 0; or it exits 1 with the `Error:` line a start
-  would print. With `IMCP2_SHARED_CANISTER_ID` unset it says so and exits 0; any argument but
-  `--help` (or `-h`) exits 2.
+  It prints the canister id, the node's principal (the one the allow-list must hold), the
+  keyring's kids and fingerprints, and, with a deploy fleet configured (`IMCP2_DEPLOY_*`), the
+  peers and this node's peer-key fingerprint per kid, and exits 0; or it exits 1 with the
+  `Error:` line a start would print. With `IMCP2_SHARED_CANISTER_ID` unset it says so and exits
+  0; any argument but `--help` (or `-h`) exits 2.
   The staging deploy runs it with the new binary before installing anything (5.2). On a host, as
   root, with the files the drop-in names, and from a root-owned copy of the binary, which exists
   only if it matched the last deploy's digest (2.2, *Running the binary as root*):
