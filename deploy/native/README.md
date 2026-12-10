@@ -541,11 +541,13 @@ What else to know on the host:
   `IMCP2_DEPLOY_PEER_LISTEN` lines in another file of `imcp2.service.d/`, add them
   to the check command above, and open the peer port to the other nodes directly,
   not through Caddy: the peer listener terminates its own TLS, keyed by the
-  keyring. A stopping node then waits longer: once its deploys have ended (25 s at
-  most, beside the 5 s for activity reports), up to 3 s for its hand-backs to reach
-  the copies, then up to 3 s for its peer listener to finish the answers it carries.
-  That is up to 31 s, past `TimeoutStopSec=30`, so set `TimeoutStopSec=45` under
-  `[Service]` in the same file.
+  keyring. A stopping node then waits longer, one stage after the other: the public
+  drain, which a deploy it relays to another node can hold open for up to 25 s; up
+  to 5 s for its activity reports (beside the wait for its own deploys to end); up
+  to 3 s for its hand-backs to reach the copies; then up to 3 s for its peer
+  listener to finish the answers it carries. That is up to 36 s, past
+  `TimeoutStopSec=30`, so set `TimeoutStopSec=45` under `[Service]` in the same
+  file.
 
 ### The session canister
 

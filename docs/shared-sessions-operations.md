@@ -983,8 +983,9 @@ request reaches and outlives its home (design: `docs/scoping-shared-deploys.md`)
   node, itself included, under the same names, names itself, and binds its peer listener. Open
   that port to the other nodes. The handshake does not rely on a firewall, but one that admits
   only the nodes' addresses is good practice. The channel is keyed by the keyring: nothing more
-  to provision. A fleet node takes up to 31 s to stop, so give it `TimeoutStopSec=45`
-  (`deploy/native/README.md`).
+  to provision. A fleet node takes up to 36 s to stop (the public drain, which a deploy it relays
+  can hold for 25 s, then 5 s for activity reports, 3 s for its hand-backs and 3 s for its peer
+  listener, one after the other), so give it `TimeoutStopSec=45` (`deploy/native/README.md`).
 - **Checking.** `imcp2 shared-config-check` prints the fleet and this node's peer-key
   fingerprint under each kid. Every node derives every node's key, so a node whose printed
   fingerprints differ from what another node's check prints for the same name and kid holds

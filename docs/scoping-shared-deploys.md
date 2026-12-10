@@ -15,19 +15,19 @@ is three requests, and each one needs state that only one process holds.
 
 | Hop | Request | What it needs |
 |---|---|---|
-| 1 | `icp_deploy_upload` tool call (`crates/imcp2-core/src/deploy/mod.rs`, `UPLOAD_TOOL`) | Mints a ticket into this process's `Uploads` (`Uploads::mint`, `deploy/uploads.rs:539`) |
-| 2 | `PUT {mcp_path}/deploy/upload`, authenticated by the ticket alone (`src/deploy.rs`, `upload` at `:727`) | That process's ticket map. The archive is extracted while it arrives into `{state_dir}/deploys/uploads/<upload_id>/`, on that host's disk |
-| 3 | `icp_deploy` tool call with `bundle_upload: <upload_id>`, answered over SSE for minutes | That process's upload map and extracted tree, its `DeploySlots` (one deploy per session, N per process; `mod.rs:449`, `for_session` at `:520`), and its `InFlight` map, which is how `notifications/cancelled` stops a deploy (`src/deploy.rs:497`, `cancel_named` at `:619`) |
+| 1 | `icp_deploy_upload` tool call (`crates/imcp2-core/src/deploy/mod.rs`, `UPLOAD_TOOL`) | Mints a ticket into this process's `Uploads` (`Uploads::mint`, `crates/imcp2-core/src/deploy/uploads.rs`) |
+| 2 | `PUT {mcp_path}/deploy/upload`, authenticated by the ticket alone (`upload`, `src/deploy.rs`) | That process's ticket map. The archive is extracted while it arrives into `{state_dir}/deploys/uploads/<upload_id>/`, on that host's disk |
+| 3 | `icp_deploy` tool call with `bundle_upload: <upload_id>`, answered over SSE for minutes | That process's upload map and extracted tree, its `DeploySlots` (one deploy per session, N per process; `DeploySlots::for_session`, `deploy/mod.rs`), and its `InFlight` map, which is how `notifications/cancelled` stops a deploy (`InFlight` and `cancel_named`, `src/deploy.rs`) |
 
 All of this is per process by construction:
 
-- `Uploads` is "one store per process" (`uploads.rs:435`);
+- `Uploads` is "one store per process" (its directory's doc, `deploy/uploads.rs`);
 - the state directory carries an exclusive `.lock`, and every start removes leftover uploads;
-- tickets and upload ids are 256 random bits (`random_token`, `uploads.rs:871`);
-- tickets live 5 min, uploads 5 min (`TICKET_TTL`, `UPLOAD_TTL`, `uploads.rs:103, 106`).
+- tickets and upload ids are 256 random bits (`random_token`, `deploy/uploads.rs`);
+- tickets live 5 min, uploads 5 min (`TICKET_TTL`, `UPLOAD_TTL`, `deploy/uploads.rs`).
 
 The only id that is the same on every node is the shared session's `sid`: the bearer gate puts
-`Bearer::Session(session.sid)` in the request (`src/auth/shared_flow.rs:867`).
+`Bearer::Session(session.sid)` in the request (`src/auth/shared_flow.rs`).
 
 With two or more nodes, a hop that lands on a different node from the previous one fails: "unknown
 ticket", or "no such upload". The same gap is behind the two Copilot comments on #291 that were
@@ -41,7 +41,7 @@ left for later:
 The canister already holds the shared state, so storing bundles there, fetched by sha256, is the
 obvious idea. It is **feasible but not advisable** at the sizes in question: 100–300 MB
 compressed. Today's hosted caps are a 64 MiB archive and 128 MiB extracted
-(`DEFAULT_MAX_UPLOAD_BYTES`, `DEFAULT_MAX_EXTRACTED_BYTES`, `uploads.rs:94, 97`).
+(`DEFAULT_MAX_UPLOAD_BYTES`, `DEFAULT_MAX_EXTRACTED_BYTES`, `deploy/uploads.rs`).
 
 **How it would work:**
 - An allow-listed node uploads the archive in 2 MiB updates (the ingress message limit).
@@ -156,9 +156,9 @@ the state actually is, even if the home moved in between (§8).
 
 ### 4.4 What goes where
 
-The routing hooks sit in `dispatch` (`src/deploy.rs:569`), which runs behind the bearer gate,
-already reads the JSON-RPC body to tell deploy calls apart (`is_deploy_call`, `:669`) and knows
-the session; and in the `upload` handler (`:727`).
+The routing hooks sit in `dispatch` (`src/deploy.rs`), which runs behind the bearer gate, reads
+the JSON-RPC body to tell the deploy hops apart (`hop_of`) and knows the session; and in the
+`upload` handler, in the same file.
 
 | Request | Routed to | Decided by |
 |---|---|---|
@@ -210,7 +210,7 @@ seed(kid, name) = HKDF-SHA256(ikm = K[kid], info = "imcp2/peer-tls/v1\0" ‖ nam
 ```
 
 - **Key separation.** The `info` label is distinct from every sealing purpose
-  (`src/shared/keys.rs`, `subkey` at `:246`), and it gets test vectors next to the existing ones
+  (`subkey`, `src/shared/keys.rs`), and it gets test vectors next to the existing ones
   (`src/shared/test_vectors.rs`).
 - **Encodings.** The private key goes to rustls as PKCS#8 v1, the fixed 16-byte Ed25519 prefix
   plus the seed. The public key goes as the 44-byte Ed25519 `SubjectPublicKeyInfo`.
@@ -326,8 +326,8 @@ Keys follow the keyring's kids:
 - **Response.**
   - Streamed back as it comes, the SSE deploy progress included.
   - If the client goes away, the downstream body is dropped, which drops the upstream connection.
-    The home's `cancel_on_drop` (`src/deploy.rs:679`) then fires `ClientGone`
-    (`deploy/mod.rs:126`) exactly as for a local client.
+    The home's `cancel_on_drop` (`src/deploy.rs`) then fires `ClientGone`
+    (`crates/imcp2-core/src/deploy/mod.rs`) exactly as for a local client.
 - **Client.** hyper's HTTP/2 client, over tokio-rustls with the configuration of §5.3, one
   connection per peer, opened again when it closes or either side's kid is no longer accepted.
   Each handshake presents the kid chosen as it began, so the client knows which of its keys a
@@ -384,8 +384,8 @@ With routing alone, an upload lives on one node, its home. A restart of that nod
 update does to every node in turn, then loses:
 - every upload waiting there;
 - every deploy running there. Each one ends within `STOP_GRACE`, 20 s
-  (`crates/imcp2-core/src/deploy/run.rs:672`), and answers with the canister ids it created. Its
-  upload is used up (`take`, `deploy/uploads.rs:700`).
+  (`crates/imcp2-core/src/deploy/run.rs`), and answers with the canister ids it created. Its
+  upload is used up (`Uploads::take_for`, `deploy/uploads.rs`).
 
 Either way the client uploads the bundle again, which takes minutes at 100–300 MB. So each upload
 is also kept on up to two more nodes, and its deploy can run from any of them.
@@ -413,11 +413,11 @@ The home makes them while the archive arrives (hop 2):
    each chosen peer. The request carries the session's `sid`, the ranked list of holders, the
    declared length, and the upload's generation: when the home let it in, in Unix nanoseconds,
    greater than any upload let in there before. Its body is the archive, passed on as it arrives.
-2. Each peer receives it as the home does (`Uploads::receive`, `uploads.rs:561`), without a
-   ticket:
+2. Each peer receives it as the home does (`Uploads::receive_copy`, which lets it in and
+   extracts it as `Uploads::receive` does), without a ticket:
    - extracted as it arrives, within the same limits, its plugins vetted;
    - charged to that node's budget (`MCP_DEPLOY_MAX_STORED_BYTES`);
-   - bound to the same session (uploads are bound to the `sid`, `deploy/mod.rs:795`), and
+   - bound to the same session (an upload is taken only for its own `sid`, `Uploads::take_for`), and
      replacing the session's earlier bundle on that node, as on the home. A replaced upload with
      copies is over, as a deployed one is: each node it is replaced on remembers it as `done`
      and tells its holders, so a copy the new upload missed is dropped rather than deployed.
@@ -453,7 +453,7 @@ The home makes them while the archive arrives (hop 2):
 
 The upload id names the holders that committed or may have, in rank order, home first (§4.3).
 Every node names the directory by the random part alone, as today (`remove_leftovers`,
-`uploads.rs:801`). The `PUT` answer adds `copies`, the number of holders.
+`deploy/uploads.rs`). The `PUT` answer adds `copies`, the number of holders.
 
 ### 7.3 What the holders tell each other
 
