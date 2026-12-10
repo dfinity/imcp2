@@ -205,11 +205,11 @@ with headroom left for the runtime's own allocations (compiling the plugin,
 its tables, host buffers). A blank `MCP_DEPLOY_*` value reads as unset. A restart interrupts the deploys that are running: each stops at
 its next step and answers with the canisters it had created before the unit's
 `TimeoutStopSec` runs out, and the ids of one that was killed anyway stay under
-`deploys/imcp2-deploy-*/.icp/data/mappings/` for seven days. Caddy's `read_body 30s` applies to the upload `PUT` too: an
-archive at the default cap of 128 MiB needs roughly 4.5 MB/s (36 Mbit/s) upstream to arrive in time, and the
-timeout is the knob to raise if that bites, since the app's own caps are what
-bound memory and disk (and the app gives up on a body itself: thirty seconds
-without a byte, ten minutes in all). Every deploy's events are in the unit's log at `info`
+`deploys/imcp2-deploy-*/.icp/data/mappings/` for seven days. Caddy's `read_body 10m` is sized for the upload `PUT`: it is the
+app's own cap on an upload (the app gives up on a body itself: thirty seconds
+without a byte, ten minutes in all), and an archive at the default cap of 128 MiB needs roughly
+1.8 Mbit/s upstream to arrive in time. Raising it further buys nothing, since the app's ten minutes is fixed; the timeout
+is the server's, so every other request body has as long to arrive, bounded by its size. Every deploy's events are in the unit's log at `info`
 under a `deploy` span with the session id (`journalctl -u imcp2 | grep
 'session="<id>"'` is one run's record), as are uploads received and taken.
 

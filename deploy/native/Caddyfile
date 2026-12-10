@@ -4,9 +4,17 @@
   # client can hold a connection open by dribbling the request headers or body a
   # byte at a time and tie up server resources; HTTP/2 makes it cheaper still
   # (many concurrent streams per connection). Bound how long a request may take
-  # to arrive: headers within 10s, the full body within 30s (MCP request bodies
-  # are small JSON — this is generous for a legit slow link, tight for an
-  # attacker), and idle keep-alive connections close after 120s.
+  # to arrive: headers within 10s, the full body within 10m, and idle
+  # keep-alive connections close after 120s.
+  #
+  # The body timeout is set by the one large body this server takes: a deploy
+  # bundle `PUT` to {mcp_path}/deploy/upload, up to 128 MiB by default. Ten
+  # minutes is the app's own cap on that upload (it also gives up after 30s
+  # without a byte), and lets an archive at the cap arrive over about
+  # 1.8 Mbit/s upstream; at the 30s this used to be, it needed 36 Mbit/s. The
+  # timeout is the server's, not a route's, so it is as long for every other
+  # request too; what bounds those is their size (the app caps an MCP request
+  # body at 4 MiB by default, $MCP_MAX_REQUEST_BODY).
   #
   # `write` is deliberately left at the default (unbounded): the MCP streamable
   # transport answers with long-lived Server-Sent-Events responses, and a write
@@ -15,7 +23,7 @@
   servers {
     timeouts {
       read_header 10s
-      read_body 30s
+      read_body 10m
       idle 120s
     }
   }
