@@ -74,6 +74,81 @@
 //! supplies it; the `imcp2` binary reads `$IMCP2_STATE_DIR`). Remaining knobs are
 //! environment variables read where they are used: `II_URL` / `II_CANISTER_ID`
 //! and `II_URL_PROD` / `II_CANISTER_ID_PROD` (the Internet Identity instances).
+//!
+//! # Sharing sessions across processes
+//!
+//! A server built with [`McpServer::new`] keeps its sign-ins in its own memory,
+//! so every hop of a sign-in and every later request of the client must reach
+//! that one process. To run several interchangeable processes behind a
+//! load balancer that is not sticky, build every server with
+//! [`McpServer::with_shared_sessions`] on one [`SharedSessions`] per process,
+//! all of them pointed at the same session canister:
+//!
+//! - The granted Internet Identity sessions live in the canister, sealed under a
+//!   keyring ([`SealingKeys`]) that every process holds; each process keeps a
+//!   mirror of them, current within a second or two.
+//! - Everything a client carries between hops (the client id, the connect
+//!   cookie, the authorization code, the access token) is self-contained, so
+//!   any process can serve any hop.
+//! - A sign-in costs two canister updates (one at redeem, one at the token
+//!   exchange); an authenticated MCP request for a mirrored session is served
+//!   from the mirror. In the background each process also makes paid calls:
+//!   a replicated `list_changes`, at most every 30 s while the feed moves
+//!   (`replicated_debounce`) and every 300 s otherwise, a `get_status` every
+//!   900 s, its batched activity reports (when an idle timeout below the
+//!   default makes them count), and a replicated read-through for a session
+//!   its mirror misses (at most one per session per 30 s).
+//!
+//! Give each process its own identity in the agent it hands the engine (the
+//! canister's allow-list tells processes apart by it), keep that agent separate
+//! from [`McpConfig::agent`], and register the engine's metrics once.
+//!
+//! ```rust,no_run
+//! use imcp2::{
+//!     ic_agent::export::Principal, Agent, IiInstance, McpConfig, McpServer, SealingKeys,
+//!     SharedSessions, SharedSessionsConfig, IC_URL,
+//! };
+//!
+//! # fn node_identity() -> anyhow::Result<Box<dyn imcp2::ic_agent::Identity>> { unimplemented!() }
+//! # #[tokio::main]
+//! # async fn main() -> anyhow::Result<()> {
+//! // This process's own identity, on the canister's allow-list.
+//! let node_agent = Agent::builder().with_url(IC_URL).with_boxed_identity(node_identity()?).build()?;
+//! let shared = SharedSessions::new(SharedSessionsConfig::new(
+//!     node_agent,
+//!     Principal::from_text("aaaaa-aa")?, // the session canister
+//!     SealingKeys::from_file("/etc/imcp2/keys")?, // the same keyring on every process
+//! ));
+//! shared.register_metrics(prometheus::default_registry())?;
+//!
+//! let server = McpServer::with_shared_sessions(
+//!     McpConfig {
+//!         agent: Agent::builder().with_url(IC_URL).build()?,
+//!         instance: IiInstance::prod().map_err(anyhow::Error::msg)?,
+//!         public_url: "https://mcp.example.com".into(),
+//!         mcp_path: "/mcp".into(),
+//!         state_dir: "/var/lib/imcp2".into(),
+//!         require_resource: true,
+//!         cimd_enabled: true,
+//!         deploy: Default::default(),
+//!     },
+//!     &shared,
+//! )?;
+//! // Also starts the engine's sync loop (once per process). A sibling (beta II
+//! // at `/mcp-beta`, say) shares through the same engine, in its own namespace.
+//! server.spawn_session_reaper();
+//! // ... serve `server` as above; then, after draining:
+//! server.shutdown();
+//! shared.flush().await;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! [`SharedSessions::ready`] says whether a process can serve shared sessions
+//! (use it to pick MCP upstreams, never for a gateway's global health), and
+//! [`McpServer::shared_status`] reports where it stands with the canister. In
+//! shared mode `imcp2_live_sessions` and `imcp2_active_sessions` count the
+//! sessions open on this process (see [`metrics`]).
 
 mod auth;
 mod body_limit;
@@ -83,6 +158,7 @@ pub mod deploy;
 // comment here would resolve its intra-doc links in *this* scope rather than
 // the module's, silently breaking the links to `Registry` and `MatchedPath`.
 pub mod metrics;
+pub mod shared;
 
 // The transport/OAuth-agnostic components — the tool surface, the II session
 // engine, and the connect-handshake primitives — live in the `imcp2-core`
@@ -96,6 +172,8 @@ use imcp2_core::{identities, tools};
 // compiles neither it nor `pocket-ic`. See the module docs to run it.
 #[cfg(all(test, feature = "e2e"))]
 mod e2e_handshake;
+#[cfg(all(test, feature = "e2e"))]
+mod e2e_shared_sessions;
 
 use std::path::{Path, PathBuf};
 
@@ -114,6 +192,11 @@ pub use body_limit::DEFAULT_MAX_REQUEST_BODY;
 /// importing everything from `imcp2` (the types are `imcp2-core`'s — one
 /// defining crate, so type identity is preserved).
 pub use imcp2_core::{ic_agent, Agent, IiInstance, SessionGauges, IC_URL};
+/// Sharing sessions across processes (see the crate docs): the engine one
+/// process holds, its configuration and keyring, and what it reports.
+pub use shared::{
+    KeysError, KidStatus, SealingKeys, SharedSessions, SharedSessionsConfig, SharedStatus,
+};
 
 /// Everything an [`McpServer`] is built from.
 pub struct McpConfig {
@@ -192,13 +275,31 @@ pub struct McpServer {
     /// Cancels the streamable-HTTP sessions and the session reaper on
     /// [`Self::shutdown`].
     ct: CancellationToken,
+    /// The engine this server shares its sessions through, and its hold on
+    /// it; `None` for a server built with [`Self::new`].
+    sharing: Option<Sharing>,
+}
+
+/// A server's part in sharing sessions: the process's engine, and the
+/// attachment that keeps its sync loop running for this server (released once,
+/// by [`McpServer::shutdown`], or when the last holder goes: the clones of the
+/// server, and the routers and reaper it built, whose store holds it too).
+#[derive(Clone)]
+struct Sharing {
+    sessions: SharedSessions,
+    attachment: shared::sessions::Attachment,
+    /// How redeems register, for the [`McpServer::sibling`]s to share.
+    registrar: shared::registrar::Registrar,
 }
 
 impl McpServer {
     /// Build the server, and with it what it keeps under
     /// [`McpConfig::state_dir`], which it takes as its own: the deploy
     /// directory is locked and cleared of what an earlier run left (see
-    /// [`deploy`]), and the client registrations are loaded.
+    /// [`deploy`]), and the client registrations are loaded. Its sessions live
+    /// in this process: connects, codes and tokens are held in memory, so a
+    /// client must come back to this process. For several interchangeable
+    /// processes, see [`Self::with_shared_sessions`].
     ///
     /// An error is a state directory another running server owns, one that
     /// cannot be written or whose path is not UTF-8, or an entry of
@@ -208,13 +309,58 @@ impl McpServer {
     /// the other's uploads and overwrite the other's client registrations —
     /// but a [`Self::sibling`] of the first.
     pub fn new(config: McpConfig) -> std::io::Result<Self> {
+        Self::build(config, None)
+    }
+
+    /// A server that shares its sessions with every other process attached to
+    /// the same session canister through `shared` (see the crate docs,
+    /// "Sharing sessions across processes"): any of them may serve any hop of
+    /// a sign-in and every request of a signed-in client.
+    ///
+    /// Synchronous, and fallible exactly as [`Self::new`] is; it makes no
+    /// canister call. The server attaches to `shared` under its namespace (its
+    /// II canister and issuer `{public_url}{mcp_path}`); a [`Self::sibling`]
+    /// attaches under its own, so two servers of one process (production and
+    /// beta II, say) share one engine but never each other's sessions.
+    /// [`Self::spawn_session_reaper`] also starts the engine's sync loop, and
+    /// [`Self::shutdown`] detaches the server; the loop stops when the last
+    /// attached server has. Until then the server stays attached for as long
+    /// as this handle, or any router or reaper it built, lives, so dropping
+    /// the handle once the routers are built is as safe as it is for
+    /// [`Self::new`].
+    pub fn with_shared_sessions(
+        config: McpConfig,
+        shared: &SharedSessions,
+    ) -> std::io::Result<Self> {
+        Self::build(config, Some((shared, shared::registrar::Registrar::Ii)))
+    }
+
+    /// [`Self::with_shared_sessions`] with another way to register a redeem's
+    /// session key: tests cannot produce the II-signed chains the real one
+    /// verifies.
+    #[cfg(test)]
+    pub(crate) fn with_shared_sessions_and_registrar(
+        config: McpConfig,
+        shared: &SharedSessions,
+        registrar: shared::registrar::Registrar,
+    ) -> std::io::Result<Self> {
+        Self::build(config, Some((shared, registrar)))
+    }
+
+    /// The one constructor behind [`Self::new`] and
+    /// [`Self::with_shared_sessions`], so the two cannot drift apart.
+    fn build(
+        config: McpConfig,
+        sharing: Option<(&SharedSessions, shared::registrar::Registrar)>,
+    ) -> std::io::Result<Self> {
         // Resolved once, so the lock and every write after it name the same
         // directory whatever the working directory becomes.
         let state_dir = std::path::absolute(&config.state_dir)?;
         let deploy = deploy::Deploys::new(&config.deploy, &state_dir)?;
         let public_url = normalize_public_url(&config.public_url);
         let mcp_path = normalize_mount_path(&config.mcp_path);
-        let identities = identities::Identities::new(config.instance, config.agent.clone());
+        let shared = sharing.as_ref().map(|(shared, _)| *shared);
+        let identities = Self::identities_for(config.instance, config.agent.clone(), shared);
         let store = auth::AuthStore::new(
             identities.clone(),
             SharedClients::load(&state_dir, deploy.owner()),
@@ -223,6 +369,13 @@ impl McpServer {
             config.require_resource,
             config.cimd_enabled,
         );
+        let (store, sharing) = match sharing {
+            Some((shared, registrar)) => {
+                let (store, sharing) = Self::attach_shared(store, &identities, shared, registrar);
+                (store, Some(sharing))
+            }
+            None => (store, None),
+        };
         Ok(Self {
             agent: config.agent,
             identities,
@@ -232,7 +385,49 @@ impl McpServer {
             deploy,
             max_request_body: DEFAULT_MAX_REQUEST_BODY,
             ct: CancellationToken::new(),
+            sharing,
         })
+    }
+
+    /// The session store of a server for `instance`. For a sharing server
+    /// (`shared`), the policy is fixed BEFORE the store is cloned (by the auth
+    /// store, the attachment and `mcp_router`), each clone keeping the policy
+    /// it was cloned with: a session this server does not hold is one to read
+    /// from the canister, never one to mint on the spot, and the cache is
+    /// bounded by the engine's configuration.
+    fn identities_for(
+        instance: IiInstance,
+        agent: Agent,
+        shared: Option<&SharedSessions>,
+    ) -> identities::Identities {
+        let identities = identities::Identities::new(instance, agent);
+        match shared {
+            Some(shared) => identities
+                .with_missing_session(identities::MissingSession::Refuse)
+                .with_session_cap(shared.adopted_cap()),
+            None => identities,
+        }
+    }
+
+    /// Attach a server's `store` (over `identities`) to `shared`, under the
+    /// namespace that binds every shared value (record keys, codes, tokens) to
+    /// its II and its issuer: the very issuer the store advertises, so the two
+    /// cannot disagree. The store holds the attachment too, so the routers and
+    /// the reaper (which hold the store) keep the server attached even if the
+    /// server's handle is dropped, as they keep a non-sharing server serving.
+    fn attach_shared(
+        store: auth::AuthStore,
+        identities: &identities::Identities,
+        shared: &SharedSessions,
+        registrar: shared::registrar::Registrar,
+    ) -> (auth::AuthStore, Sharing) {
+        let instance = identities.instance();
+        let ns = shared::keys::ns(instance.ii_canister.as_slice(), &store.issuer());
+        let attachment = shared.attach(ns, identities.clone(), instance.name);
+        let handle = auth::SharedHandle::new(shared.clone(), ns, registrar.clone())
+            .holding(attachment.clone());
+        let sharing = Sharing { sessions: shared.clone(), attachment, registrar };
+        (store.with_shared(handle), sharing)
     }
 
     /// Another instance of this server in the same process: a different
@@ -246,19 +441,33 @@ impl McpServer {
     /// instance's own, and so are its transport sessions, which
     /// [`Self::shutdown`] cancels; but `shutdown` also stops the deploy
     /// tools every sibling shares, so it is for stopping the process, not
-    /// for retiring one endpoint.
+    /// for retiring one endpoint. The sibling of a sharing server shares its
+    /// sessions through the same engine, under a namespace of its own (see
+    /// [`Self::with_shared_sessions`]).
     pub fn sibling(&self, instance: IiInstance, mcp_path: &str) -> Self {
         let mcp_path = normalize_mount_path(mcp_path);
-        let identities = identities::Identities::new(instance, self.agent.clone());
+        let shared = self.sharing.as_ref().map(|sharing| &sharing.sessions);
+        let identities = Self::identities_for(instance, self.agent.clone(), shared);
+        let store = self.store.for_instance(identities.clone(), mcp_path.clone());
+        let (store, sharing) = match &self.sharing {
+            Some(sharing) => {
+                let registrar = sharing.registrar.clone();
+                let (store, sharing) =
+                    Self::attach_shared(store, &identities, &sharing.sessions, registrar);
+                (store, Some(sharing))
+            }
+            None => (store, None),
+        };
         Self {
             agent: self.agent.clone(),
-            store: self.store.for_instance(identities.clone(), mcp_path.clone()),
+            store,
             identities,
             public_url: self.public_url.clone(),
             mcp_path,
             deploy: self.deploy.clone(),
             max_request_body: self.max_request_body,
             ct: CancellationToken::new(),
+            sharing,
         }
     }
 
@@ -358,7 +567,17 @@ impl McpServer {
         // (2xx) BEFORE authentication, and the 401's `WWW-Authenticate` (the
         // auth-discovery hint) is exposed cross-origin. `Authorization` must be
         // listed explicitly: the `*` wildcard for `Access-Control-Allow-Headers`
-        // does NOT cover it per the Fetch spec.
+        // does NOT cover it per the Fetch spec. A sharing server may also answer
+        // 503 with `Retry-After` (it cannot decide a token now), which is not a
+        // CORS-safelisted header either; a server that does not share never
+        // sends it, so its CORS headers stay exactly as they were.
+        let mut exposed = vec![
+            axum::http::header::WWW_AUTHENTICATE,
+            axum::http::HeaderName::from_static("mcp-session-id"),
+        ];
+        if self.sharing.is_some() {
+            exposed.push(axum::http::header::RETRY_AFTER);
+        }
         let mcp_cors = tower_http::cors::CorsLayer::new()
             .allow_origin(tower_http::cors::Any)
             .allow_methods([
@@ -374,10 +593,7 @@ impl McpServer {
                 axum::http::HeaderName::from_static("mcp-session-id"),
                 axum::http::HeaderName::from_static("last-event-id"),
             ])
-            .expose_headers([
-                axum::http::header::WWW_AUTHENTICATE,
-                axum::http::HeaderName::from_static("mcp-session-id"),
-            ]);
+            .expose_headers(exposed);
         // Layers run outermost-last: CORS, then the bearer gate, then the body
         // cap — so an unauthenticated request is refused on its headers without
         // its body being read, and an authenticated one is read only up to the
@@ -512,6 +728,11 @@ impl McpServer {
         // The deploy tools' own periodic work rides the same call, so that
         // they add nothing to what an embedder must run.
         self.deploy.spawn_sweeper();
+        // A sharing server also needs the engine's sync loop, which keeps the
+        // mirror of the canister current (idempotent: one loop per process).
+        if let Some(sharing) = &self.sharing {
+            sharing.sessions.ensure_started();
+        }
         let ids = self.identities.clone();
         let store = self.store.clone();
         let reap_ct = self.ct.child_token();
@@ -545,9 +766,20 @@ impl McpServer {
         self.identities.session_gauges().await
     }
 
-    /// Cancel the MCP transport's live sessions and the session reaper; call
-    /// AFTER draining in-flight requests on graceful shutdown (cancelling
-    /// first would cut the very requests the drain is waiting on).
+    /// Where the engine this server shares its sessions through stands with
+    /// the session canister ([`SharedSessions::status`]), for a `/version`-style
+    /// probe; `None` for a server built with [`Self::new`]. Holds nothing
+    /// secret.
+    pub fn shared_status(&self) -> Option<SharedStatus> {
+        self.sharing.as_ref().map(|sharing| sharing.sessions.status())
+    }
+
+    /// Cancel the MCP transport's live sessions and the session reaper, and
+    /// detach a sharing server from its engine (whose sync loop stops once no
+    /// server is attached); call AFTER draining in-flight requests on graceful
+    /// shutdown (cancelling first would cut the very requests the drain is
+    /// waiting on). A sharing deployment then sends its pending activity
+    /// reports with [`SharedSessions::flush`].
     ///
     /// This also stops the deploys that are
     /// running and the deploy sweeper ([`deploy::Deploys::stop`]), on every
@@ -558,6 +790,9 @@ impl McpServer {
     pub fn shutdown(&self) {
         self.deploy.stop();
         self.ct.cancel();
+        if let Some(sharing) = &self.sharing {
+            sharing.attachment.release();
+        }
     }
 
     /// Hosts allowed in the `Host` header by rmcp's DNS-rebinding protection:
@@ -860,6 +1095,282 @@ mod lib_tests {
         // The directory is free once every instance over it has gone.
         drop((prod, beta));
         again("/mcp").unwrap();
+    }
+
+    /// A server built without sharing reports no shared status, and its MCP
+    /// endpoint exposes exactly the headers it always did.
+    #[tokio::test]
+    async fn a_server_that_does_not_share_has_no_shared_status() {
+        use axum::body::Body;
+        use axum::http::{header, Request};
+        use tower::ServiceExt;
+
+        let (_dir, server) = server();
+        assert!(server.shared_status().is_none());
+        assert!(server.sharing.is_none());
+        let request = Request::post("/")
+            .header(header::HOST, "mcp.example.com")
+            .header(header::ORIGIN, "https://chatgpt.com")
+            .body(Body::empty())
+            .unwrap();
+        let resp = server.mcp_router().oneshot(request).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            resp.headers()[header::ACCESS_CONTROL_EXPOSE_HEADERS],
+            "www-authenticate,mcp-session-id"
+        );
+    }
+
+    /// A sharing server: its session cache refuses sessions it does not hold
+    /// (fixed before any clone), it attaches to the engine under the namespace
+    /// of its II and issuer, a whole sign-in runs through its router on sealed
+    /// values, its reaper starts the engine's loop and its shutdown detaches
+    /// it, which stops the loop once no server is left.
+    #[tokio::test]
+    async fn a_sharing_server_is_wired_to_its_engine() {
+        use std::sync::Arc;
+
+        use axum::body::Body;
+        use axum::http::{header, Request, StatusCode};
+        use tower::ServiceExt;
+
+        use crate::shared::registrar::{Registrar, StubRegistrar};
+        use crate::shared::test_support::{test_agent, ClusterSpec, Pacing, TestCluster, ISSUER};
+
+        let cluster = TestCluster::with_spec(ClusterSpec {
+            pacing: Pacing::Manual,
+            ..ClusterSpec::default()
+        });
+        cluster.start().await;
+        let node = cluster.node(0);
+        let stub = Arc::new(StubRegistrar::new(Arc::new(cluster.clock.clone())));
+        let dir = tempfile::tempdir().unwrap();
+        let config = McpConfig {
+            agent: test_agent(),
+            instance: node.ids.instance().clone(),
+            // Normalized as for any server: the issuer is still `ISSUER`.
+            public_url: "HTTPS://mcp.shared.test/".into(),
+            mcp_path: "mcp/".into(),
+            state_dir: dir.path().to_path_buf(),
+            require_resource: true,
+            cimd_enabled: false,
+            deploy: Default::default(),
+        };
+        let server = McpServer::with_shared_sessions_and_registrar(
+            config,
+            &node.shared,
+            Registrar::Stub(stub.clone()),
+        )
+        .unwrap();
+
+        // `Refuse`: recording a grant for an unknown session creates nothing.
+        server.identities.set_grant_expiration("sess-probe", u64::MAX).await;
+        assert!(server.identities.grant_expiration_ns("sess-probe").await.is_none());
+        let status = server.shared_status().expect("a sharing server reports its engine");
+        assert!(status.instances.iter().any(|label| label == "test"), "{:?}", status.instances);
+
+        // A sibling (another II at another path) joins the same engine under
+        // its own label and namespace, its cache refusing as the first's does.
+        let beta = IiInstance {
+            name: "test-beta",
+            ii_url: "https://beta.ii.test".into(),
+            ii_canister: candid::Principal::from_slice(&[9; 10]),
+        };
+        let sibling = server.sibling(beta, "/mcp-beta");
+        sibling.identities.set_grant_expiration("sess-probe", u64::MAX).await;
+        assert!(sibling.identities.grant_expiration_ns("sess-probe").await.is_none());
+        let status = server.shared_status().unwrap();
+        assert!(
+            status.instances.iter().any(|label| label == "test-beta"),
+            "{:?}",
+            status.instances
+        );
+        // Its namespace is derived from its own II and issuer.
+        assert_ne!(server.store.issuer(), sibling.store.issuer());
+        sibling.shutdown();
+        assert!(!server.shared_status().unwrap().instances.iter().any(|l| l == "test-beta"));
+
+        // A sign-in through the router.
+        let app = server.mcp_router();
+        let send = |request: Request<Body>| app.clone().oneshot(request);
+        let read = |resp: axum::response::Response| async move {
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default()
+        };
+        let param = |url: &str, name: &str| {
+            let (_, params) = url.split_once(['?', '#']).unwrap();
+            url::form_urlencoded::parse(params.as_bytes())
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.into_owned())
+                .unwrap()
+        };
+        let redirect = "https://claude.ai/api/mcp/auth_callback";
+        let client_id = crate::shared::dcr::encode_client_id(&[redirect.into()]).unwrap();
+        let verifier = "the-pkce-verifier-of-the-router-test-0123456789";
+        let authorize = format!(
+            "/oauth/authorize?response_type=code&client_id={}&redirect_uri={}&state=xyz\
+             &code_challenge={}&code_challenge_method=S256&resource={}",
+            urlencoding::encode(&client_id),
+            urlencoding::encode(redirect),
+            {
+                use base64::Engine as _;
+                use sha2::Digest as _;
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .encode(sha2::Sha256::digest(verifier.as_bytes()))
+            },
+            urlencoding::encode(ISSUER),
+        );
+        let resp = send(Request::get(authorize).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FOUND);
+        let location = resp.headers()[header::LOCATION].to_str().unwrap().to_string();
+        let set_cookie = resp.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(set_cookie.contains("; Path=/mcp/oauth;"), "{set_cookie}");
+        let cookie = set_cookie.split(';').next().unwrap().to_string();
+        let state = param(&location, "state");
+
+        let body = serde_json::json!({
+            "state": state,
+            "delegation": r#"{"delegations":[{"delegation":{"pubkey":"0102","expiration":"ffff"},"signature":"03"}],"publicKey":"010203"}"#,
+        });
+        let redeem = Request::post("/oauth/connect/redeem")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::COOKIE, cookie)
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = send(redeem).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let code = param(read(resp).await["redirect"].as_str().unwrap(), "code");
+
+        let form = format!(
+            "grant_type=authorization_code&code={}&client_id={}&code_verifier={verifier}\
+             &resource={}",
+            urlencoding::encode(&code),
+            urlencoding::encode(&client_id),
+            urlencoding::encode(ISSUER),
+        );
+        let token = Request::post("/oauth/token")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(form))
+            .unwrap();
+        let resp = send(token).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let token = read(resp).await["access_token"].as_str().unwrap().to_string();
+        assert!(server.identities.grant_expiration_ns(&state).await.is_some(), "opened");
+
+        // The gate lets the token through to the MCP endpoint (whatever that
+        // makes of an empty request), and turns a garbage one away.
+        let mcp = |bearer: &str| {
+            Request::post("/")
+                .header(header::HOST, "mcp.shared.test")
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let resp = send(mcp(&token)).await.unwrap();
+        assert!(
+            ![StatusCode::UNAUTHORIZED, StatusCode::SERVICE_UNAVAILABLE].contains(&resp.status()),
+            "{}",
+            resp.status()
+        );
+        let resp = send(mcp("imcp2_at1.AAAA")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        // The namespace is the one of its II and issuer: a token another node
+        // of the deployment issued (the cluster's node, same II and issuer) is
+        // honoured here.
+        let granted =
+            crate::shared::test_support::grant(node, std::time::Duration::from_secs(3_600)).await;
+        let opened = node.shared.open_record(&granted.key, &granted.record.sealed).unwrap();
+        let elsewhere =
+            node.shared.seal_access_token(&node.ns, &opened, granted.token.consumed_at_s).unwrap();
+        let resp = send(mcp(&elsewhere)).await.unwrap();
+        assert!(
+            ![StatusCode::UNAUTHORIZED, StatusCode::SERVICE_UNAVAILABLE].contains(&resp.status()),
+            "{}",
+            resp.status()
+        );
+        // Cross-origin, a sharing server also exposes its 503's `Retry-After`.
+        let mut cors = mcp("imcp2_at1.AAAA");
+        cors.headers_mut().insert(header::ORIGIN, "https://chatgpt.com".parse().unwrap());
+        let resp = send(cors).await.unwrap();
+        assert_eq!(
+            resp.headers()[header::ACCESS_CONTROL_EXPOSE_HEADERS],
+            "www-authenticate,mcp-session-id,retry-after"
+        );
+
+        // Lifecycle: the reaper starts the loop; the last server's shutdown
+        // stops it.
+        node.attachment.release();
+        server.spawn_session_reaper();
+        assert!(node.shared.is_running());
+        server.shutdown();
+        assert!(node.shared.stopped_within(std::time::Duration::from_secs(10)).await);
+        assert!(server.shared_status().unwrap().instances.is_empty());
+    }
+
+    /// A sharing server stays attached to its engine, the sync loop that keeps
+    /// the mirror current running, for as long as anything it built can still
+    /// serve its requests. Dropping the `McpServer` handle once the routers
+    /// are built is fine for a server that does not share (its reaper and
+    /// routers live on), so it must not silently stop the loop of one that
+    /// does. The last holder going detaches the server.
+    #[tokio::test]
+    async fn a_sharing_server_stays_attached_while_its_routers_serve() {
+        use std::sync::Arc;
+
+        use crate::shared::registrar::{Registrar, StubRegistrar};
+        use crate::shared::test_support::{test_agent, ClusterSpec, Pacing, TestCluster};
+
+        let cluster = TestCluster::with_spec(ClusterSpec {
+            pacing: Pacing::Manual,
+            ..ClusterSpec::default()
+        });
+        cluster.start().await;
+        let node = cluster.node(0);
+        // Only the servers below hold the engine.
+        node.attachment.release();
+        let stub = Arc::new(StubRegistrar::new(Arc::new(cluster.clock.clone())));
+        let (dir_first, dir_second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let server = |dir: &std::path::Path| {
+            let config = McpConfig {
+                agent: test_agent(),
+                instance: node.ids.instance().clone(),
+                public_url: "https://mcp.shared.test".into(),
+                mcp_path: "/mcp".into(),
+                state_dir: dir.to_path_buf(),
+                require_resource: true,
+                cimd_enabled: false,
+                deploy: Default::default(),
+            };
+            McpServer::with_shared_sessions_and_registrar(
+                config,
+                &node.shared,
+                Registrar::Stub(stub.clone()),
+            )
+            .unwrap()
+        };
+        let attached = || node.shared.status().instances.len();
+
+        // The reaper starts the loop, the router is built, the handle goes.
+        let first = server(dir_first.path());
+        first.spawn_session_reaper();
+        let app = first.mcp_router();
+        drop(first);
+        assert!(node.shared.is_running(), "the router still serves the server");
+        assert_eq!(attached(), 1);
+        // So does its reaper, until a shutdown.
+        drop(app);
+        assert!(node.shared.is_running());
+        assert_eq!(attached(), 1);
+
+        // A server whose last holder is one of its routers: attached while
+        // the router lives, detached when it goes.
+        let second = server(dir_second.path());
+        let well_known = second.well_known_router();
+        drop(second);
+        assert_eq!(attached(), 2);
+        drop(well_known);
+        assert_eq!(attached(), 1, "the last holder of the second server detached it");
+        assert!(node.shared.is_running(), "the first server is still attached");
     }
 
     /// `public_url` canonicalizes to a clean origin regardless of the shape the

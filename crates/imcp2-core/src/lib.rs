@@ -59,7 +59,10 @@ pub use calls::guard_candid_text;
 /// callers construct the injected agent from the exact `ic-agent` version this
 /// crate links.
 pub use ic_agent::{self, Agent};
-pub use identities::{IiInstance, SessionGauges};
+pub use identities::{
+    ed25519_pubkey_b64, read_only_from_permissions, AtCapacity, GrantedSession, IiInstance,
+    MissingSession, SessionGauges, SessionOrigin, VerifiedRegistration,
+};
 pub use tools::{IcCanisterTools, IcTools, SessionResolver, DEPLOYS_ELSEWHERE};
 
 /// A sensible default IC API boundary node (the public mainnet endpoint) for

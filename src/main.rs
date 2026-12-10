@@ -27,12 +27,155 @@
 //!
 //! Also serves `/robots.txt` (keeping crawlers off the machine surface) and
 //! `/favicon.svg` (the tab icon the connect screens link).
+//!
+//! **Shared sessions.** With `$IMCP2_SHARED_CANISTER_ID` set, every served
+//! instance shares its sign-ins with the other processes of the deployment
+//! through that session canister (see the library's "Sharing sessions across
+//! processes"), so a load balancer need not be sticky. The settings, the node
+//! identity and the keyring are read in [`shared_setup`]; the process then also
+//! serves `GET /ready/shared` (for the load balancer's choice of MCP upstreams
+//! only) and reports the engine in `/version`'s `shared` block. Unset or empty,
+//! the binary behaves exactly as without the feature: no `/ready/shared` (404)
+//! and no `shared` key in `/version`.
+//!
+//! Commands: `imcp2` serves; `imcp2 shared-config-check` runs the checks a
+//! start makes on the shared-sessions configuration and its files, then stops
+//! (a deploy runs it before restarting onto them); `imcp2 shared-key-check`
+//! prints the key checks an operator publishes in the canister; `imcp2 --help`
+//! describes them and the environment.
+
+mod shared_setup;
 
 use axum::{routing::get, Json, Router};
 use imcp2::{
-    auth_callbacks_router, ii_app_metadata_router, Agent, IiInstance, McpConfig, McpServer, IC_URL,
+    auth_callbacks_router, ii_app_metadata_router, Agent, IiInstance, McpConfig, McpServer,
+    SharedSessions, IC_URL,
 };
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+
+/// What `imcp2 --help` prints.
+const HELP: &str = concat!(
+    "imcp2 ",
+    env!("CARGO_PKG_VERSION"),
+    ": the MCP server that bridges an LLM to the Internet Computer,
+with sign-in through Internet Identity.
+
+Usage:
+  imcp2                       serve, configured by the environment below
+  imcp2 shared-config-check   check the shared-sessions configuration as a start would, then stop
+  imcp2 shared-key-check      print the key checks of the shared-sessions keyring
+  imcp2 --help                print this help
+
+Environment:
+  PORT                         bind port (default 8000)
+  PUBLIC_URL                   public base URL (default http://localhost:8000)
+  IMCP2_STATE_DIR              directory of the operational files (default: the current one)
+  MCP_SERVE_BETA               1/true/yes/on: also serve /mcp-beta (beta Internet Identity)
+  MCP_SERVE_METRICS            1/true/yes/on: serve /metrics (never on the public internet)
+  MCP_MAX_REQUEST_BODY         the most an MCP request body may hold, in bytes (default 4 MiB)
+  OAUTH_REQUIRE_RESOURCE       0/false/no/off: tolerate a missing RFC 8707 resource
+  OAUTH_CIMD_ENABLED           0/false/no/off: no Client ID Metadata Documents
+  OAUTH_ALLOWED_REDIRECT_PREFIXES  more https://host/path redirect prefixes clients may register
+  OPENAI_APPS_CHALLENGE_TOKEN  serve this token at /.well-known/openai-apps-challenge
+  II_URL_PROD, II_CANISTER_ID_PROD  the Internet Identity of /mcp
+                               (default https://id.ai, rdmx6-jaaaa-aaaaa-aaadq-cai)
+  II_URL, II_CANISTER_ID       the Internet Identity of /mcp-beta
+                               (default https://beta.id.ai, fgte5-ciaaa-aaaad-aaatq-cai)
+  IC_DASHBOARD_API             the IC dashboard API that names canisters
+                               (default https://ic-api.internetcomputer.org)
+  RUST_LOG                     log filter (default info)
+
+Deploy tools:
+  MCP_DEPLOY_MAX_CONCURRENT              deploys at once, one per session (default 2)
+  MCP_DEPLOY_MAX_UPLOAD_BYTES            the largest bundle archive (default 64 MiB)
+  MCP_DEPLOY_MAX_EXTRACTED_BYTES         the most a bundle may extract to (default 128 MiB)
+  MCP_DEPLOY_MAX_STORED_BYTES            extracted bundles held in all
+                                         (default: one per deploy at once, and one more)
+  MCP_DEPLOY_ALLOWED_PLUGINS             sync plugins to run besides the known ones
+  MCP_DEPLOY_PLUGIN_MAX_MEMORY_BYTES     each sync plugin run's memory (default 4 GiB)
+  MCP_DEPLOY_PLUGIN_MAX_COMPUTE_SECS     each sync plugin run's compute time (default 60)
+  MCP_DEPLOY_PLUGIN_MAX_WALL_CLOCK_SECS  each sync plugin run's wall-clock time (default none)
+
+Shared sessions (several imcp2 processes behind a load balancer that is not sticky):
+  IMCP2_SHARED_CANISTER_ID        the session canister; unset or empty: no sharing
+  IMCP2_SHARED_IDENTITY_PEM_FILE  this node's identity, an unencrypted PEM: secp256k1
+                                  (EC PRIVATE KEY or PKCS#8) or Ed25519 (PKCS#8); required
+  IMCP2_SHARED_KEYS_FILE          the keyring file, `kid:base64` entries (preferred)
+  IMCP2_SHARED_KEYS               the keyring inline; set exactly one of the two
+  IMCP2_SHARED_IC_URL             the IC API endpoint (default https://icp-api.io)
+  IMCP2_SHARED_FETCH_ROOT_KEY     1/true/yes/on: trust the root key the endpoint reports;
+                                  local and test networks only, refused for mainnet (default off)
+  IMCP2_SHARED_MIRROR_CAP         records mirrored, all namespaces (default 500000; 1000..=5000000)
+  IMCP2_SHARED_ADOPTED_CAP        sessions each server keeps opened (default 50000; 100..=500000)
+  IMCP2_SHARED_POLL_MS            change-feed poll interval in ms (default 1000; 100..=30000)
+  With sharing on, GET /ready/shared answers 200 or 503 (for choosing MCP upstreams only),
+  and /version has a \"shared\" block.
+
+shared-config-check runs exactly the checks a start runs on the IMCP2_SHARED_* variables
+before it binds, reading the keyring and the identity PEM, then stops: no network call. It
+prints the canister id, this node's principal and the keyring's kids and fingerprints, and
+exits 0; a configuration a start would refuse exits 1 with the same `Error:` line (it names
+the variable, never a key). With sharing off it says so and exits 0. Run it after changing
+the configuration or its files, and before restarting onto them.
+
+shared-key-check reads only the keyring (IMCP2_SHARED_KEYS_FILE or IMCP2_SHARED_KEYS), makes
+no network call, and prints one line per kid, in keyring order, that is admin_set_key_check's
+whole Candid argument:
+  (record { kid = 2 : nat8; check = blob \"\\79\\fb...\" }) /* fingerprint 79fb9575ed18e1c5 */
+Publish it with: icp canister call <canister> admin_set_key_check '<line>' -n ic
+To replace a kid's different check, add `; replace = opt true` inside the record.
+"
+);
+
+/// What the command line asks for.
+#[derive(Debug, PartialEq, Eq)]
+enum Command {
+    /// No argument: serve.
+    Serve,
+    /// `shared-config-check`.
+    SharedConfigCheck,
+    /// `shared-key-check`.
+    SharedKeyCheck,
+    /// `--help`, `-h`, `help`, or either after a subcommand.
+    Help,
+}
+
+/// The command `args` (without the program name) ask for, or why they are not
+/// one. Anything unknown is refused rather than ignored: before the
+/// subcommand, the binary took no argument at all, so nothing passes any.
+fn parse_command<I>(args: I) -> Result<Command, String>
+where
+    I: IntoIterator<Item = std::ffi::OsString>,
+{
+    let args: Vec<std::ffi::OsString> = args.into_iter().collect();
+    let words: Vec<Option<&str>> = args.iter().map(|a| a.to_str()).collect();
+    match words.as_slice() {
+        [] => Ok(Command::Serve),
+        [Some("shared-config-check")] => Ok(Command::SharedConfigCheck),
+        [Some("shared-key-check")] => Ok(Command::SharedKeyCheck),
+        [Some("-h" | "--help" | "help")]
+        | [Some("shared-config-check" | "shared-key-check"), Some("-h" | "--help")] => {
+            Ok(Command::Help)
+        }
+        // An argument could only be a path or a setting the check would then
+        // read in place of the environment serving reads, and checking other
+        // inputs than a start's is what the command exists to rule out.
+        [Some("shared-config-check"), ..] => {
+            Err("shared-config-check takes no argument: it reads the IMCP2_SHARED_* variables \
+                 and the files they name, as serving does"
+                .into())
+        }
+        [Some("shared-key-check"), ..] => {
+            Err("shared-key-check takes no argument: it reads the keyring from \
+                 IMCP2_SHARED_KEYS_FILE or IMCP2_SHARED_KEYS"
+                .into())
+        }
+        [_, ..] => Err(format!(
+            "unknown argument `{}`",
+            args.first().map(|a| a.to_string_lossy()).unwrap_or_default()
+        )),
+    }
+}
 
 /// Bind address. Honours `$PORT` (set by most PaaS), defaulting to 8000.
 fn bind_address() -> String {
@@ -415,6 +558,7 @@ const ROBOTS_TXT: &str = "User-agent: *\n\
     Disallow: /mcp\n\
     Disallow: /mcp-beta\n\
     Disallow: /version\n\
+    Disallow: /ready/\n\
     Disallow: /status/\n\
     Disallow: /.well-known/\n";
 
@@ -473,8 +617,7 @@ fn openai_apps_challenge_router(token: Option<String>) -> Router {
     )
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     // When this process started — i.e. when the deployment last (re)started.
     // Read as the very first statement of main so it means what `/version` and
     // `imcp2_process_start_time_seconds` say it means.
@@ -483,6 +626,34 @@ async fn main() -> anyhow::Result<()> {
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
+    match parse_command(std::env::args_os().skip(1)) {
+        Ok(Command::Serve) => tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?
+            .block_on(serve(started_at)),
+        // No runtime: the check reads the environment and two files, and stops.
+        Ok(Command::SharedConfigCheck) => shared_setup::shared_config_check(
+            &shared_setup::process_env,
+            &mut std::io::stdout().lock(),
+        ),
+        Ok(Command::SharedKeyCheck) => shared_setup::shared_key_check(
+            &shared_setup::process_env,
+            &mut std::io::stdout().lock(),
+        ),
+        Ok(Command::Help) => {
+            print!("{HELP}");
+            Ok(())
+        }
+        Err(problem) => {
+            eprintln!("imcp2: {problem}; see `imcp2 --help`");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// Serve until asked to stop, then drain. Every configuration error surfaces
+/// here, before the listener binds.
+async fn serve(started_at: u64) -> anyhow::Result<()> {
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -490,6 +661,27 @@ async fn main() -> anyhow::Result<()> {
         )
         .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
         .init();
+
+    // Shared sessions: read and check every setting first, so a configuration
+    // that cannot work stops the process before anything else is set up.
+    // Nothing here calls the canister (an unreachable one leaves the node
+    // running, not ready), but the keyring and the node identity are read now.
+    // `imcp2 shared-config-check` runs this same `load_config` and stops, which
+    // is how a deploy learns, before restarting, that this step will pass.
+    let shared = match shared_setup::load_config(&shared_setup::process_env)? {
+        Some(config) => Some(shared_setup::build_engine(config).await?),
+        None => {
+            let ignored = shared_setup::ignored_vars(&shared_setup::process_env);
+            if !ignored.is_empty() {
+                tracing::warn!(
+                    ignored = ?ignored,
+                    "IMCP2_SHARED_CANISTER_ID is unset, so shared sessions are off and these \
+                     settings are ignored"
+                );
+            }
+            None
+        }
+    };
 
     // The boundary-node agent is built HERE (the deployment owns this choice)
     // and injected; a host embedding the library would pass its own instead.
@@ -506,11 +698,19 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("OAUTH_CIMD_ENABLED is off: Client ID Metadata Documents are disabled");
     }
 
+    // The production instance is built on the one shared-sessions engine when
+    // sharing is on, alone otherwise; its sibling follows it onto the same
+    // engine, in a namespace of its own (the engine's mirror spans both).
+    let build = |config: McpConfig| match &shared {
+        Some(shared) => McpServer::with_shared_sessions(config, shared),
+        None => McpServer::new(config),
+    };
+
     // Production Internet Identity at `/mcp`: always served, and the origin's
     // default instance (it answers the plain-root discovery probes). It is
     // built over the directory all operational files live in, with the
     // deploy tools on: making it clears what the run before left behind.
-    let prod = McpServer::new(McpConfig {
+    let prod = build(McpConfig {
         agent,
         instance: IiInstance::prod().map_err(anyhow::Error::msg)?,
         public_url: public_url.clone(),
@@ -538,11 +738,6 @@ async fn main() -> anyhow::Result<()> {
         None
     };
 
-    // Handles for the /version live-session gauges (Arc-backed, so cloning
-    // shares the same session maps the tools mutate). Beta is `Option`: the
-    // gauge reports zero for it when the staging instance isn't served.
-    let (ver_prod, ver_beta) = (prod.clone(), beta.clone());
-
     // Every served instance, in one list — the metrics constructor and the
     // origin-global auth-callback allow-list both want it.
     let servers: Vec<&McpServer> = std::iter::once(&prod).chain(beta.as_ref()).collect();
@@ -560,89 +755,19 @@ async fn main() -> anyhow::Result<()> {
         &servers,
     )?;
     imcp2::metrics::register_process_collector(&registry)?;
-
-    // Which II each served mount hands off to. Built once (fixed for the process)
-    // and cloned per request. This is the only way an external monitor can learn
-    // the pairing: neither the mount path nor the origin implies it —
-    // `mcp.internetcomputer.org` pairs with `id.ai`, not with
-    // `internetcomputer.org` — and `II_URL`/`II_URL_PROD` can move the origins at
-    // runtime, so reporting the resolved value beats any list a monitor hardcodes.
-    // Only served instances are listed, so `/mcp-beta` appears iff $MCP_SERVE_BETA
-    // put it on the router.
-    let instances = serde_json::Value::Array(
-        std::iter::once(&prod)
-            .chain(beta.as_ref())
-            .map(|s| {
-                let i = s.instance();
-                serde_json::json!({
-                    "name": i.name,
-                    "mcp_path": s.mcp_path(),
-                    "ii_origin": i.ii_url,
-                    "ii_canister": i.ii_canister.to_text(),
-                })
-            })
-            .collect(),
-    );
+    // The engine's `imcp2_shared_*` series, once for the process (not per
+    // instance: one engine serves them all).
+    if let Some(shared) = &shared {
+        shared.register_metrics(&registry)?;
+    }
 
     let mut app = Router::new()
         // The old landing-site paths: permanent redirects to their one home.
         .merge(landing_redirects_router())
-        // Unauthenticated build/version probe so operators and the status
-        // dashboard can confirm exactly which deployment is live: the running
-        // commit (baked in at build time via GIT_SHA), the build time
-        // (BUILD_TIME), and when this process started (= last redeployment).
-        // Timestamps are Unix epoch seconds (or null when unknown).
-        .route(
-            "/version",
-            get(move || {
-                // Clone the Arc-backed handles per request so the handler stays
-                // `Fn` (reusable across requests) while the async body owns them.
-                let ver_prod = ver_prod.clone();
-                let ver_beta = ver_beta.clone();
-                let instances = instances.clone();
-                async move {
-                    // Per-instance session gauges, each from one lock + iteration
-                    // of the session map:
-                    // - live_sessions: authenticated sessions whose II grant has
-                    //   not yet expired. Tracks the grant lifecycle — an idle
-                    //   session still counts; only expiry removes it, or II
-                    //   reporting the grant gone (replaced by a newer
-                    //   connection, or revoked), checked every 10 minutes.
-                    // - active_sessions: the subset also seen requesting within the
-                    //   activity window (~15 min) — a ballpark of who is working
-                    //   right now, for timing a low-disruption redeploy.
-                    // Beta reports zero when the staging instance isn't served.
-                    let prod = ver_prod.session_gauges().await;
-                    let beta = match &ver_beta {
-                        Some(b) => Some(b.session_gauges().await),
-                        None => None,
-                    };
-                    let (beta_live, beta_active) =
-                        beta.map(|g| (g.live, g.active)).unwrap_or((0, 0));
-                    Json(serde_json::json!({
-                        "version": env!("CARGO_PKG_VERSION"),
-                        "commit": option_env!("GIT_SHA").unwrap_or("unknown"),
-                        "built_at": option_env!("BUILD_TIME").and_then(|s| s.parse::<u64>().ok()),
-                        "started_at": started_at,
-                        // The II instances this origin actually serves: mount path,
-                        // the II origin that mount hands off to, and that II's
-                        // canister id. A status monitor needs this to probe the
-                        // right II — the pairing is not derivable from the origin.
-                        "instances": instances,
-                        // Per-instance count of live sessions: authenticated
-                        // sessions with a non-expired II grant. A session counts
-                        // from grant redemption until its grant expires, idle or
-                        // not, or until II reports the grant gone.
-                        "live_sessions": { "prod": prod.live, "beta": beta_live },
-                        // Per-instance count of active sessions: the subset of live
-                        // sessions that also made a request within the ~15-min
-                        // activity window. Use this (not live_sessions) to time a
-                        // redeploy for minimal disruption.
-                        "active_sessions": { "prod": prod.active, "beta": beta_active },
-                    }))
-                }
-            }),
-        )
+        // Unauthenticated build/version probe (see `version_router`).
+        .merge(version_router(prod.clone(), beta.clone(), shared.clone(), started_at))
+        // `GET /ready/shared`, only when sharing is on (404 otherwise).
+        .merge(shared_setup::ready_router(shared.clone()))
         // `nest_service`, not `nest`: it also forwards the bare trailing-slash
         // form (`/mcp/`), which axum's `nest` never routes into the nested router.
         .nest_service(prod.mcp_path(), prod.mcp_router())
@@ -723,6 +848,12 @@ async fn main() -> anyhow::Result<()> {
     // canister the call created — and if its client has gone, no connection
     // holds the drain open for it. So once the drain is done the deploys are
     // waited for too, for a bounded time, before anything is cancelled.
+    //
+    // With sharing on, the pending activity reports go to the canister at the
+    // same time, bounded so a canister that does not answer cannot hold the
+    // stop past systemd's TimeoutStopSec (they only keep sessions from an idle
+    // purge). Side by side, the two waits fit inside it; one after the other
+    // they might not.
     let stopping = {
         let deploys = deploys.clone();
         async move {
@@ -731,15 +862,129 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     let serve_result = axum::serve(listener, app).with_graceful_shutdown(stopping).await;
-    if !deploys.stopped().await {
+    let flush = async {
+        let Some(shared) = &shared else { return };
+        if tokio::time::timeout(SHARED_FLUSH_TIMEOUT, shared.flush()).await.is_err() {
+            tracing::warn!(
+                "the shared-session activity reports were not sent within {SHARED_FLUSH_TIMEOUT:?}; \
+                 dropped"
+            );
+        }
+    };
+    let (deploys_ended, ()) = tokio::join!(deploys.stopped(), flush);
+    if !deploys_ended {
         tracing::warn!("a deploy had not ended when the server stopped waiting for it");
     }
+    // Detaching the servers stops the engine's sync loop.
     prod.shutdown();
     if let Some(beta) = &beta {
         beta.shutdown();
     }
     serve_result?;
     Ok(())
+}
+
+/// How long the shutdown waits for the shared-session activity reports.
+const SHARED_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `GET /version`: an unauthenticated build/version probe so operators and the
+/// status dashboard can confirm exactly which deployment is live: the running
+/// commit (baked in at build time via GIT_SHA), the build time (BUILD_TIME),
+/// and when this process started (= last redeployment). Timestamps are Unix
+/// epoch seconds (or null when unknown).
+///
+/// With sharing on it also carries `shared`, the engine's
+/// [`imcp2::SharedStatus`]: where this node stands with the session canister.
+/// With sharing off the key is absent, so the document is exactly what it was
+/// before the feature.
+fn version_router(
+    prod: McpServer,
+    beta: Option<McpServer>,
+    shared: Option<SharedSessions>,
+    started_at: u64,
+) -> Router {
+    // Which II each served mount hands off to. Built once (fixed for the process)
+    // and cloned per request. This is the only way an external monitor can learn
+    // the pairing: neither the mount path nor the origin implies it —
+    // `mcp.internetcomputer.org` pairs with `id.ai`, not with
+    // `internetcomputer.org` — and `II_URL`/`II_URL_PROD` can move the origins at
+    // runtime, so reporting the resolved value beats any list a monitor hardcodes.
+    // Only served instances are listed, so `/mcp-beta` appears iff $MCP_SERVE_BETA
+    // put it on the router.
+    let instances = serde_json::Value::Array(
+        std::iter::once(&prod)
+            .chain(beta.as_ref())
+            .map(|s| {
+                let i = s.instance();
+                serde_json::json!({
+                    "name": i.name,
+                    "mcp_path": s.mcp_path(),
+                    "ii_origin": i.ii_url,
+                    "ii_canister": i.ii_canister.to_text(),
+                })
+            })
+            .collect(),
+    );
+    Router::new().route(
+        "/version",
+        get(move || {
+            // Clone the Arc-backed handles per request so the handler stays
+            // `Fn` (reusable across requests) while the async body owns them.
+            let (prod, beta, shared) = (prod.clone(), beta.clone(), shared.clone());
+            let instances = instances.clone();
+            async move {
+                // Per-instance session gauges, each from one lock + iteration
+                // of the session map:
+                // - live_sessions: authenticated sessions whose II grant has
+                //   not yet expired. Tracks the grant lifecycle — an idle
+                //   session still counts; only expiry removes it, or II
+                //   reporting the grant gone (replaced by a newer
+                //   connection, or revoked), checked every 10 minutes.
+                // - active_sessions: the subset also seen requesting within the
+                //   activity window (~15 min) — a ballpark of who is working
+                //   right now, for timing a low-disruption redeploy.
+                // Beta reports zero when the staging instance isn't served.
+                // With sharing on, both count the sessions open on THIS node.
+                let prod = prod.session_gauges().await;
+                let beta = match &beta {
+                    Some(b) => Some(b.session_gauges().await),
+                    None => None,
+                };
+                let (beta_live, beta_active) = beta.map(|g| (g.live, g.active)).unwrap_or((0, 0));
+                let mut body = serde_json::json!({
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "commit": option_env!("GIT_SHA").unwrap_or("unknown"),
+                    "built_at": option_env!("BUILD_TIME").and_then(|s| s.parse::<u64>().ok()),
+                    "started_at": started_at,
+                    // The II instances this origin actually serves: mount path,
+                    // the II origin that mount hands off to, and that II's
+                    // canister id. A status monitor needs this to probe the
+                    // right II — the pairing is not derivable from the origin.
+                    "instances": instances,
+                    // Per-instance count of live sessions: authenticated
+                    // sessions with a non-expired II grant. A session counts
+                    // from grant redemption until its grant expires, idle or
+                    // not, or until II reports the grant gone.
+                    "live_sessions": { "prod": prod.live, "beta": beta_live },
+                    // Per-instance count of active sessions: the subset of live
+                    // sessions that also made a request within the ~15-min
+                    // activity window. Use this (not live_sessions) to time a
+                    // redeploy for minimal disruption.
+                    "active_sessions": { "prod": prod.active, "beta": beta_active },
+                });
+                if let (Some(shared), Some(fields)) = (&shared, body.as_object_mut()) {
+                    // Nothing in the status is secret (ids, positions, kids
+                    // with their public fingerprints, ages).
+                    let status = serde_json::to_value(shared.status()).unwrap_or_else(|e| {
+                        tracing::error!(error = %e, "failed to serialize the shared status");
+                        serde_json::Value::Null
+                    });
+                    fields.insert("shared".into(), status);
+                }
+                Json(body)
+            }
+        }),
+    )
 }
 
 /// Resolves when the process is asked to stop, so `axum` drains in-flight
@@ -780,9 +1025,10 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::{
-        landing_redirects_router, metrics_router, openai_apps_challenge_router, serve_metrics,
-        site_metadata_router,
+        landing_redirects_router, metrics_router, openai_apps_challenge_router, parse_command,
+        serve_metrics, site_metadata_router, version_router, Command, HELP,
     };
+    use imcp2::{Agent, IiInstance, McpConfig, McpServer, SharedSessions, IC_URL};
 
     use axum::http::{Request, StatusCode};
     use http_body_util::BodyExt;
@@ -1051,7 +1297,7 @@ mod tests {
         let (status, body, content_type) = fetch("/robots.txt").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(content_type.as_deref(), Some("text/plain; charset=utf-8"));
-        for path in ["/mcp", "/mcp-beta", "/version", "/status/", "/.well-known/"] {
+        for path in ["/mcp", "/mcp-beta", "/version", "/ready/", "/status/", "/.well-known/"] {
             assert!(body.contains(&format!("Disallow: {path}\n")), "{path} missing:\n{body}");
         }
         assert!(!body.contains("Sitemap:"), "no sitemap is served any more:\n{body}");
@@ -1136,5 +1382,170 @@ mod tests {
             assert_eq!(status, StatusCode::NOT_FOUND, "token {token:?}");
             assert_eq!(body, "", "token {token:?}");
         }
+    }
+
+    /// The command line: nothing serves, the subcommand and help are
+    /// recognised, and anything else is refused (exit 2) rather than ignored.
+    #[test]
+    fn the_command_line_selects_one_command() {
+        let parse = |args: &[&str]| parse_command(args.iter().map(std::ffi::OsString::from));
+        assert_eq!(parse(&[]), Ok(Command::Serve));
+        assert_eq!(parse(&["shared-config-check"]), Ok(Command::SharedConfigCheck));
+        assert_eq!(parse(&["shared-key-check"]), Ok(Command::SharedKeyCheck));
+        for help in [
+            &["--help"][..],
+            &["-h"],
+            &["help"],
+            &["shared-config-check", "--help"],
+            &["shared-config-check", "-h"],
+            &["shared-key-check", "--help"],
+            &["shared-key-check", "-h"],
+        ] {
+            assert_eq!(parse(help), Ok(Command::Help), "{help:?}");
+        }
+        assert_eq!(parse(&["serve"]), Err("unknown argument `serve`".into()));
+        assert_eq!(parse(&["--port", "8000"]), Err("unknown argument `--port`".into()));
+        assert_eq!(parse(&["config-check"]), Err("unknown argument `config-check`".into()));
+        let extra = parse(&["shared-key-check", "/etc/imcp2/keys"]).unwrap_err();
+        assert!(extra.starts_with("shared-key-check takes no argument"), "{extra}");
+        for extra in
+            [&["shared-config-check", "/etc/imcp2/keys"][..], &["shared-config-check", "-v"]]
+        {
+            let refused = parse(extra).unwrap_err();
+            assert!(refused.starts_with("shared-config-check takes no argument"), "{refused}");
+        }
+        // The help names every variable the binary reads, and both
+        // subcommands.
+        for name in [
+            "PORT",
+            "PUBLIC_URL",
+            "IMCP2_STATE_DIR",
+            "MCP_SERVE_BETA",
+            "MCP_SERVE_METRICS",
+            "MCP_MAX_REQUEST_BODY",
+            "OAUTH_REQUIRE_RESOURCE",
+            "OAUTH_CIMD_ENABLED",
+            "OAUTH_ALLOWED_REDIRECT_PREFIXES",
+            "OPENAI_APPS_CHALLENGE_TOKEN",
+            "II_URL_PROD",
+            "II_CANISTER_ID_PROD",
+            "II_URL,",
+            "II_CANISTER_ID ",
+            "IC_DASHBOARD_API",
+            "RUST_LOG",
+            "MCP_DEPLOY_MAX_CONCURRENT",
+            "MCP_DEPLOY_MAX_UPLOAD_BYTES",
+            "MCP_DEPLOY_MAX_EXTRACTED_BYTES",
+            "MCP_DEPLOY_MAX_STORED_BYTES",
+            "MCP_DEPLOY_ALLOWED_PLUGINS",
+            "MCP_DEPLOY_PLUGIN_MAX_MEMORY_BYTES",
+            "MCP_DEPLOY_PLUGIN_MAX_COMPUTE_SECS",
+            "MCP_DEPLOY_PLUGIN_MAX_WALL_CLOCK_SECS",
+            "IMCP2_SHARED_CANISTER_ID",
+            "IMCP2_SHARED_IDENTITY_PEM_FILE",
+            "IMCP2_SHARED_KEYS_FILE",
+            "IMCP2_SHARED_KEYS ",
+            "IMCP2_SHARED_IC_URL",
+            "IMCP2_SHARED_FETCH_ROOT_KEY",
+            "IMCP2_SHARED_MIRROR_CAP",
+            "IMCP2_SHARED_ADOPTED_CAP",
+            "IMCP2_SHARED_POLL_MS",
+            "shared-config-check",
+            "shared-key-check",
+            "/ready/shared",
+            r#"record { kid = 2 : nat8; check = blob "\79\fb...""#,
+        ] {
+            assert!(HELP.contains(name), "the help lacks {name:?}");
+        }
+    }
+
+    /// The binary's `/mcp` server, alone or on `shared`, over a throwaway
+    /// operational directory, which lives as long as the returned guard.
+    fn prod_server(shared: Option<&SharedSessions>) -> (tempfile::TempDir, McpServer) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = McpConfig {
+            agent: Agent::builder().with_url(IC_URL).build().unwrap(),
+            instance: IiInstance::prod().unwrap(),
+            public_url: "https://mcp.example.com".into(),
+            mcp_path: "/mcp".into(),
+            state_dir: dir.path().to_path_buf(),
+            require_resource: true,
+            cimd_enabled: true,
+            deploy: Default::default(),
+        };
+        let server = match shared {
+            Some(shared) => McpServer::with_shared_sessions(config, shared),
+            None => McpServer::new(config),
+        };
+        (dir, server.unwrap())
+    }
+
+    async fn get_json(router: axum::Router, path: &str) -> (StatusCode, serde_json::Value) {
+        let resp = router
+            .oneshot(Request::get(path).body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    /// Sharing off: `/version` is what it always was, with no `shared` key.
+    #[tokio::test]
+    async fn version_has_no_shared_key_when_sharing_is_off() {
+        let (_dir, prod) = prod_server(None);
+        let (status, body) =
+            get_json(version_router(prod, None, None, 1_700_000_000), "/version").await;
+        assert_eq!(status, StatusCode::OK);
+        let keys: Vec<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            [
+                "active_sessions",
+                "built_at",
+                "commit",
+                "instances",
+                "live_sessions",
+                "started_at",
+                "version"
+            ]
+        );
+        assert_eq!(body["started_at"], 1_700_000_000);
+        assert_eq!(body["instances"][0]["mcp_path"], "/mcp");
+    }
+
+    /// Sharing on: `/version` carries the engine's status under `shared`. The
+    /// canister is unreachable, so the node is up and ready on nothing yet,
+    /// and every kid is `unknown` with its public fingerprint.
+    #[tokio::test]
+    async fn version_reports_the_shared_status_when_sharing_is_on() {
+        let shared = crate::shared_setup::unreachable_engine();
+        let (_dir, prod) = prod_server(Some(&shared));
+        let (status, body) =
+            get_json(version_router(prod, None, Some(shared), 1_700_000_000), "/version").await;
+        assert_eq!(status, StatusCode::OK);
+        let block = &body["shared"];
+        let node = {
+            use imcp2::ic_agent::Identity;
+            imcp2::ic_agent::identity::BasicIdentity::from_raw_key(&[7u8; 32]).sender().unwrap()
+        };
+        assert_eq!(block["canister_id"], "rdmx6-jaaaa-aaaaa-aaadq-cai");
+        assert_eq!(block["node_principal"], node.to_text());
+        for flag in ["up", "ready", "synced", "identity_refused", "loop_running"] {
+            assert_eq!(block[flag], false, "{flag}");
+        }
+        for unknown in ["epoch", "sealing_kid", "key_checks_version", "clock_skew_s"] {
+            assert!(block[unknown].is_null(), "{unknown}: {}", block[unknown]);
+        }
+        assert_eq!(block["instances"], serde_json::json!(["prod"]));
+        assert_eq!(
+            block["kids"],
+            serde_json::json!([
+                { "kid": 2, "fingerprint": "79fb9575ed18e1c5", "state": "unknown", "sealing": false },
+                { "kid": 1, "fingerprint": "eaf48e9dd7cc754f", "state": "unknown", "sealing": false },
+            ])
+        );
+        // The rest of the document is unchanged.
+        assert_eq!(body["live_sessions"], serde_json::json!({ "prod": 0, "beta": 0 }));
     }
 }

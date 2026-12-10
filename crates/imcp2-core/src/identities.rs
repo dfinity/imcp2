@@ -59,9 +59,31 @@
 //! Per session, the delegation cache is capped at [`MAX_APP_DELEGATIONS`]
 //! entries, evicted by nearest expiry — a session picks its own cache keys
 //! (one per `(origin, account)` it asks for), so that map is caller-driven too.
+//!
+//! ## Sessions owned elsewhere (shared mode)
+//!
+//! By default this store is the only place a session exists: it mints `S` and
+//! `X`, and redeems the chain itself. A deployment that shares sessions across
+//! processes keeps the authoritative copy elsewhere and uses this store as a
+//! per-process cache of it, through a few additive seams that change nothing
+//! for a store built with [`Identities::new`] alone:
+//!
+//!   * [`MissingSession::Refuse`] ([`Identities::with_missing_session`]): a call
+//!     naming a session the cache does not hold fails with the reconnect
+//!     message instead of minting a fresh, never-registered `S` for it.
+//!   * [`Identities::verify_registration_chain`] then
+//!     [`Identities::register_session_key`]: the two halves of
+//!     [`Identities::redeem_registration_delegation`], over key seeds the caller
+//!     supplies, and neither touches the session map.
+//!   * [`Identities::adopt_session`] / [`Identities::remove_session`]: put a
+//!     granted session from the shared store into the cache, or drop it. The
+//!     cache has its own cap ([`Identities::with_session_cap`]); at that cap
+//!     only sessions idle past [`ACTIVE_SESSION_WINDOW_NS`] are evicted, so a
+//!     session in use is never dropped to make room ([`AtCapacity`] instead).
 
 use std::{
     collections::{HashMap, HashSet},
+    fmt,
     future::Future,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -124,7 +146,7 @@ pub const MAX_PENDING_CONNECTS: usize = 1_024;
 /// [`MAX_PENDING_CONNECTS`]), and each of those costs a real II consent, so this
 /// is a backstop rather than an attacker-reachable limit: a live grant is never
 /// evicted to make room, and a connect that would exceed the cap is refused with
-/// [`AT_CAPACITY_MSG`].
+/// [`AT_CAPACITY_MSG`]. The default of [`Identities::with_session_cap`].
 const MAX_SESSIONS: usize = 20_000;
 
 /// How long a session that never redeemed a grant is kept before the reaper
@@ -299,6 +321,106 @@ pub struct SessionGauges {
     pub active: usize,
 }
 
+/// What an [`Identities`] does when a call names a session it does not hold.
+/// Set once with [`Identities::with_missing_session`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MissingSession {
+    /// Create the session on the spot, with a fresh session key `S`. Right when
+    /// this store is the only place sessions live: the connect that registers
+    /// `S` starts here, so an unknown id is simply a connect that has not begun.
+    #[default]
+    Mint,
+    /// Fail with the reconnect message and insert nothing. Right when the
+    /// sessions live elsewhere and this store only caches them
+    /// ([`Identities::adopt_session`]): a miss means the session is not
+    /// (or no longer) known, and minting would hand the caller an `S` that II
+    /// never bound to anyone, whose calls could only fail later and less
+    /// clearly.
+    Refuse,
+}
+
+/// A granted session as the shared store records it, ready for
+/// [`Identities::adopt_session`]: the session key and what II's
+/// `mcp_register_v2` reply said about its grant.
+///
+/// `Debug` prints everything but the seed. The seed is not wiped on drop: it
+/// is a `Copy` array that the session map, every `BasicIdentity` built from
+/// it, and the stack copy freely, as with every key seed in this module, so
+/// wiping this one copy would promise more than it delivers. A caller holding
+/// it longer than a request should keep it in its own zeroizing storage.
+#[derive(Clone)]
+pub struct GrantedSession {
+    /// Ed25519 seed of the session key `S`.
+    pub key_seed: [u8; 32],
+    /// The grant's expiration (ns since the Unix epoch).
+    pub grant_expiration_ns: u64,
+    /// The access level: `Some(true)` = read-only (`"queries"`), `Some(false)`
+    /// = full (`"all"`), `None` = unknown. See [`read_only_from_permissions`].
+    pub read_only: Option<bool>,
+}
+
+impl fmt::Debug for GrantedSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GrantedSession")
+            .field("key_seed", &"<redacted>")
+            .field("grant_expiration_ns", &self.grant_expiration_ns)
+            .field("read_only", &self.read_only)
+            .finish()
+    }
+}
+
+/// How a session came into this process's cache, recorded by
+/// [`Identities::adopt_session`]. It only sets how loudly the session's
+/// lifecycle is logged: "session opened" / "session closed" go out at `info`
+/// for a session this process opened (or one created the legacy way, which
+/// records no origin), and at `debug` for one merely adopted, so a session
+/// shared across N processes produces a bounded number of `info` pairs in the
+/// fleet's journal rather than N: one for each process that took part in its
+/// sign-in (an embedder that redeems on one process and exchanges the code on
+/// another records both as opened), and none for the processes that only
+/// served it afterwards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionOrigin {
+    /// This process ran the sign-in that granted the session.
+    Opened,
+    /// The session was granted elsewhere and is cached here for use.
+    Adopted,
+}
+
+/// [`Identities::adopt_session`] could not make room: the cache is at its cap
+/// ([`Identities::with_session_cap`]) and every session in it was used within
+/// the last 15 minutes ([`ACTIVE_SESSION_WINDOW_NS`]) or is a connect still in
+/// progress, so evicting one would cut off someone working right now.
+/// Transient — the caller should answer "try again shortly", never "sign in
+/// again".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AtCapacity;
+
+impl fmt::Display for AtCapacity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the session cache is full of active sessions")
+    }
+}
+
+impl std::error::Error for AtCapacity {}
+
+/// A registration chain `P_reg -> Y -> X` that
+/// [`Identities::verify_registration_chain`] has checked against the agent's
+/// root key and found to end at `X`: the identity that signs as `X` while
+/// presenting it, ready for [`Identities::register_session_key`]. Opaque, so
+/// the only way to obtain one is through that check.
+pub struct VerifiedRegistration {
+    /// `priv(X)` signing at the end of the verified chain.
+    identity: DelegatedIdentity,
+}
+
+impl fmt::Debug for VerifiedRegistration {
+    /// Prints nothing of the identity: it holds `priv(X)`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifiedRegistration").finish_non_exhaustive()
+    }
+}
+
 /// Remap a domain to the `target_origin` II expects for account derivation.
 /// IC gateway domains (`*.icp0.io`, `*.icp.net`) map to the canonical
 /// `*.ic0.app` origin; any other domain is passed through as `https://<host>`.
@@ -327,8 +449,12 @@ struct Session {
     /// Ed25519 session-key seed; rebuild a `BasicIdentity` from it on demand.
     /// This is the key generated for this connection and bound to the anchor by
     /// `mcp_register_v2` (which the backend signs during connect redemption); the
-    /// server signs II's `mcp_*` calls directly with it. Its private half never
-    /// leaves the backend — only its public key is ever sent to II.
+    /// server signs II's `mcp_*` calls directly with it. Only its public key is
+    /// ever sent to II. Its private half never leaves the backend, with one
+    /// exception: a deployment that shares sessions across processes stores it
+    /// AEAD-sealed under the deployment key — in the session canister's record
+    /// and in every backend's mirror of it — and decrypts it only in backend
+    /// memory ([`Identities::adopt_session`]).
     key_seed: [u8; 32],
     /// DER public key of the session key.
     pubkey_der: Vec<u8>,
@@ -377,7 +503,11 @@ struct Session {
     /// ingress AS `X` while presenting that chain. `None` until
     /// [`Identities::registration_pubkey_b64`] mints it. Distinct from the
     /// long-lived **session key `S`** (`key_seed`/`pubkey_der`), which is what
-    /// `mcp_register_v2` registers.
+    /// `mcp_register_v2` registers. (A deployment that shares sessions across
+    /// processes mints no `X` here: it derives `X` from a per-connect secret
+    /// that travels AEAD-sealed under the deployment key in the connect cookie,
+    /// and redeems through [`Identities::verify_registration_chain`], so this
+    /// stays `None`.)
     reg_key_seed: Option<[u8; 32]>,
     /// DER public key of the registration key `X` (mirrors `pubkey_der` for `S`).
     reg_pubkey_der: Option<Vec<u8>>,
@@ -387,6 +517,11 @@ struct Session {
     /// ingress under a read-only session, so tools consult this to fail early with
     /// an actionable message.
     read_only: Option<bool>,
+    /// How the session entered the map when [`Identities::adopt_session`] put
+    /// it there; `None` for every session created the legacy way (a connect
+    /// minted by `ensure_session`). Only picks the level of its lifecycle logs
+    /// (see [`SessionOrigin`]).
+    origin: Option<SessionOrigin>,
     /// `(domain, account_number)` -> most recently derived per-app delegation.
     /// Keyed by account too, since each account at an origin signs as a distinct
     /// principal (`account_number == None` is that origin's default account).
@@ -405,6 +540,25 @@ impl Session {
     /// closed early by [`Identities::end_grant`], which logged that line itself.
     fn closes_on_removal(&self) -> bool {
         self.grant_expiration_ns.is_some() && !self.grant_gone
+    }
+
+    /// A session for [`Identities::adopt_session`]: granted elsewhere, so it
+    /// arrives with its grant and access level, and with no registration key
+    /// (its connect is over). Created and seen at `now`.
+    fn granted(granted: &GrantedSession, origin: SessionOrigin, now: u64) -> Self {
+        Self {
+            key_seed: granted.key_seed,
+            pubkey_der: ed25519_pubkey_der(&granted.key_seed),
+            grant_expiration_ns: Some(granted.grant_expiration_ns),
+            grant_gone: false,
+            created_ns: now,
+            last_seen_ns: AtomicU64::new(now),
+            reg_key_seed: None,
+            reg_pubkey_der: None,
+            read_only: granted.read_only,
+            origin: Some(origin),
+            app_delegations: HashMap::new(),
+        }
     }
 }
 
@@ -525,11 +679,55 @@ pub struct Identities {
     /// calls inherit the host's boundary-node routing and transport.
     agent: Agent,
     sessions: Arc<RwLock<HashMap<String, Session>>>,
+    /// What a call naming an unknown session does ([`Self::with_missing_session`]).
+    /// A plain `Copy` value rather than shared state: it is fixed before the
+    /// store is cloned out to its users, and never changes afterwards.
+    missing: MissingSession,
+    /// Ceiling on the session map ([`Self::with_session_cap`]); [`MAX_SESSIONS`]
+    /// unless set. Copied into each clone, like `missing`.
+    cap: usize,
 }
 
 impl Identities {
     pub fn new(instance: IiInstance, agent: Agent) -> Self {
-        Self { instance, agent, sessions: Arc::default() }
+        Self {
+            instance,
+            agent,
+            sessions: Arc::default(),
+            missing: MissingSession::Mint,
+            cap: MAX_SESSIONS,
+        }
+    }
+
+    /// Set what a call naming a session this store does not hold does (see
+    /// [`MissingSession`]; the default is [`MissingSession::Mint`]). Applies to
+    /// every caller that would otherwise create the session on the spot,
+    /// except [`Self::registration_pubkey_b64`], which starts a connect and so
+    /// always mints.
+    ///
+    /// Call it **before cloning** the store: clones share the session map but
+    /// each carries its own copy of this setting, taken when it was cloned, so
+    /// a clone made earlier keeps the old policy.
+    pub fn with_missing_session(mut self, policy: MissingSession) -> Self {
+        self.missing = policy;
+        self
+    }
+
+    /// Set the ceiling on the session map (20 000 by default), which bounds
+    /// both legacy connects ([`make_room`] refuses past it) and adopted
+    /// sessions ([`Self::adopt_session`] evicts idle ones or reports
+    /// [`AtCapacity`] at it). A cap below [`MAX_PENDING_CONNECTS`] also lowers
+    /// the pending-connect bound to the cap.
+    ///
+    /// A cap of 0 is taken as 1. A map that may hold nothing would refuse
+    /// every adoption, and every new connect would first evict every pending
+    /// connect to make room it can then never use.
+    ///
+    /// Call it **before cloning** the store, as with
+    /// [`Self::with_missing_session`]: a clone made earlier keeps the old cap.
+    pub fn with_session_cap(mut self, cap: usize) -> Self {
+        self.cap = cap.max(1);
+        self
     }
 
     /// The injected base agent with `identity` swapped in: a clone shares the
@@ -549,20 +747,42 @@ impl Identities {
         &self.instance
     }
 
-    /// Create this session if it doesn't exist yet, enforcing the map's bounds
-    /// on the way in (see [`make_room`]): stale entries are pruned, pending
-    /// connects beyond [`MAX_PENDING_CONNECTS`] are evicted oldest-first, and a
-    /// map already at [`MAX_SESSIONS`] live sessions refuses the new one with
-    /// [`AT_CAPACITY_MSG`]. An EXISTING session is returned as-is, with no scan,
-    /// so the authenticated hot path pays nothing.
+    /// [`Self::ensure_session_with`] under this store's own policy
+    /// ([`Self::with_missing_session`]).
     async fn ensure_session(&self, session_id: &str) -> Result<(), String> {
+        self.ensure_session_with(session_id, self.missing).await
+    }
+
+    /// Make sure this session exists. An EXISTING session is returned as-is,
+    /// with no scan, so the authenticated hot path pays nothing. A missing one
+    /// is handled per `policy`:
+    ///
+    ///   * [`MissingSession::Mint`] creates it, enforcing the map's bounds on
+    ///     the way in (see [`make_room`]): stale entries are pruned, pending
+    ///     connects beyond [`MAX_PENDING_CONNECTS`] are evicted oldest-first,
+    ///     and a map already at the cap ([`Self::with_session_cap`]) refuses
+    ///     the new one with [`AT_CAPACITY_MSG`].
+    ///   * [`MissingSession::Refuse`] fails with [`RECONNECT_MSG`] and inserts
+    ///     nothing. It needs only the read lock, since it never writes.
+    async fn ensure_session_with(
+        &self,
+        session_id: &str,
+        policy: MissingSession,
+    ) -> Result<(), String> {
+        if policy == MissingSession::Refuse {
+            return if self.sessions.read().await.contains_key(session_id) {
+                Ok(())
+            } else {
+                Err(RECONNECT_MSG.to_string())
+            };
+        }
         let now = now_ns();
         let closed = {
             let mut sessions = self.sessions.write().await;
             if sessions.contains_key(session_id) {
                 return Ok(());
             }
-            let closed = make_room(&mut sessions, now)?;
+            let closed = make_room(&mut sessions, now, self.cap)?;
             let (key_seed, pubkey_der) = fresh_ed25519();
             sessions.insert(
                 session_id.to_string(),
@@ -576,6 +796,7 @@ impl Identities {
                     reg_key_seed: None,
                     reg_pubkey_der: None,
                     read_only: None,
+                    origin: None,
                     app_delegations: HashMap::new(),
                 },
             );
@@ -584,10 +805,41 @@ impl Identities {
         // A grant that expired since the last sweep may have been reclaimed to
         // make room. Log it exactly as the reaper would (outside the lock), so
         // every "session opened" still gets its paired "session closed".
-        for sid in &closed {
-            tracing::info!(instance = self.instance.name, session_id = %sid, "session closed");
-        }
+        self.log_closed(&closed);
         Ok(())
+    }
+
+    /// Log "session closed" for each session that left the map, at the level
+    /// its "session opened" went out at (see [`SessionOrigin`]). Called after
+    /// the map's lock is released, so a slow log sink stalls no one.
+    fn log_closed(&self, closed: &[Closed]) {
+        for (sid, origin) in closed {
+            if *origin == Some(SessionOrigin::Adopted) {
+                tracing::debug!(instance = self.instance.name, session_id = %sid, "session closed");
+            } else {
+                tracing::info!(instance = self.instance.name, session_id = %sid, "session closed");
+            }
+        }
+    }
+
+    /// Log "session opened" for a session whose grant just went live in this
+    /// map, at the level its origin calls for (see [`SessionOrigin`]).
+    fn log_opened(&self, session_id: &str, expiration_ns: u64, origin: Option<SessionOrigin>) {
+        if origin == Some(SessionOrigin::Adopted) {
+            tracing::debug!(
+                instance = self.instance.name,
+                session_id = %session_id,
+                expiration_ns,
+                "session opened"
+            );
+        } else {
+            tracing::info!(
+                instance = self.instance.name,
+                session_id = %session_id,
+                expiration_ns,
+                "session opened"
+            );
+        }
     }
 
     /// The backend session key seed and its DER pubkey.
@@ -601,17 +853,25 @@ impl Identities {
     /// public key (base64url, no pad, DER). This is what the connect link
     /// carries outbound to II (`pub(X)`); II certifies a two-hop chain
     /// `P_reg -> Y -> X` whose final hop targets it. `priv(X)` never leaves the
-    /// backend — only this public half is
-    /// ever exposed. Minting is idempotent per session, so the same `X` is used
-    /// for the whole connect (a re-issued link reuses it). See
-    /// [`Self::redeem_registration_delegation`] for the redemption that consumes
-    /// `priv(X)`.
+    /// backend — only this public half is ever exposed. Minting is idempotent
+    /// per session, so the same `X` is used for the whole connect (a re-issued
+    /// link reuses it). See [`Self::redeem_registration_delegation`] for the
+    /// redemption that consumes `priv(X)`.
+    ///
+    /// A deployment that shares sessions across processes does not mint `X`
+    /// here: it derives `X` from a per-connect secret that travels AEAD-sealed
+    /// under the deployment key in the connect cookie, so in that mode
+    /// `priv(X)` does leave the process, sealed. It puts
+    /// [`ed25519_pubkey_b64`] of that key on the link instead.
     ///
     /// Errors when the session map is at capacity ([`make_room`]) — the connect
     /// cannot be started, and `/oauth/authorize` surfaces that as a "try again in
     /// a moment" screen rather than handing II a key it isn't tracking.
+    ///
+    /// Always mints a missing session, whatever [`Self::with_missing_session`]
+    /// says: this is where a connect — and so its session — begins.
     pub async fn registration_pubkey_b64(&self, session_id: &str) -> Result<String, String> {
-        self.ensure_session(session_id).await?;
+        self.ensure_session_with(session_id, MissingSession::Mint).await?;
         let mut sessions = self.sessions.write().await;
         let s = sessions.get_mut(session_id).ok_or("no such session")?;
         if s.reg_key_seed.is_none() {
@@ -619,8 +879,7 @@ impl Identities {
             s.reg_key_seed = Some(seed);
             s.reg_pubkey_der = Some(der);
         }
-        Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(s.reg_pubkey_der.as_ref().expect("just set")))
+        Ok(pubkey_b64(s.reg_pubkey_der.as_ref().expect("just set")))
     }
 
     /// The session's principal (`self_authenticating(session_pubkey)`), the
@@ -647,35 +906,26 @@ impl Identities {
         // don't hold the write lock across a syscall.
         let now = now_ns();
         // Record whether this is a genuine not-live -> live transition inside the
-        // lock, then log AFTER releasing it: a slow log sink must not stall other
+        // lock (with the session's origin, which sets the log level), then log
+        // AFTER releasing it: a slow log sink must not stall other
         // readers/writers of the session map.
         let opened = {
             let mut sessions = self.sessions.write().await;
-            sessions.get_mut(session_id).is_some_and(|s| record_grant(s, expiration_ns, now))
+            sessions
+                .get_mut(session_id)
+                .and_then(|s| record_grant(s, expiration_ns, now).then_some(s.origin))
         };
-        if opened {
-            self.log_session_opened(session_id, expiration_ns);
+        if let Some(origin) = opened {
+            self.log_opened(session_id, expiration_ns, origin);
         }
     }
 
-    /// The "session opened" log. It pairs 1:1 with the reaper's "session
-    /// closed", so the two reconcile in the journal; logged after the session
-    /// lock is released, so a slow log sink can't stall the session map.
-    fn log_session_opened(&self, session_id: &str, expiration_ns: u64) {
-        tracing::info!(
-            instance = self.instance.name,
-            session_id = %session_id,
-            expiration_ns,
-            "session opened"
-        );
-    }
-
     /// Record the session's access level from the `mcp_register_v2` reply's
-    /// `permissions` field: `"queries"` = read-only, `"all"` = full access (both
-    /// case-insensitive). Any UNRECOGNIZED value leaves the level `None` (unknown)
-    /// rather than assuming full access — so an unexpected/future value falls
-    /// through to the ingress rejection fallback instead of the server wrongly
-    /// considering the session writable.
+    /// `permissions` field (see [`read_only_from_permissions`]). Any
+    /// UNRECOGNIZED value leaves the level as it was rather than assuming full
+    /// access — so an unexpected/future value falls through to the ingress
+    /// rejection fallback instead of the server wrongly considering the
+    /// session writable.
     pub async fn set_permissions(&self, session_id: &str, permissions: &str) {
         let Some(level) = access_level(permissions) else {
             return;
@@ -704,17 +954,17 @@ impl Identities {
     /// is cut off while it waits for the lock (a dropped request): left behind,
     /// the session would hold its slot for the rest of its grant.
     pub async fn discard_session(&self, session_id: &str) {
-        let (sessions, instance) = (Arc::clone(&self.sessions), self.instance.name);
+        let sessions = Arc::clone(&self.sessions);
         let session_id = session_id.to_owned();
         let discard = tokio::spawn(async move {
             let removed = sessions.write().await.remove(&session_id);
-            if removed.is_some_and(|s| s.closes_on_removal()) {
-                tracing::info!(instance, session_id = %session_id, "session closed");
-            }
+            removed.filter(Session::closes_on_removal).map(|s| (session_id, s.origin))
         });
         // The task only removes a map entry; a join error (a panic in it) has
         // nothing left for the caller to act on.
-        let _ = discard.await;
+        if let Ok(Some(closed)) = discard.await {
+            self.log_closed(&[closed]);
+        }
     }
 
     /// The session's recorded grant expiration (ns since the epoch), if known —
@@ -759,20 +1009,31 @@ impl Identities {
                 {
                     s.grant_gone = true;
                     s.app_delegations.clear();
-                    true
+                    Some(s.origin)
                 }
-                _ => false,
+                _ => None,
             }
         };
-        if closed {
-            tracing::info!(
+        // At the level its "session opened" went out at (see `SessionOrigin`):
+        // a session shared across processes is reported gone on each one that
+        // signs for it, and only those that opened it log at `info`.
+        let reason = "grant gone at Internet Identity";
+        match closed {
+            Some(Some(SessionOrigin::Adopted)) => tracing::debug!(
                 instance = self.instance.name,
                 session_id = %session_id,
-                reason = "grant gone at Internet Identity",
+                reason,
                 "session closed"
-            );
+            ),
+            Some(_) => tracing::info!(
+                instance = self.instance.name,
+                session_id = %session_id,
+                reason,
+                "session closed"
+            ),
+            None => {}
         }
-        closed
+        closed.is_some()
     }
 
     /// Close every session whose grant Internet Identity no longer holds, and
@@ -1027,9 +1288,7 @@ impl Identities {
             // is removed here without being listed as closed.
             (closed, abandoned, before - sessions.len())
         };
-        for sid in &closed {
-            tracing::info!(instance = self.instance.name, session_id = %sid, "session closed");
-        }
+        self.log_closed(&closed);
         // Abandoned connects never opened a session, so they get no paired
         // "closed" line — one aggregate count keeps the journal readable under a
         // flood while still showing the sweep did something.
@@ -1160,43 +1419,92 @@ impl Identities {
     /// > (decoded as [`McpRegisterV2Reply`]; [`McpRegisterV2Ok`] is the `Ok`
     /// > payload). Re-verify the shapes if II's `.did` ever moves; the read-only
     /// > `opt text`/`variant` outage (#40) is the standing lesson against drift.
+    ///
+    /// The two halves are public on their own —
+    /// [`Self::verify_registration_chain`] and [`Self::register_session_key`] —
+    /// for a caller whose keys and session record live outside this store.
     pub async fn redeem_registration_delegation(
         &self,
         session_id: &str,
         reg_user_key: Vec<u8>,
         chain: Vec<SignedDelegation>,
     ) -> Result<RegistrationOutcome, String> {
-        // priv(X) to sign the ingress as, and pub(S) to register. The connect's
-        // session must still be here: one reaped or evicted since the connect
-        // began is not re-created, which would only mint a key II never sees.
-        let (reg_seed, reg_der, session_der) = {
+        // priv(X) to sign the ingress as, and S, whose public half to register.
+        // The connect's session must still be here: one reaped or evicted since
+        // the connect began is not re-created, which would only mint a key II
+        // never sees.
+        let (reg_seed, session_seed) = {
             let sessions = self.sessions.read().await;
             let s = sessions.get(session_id).ok_or(SIGN_IN_DROPPED_MSG)?;
             let reg_seed =
                 s.reg_key_seed.ok_or("no registration key was minted for this connect")?;
-            let reg_der = s
-                .reg_pubkey_der
-                .clone()
-                .ok_or("no registration key was minted for this connect")?;
-            (reg_seed, reg_der, s.pubkey_der.clone())
+            (reg_seed, s.key_seed)
         };
 
-        // Sign `mcp_register_v2` AS X, presenting the `P_reg -> Y -> X` chain.
-        // `reg_user_key` is `der(P_reg)`: the chain root II recovers `caller() ==
-        // P_reg` from.
-        // Verify the delivered chain against the injected agent's root key (the
-        // network we are about to make the `mcp_register_v2` call to), not a
-        // hard-coded mainnet key — so a host pointed at a non-mainnet IC verifies
-        // and signs against the same trust anchor. In production the agent is
-        // mainnet, so this is the mainnet root.
+        let verified = self.verify_registration_chain(&reg_seed, reg_user_key, chain)?;
+        let outcome = self.register_session_key(verified, &session_seed).await?;
+
+        // Record expiry + access level so the signer's expiry check and the
+        // read-only guard have what they need — on the session II just
+        // registered, or not at all (see `record_registration`).
+        let session_der = ed25519_pubkey_der(&session_seed);
+        self.record_registration(
+            session_id,
+            &session_der,
+            outcome.expiration_ns,
+            outcome.permissions,
+        )
+        .await?;
+        Ok(outcome)
+    }
+
+    /// **Verify a delivered registration chain**, locally (no network): check
+    /// that `chain` is non-empty and its final hop delegates to `X` — the key
+    /// whose seed is `reg_seed`, so the one key whose private half we hold —
+    /// and verify every hop from `reg_user_key = der(P_reg)` down, against the
+    /// injected agent's root key. The result can sign `mcp_register_v2` as `X`
+    /// ([`Self::register_session_key`]).
+    ///
+    /// The first half of [`Self::redeem_registration_delegation`], usable on
+    /// its own so a caller can refuse a malformed or forged chain before it
+    /// spends anything (an II call, a write elsewhere) on the request. It does
+    /// not prove consent: it does not even check who signed the chain's root,
+    /// and a chain II signed for an ordinary login elsewhere verifies too.
+    /// Consent is `mcp_register_v2`'s to judge, at II. Touches no session.
+    pub fn verify_registration_chain(
+        &self,
+        reg_seed: &[u8; 32],
+        reg_user_key: Vec<u8>,
+        chain: Vec<SignedDelegation>,
+    ) -> Result<VerifiedRegistration, String> {
+        // `reg_user_key` is `der(P_reg)`: the chain root II recovers `caller()
+        // == P_reg` from. Verify against the injected agent's root key (the
+        // network the `mcp_register_v2` call goes to), not a hard-coded mainnet
+        // key — so a host pointed at a non-mainnet IC verifies and signs against
+        // the same trust anchor. In production the agent is mainnet, so this is
+        // the mainnet root.
         let identity = registration_identity(
             reg_user_key,
-            reg_seed,
-            &reg_der,
+            *reg_seed,
+            &ed25519_pubkey_der(reg_seed),
             chain,
             &self.agent.read_root_key(),
         )?;
-        let agent = self.agent_as(identity);
+        Ok(VerifiedRegistration { identity })
+    }
+
+    /// **Register a session key with II**: ONE `mcp_register_v2(pub(S))` update,
+    /// signed as `X` over the chain `verified` holds, where `S` is the key whose
+    /// seed is `session_seed`. Returns what II replied; records nothing — the
+    /// second half of [`Self::redeem_registration_delegation`], which is what
+    /// stores the outcome on the session. See there for the contract, and why
+    /// a retry with the same `S` within the delegation's lifetime is safe.
+    pub async fn register_session_key(
+        &self,
+        verified: VerifiedRegistration,
+        session_seed: &[u8; 32],
+    ) -> Result<RegistrationOutcome, String> {
+        let agent = self.agent_as(verified.identity);
 
         // mcp_register_v2(session_key) -> variant { Ok : McpRegisterV2Ok; Err : text }
         // The ONLY argument is `session_key` (= `pub(S)`). Consent (permissions,
@@ -1204,7 +1512,7 @@ impl Identities {
         // `prepare_mcp_registration_delegation` keyed by `P_reg`, and recovers
         // both it and the anchor from `caller() == P_reg`, so the server never
         // handles the user's identity number or their chosen access level.
-        let arg = Encode!(&session_der)
+        let arg = Encode!(&ed25519_pubkey_der(session_seed))
             .map_err(|e| format!("could not encode mcp_register_v2 args: {e}"))?;
         let reply = agent
             .update(&self.instance.ii_canister, "mcp_register_v2")
@@ -1215,13 +1523,125 @@ impl Identities {
         let outcome = Decode!(&reply, McpRegisterV2Reply)
             .map_err(|e| format!("could not decode mcp_register_v2 reply: {e}"))?
             .map_err(|e| format!("Internet Identity rejected registration: {e}"))?;
+        Ok(RegistrationOutcome {
+            expiration_ns: outcome.expiration,
+            permissions: outcome.permissions.as_text(),
+        })
+    }
 
-        // Record expiry + access level so the signer's expiry check and the
-        // read-only guard have what they need — on the session II just
-        // registered, or not at all (see `record_registration`).
-        let permissions = outcome.permissions.as_text();
-        self.record_registration(session_id, &session_der, outcome.expiration, permissions).await?;
-        Ok(RegistrationOutcome { expiration_ns: outcome.expiration, permissions })
+    /// **Put a granted session into this store's cache**, keyed by
+    /// `session_id`, so the tools can act as it. For a deployment whose
+    /// sessions live elsewhere (see the module docs): call it right before the
+    /// session is used.
+    ///
+    /// Whatever happens, the session ends up stamped as seen *now*, inside the
+    /// same lock acquisition that inserts or refreshes it, which pins it: the
+    /// eviction below spares sessions seen within [`ACTIVE_SESSION_WINDOW_NS`],
+    /// so a session adopted for a request cannot be evicted by a concurrent
+    /// adoption before that request runs.
+    ///
+    ///   * **Same key as the cached session** (compared in constant time): the
+    ///     grant expiration and access level are refreshed if they differ, and
+    ///     the cached app delegations are kept. When nothing differs — the
+    ///     common case, every request — only the read lock is taken.
+    ///   * **Different key**: the cached session is replaced outright (its app
+    ///     delegations were derived under the old key's grant, so they go too),
+    ///     with a warning.
+    ///   * **Absent**: inserted with `origin`. At the cap
+    ///     ([`Self::with_session_cap`]), stale entries go first
+    ///     ([`prune_stale`]), then granted sessions not seen within
+    ///     [`ACTIVE_SESSION_WINDOW_NS`], least recently seen first. A pending
+    ///     legacy connect is never evicted here (that is [`make_room`]'s job),
+    ///     nor is a session seen within the window: if that leaves no room,
+    ///     nothing is evicted and the result is [`AtCapacity`].
+    ///
+    /// The origin is recorded only when the session is inserted or replaced;
+    /// it sets the level of the session's "session opened"/"session closed"
+    /// logs (see [`SessionOrigin`]), so a refresh never changes it and the two
+    /// lines of a pair always go out at the same level.
+    pub async fn adopt_session(
+        &self,
+        session_id: &str,
+        granted: &GrantedSession,
+        origin: SessionOrigin,
+    ) -> Result<(), AtCapacity> {
+        // Read the clock BEFORE taking a lock, as `touch_session` does: this
+        // runs per request, and even a read lock blocks the writers.
+        let now = now_ns();
+        {
+            let sessions = self.sessions.read().await;
+            if let Some(s) = sessions.get(session_id) {
+                if seeds_equal(&s.key_seed, &granted.key_seed)
+                    && s.grant_expiration_ns == Some(granted.grant_expiration_ns)
+                    && s.read_only == granted.read_only
+                {
+                    // Nothing to refresh. Evictions take the write lock, so
+                    // none can run between this check and the stamp.
+                    s.last_seen_ns.store(now, Ordering::Relaxed);
+                    return Ok(());
+                }
+            }
+        }
+
+        // Built before the write lock, so the key derivation stays off it.
+        let fresh = Session::granted(granted, origin, now);
+        let (outcome, closed) = {
+            let mut sessions = self.sessions.write().await;
+            adopt_locked(&mut sessions, session_id, fresh, now, self.cap)
+        };
+        // Log after releasing the lock, so a slow log sink stalls no one.
+        self.log_closed(&closed);
+        match outcome {
+            Adopted::Refreshed => {}
+            Adopted::Replaced(old_origin) => {
+                tracing::warn!(
+                    instance = self.instance.name,
+                    session_id = %session_id,
+                    ?old_origin,
+                    ?origin,
+                    "the cached session held a different session key; replaced it"
+                );
+                self.log_opened_if_live(session_id, granted, origin, now);
+            }
+            Adopted::Inserted => self.log_opened_if_live(session_id, granted, origin, now),
+            Adopted::AtCapacity => return Err(AtCapacity),
+        }
+        Ok(())
+    }
+
+    /// "session opened" for a session `adopt_session` just put in the map —
+    /// only if its grant is live, as [`Self::set_grant_expiration`] does, so an
+    /// already-expired grant (which the next sweep closes) logs no open.
+    fn log_opened_if_live(
+        &self,
+        session_id: &str,
+        granted: &GrantedSession,
+        origin: SessionOrigin,
+        now: u64,
+    ) {
+        if granted.grant_expiration_ns > now {
+            self.log_opened(session_id, granted.grant_expiration_ns, Some(origin));
+        }
+    }
+
+    /// **Drop a session from this store**, reporting whether it was there. For
+    /// a deployment whose sessions live elsewhere, once the shared store says
+    /// the session is gone. Logs "session closed" at the level its origin calls
+    /// for (see [`SessionOrigin`]) — only for a session that held a grant, as
+    /// when [`Self::adopt_session`] replaces one: a connect still pending never
+    /// logged "session opened", so a close for it would have no pair. Nor does
+    /// one whose grant II reported gone, which logged its close then.
+    pub async fn remove_session(&self, session_id: &str) -> bool {
+        let removed = self.sessions.write().await.remove(session_id);
+        match removed {
+            Some(s) => {
+                if s.closes_on_removal() {
+                    self.log_closed(&[(session_id.to_string(), s.origin)]);
+                }
+                true
+            }
+            None => false,
+        }
     }
 
     /// Record a successful `mcp_register_v2` — the grant's expiration and access
@@ -1249,7 +1669,7 @@ impl Identities {
                     if level.is_some() {
                         s.read_only = level;
                     }
-                    Ok(record_grant(s, expiration_ns, now))
+                    Ok(record_grant(s, expiration_ns, now).then_some(s.origin))
                 }
                 Some(_) => Err("re-created with another key"),
                 None => Err("gone"),
@@ -1257,8 +1677,8 @@ impl Identities {
         };
         match recorded {
             Ok(opened) => {
-                if opened {
-                    self.log_session_opened(session_id, expiration_ns);
+                if let Some(origin) = opened {
+                    self.log_opened(session_id, expiration_ns, origin);
                 }
                 Ok(())
             }
@@ -1584,21 +2004,19 @@ fn record_grant(s: &mut Session, expiration_ns: u64, now: u64) -> bool {
     !was_live && expiration_ns > now
 }
 
-/// The access level an `mcp_register_v2` reply's `permissions` names:
-/// `Some(true)` = read-only (`"queries"`), `Some(false)` = full access (`"all"`),
-/// both case-insensitive. Any UNRECOGNIZED value is `None`, with a warning, so
-/// the level stays unknown rather than assumed to be full access.
+/// [`read_only_from_permissions`], with a warning for an UNRECOGNIZED value,
+/// so the level stays unknown rather than assumed to be full access.
 fn access_level(permissions: &str) -> Option<bool> {
-    match permissions.trim().to_ascii_lowercase().as_str() {
-        "queries" => Some(true),
-        "all" => Some(false),
-        other => {
-            tracing::warn!(
-                "mcp_register_v2 reply had unrecognized permissions {other:?}; access level left unknown"
-            );
-            None
-        }
+    let level = read_only_from_permissions(permissions);
+    if level.is_none() {
+        // Names the value as it was matched (trimmed, lowercased), as this
+        // warning always has.
+        let other = permissions.trim().to_ascii_lowercase();
+        tracing::warn!(
+            "mcp_register_v2 reply had unrecognized permissions {other:?}; access level left unknown"
+        );
     }
+    level
 }
 
 /// Drop every session that no longer serves anyone, returning the ids of each
@@ -1611,13 +2029,16 @@ fn access_level(permissions: &str) -> Option<bool> {
 /// still be redeemed. A pending connect younger than that is kept: it is a
 /// sign-in in progress, and evicting it would strand the registration key `X`
 /// that II may already have certified.
-fn prune_stale(sessions: &mut HashMap<String, Session>, now: u64) -> (Vec<String>, Vec<String>) {
+///
+/// Each closed id comes with the session's origin, which sets the level its
+/// "session closed" is logged at (see [`SessionOrigin`]).
+fn prune_stale(sessions: &mut HashMap<String, Session>, now: u64) -> (Vec<Closed>, Vec<String>) {
     let (mut closed, mut abandoned) = (Vec::new(), Vec::new());
     sessions.retain(|sid, s| match s.grant_expiration_ns {
         Some(exp) if exp <= now => {
             // A grant II reported gone was closed, and logged, back then.
             if s.closes_on_removal() {
-                closed.push(sid.clone());
+                closed.push((sid.clone(), s.origin));
             }
             false
         }
@@ -1630,20 +2051,35 @@ fn prune_stale(sessions: &mut HashMap<String, Session>, now: u64) -> (Vec<String
     (closed, abandoned)
 }
 
+/// A session that left the map, with its origin (see [`SessionOrigin`]), so
+/// the caller can log its "session closed" at the right level once the lock
+/// is released.
+type Closed = (String, Option<SessionOrigin>);
+
 /// Make room for one more session, bounding the map (CWE-770) without stalling
 /// the common case: below [`MAX_PENDING_CONNECTS`] entries nothing is scanned at
 /// all. Above it, stale entries go first ([`prune_stale`]), then — since
 /// `/oauth/authorize` is unauthenticated and mints one session per request — the
 /// oldest PENDING connects are evicted down to the cap. A live grant is never
-/// evicted: if that leaves the map at [`MAX_SESSIONS`], the new session is
-/// refused ([`AT_CAPACITY_MSG`]) rather than logging an authenticated user out.
+/// evicted: if that leaves the map at `cap` ([`MAX_SESSIONS`] unless
+/// [`Identities::with_session_cap`] set it), the new session is refused
+/// ([`AT_CAPACITY_MSG`]) rather than logging an authenticated user out.
+///
+/// A `cap` below [`MAX_PENDING_CONNECTS`] is the pending bound too: otherwise
+/// the scan-free fast path would admit entries past the cap, and a map full of
+/// pending connects would refuse a new one instead of churning the oldest out.
 ///
 /// Returns the ids of any EXPIRED-grant sessions it closed on the way, so the
 /// caller can emit the same "session closed" log the reaper does — otherwise a
 /// session closed here would leave its "session opened" without a pair. Pending
 /// connects evicted to make room get no log line: they never opened a session.
-fn make_room(sessions: &mut HashMap<String, Session>, now: u64) -> Result<Vec<String>, String> {
-    if sessions.len() < MAX_PENDING_CONNECTS {
+fn make_room(
+    sessions: &mut HashMap<String, Session>,
+    now: u64,
+    cap: usize,
+) -> Result<Vec<Closed>, String> {
+    let pending_cap = MAX_PENDING_CONNECTS.min(cap);
+    if sessions.len() < pending_cap {
         return Ok(Vec::new());
     }
     let (closed, _abandoned) = prune_stale(sessions, now);
@@ -1653,17 +2089,147 @@ fn make_room(sessions: &mut HashMap<String, Session>, now: u64) -> Result<Vec<St
         .map(|(sid, s)| (s.created_ns, sid.clone()))
         .collect();
     // Leave room for the caller's own entry: evict down to cap - 1.
-    if pending.len() >= MAX_PENDING_CONNECTS {
+    if pending.len() >= pending_cap {
         pending.sort_unstable(); // oldest first
-        let excess = pending.len() + 1 - MAX_PENDING_CONNECTS;
+        let excess = pending.len() + 1 - pending_cap;
         for (_, sid) in pending.into_iter().take(excess) {
             sessions.remove(&sid);
         }
     }
-    if sessions.len() >= MAX_SESSIONS {
+    if sessions.len() >= cap {
         return Err(AT_CAPACITY_MSG.to_string());
     }
     Ok(closed)
+}
+
+/// What [`adopt_locked`] did, for [`Identities::adopt_session`] to log once
+/// the lock is released.
+enum Adopted {
+    /// The cached session had the same key; its grant fields were refreshed.
+    Refreshed,
+    /// The cached session had a different key and was replaced; carries the
+    /// replaced session's origin.
+    Replaced(Option<SessionOrigin>),
+    /// There was no cached session; the new one was inserted.
+    Inserted,
+    /// There was no cached session, and no room could be made for it.
+    AtCapacity,
+}
+
+/// The write-locked half of [`Identities::adopt_session`] (see there for the
+/// rules), over the locked map. `fresh` is the session to insert, built from
+/// the granted values and stamped with `now` before the lock was taken, so no
+/// key derivation runs under the lock; on a refresh only its key and grant
+/// fields are read.
+///
+/// Returns what was done, with every session that left the map on the way
+/// (for their "session closed" lines).
+fn adopt_locked(
+    sessions: &mut HashMap<String, Session>,
+    session_id: &str,
+    fresh: Session,
+    now: u64,
+    cap: usize,
+) -> (Adopted, Vec<Closed>) {
+    if let Some(s) = sessions.get_mut(session_id) {
+        if seeds_equal(&s.key_seed, &fresh.key_seed) {
+            // A grant II reported gone stays gone: the shared record still
+            // names it, and only a new key (a new sign-in) replaces it.
+            s.grant_expiration_ns = fresh.grant_expiration_ns;
+            s.read_only = fresh.read_only;
+            s.last_seen_ns.store(now, Ordering::Relaxed);
+            return (Adopted::Refreshed, Vec::new());
+        }
+        let old = std::mem::replace(s, fresh);
+        // The replaced session's "session opened" (if it ever held a grant)
+        // gets its pair, as if it had been removed and the new one inserted,
+        // unless it was closed already when II reported its grant gone.
+        let closed = if old.closes_on_removal() {
+            vec![(session_id.to_string(), old.origin)]
+        } else {
+            Vec::new()
+        };
+        return (Adopted::Replaced(old.origin), closed);
+    }
+
+    let mut closed = Vec::new();
+    if sessions.len() >= cap {
+        let (stale, _abandoned) = prune_stale(sessions, now);
+        closed = stale;
+        if sessions.len() >= cap {
+            // Evictable: holds a grant (a pending connect is `make_room`'s to
+            // manage) and was not seen within the activity window — the window
+            // `adopt_session` and `touch_session` stamp on every use, so this
+            // never takes a session someone is using right now.
+            let mut idle: Vec<(u64, &String)> = sessions
+                .iter()
+                .filter_map(|(sid, s)| {
+                    let seen = s.last_seen_ns.load(Ordering::Relaxed);
+                    (s.grant_expiration_ns.is_some()
+                        && now.saturating_sub(seen) > ACTIVE_SESSION_WINDOW_NS)
+                        .then_some((seen, sid))
+                })
+                .collect();
+            let excess = sessions.len() + 1 - cap;
+            if idle.len() < excess {
+                // Evict nothing rather than log idle users out for no room.
+                return (Adopted::AtCapacity, closed);
+            }
+            // The `excess` least recently seen, without sorting the whole lot:
+            // this runs on every adoption while the cache sits at its cap.
+            idle.select_nth_unstable(excess - 1);
+            let victims: Vec<String> =
+                idle[..excess].iter().map(|(_, sid)| (*sid).clone()).collect();
+            for sid in victims {
+                if let Some(s) = sessions.remove(&sid).filter(Session::closes_on_removal) {
+                    closed.push((sid, s.origin));
+                }
+            }
+        }
+    }
+    sessions.insert(session_id.to_string(), fresh);
+    (Adopted::Inserted, closed)
+}
+
+/// Compare two key seeds in constant time, so how long a comparison takes
+/// says nothing about where the seeds first differ.
+fn seeds_equal(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y));
+    // Keep the compiler from turning the fold into an early-exit comparison.
+    std::hint::black_box(diff) == 0
+}
+
+/// The access level an `mcp_register_v2` reply's `permissions` names:
+/// `Some(true)` = read-only (`"queries"`), `Some(false)` = full (`"all"`),
+/// matched case-insensitively and ignoring surrounding whitespace. `None` for
+/// anything else — an unrecognized level, which callers must treat as
+/// unknown rather than as full access.
+pub fn read_only_from_permissions(permissions: &str) -> Option<bool> {
+    match permissions.trim().to_ascii_lowercase().as_str() {
+        "queries" => Some(true),
+        "all" => Some(false),
+        _ => None,
+    }
+}
+
+/// The public key of the Ed25519 key with this seed, encoded exactly as
+/// [`Identities::registration_pubkey_b64`] reports a registration key: the DER
+/// SubjectPublicKeyInfo, base64url without padding. Lets a caller that derives
+/// its own `X` put `pub(X)` on the connect link.
+pub fn ed25519_pubkey_b64(seed: &[u8; 32]) -> String {
+    pubkey_b64(&ed25519_pubkey_der(seed))
+}
+
+/// A DER public key in the connect link's encoding: base64url, no padding.
+fn pubkey_b64(der: &[u8]) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(der)
+}
+
+/// The DER SubjectPublicKeyInfo of the Ed25519 key with this seed.
+fn ed25519_pubkey_der(seed: &[u8; 32]) -> Vec<u8> {
+    // Every 32-byte string is a valid Ed25519 seed, and a `BasicIdentity`
+    // computes its public key at construction, so this cannot fail.
+    BasicIdentity::from_raw_key(seed).public_key().expect("ed25519 public key")
 }
 
 /// Make room for one more cached per-app delegation, bounding a single session's
@@ -1690,7 +2256,7 @@ fn bound_app_delegations(cache: &mut HashMap<(String, Option<u64>), AppDelegatio
 fn fresh_ed25519() -> ([u8; 32], Vec<u8>) {
     let mut seed = [0u8; 32];
     getrandom::fill(&mut seed).expect("getrandom");
-    let pubkey_der = BasicIdentity::from_raw_key(&seed).public_key().expect("ed25519 public key");
+    let pubkey_der = ed25519_pubkey_der(&seed);
     (seed, pubkey_der)
 }
 
@@ -2271,6 +2837,57 @@ mod tests {
         .expect("discarded once the lock is free");
     }
 
+    /// The message of every event logged on this thread while the returned
+    /// guard lives, for tests that pin what a path logs.
+    fn capture_logs() -> (Arc<Mutex<Vec<String>>>, tracing::subscriber::DefaultGuard) {
+        struct Capture(Arc<Mutex<Vec<String>>>);
+        struct Message<'a>(&'a mut String);
+        impl tracing::field::Visit for Message<'_> {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+                if field.name() == "message" {
+                    *self.0 = format!("{value:?}");
+                }
+            }
+        }
+        impl tracing::Subscriber for Capture {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut message = String::new();
+                event.record(&mut Message(&mut message));
+                self.0.lock().unwrap().push(message);
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let guard = tracing::subscriber::set_default(Capture(lines.clone()));
+        (lines, guard)
+    }
+
+    // The warning for an unrecognized access level names the value as it was
+    // matched (trimmed, lowercased), word for word as before `set_permissions`
+    // shared its matching with `read_only_from_permissions`.
+    #[tokio::test]
+    async fn an_unrecognized_permission_is_logged_as_matched() {
+        let ids = test_ids();
+        ids.ensure_session("sess").await.expect("room for a session");
+        let (lines, guard) = capture_logs();
+        ids.set_permissions("sess", "  Something-New ").await;
+        drop(guard);
+        assert_eq!(
+            *lines.lock().unwrap(),
+            ["mcp_register_v2 reply had unrecognized permissions \"something-new\"; access level \
+              left unknown"]
+        );
+    }
+
     // An Identities store over a dummy II instance (tests never hit the network).
     fn test_ids() -> Identities {
         let agent = Agent::builder().with_url("https://ii.test").build().expect("test agent");
@@ -2414,6 +3031,7 @@ mod tests {
             reg_key_seed: None,
             reg_pubkey_der: None,
             read_only: None,
+            origin: None,
             app_delegations: HashMap::new(),
         }
     }
@@ -2441,7 +3059,8 @@ mod tests {
             sessions.insert(format!("pending-{i}"), session_at(now - i * 1_000_000, None));
         }
 
-        make_room(&mut sessions, now).expect("pending pressure must not refuse a connect");
+        make_room(&mut sessions, now, MAX_SESSIONS)
+            .expect("pending pressure must not refuse a connect");
 
         assert!(sessions.contains_key("live"), "a live grant is never evicted");
         let pending = sessions.values().filter(|s| s.grant_expiration_ns.is_none()).count();
@@ -2468,9 +3087,13 @@ mod tests {
             sessions.insert(format!("pending-{i}"), session_at(now - i * 1_000_000, None));
         }
 
-        let closed = make_room(&mut sessions, now).expect("room is available");
+        let closed = make_room(&mut sessions, now, MAX_SESSIONS).expect("room is available");
 
-        assert_eq!(closed, vec!["expired".to_string()], "an expired grant is reported for logging");
+        assert_eq!(
+            closed,
+            vec![("expired".to_string(), None)],
+            "an expired grant is reported for logging"
+        );
         assert!(!sessions.contains_key("expired"));
         assert!(!sessions.contains_key("abandoned"));
         // Reclaiming those two was enough, so no live-ish connect was evicted.
@@ -2487,7 +3110,8 @@ mod tests {
             .map(|i| (format!("live-{i}"), session_at(now, Some(now + 3_600_000_000_000))))
             .collect();
 
-        let err = make_room(&mut sessions, now).expect_err("a full map must refuse the connect");
+        let err = make_room(&mut sessions, now, MAX_SESSIONS)
+            .expect_err("a full map must refuse the connect");
         assert!(err.contains("at capacity"), "got: {err}");
         assert_eq!(sessions.len(), MAX_SESSIONS, "no live grant was evicted to make room");
     }
@@ -2972,7 +3596,8 @@ mod tests {
         let mut sessions = ids.sessions.write().await;
         // Fast-forward "ended" past its recorded expiry.
         sessions.get_mut("ended").expect("kept until expiry").grant_expiration_ns = Some(past);
-        let (mut closed, abandoned) = prune_stale(&mut sessions, now_ns());
+        let (closed, abandoned) = prune_stale(&mut sessions, now_ns());
+        let mut closed: Vec<String> = closed.into_iter().map(|(sid, _)| sid).collect();
         closed.sort();
         assert_eq!(closed, ["expired", "expired-then-refused"]);
         assert!(abandoned.is_empty());
@@ -3699,5 +4324,450 @@ mod tests {
             .await
             .expect_err("empty chain => error");
         assert!(err.contains("chain is empty"), "got: {err}");
+    }
+
+    // ---- Shared-mode seams ----------------------------------------------------
+
+    /// Comfortably past the activity window, so a session last seen this long
+    /// ago is evictable by `adopt_session`.
+    const STALE_NS: u64 = ACTIVE_SESSION_WINDOW_NS + 60 * 1_000_000_000;
+
+    fn granted(seed: u8, grant_expiration_ns: u64, read_only: Option<bool>) -> GrantedSession {
+        GrantedSession { key_seed: [seed; 32], grant_expiration_ns, read_only }
+    }
+
+    fn an_hour_from_now() -> u64 {
+        now_ns() + 3_600_000_000_000
+    }
+
+    // Pretend `session_id` was last seen `ago_ns` ago.
+    async fn backdate_seen(ids: &Identities, session_id: &str, ago_ns: u64) {
+        let sessions = ids.sessions.read().await;
+        let s = sessions.get(session_id).expect("session");
+        s.last_seen_ns.store(now_ns().saturating_sub(ago_ns), Ordering::Relaxed);
+    }
+
+    async fn holds(ids: &Identities, session_id: &str) -> bool {
+        ids.sessions.read().await.contains_key(session_id)
+    }
+
+    // One Ed25519-signed hop of a delegation chain (a stand-in for II's
+    // canister-signed one, which only the replica can verify).
+    fn hop(signer_seed: &[u8; 32], to_der: &[u8]) -> SignedDelegation {
+        let delegation = Delegation {
+            pubkey: to_der.to_vec(),
+            expiration: now_ns() + 300 * 1_000_000_000,
+            targets: None,
+            permissions: None,
+        };
+        let signature = BasicIdentity::from_raw_key(signer_seed)
+            .sign_delegation(&delegation)
+            .expect("sign delegation")
+            .signature
+            .expect("signature present");
+        SignedDelegation { delegation, signature }
+    }
+
+    // Under `Refuse`, no caller that would otherwise mint a session for an
+    // unknown id does so: each fails with the reconnect message (or, for the
+    // best-effort recorders, records nothing), and the map stays empty — so no
+    // tool call can end up signing as an `S` II never bound. Starting a
+    // connect still mints, and once a session exists it is served as usual.
+    #[tokio::test]
+    async fn refuse_fails_every_minting_caller_without_inserting() {
+        let ids = test_ids().with_missing_session(MissingSession::Refuse);
+
+        assert_eq!(ids.session_signer("x").await.err().as_deref(), Some(RECONNECT_MSG));
+        assert_eq!(
+            ids.delegated_identity("x", "oisy.com", None).await.err().as_deref(),
+            Some(RECONNECT_MSG)
+        );
+        assert_eq!(ids.list_accounts("x", "oisy.com").await.err().as_deref(), Some(RECONNECT_MSG));
+        // A redemption never re-creates its connect's session, under any policy.
+        assert_eq!(
+            ids.redeem_registration_delegation("x", vec![1], vec![]).await.err().as_deref(),
+            Some(SIGN_IN_DROPPED_MSG)
+        );
+        ids.set_grant_expiration("x", an_hour_from_now()).await;
+        ids.set_permissions("x", "all").await;
+        assert!(ids.sessions.read().await.is_empty(), "no caller inserted a session");
+
+        ids.registration_pubkey_b64("x").await.expect("starting a connect mints regardless");
+        assert!(holds(&ids, "x").await);
+        assert!(ids.session_signer("x").await.is_ok(), "an existing session is served");
+
+        // The default policy is unchanged: an unknown id is minted on the spot.
+        let minting = test_ids();
+        assert!(minting.session_signer("y").await.is_ok());
+        assert!(holds(&minting, "y").await);
+    }
+
+    // An adopted session is a working session: it signs as its own key, and
+    // its grant and access level apply, with no connect ever run here.
+    #[tokio::test]
+    async fn an_adopted_session_signs_as_its_key_under_refuse() {
+        let ids = test_ids().with_missing_session(MissingSession::Refuse);
+        let g = granted(7, an_hour_from_now(), Some(true));
+        ids.adopt_session("s", &g, SessionOrigin::Opened).await.expect("room");
+
+        let principal = Principal::self_authenticating(ed25519_pubkey_der(&g.key_seed));
+        let signer = ids.session_signer("s").await.expect("an adopted session is served");
+        assert_eq!(signer.sender(), Ok(principal));
+        assert_eq!(ids.session_principal("s").await, Some(principal.to_text()));
+        assert_eq!(ids.grant_expiration_ns("s").await, Some(g.grant_expiration_ns));
+        assert!(ids.require_write("s").await.is_err(), "the recorded access level applies");
+        assert_eq!(ids.live_session_count().await, 1);
+        assert_eq!(ids.active_session_count().await, 1);
+    }
+
+    // Re-adopting with the same key is the per-request path: it only stamps
+    // the session as seen, keeping the session itself (its creation time, its
+    // app delegations, its origin). New grant values under the same key are
+    // refreshed in place.
+    #[tokio::test]
+    async fn adopt_with_the_same_key_stamps_and_keeps_the_session() {
+        let ids = test_ids();
+        let exp = an_hour_from_now();
+        ids.adopt_session("s", &granted(1, exp, Some(true)), SessionOrigin::Adopted)
+            .await
+            .expect("room");
+        seed_app(&ids, "s", "oisy.com", None, exp).await;
+        let created = ids.sessions.read().await["s"].created_ns;
+        backdate_seen(&ids, "s", STALE_NS).await;
+        assert_eq!(ids.active_session_count().await, 0);
+
+        let before = now_ns();
+        {
+            // Holding a read guard across the call proves the per-request
+            // path never waits for the write lock (it would block here).
+            let sessions = ids.sessions.read().await;
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                ids.adopt_session("s", &granted(1, exp, Some(true)), SessionOrigin::Opened),
+            )
+            .await
+            .expect("the same-key path takes only the read lock")
+            .expect("same key");
+            let s = &sessions["s"];
+            assert!(s.last_seen_ns.load(Ordering::Relaxed) >= before, "stamped as seen now");
+            assert_eq!(s.created_ns, created, "the same session, not a new one");
+            assert_eq!(s.app_delegations.len(), 1, "its app delegations are kept");
+            assert_eq!(s.origin, Some(SessionOrigin::Adopted), "a refresh keeps the origin");
+        }
+        assert_eq!(ids.active_session_count().await, 1);
+
+        ids.adopt_session("s", &granted(1, exp + 1, Some(false)), SessionOrigin::Adopted)
+            .await
+            .expect("same key");
+        assert_eq!(ids.grant_expiration_ns("s").await, Some(exp + 1));
+        assert_eq!(ids.is_read_only("s").await, Some(false));
+        assert_eq!(ids.sessions.read().await["s"].app_delegations.len(), 1);
+    }
+
+    // A different key under the same id replaces the session outright: the
+    // app delegations derived under the old key's grant must not survive into
+    // the new one.
+    #[tokio::test]
+    async fn adopt_with_a_different_key_replaces_the_session() {
+        let ids = test_ids();
+        let exp = an_hour_from_now();
+        ids.adopt_session("s", &granted(1, exp, None), SessionOrigin::Opened).await.expect("room");
+        seed_app(&ids, "s", "oisy.com", None, exp).await;
+
+        ids.adopt_session("s", &granted(2, exp, Some(true)), SessionOrigin::Adopted)
+            .await
+            .expect("replaced");
+
+        let sessions = ids.sessions.read().await;
+        assert_eq!(sessions.len(), 1);
+        let s = &sessions["s"];
+        assert_eq!(s.key_seed, [2; 32]);
+        assert_eq!(s.pubkey_der, ed25519_pubkey_der(&[2; 32]), "the public key follows the seed");
+        assert!(s.app_delegations.is_empty(), "the old key's delegations are dropped");
+        assert_eq!(s.read_only, Some(true));
+        assert_eq!(s.origin, Some(SessionOrigin::Adopted));
+    }
+
+    // At the cap, only sessions idle past the activity window are evicted,
+    // least recently seen first; when every session was seen within it, the
+    // adoption is refused and nothing is evicted.
+    #[tokio::test]
+    async fn adopt_at_the_cap_evicts_only_idle_sessions_oldest_first() {
+        let ids = test_ids().with_missing_session(MissingSession::Refuse).with_session_cap(3);
+        let exp = an_hour_from_now();
+        for (seed, sid) in [(1, "a"), (2, "b"), (3, "c")] {
+            ids.adopt_session(sid, &granted(seed, exp, None), SessionOrigin::Adopted)
+                .await
+                .expect("below the cap");
+        }
+        backdate_seen(&ids, "a", STALE_NS).await;
+        backdate_seen(&ids, "b", STALE_NS + 60 * 1_000_000_000).await;
+
+        ids.adopt_session("d", &granted(4, exp, None), SessionOrigin::Adopted)
+            .await
+            .expect("an idle session makes room");
+        assert!(!holds(&ids, "b").await, "the least recently seen goes first");
+        assert!(holds(&ids, "a").await, "one eviction is enough for one adoption");
+
+        ids.adopt_session("e", &granted(5, exp, None), SessionOrigin::Opened)
+            .await
+            .expect("the other idle session makes room");
+        assert!(!holds(&ids, "a").await);
+
+        assert_eq!(
+            ids.adopt_session("f", &granted(6, exp, None), SessionOrigin::Adopted).await,
+            Err(AtCapacity),
+            "every session left was seen within the window"
+        );
+        let sessions = ids.sessions.read().await;
+        assert_eq!(sessions.len(), 3, "nothing was evicted for the refused adoption");
+        assert!(["c", "d", "e"].iter().all(|sid| sessions.contains_key(*sid)));
+    }
+
+    // At the cap, expired grants are pruned before anything is evicted; an
+    // idle legacy session holding a grant is evictable like an adopted one,
+    // but a connect still in flight (no grant yet) never is — it is
+    // `make_room`'s to manage, and evicting it would strand its `X`.
+    #[tokio::test]
+    async fn adopt_at_the_cap_prunes_first_and_spares_pending_connects() {
+        let ids = test_ids().with_session_cap(3);
+        let exp = an_hour_from_now();
+        ids.registration_pubkey_b64("pending").await.expect("room");
+        backdate_seen(&ids, "pending", STALE_NS).await;
+        ids.set_grant_expiration("legacy", exp).await;
+        backdate_seen(&ids, "legacy", STALE_NS).await;
+        ids.adopt_session("expired", &granted(1, now_ns() - 1, None), SessionOrigin::Adopted)
+            .await
+            .expect("room");
+
+        ids.adopt_session("new1", &granted(2, exp, None), SessionOrigin::Adopted)
+            .await
+            .expect("the expired grant makes room");
+        assert!(!holds(&ids, "expired").await);
+        assert!(holds(&ids, "legacy").await, "pruning was enough, so nothing idle was evicted");
+
+        ids.adopt_session("new2", &granted(3, exp, None), SessionOrigin::Adopted)
+            .await
+            .expect("the idle legacy session makes room");
+        assert!(!holds(&ids, "legacy").await);
+
+        assert_eq!(
+            ids.adopt_session("new3", &granted(4, exp, None), SessionOrigin::Adopted).await,
+            Err(AtCapacity)
+        );
+        assert!(holds(&ids, "pending").await, "a connect in flight is never evicted by adoption");
+    }
+
+    // Adoption stamps the session in the same lock acquisition that inserts
+    // it, so two adoptions racing at the cap each take an idle slot and never
+    // each other's fresh entry; and re-adopting an idle session (the
+    // per-request path) pins it again ahead of the next eviction.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_just_adopted_session_cannot_be_evicted_by_a_concurrent_adoption() {
+        let ids = test_ids().with_missing_session(MissingSession::Refuse).with_session_cap(2);
+        let exp = an_hour_from_now();
+        for (seed, sid) in [(1, "old1"), (2, "old2")] {
+            ids.adopt_session(sid, &granted(seed, exp, None), SessionOrigin::Adopted)
+                .await
+                .expect("below the cap");
+            backdate_seen(&ids, sid, STALE_NS).await;
+        }
+
+        let racers: Vec<_> = [(3, "c"), (4, "d")]
+            .into_iter()
+            .map(|(seed, sid)| {
+                let ids = ids.clone();
+                tokio::spawn(async move {
+                    ids.adopt_session(sid, &granted(seed, exp, None), SessionOrigin::Adopted).await
+                })
+            })
+            .collect();
+        for racer in racers {
+            assert_eq!(racer.await.expect("adoption task"), Ok(()));
+        }
+        assert!(holds(&ids, "c").await && holds(&ids, "d").await, "both racers kept their slot");
+        assert!(!holds(&ids, "old1").await && !holds(&ids, "old2").await);
+        assert_eq!(
+            ids.adopt_session("e", &granted(5, exp, None), SessionOrigin::Adopted).await,
+            Err(AtCapacity),
+            "both remaining sessions were stamped by their own adoption"
+        );
+
+        backdate_seen(&ids, "c", STALE_NS).await;
+        backdate_seen(&ids, "d", STALE_NS).await;
+        ids.adopt_session("c", &granted(3, exp, None), SessionOrigin::Adopted)
+            .await
+            .expect("same key");
+        ids.adopt_session("e", &granted(5, exp, None), SessionOrigin::Adopted)
+            .await
+            .expect("d is idle");
+        assert!(holds(&ids, "c").await, "re-adopting pinned it");
+        assert!(!holds(&ids, "d").await);
+    }
+
+    // `remove_session` drops a session of either kind and reports whether it
+    // was there; under `Refuse` a removed session stays gone rather than
+    // being minted afresh by its next use.
+    #[tokio::test]
+    async fn remove_session_drops_the_session_and_reports_it() {
+        let ids = test_ids().with_missing_session(MissingSession::Refuse);
+        ids.adopt_session("s", &granted(1, an_hour_from_now(), None), SessionOrigin::Opened)
+            .await
+            .expect("room");
+        assert!(ids.remove_session("s").await);
+        assert!(!ids.remove_session("s").await, "already gone");
+        assert_eq!(ids.session_signer("s").await.err().as_deref(), Some(RECONNECT_MSG));
+
+        ids.registration_pubkey_b64("legacy").await.expect("room");
+        assert!(ids.remove_session("legacy").await);
+        assert!(ids.sessions.read().await.is_empty());
+    }
+
+    // A caller deriving its own registration key puts `pub(X)` on the connect
+    // link with `ed25519_pubkey_b64`, so it must encode exactly what
+    // `registration_pubkey_b64` reports for the same key.
+    #[tokio::test]
+    async fn ed25519_pubkey_b64_matches_registration_pubkey_b64() {
+        let ids = test_ids();
+        let reported = ids.registration_pubkey_b64("sess").await.expect("mint X");
+        let seed = ids.sessions.read().await["sess"].reg_key_seed.expect("X minted");
+        assert_eq!(ed25519_pubkey_b64(&seed), reported);
+    }
+
+    #[test]
+    fn read_only_from_permissions_maps_known_levels_only() {
+        for (permissions, expected) in [
+            ("queries", Some(true)),
+            ("QUERIES", Some(true)),
+            (" queries\n", Some(true)),
+            ("all", Some(false)),
+            ("All", Some(false)),
+            ("", None),
+            ("none", None),
+            ("queries-only", None),
+            ("write-only", None),
+        ] {
+            assert_eq!(read_only_from_permissions(permissions), expected, "for {permissions:?}");
+        }
+    }
+
+    // The cap set by `with_session_cap` is the one `make_room` enforces on a
+    // legacy connect: past it a new connect is refused rather than evicting a
+    // live grant. Below `MAX_PENDING_CONNECTS` it bounds pending connects too,
+    // which churn the oldest out instead of blocking sign-in.
+    #[tokio::test]
+    async fn with_session_cap_is_honoured_by_make_room() {
+        let ids = test_ids().with_session_cap(2);
+        ids.set_grant_expiration("live1", an_hour_from_now()).await;
+        ids.set_grant_expiration("live2", an_hour_from_now()).await;
+        let err = ids.registration_pubkey_b64("third").await.expect_err("at the cap");
+        assert_eq!(err, AT_CAPACITY_MSG);
+        assert_eq!(ids.sessions.read().await.len(), 2, "no live grant was evicted");
+
+        let ids = test_ids().with_session_cap(2);
+        ids.registration_pubkey_b64("p1").await.expect("room");
+        ids.sessions.write().await.get_mut("p1").expect("session").created_ns -= 1_000_000_000;
+        ids.registration_pubkey_b64("p2").await.expect("room");
+        ids.registration_pubkey_b64("p3").await.expect("the oldest pending connect makes room");
+        assert!(!holds(&ids, "p1").await, "the oldest pending connect went");
+        assert!(holds(&ids, "p2").await && holds(&ids, "p3").await);
+    }
+
+    // The policy and cap are plain values copied into each clone, so they must
+    // be set before the store is cloned out: a clone taken afterwards carries
+    // them, one taken before keeps the defaults — over the same session map.
+    #[tokio::test]
+    async fn clones_carry_the_policy_set_before_them() {
+        let base = test_ids();
+        let early = base.clone();
+        let configured = base.with_missing_session(MissingSession::Refuse).with_session_cap(1);
+        let late = configured.clone();
+        assert_eq!((late.missing, late.cap), (MissingSession::Refuse, 1));
+        assert_eq!((early.missing, early.cap), (MissingSession::Mint, MAX_SESSIONS));
+
+        assert_eq!(late.session_signer("x").await.err().as_deref(), Some(RECONNECT_MSG));
+        late.adopt_session("a", &granted(1, an_hour_from_now(), None), SessionOrigin::Adopted)
+            .await
+            .expect("room");
+        assert_eq!(
+            late.adopt_session("b", &granted(2, an_hour_from_now(), None), SessionOrigin::Adopted)
+                .await,
+            Err(AtCapacity)
+        );
+        assert!(holds(&configured, "a").await && holds(&early, "a").await, "one shared map");
+        assert!(early.session_signer("y").await.is_ok(), "the early clone still mints");
+    }
+
+    // A cap of 0 is taken as 1, so the store still holds a session: adoption
+    // works, and a new connect churns the previous pending one out rather
+    // than wiping every pending connect and then refusing anyway.
+    #[tokio::test]
+    async fn a_zero_session_cap_is_taken_as_one() {
+        let ids = test_ids().with_session_cap(0);
+        assert_eq!(ids.cap, 1);
+        ids.adopt_session("a", &granted(1, an_hour_from_now(), None), SessionOrigin::Adopted)
+            .await
+            .expect("room for one");
+        assert!(ids.remove_session("a").await);
+
+        ids.registration_pubkey_b64("p1").await.expect("room for one");
+        ids.registration_pubkey_b64("p2").await.expect("the pending connect makes room");
+        assert!(!holds(&ids, "p1").await && holds(&ids, "p2").await);
+    }
+
+    // The registration chain is checked locally, against `X` derived from the
+    // seed the caller passes, and the result is map-free: nothing is read from
+    // or written to the session map.
+    #[test]
+    fn verify_registration_chain_checks_against_x_without_touching_sessions() {
+        let ids = test_ids();
+        let (preg_seed, preg_der) = fresh_ed25519();
+        let (y_seed, y_der) = fresh_ed25519();
+        let (x_seed, x_der) = fresh_ed25519();
+
+        let verified = ids
+            .verify_registration_chain(
+                &x_seed,
+                preg_der.clone(),
+                vec![hop(&preg_seed, &y_der), hop(&y_seed, &x_der)],
+            )
+            .expect("a chain ending at X verifies");
+        assert_eq!(verified.identity.sender(), Ok(Principal::self_authenticating(&preg_der)));
+        assert_eq!(format!("{verified:?}"), "VerifiedRegistration { .. }");
+
+        let (_, other_der) = fresh_ed25519();
+        let err = ids
+            .verify_registration_chain(
+                &x_seed,
+                preg_der.clone(),
+                vec![hop(&preg_seed, &y_der), hop(&y_seed, &other_der)],
+            )
+            .expect_err("a chain ending elsewhere is refused");
+        assert!(err.contains("does not delegate"), "got: {err}");
+        // Every hop's signature is checked, not just where the chain ends: a
+        // first hop signed by `Y` rather than `P_reg` breaks the chain.
+        let err = ids
+            .verify_registration_chain(
+                &x_seed,
+                preg_der.clone(),
+                vec![hop(&y_seed, &y_der), hop(&y_seed, &x_der)],
+            )
+            .expect_err("a hop not signed by its delegator is refused");
+        assert!(err.contains("invalid registration delegation chain"), "got: {err}");
+        let err = ids
+            .verify_registration_chain(&x_seed, preg_der, vec![])
+            .expect_err("an empty chain is refused");
+        assert!(err.contains("chain is empty"), "got: {err}");
+
+        assert!(ids.sessions.try_read().expect("unlocked").is_empty(), "no session was touched");
+    }
+
+    #[test]
+    fn shared_mode_values_keep_secrets_out_of_their_output() {
+        let g = GrantedSession { key_seed: [0xab; 32], grant_expiration_ns: 42, read_only: None };
+        let shown = format!("{g:?}");
+        assert!(shown.contains("<redacted>") && shown.contains("42"), "got: {shown}");
+        assert!(!shown.contains("171"), "no seed byte (0xab = 171) is printed: {shown}");
+        assert_eq!(AtCapacity.to_string(), "the session cache is full of active sessions");
     }
 }
