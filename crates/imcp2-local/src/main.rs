@@ -8,8 +8,8 @@
 //!
 //! On top of the core surface it serves `icp_deploy` (from
 //! `imcp2_core::deploy`): deploying an icp project bundle through the icp CLI's own
-//! project library, as the user's default II account at the origin the
-//! deploy's target calls for — `https://opencloud.org` when it lands on a
+//! project library, as the II account the user has made their default at the
+//! origin the deploy's target calls for — `https://opencloud.org` when it lands on a
 //! Cloud Engine, `https://cli.id.ai` when it lands on the public Internet
 //! Computer. Where it lands follows from the subnet it would create on AND
 //! from where each canister in `canister_ids` already sits, so a mapped
@@ -17,9 +17,12 @@
 //! that would span an engine and the public Internet Computer, or two
 //! engines, is refused before anything is created. Each origin is the
 //! principal `icp identity link web` links the CLI to (with and without
-//! `--auth`), so `icp` and this tool deploy as the same controller when the
-//! CLI's selected identity is that link at that origin (a local key,
-//! another account, or a link at the other origin is another principal).
+//! `--auth`), always its UNNAMED account there, so `icp` and this tool
+//! deploy as the same controller when the CLI's selected identity is that
+//! link at that origin AND no named account is the default there (a local
+//! key, another account, a link at the other origin, or a named default is
+//! another principal). On an engine a named default is refused rather than
+//! signed as.
 //! A deploy's working directory lives under the OS's local data directory
 //! (`imcp2-local/deploys/`) until the deploy returns, so one cut off mid-way
 //! leaves the ids it created where the README says to look.

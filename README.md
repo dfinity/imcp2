@@ -561,11 +561,16 @@ deploys an [icp CLI](https://github.com/dfinity/icp-cli) project bundle to the
 Internet Computer as the user — every phase of `icp deploy`, creating the
 canisters that do not exist yet from the user's cycles balance and upgrading
 those named in `canister_ids` — and the `skill://deploy-with-mcp` resource
-walks an agent through the loop. It signs as the user's default Internet
-Identity account at the origin the deploy lands on — `https://opencloud.org`
-for a [Cloud Engine](https://opencloud.org), `https://cli.id.ai` for the
-public Internet Computer — each the principal `icp identity link web` links an
-icp CLI identity to, with and without `--auth`. A deploy lands wholly in one
+walks an agent through the loop. It signs as the Internet Identity account
+the user has made their default at the origin the deploy lands on —
+`https://opencloud.org` for a [Cloud Engine](https://opencloud.org),
+`https://cli.id.ai` for the public Internet Computer. `icp identity link web`
+links an icp CLI identity at those same origins, with and without `--auth`,
+but always to the **unnamed** account there, so the two are one principal
+only while no named account is set as that default. On an engine they are
+held to it: a deploy resolving to a named account is refused before it
+creates anything, the engine making the creating identity the canister's
+sole controller at creation. A deploy lands wholly in one
 or the other or it is refused, so one app's canisters never straddle the two;
 `crates/imcp2-local/README.md` says what that means for sharing canisters and
 cycles with the CLI.

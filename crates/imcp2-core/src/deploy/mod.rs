@@ -239,9 +239,12 @@ pub struct DeployBundleArgs {
     /// that engine's operator, which refuses an identity it has no enrolment
     /// for. It also bears on WHO WILL CONTROL the app, since the engine makes
     /// whoever created a canister its only controller: a deploy landing wholly
-    /// on engine subnets signs as the user's Open Cloud console identity, the
-    /// one they own the engine with, and one landing wholly off them as their
-    /// `cli.id.ai` identity. That is judged on this subnet AND on where each
+    /// on engine subnets signs as the user's UNNAMED account at the Open Cloud
+    /// console — normally the one they own the engine with, and where they own
+    /// it with a named account there instead, that unnamed principal has to be
+    /// enrolled as a developer; a console default naming an account is refused
+    /// rather than signed as. One landing wholly off every engine signs as
+    /// their `cli.id.ai` identity. That is judged on this subnet AND on where each
     /// canister in `canister_ids` already sits, so a mapped engine app keeps
     /// the console identity with no `subnet` passed. A bundle belongs to ONE
     /// engine or to the public Internet Computer: a deploy spanning both, or

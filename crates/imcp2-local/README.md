@@ -179,8 +179,8 @@ cycles by card for that account's principal and that amount
 (`https://www.cyclepay.org/?dest=ledger&to=<principal>&usd=<amount>&from=icp-cli`), for the
 agent to relay to you.
 
-Calls are signed as your **default Internet Identity account at the origin
-the deploy lands on** — `https://opencloud.org` for a Cloud Engine,
+Calls are signed as the **Internet Identity account you have made your
+default at the origin the deploy lands on** — `https://opencloud.org` for a Cloud Engine,
 `https://cli.id.ai` for the public Internet Computer. Where it lands follows
 from the subnet it would create on and from where each canister in
 `canister_ids` already sits, so a deploy to an engine keeps signing at the
@@ -189,7 +189,13 @@ an engine and the public Internet Computer, or two engines, is refused before
 anything is created: a bundle belongs to one place.
 
 Each origin is one `icp identity link web` links an icp CLI identity to —
-`--auth https://opencloud.org` for the console one, no `--auth` for the other.
+`--auth https://opencloud.org` for the console one, no `--auth` for the
+other — and that link is always to your **unnamed** account there, while a
+deploy signs as whichever account you have made your default. So the two are
+one principal only while no named account is that default; on a Cloud Engine
+a deploy resolving to a named one is refused outright, the engine making the
+creating identity the canister's sole controller at creation.
+
 When the CLI's selected identity is such a link to the same account at the
 same origin, `icp` and this tool deploy as the same principal: the canisters
 are the ones `icp` lists and controls, and on the public Internet Computer
