@@ -191,9 +191,10 @@ jobs:
       # reproducible rebuild from this commit (scripts/build-session-canister-
       # docker.sh), against the module of every candidate on this commit that
       # carries one, each module's bytes checked against its own checksum.
-      # imcp2-session-canister-verify.yml holds the release to the same rule,
-      # every candidate's module, so the two cannot disagree: a module that
-      # fails stops both the crates and the GitHub release, and a release never
+      # imcp2-session-canister-verify.yml holds the release to the same rules,
+      # every candidate's module and a deployed candidate as above, so the two
+      # cannot disagree: a module that fails, or a candidate part-uploaded,
+      # stops both the crates and the GitHub release, and a release never
       # reaches crates.io without the canister its candidates staged.
       - name: Check the candidates' session canister
         env:

@@ -5,9 +5,12 @@
 # `rc-X.Y.Z-N` tag's commit, whose prerelease carries the module that was
 # staged; its bytes must match its own checksum, and the rebuild must agree
 # with it byte for byte. A difference fails the run, and so does finding no
-# candidate on the commit with a module: deploy-candidate.yml uploads the
-# module with the binary, so its absence means that upload stopped part-way
-# (re-run the candidate's publish job, then this workflow's failed jobs).
+# candidate on the commit whose prerelease is whole: the staging binary and
+# the canister's module, checksum, interface and build-info.txt, the same
+# promotion gate publish-crate.yml applies. deploy-candidate.yml uploads them
+# together once the staging deploy succeeded, so a missing one means that
+# upload stopped part-way (re-run the candidate's publish job, then this
+# workflow's failed jobs).
 #
 # Hung off `global-artifacts-jobs` in dist-workspace.toml, so that dist's `host`
 # job, which creates the GitHub release and attaches the local binaries,
@@ -77,6 +80,7 @@ jobs:
             page=$((page + 1))
           done
           checked=""
+          complete=""
           for rc in $(grep -Ex "rc-${version//./\\.}-[0-9]+" <<<"$prereleases" || true); do
             # The commits API peels an annotated tag to its commit.
             commit="$(gh api "repos/$GITHUB_REPOSITORY/commits/$rc" --jq .sha)"
@@ -87,6 +91,20 @@ jobs:
             # step rather than reading as "nothing to compare with".
             assets="$(gh release view "$rc" --repo "$GITHUB_REPOSITORY" \
               --json assets --jq '.assets[].name')"
+            # The promotion gate publish-crate.yml applies: a candidate whose
+            # prerelease carries the staging binary (uploaded only after its
+            # staging deploy succeeded) and the canister's four files. One is
+            # needed; the modules of the others are still checked below.
+            missing=""
+            for asset in imcp2-linux-arm64 imcp2-session-canister.wasm.gz \
+                imcp2-session-canister.wasm.gz.sha256 imcp2_session.did build-info.txt; do
+              grep -qxF "$asset" <<<"$assets" || missing+=" $asset"
+            done
+            if [ -z "$missing" ]; then
+              complete="$rc"
+            else
+              echo "$rc points at this commit but its prerelease lacks:$missing"
+            fi
             if ! grep -qxF imcp2-session-canister.wasm.gz.sha256 <<<"$assets"; then
               echo "$rc points at this commit but its prerelease carries no session canister"
               continue
@@ -121,6 +139,11 @@ jobs:
             echo "::error::no rc-${version}-N prerelease on this commit carries a session canister to compare with, so no release is created; complete the candidate's upload (re-run its publish job), then re-run this workflow's failed jobs" >&2
             exit 1
           fi
+          if [ -z "$complete" ]; then
+            echo "::error::$tag does not promote a deployed candidate: no rc-${version}-N prerelease on this commit carries the staging binary and all four of the session canister's files, so no release is created; complete the candidate's upload (re-run its publish job, or cut a candidate and let its deploy finish), then re-run this workflow's failed jobs" >&2
+            exit 1
+          fi
+          echo "promotes $complete, whose staging deploy succeeded"
 
       - name: Hand the files to the release-assets job
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f

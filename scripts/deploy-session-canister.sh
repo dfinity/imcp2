@@ -44,7 +44,8 @@
 #   ICP_IDENTITY          the icp identity to act as (default: icp's default)
 #   SESSION_CANISTER_DID  .did to type the calls with (default: the canister's
 #                         own candid:service metadata); admin refuses one that
-#                         is not that metadata's text
+#                         is not that metadata's text, and types its call with
+#                         the metadata it read
 #   ICP                   the icp binary (default: icp)
 #   GITHUB_STEP_SUMMARY   where the record goes (unset: nowhere)
 
@@ -393,11 +394,17 @@ cmd_admin() {
     "| Controller acting | \`$me\` |" \
     "| Outcome | submitted; if no later outcome row follows, inspect |" ""
 
+  # Typed with the interface checked above, never left to icp: without
+  # --candid it fetches candid:service again, and if that fetch fails, icp
+  # v1.9.0 encodes the argument with the types it infers from the text. A
+  # mistyped value (`idle_timeout_secs = opt "604800"`) would then go out as
+  # written, and the canister would decode it as an absent setting rather
+  # than refuse it. Given SESSION_CANISTER_DID, $did holds the same text.
   # icp's own messages can quote the argument too: printed verbatim below.
   local err
   err="$(mktemp)"
   set +e
-  out="$(icp_canister call "$CANISTER_ID" "$method" "$arg" --output candid ${candid_args[@]+"${candid_args[@]}"} </dev/null 2>"$err")"
+  out="$(icp_canister call "$CANISTER_ID" "$method" "$arg" --output candid --candid "$did" </dev/null 2>"$err")"
   rc=$?
   set -e
   [[ ! -s "$err" ]] || print_verbatim "$(<"$err")" >&2

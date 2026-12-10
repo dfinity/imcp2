@@ -149,6 +149,9 @@ case "$1 ${2:-}" in
     else
       : >"$s/summary-at-call.$method"
     fi
+    # The interface the call is typed with, as it stood when the call went out.
+    prev=""
+    for a in "$@"; do [ "$prev" != --candid ] || cp "$a" "$s/candid.$method"; prev="$a"; done
     if [ -e "$s/kill.$method" ]; then kill -KILL "$(cat "$s/script.pid")"; fi
     [ ! -e "$s/stderr.$method" ] || cat "$s/stderr.$method" >&2
     [ ! -e "$s/reply.$method" ] || cat "$s/reply.$method"
@@ -601,7 +604,8 @@ in_order '^canister metadata .* candid:service' '^canister status .* --public' \
   '^identity principal' '^canister call .* admin_update_config '
 times_called 1 '^canister call '
 [ "$(cat "$S/arg.admin_update_config" 2>/dev/null)" = "$arg" ] || miss "icp got another argument"
-called "^canister call .* --candid $release_did"
+[ "$(cat "$S/candid.admin_update_config" 2>/dev/null)" = "$(cat "$release_did")" ] ||
+  miss "the call was not typed with the release's interface"
 at_call="$S/summary-at-call.admin_update_config"
 grep -qF -- "$SUBMITTED" "$at_call" 2>/dev/null ||
   miss "the summary did not mark the call submitted before it went out"
@@ -610,6 +614,19 @@ grep -qF -- "$SUBMITTED" "$at_call" 2>/dev/null ||
 outcomes_are "$SUBMITTED" '| Outcome | Ok |'
 summary_has "| Installed module | \`$OLD\` |"
 summary_has "| Controller acting | \`$ME\` |"
+end
+
+# Without --candid, icp would fetch the interface a second time, and fall back
+# to the types it infers from the text if that fetch failed, sending a mistyped
+# setting the canister would read as absent.
+begin "without a release .did, the call is typed with the candid:service it checked"
+release_did=""
+arg='(record { idle_timeout_secs = opt 604800 })'
+run admin admin_update_config "$arg" "$OLD"
+want_rc 0
+times_called 1 '^canister call .* --candid '
+[ "$(cat "$S/candid.admin_update_config" 2>/dev/null)" = "$(cat "$S/did")" ] ||
+  miss "the call was not typed with the canister's candid:service"
 end
 
 begin "the documented purge, on several lines, reaches icp byte for byte"
