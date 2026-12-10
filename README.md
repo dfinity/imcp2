@@ -613,11 +613,14 @@ What the hosted composition adds to the local one:
   to. One thing is on disk and uncounted: while a deploy builds its
   canisters, the icp library holds a scratch copy of each module in the
   deploy's directory until that module's build returns, so a running deploy
-  can pass `$MCP_DEPLOY_MAX_EXTRACTED_BYTES` for a moment by what its modules
-  come to, at most half of it again (a bundle of one 60 MiB module passes
-  the 512 MiB check at 120 MiB and takes about 180 MiB while it builds).
-  Size a RAM-backed state directory with that headroom for each deploy that
-  runs at once: with the defaults, 1536 MiB counted and 512 MiB more. Past
+  can pass `$MCP_DEPLOY_MAX_EXTRACTED_BYTES` for a moment by one scratch copy
+  for each canister — as much as the counted copies come to, so less than
+  the cap again (a bundle of one 60 MiB module passes the 512 MiB check at
+  120 MiB and takes about 180 MiB while it builds; four canisters naming one
+  100 MiB module pass it at 500 MiB and take about 900 MiB).
+  Size a RAM-backed state directory with the cap again as headroom for each
+  deploy that runs at once: with the defaults, 1536 MiB counted and 1024 MiB
+  more. Past
   the budget a `PUT` is refused (507), and so is a deploy with no room to
   run in, its upload kept for another try. So the most the deploy tools keep
   under the state directory is that budget — 1536 MiB by default — beside

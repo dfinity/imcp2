@@ -897,13 +897,15 @@ impl ScriptRunner for NoScripts {
 /// build's scratch output (`.scratch-*/out.wasm`), written before the
 /// artifact is saved and removed as that canister's build returns — and the
 /// canisters are built at once. So for the length of the build phase a
-/// deploy's directory can pass the limit by what its modules come to: at
-/// most half the limit again, since the bundle and the counted copies hold
-/// each module twice within it. That is left uncounted on purpose, as the
-/// lesser cost: counted, the largest module a server takes would fall from
-/// half the limit to a third. A server whose state directory is a RAM
-/// filesystem leaves that much headroom for each deploy it runs at once
-/// (see the README's "Deploying a project bundle").
+/// deploy's directory can pass the limit by one scratch copy for each
+/// canister, which is what the counted copies come to: half the limit where
+/// each canister has a module of its own, and close to the whole limit again
+/// where many canisters name one module (four naming a module of 100 MiB are
+/// 500 MiB counted, and 400 MiB of scratch). That is left uncounted on
+/// purpose, as the lesser cost: counted, the largest module a server takes
+/// would fall from half the limit to a third. A server whose state directory
+/// is a RAM filesystem leaves the limit again as headroom for each deploy it
+/// runs at once (see the README's "Deploying a project bundle").
 ///
 /// And every sync plugin a canister of the environment names is one the
 /// server runs (`plugins`), by the hash of the module that is about to run.
