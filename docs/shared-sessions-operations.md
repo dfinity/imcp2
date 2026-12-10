@@ -1389,6 +1389,13 @@ succeeds or fails (a failed install, hash check or smoke test).
   the snapshot holds.
 - It carries that module: **loading it also rolls the code back** to that release.
 
+**Hold the target for the whole recovery.** Steps 1 and 3 run by hand, outside the workflow's
+turn-taking (one concurrency group per target), so nothing else may run on this target from step 1
+until step 8 is done. A deploy that overlapped step 3 could start the restored canister before its
+allow-list patch, and an admin call made after step 2 would miss the replay list. Before step 1:
+let a running run of this target's workflow end, approve no waiting one, and dispatch or re-run
+none, deploy or admin, other than this recovery's own replays (steps 5 and 8, one at a time).
+
 Steps:
 
 1. **Note the snapshot's id and time** `T_snap`, and the release whose module it holds (the

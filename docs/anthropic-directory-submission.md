@@ -224,8 +224,11 @@ server actually does, it should cover at least:
   anchor, client id or redirect URI. It is kept until the grant expires (at
   most 30 days) or the configured idle purge removes it, and **sessions then
   survive process restarts**. Separately, the canister's one pre-upgrade
-  snapshot keeps a copy of the records present at the last canister upgrade
-  until the next upgrade replaces it, which has no fixed deadline. New client
+  snapshot keeps a copy of the records present when the last upgrade attempt
+  took it, successful or not, until the next attempt replaces it, which has no
+  fixed deadline; a snapshot an operator takes by hand for maintenance keeps
+  the records present then until it is deleted, by the next upgrade at the
+  latest. New client
   registrations are no longer stored (the `imcp2_dcr1.` client id carries its
   redirect URIs); registrations made before sharing was turned on stay in each
   backend's `oauth-clients.json`, as before. Codes and tokens are
