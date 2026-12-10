@@ -625,6 +625,10 @@ fn resolve_console_origin(env: Result<String, std::env::VarError>) -> String {
 struct Target {
     what: String,
     engine: bool,
+    /// The subnet the deploy would create on, rather than a canister that
+    /// already exists. Only this one can be dropped from the deploy by
+    /// leaving `subnet` out.
+    creating: bool,
 }
 
 /// The origin the deploy derives its identity at.
@@ -657,9 +661,16 @@ struct Target {
 /// of everyone who deployed to one before this, so a guess at it would
 /// create canisters under a principal the user's next deploy cannot upgrade.
 async fn deploy_origin(
+    no_create: bool,
     subnet: Option<Principal>,
     canister_ids: &BTreeMap<String, Principal>,
 ) -> Result<String, String> {
+    // `no_create` creates nothing, so the subnet it would have created on is
+    // not a place this identity has to work and cannot disagree with the
+    // mapping. (A deploy whose bundle is fully mapped creates nothing either,
+    // but which canisters the bundle holds is not known until it is unpacked,
+    // which is after the identity exists. The refusal below names that case.)
+    let subnet = subnet.filter(|_| !no_create);
     if subnet.is_none() && canister_ids.is_empty() {
         return Ok(CLI_ORIGIN.to_string());
     }
@@ -667,7 +678,11 @@ async fn deploy_origin(
     let mut targets = Vec::new();
     if let Some(subnet) = subnet {
         let engine = is_engine_subnet(&agent, subnet).await?;
-        targets.push(Target { what: format!("the subnet {subnet} to create on"), engine });
+        targets.push(Target {
+            what: format!("the subnet {subnet} to create on"),
+            engine,
+            creating: true,
+        });
     }
     for (name, canister) in canister_ids {
         let on = agent
@@ -675,7 +690,7 @@ async fn deploy_origin(
             .await
             .map_err(|e| format!("cannot tell which subnet '{name}' ({canister}) is on: {e}"))?;
         let engine = is_engine_subnet(&agent, on.id()).await?;
-        targets.push(Target { what: format!("'{name}' ({canister})"), engine });
+        targets.push(Target { what: format!("'{name}' ({canister})"), engine, creating: false });
     }
     origin_for(&targets)
 }
@@ -693,14 +708,27 @@ fn origin_for(targets: &[Target]) -> Result<String, String> {
     };
     match (targets.iter().any(|t| t.engine), targets.iter().any(|t| !t.engine)) {
         (true, false) => Ok(console_origin()),
-        (true, true) => Err(format!(
-            "this deploy spans a Cloud Engine and the public Internet Computer, and one identity \
-             cannot do both: {} on an engine, {} not. An engine's canisters are controlled by the \
-             identity that owns the engine in the Open Cloud console, and the rest by the \
-             cli.id.ai identity, so nothing was created. Deploy the two separately.",
-            named(true),
-            named(false)
-        )),
+        (true, true) => {
+            // A subnet that creates nothing is inert, and a deploy whose
+            // bundle is fully mapped creates nothing — but the bundle is
+            // unpacked after this runs, so say what to do rather than guess.
+            let inert = if targets.iter().any(|t| t.creating) {
+                " If this deploy creates nothing — every canister in the bundle is already in \
+                 `canister_ids` — the subnet is never used: leave `subnet` out, or set \
+                 `no_create`, and it runs as upgrades where each canister already stands."
+            } else {
+                ""
+            };
+            Err(format!(
+                "this deploy spans a Cloud Engine and the public Internet Computer, and one \
+                 identity cannot do both: {} on an engine, {} not. An engine's canisters are \
+                 controlled by the identity that owns the engine in the Open Cloud console, and \
+                 the rest by the cli.id.ai identity, so nothing was created. Deploy the two \
+                 separately.{inert}",
+                named(true),
+                named(false)
+            ))
+        }
         // Nothing on an engine, and the no-target case the caller already
         // answered: the Internet Computer, as before any of this.
         (false, _) => Ok(CLI_ORIGIN.to_string()),
@@ -1015,10 +1043,11 @@ impl IcDeployTools {
         // asked before the identity is minted. Both waits are the network's
         // and both sit under the stop above.
         let subnet = request.subnet;
+        let no_create = request.no_create;
         let canister_ids = request.canister_ids.clone();
         let identities = self.identities.clone();
         let starting = async move {
-            let origin = deploy_origin(subnet, &canister_ids).await?;
+            let origin = deploy_origin(no_create, subnet, &canister_ids).await?;
             RefreshingIdentity::start(identities, sid, origin).await
         };
         let identity = match until(&stop, starting).await {
@@ -1352,7 +1381,11 @@ mod tests {
     use super::*;
 
     fn target(what: &str, engine: bool) -> Target {
-        Target { what: what.to_string(), engine }
+        Target { what: what.to_string(), engine, creating: false }
+    }
+
+    fn creating(what: &str, engine: bool) -> Target {
+        Target { what: what.to_string(), engine, creating: true }
     }
 
     // A deploy with nothing to create on and nothing mapped is an ordinary
@@ -1360,7 +1393,19 @@ mod tests {
     // and asks the network nothing to find that out.
     #[tokio::test]
     async fn a_deploy_with_no_subnet_and_no_mapping_signs_at_the_cli_origin() {
-        assert_eq!(deploy_origin(None, &BTreeMap::new()).await.unwrap(), CLI_ORIGIN);
+        assert_eq!(deploy_origin(false, None, &BTreeMap::new()).await.unwrap(), CLI_ORIGIN);
+    }
+
+    // `no_create` creates nothing, so the subnet it would have created on is
+    // not a place the identity has to work. With nothing mapped either there
+    // is nothing left to ask the network about, which is also why this test
+    // can name a subnet without one.
+    #[tokio::test]
+    async fn no_create_drops_the_subnet_from_the_decision() {
+        let subnet =
+            Principal::from_text("gkkl3-q5m2s-ikakf-5fkjw-ajvk7-pu7iw-chzhh-ydd6t-htskz-zrszi-tqe")
+                .unwrap();
+        assert_eq!(deploy_origin(true, Some(subnet), &BTreeMap::new()).await.unwrap(), CLI_ORIGIN);
     }
 
     // Everything on an engine — whether that is a subnet to create on, an
@@ -1369,9 +1414,9 @@ mod tests {
     #[test]
     fn targets_all_on_an_engine_sign_at_the_console() {
         for targets in [
-            vec![target("the subnet to create on", true)],
+            vec![creating("the subnet to create on", true)],
             vec![target("'backend'", true)],
-            vec![target("the subnet to create on", true), target("'backend'", true)],
+            vec![creating("the subnet to create on", true), target("'backend'", true)],
         ] {
             assert_eq!(origin_for(&targets).unwrap(), console_origin());
         }
@@ -1382,7 +1427,7 @@ mod tests {
     // rather than left out.
     #[test]
     fn targets_off_an_engine_sign_at_the_cli_origin() {
-        let targets = vec![target("the subnet to create on", false), target("'backend'", false)];
+        let targets = vec![creating("the subnet to create on", false), target("'backend'", false)];
         assert_eq!(origin_for(&targets).unwrap(), CLI_ORIGIN);
     }
 
@@ -1392,11 +1437,25 @@ mod tests {
     // rather than halfway through.
     #[test]
     fn a_deploy_spanning_an_engine_and_the_public_ic_is_refused_naming_both() {
-        let targets = vec![target("the subnet S to create on", true), target("'legacy'", false)];
+        let targets = vec![creating("the subnet S to create on", true), target("'legacy'", false)];
         let why = origin_for(&targets).unwrap_err();
         assert!(why.contains("the subnet S to create on"), "{why}");
         assert!(why.contains("'legacy'"), "{why}");
         assert!(why.contains("nothing was created"), "{why}");
+        // A creation target is in the mix, so the way out of a `subnet` that
+        // was never going to be used is in the message.
+        assert!(why.contains("leave `subnet` out"), "{why}");
+    }
+
+    // ... and is not, when there is no creation target to drop: two mapped
+    // canisters in different places cannot be fixed by dropping `subnet`, so
+    // offering that would send the agent after a non-fix.
+    #[test]
+    fn a_mapping_split_across_both_is_refused_without_the_subnet_advice() {
+        let targets = vec![target("'backend'", true), target("'frontend'", false)];
+        let why = origin_for(&targets).unwrap_err();
+        assert!(why.contains("nothing was created"), "{why}");
+        assert!(!why.contains("leave `subnet` out"), "{why}");
     }
 
     // The override exists for a staging console, and an unset or blank
@@ -1510,8 +1569,11 @@ mod tests {
             CONSOLE_ORIGIN,
             "nothing to enrol",
             // And what the engine creates is controlled by that identity
-            // alone, which is why the origin decides who can upgrade later.
-            "only** controller",
+            // alone, which is why the origin decides who can upgrade later —
+            // said *at creation*, since a manifest may name more and an
+            // older canister's creator was a different identity.
+            "exactly one controller",
+            "Read that as *at creation*",
         ] {
             assert!(body.contains(needle), "the skill must mention `{needle}`");
         }

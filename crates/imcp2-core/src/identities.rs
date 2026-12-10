@@ -1319,6 +1319,27 @@ impl Identities {
         self.delegated_identity(session_id, domain, account_number).await
     }
 
+    /// [`Self::delegated_identity_for`] for a caller that must agree with a
+    /// deploy about who it is. With no `account` named the default is resolved
+    /// against Internet Identity as it stands now
+    /// ([`Self::delegated_identity_default_now`]) rather than served from the
+    /// cache, so the principal this reports is the one a deploy starting now
+    /// would sign as — the guide has the user enrol what it reports, and
+    /// enrolling one account while the deploy signs as another leaves the
+    /// deploy unauthorised with nothing to see wrong. A named account is
+    /// already pinned by number and goes through the cache as before.
+    pub async fn delegated_identity_for_now(
+        &self,
+        session_id: &str,
+        domain: &str,
+        account: Option<&str>,
+    ) -> Result<DelegatedIdentity, String> {
+        if account.is_none() {
+            return Ok(self.delegated_identity_default_now(session_id, domain).await?.0);
+        }
+        self.delegated_identity_for(session_id, domain, account).await
+    }
+
     /// Build the `ic-agent` identity for a domain + account number, deriving the
     /// per-app account delegation on demand (and caching it) if there is no fresh
     /// cached one. `account_number == None` is the origin's default account.

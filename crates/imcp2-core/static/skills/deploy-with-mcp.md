@@ -285,8 +285,11 @@ Three consequences are worth holding on to, because the deploy reports
 - **Passing `subnet` does not move an app that is already deployed.** The
   subnet governs creation only; a canister named in `canister_ids` is
   upgraded where it already stands. A later `subnet` on a fully mapped
-  deploy changes nothing — it is still checked for being a principal, so a
-  malformed one fails the deploy, but no canister moves.
+  deploy moves nothing, but it is not ignored either: it is checked for
+  being a principal, and for falling on the same side of the Cloud
+  Engine / public line as the mapped canisters, so a malformed one or one
+  on the wrong side fails the deploy. Pass the engine's subnet or none at
+  all; `no_create: true` also takes it out of the decision.
 - **A public `subnet` is billed like no `subnet` at all.** The deploy
   creates where you named, whatever that is: it asks whether that subnet
   is a Cloud Engine, and when it is a real subnet that is not one it buys
@@ -307,11 +310,12 @@ Three consequences are worth holding on to, because the deploy reports
 A third case is the nastiest, because it arrives mid-deploy. A deploy that
 runs out of cycles partway has already created and paid for some canisters
 on the public subnet, and they are in the mapping it returns. Correcting
-`subnet` and deploying again from that mapping creates the remaining
-canisters on the engine and upgrades the bought ones where they stand — one
-app split across two subnets, reported as `deployed`. The NOT ENOUGH CYCLES
-error says so when it happens. Do not retry past it: tell the user which
-canisters exist and where, and settle what to do with them first.
+`subnet` and deploying again from that mapping does **not** move them: the
+retry now spans an engine and the public Internet Computer, so it is refused
+before it creates anything (see *Enrolment* below for why one identity
+cannot do both). The NOT ENOUGH CYCLES error says so when it happens. Do not
+retry past it: tell the user which canisters exist and where, and settle
+what to do with them first.
 
 If an app was created in the wrong place, say so plainly and let the user
 decide. For a throwaway first deploy, deploying again from an empty mapping
@@ -379,13 +383,27 @@ not the deploy's: on an engine subnet the deploy asks the registry which
 operator serves it and relays that operator's refusal unchanged. Upgrading a
 canister that already exists is a separate matter and does not go through
 the operator at all — it is `install_code` on that canister as the deploy
-principal, so that identity needs controller rights on it. It has them: the
-engine makes the identity that created a canister its **only** controller.
-That is the isolation — a developer reaches the canisters they deployed to
-the engine and no one else's — and it is why the origin a deploy signs at
+principal, so that identity needs controller rights on it. At creation the
+engine gives a canister exactly one controller: the identity that created
+it. That is the isolation — a developer reaches the canisters they deployed
+to the engine and no one else's — and it is why the origin a deploy signs at
 decides who can upgrade the app afterwards. Neither the operator nor the
 engine's owner is a controller of a canister another developer created, so
 neither can upgrade it or relay a management call for it through `proxy`.
+
+Read that as *at creation*, not as a standing guarantee, on two counts.
+A canister's `canister.yaml` may declare `controllers`, and the deploy's
+settings phase adds them to the list (it only ever adds, never removes) — so
+an app can have more than one by design. And the identity that created a
+canister is whichever one did it at the time: a canister deployed to an
+engine before this server signed engine deploys at the console is controlled
+by the `cli.id.ai` principal, and one created through the operator's `proxy`
+by the operator-origin principal. Upgrading either from a mapping now fails
+as a non-controller, and no origin available here can fix that from outside
+— the current controller has to add the console principal (declaring it in
+`controllers` and deploying as itself, or an `update_settings` call as
+itself). For a test app from before the change, deploying again from an
+empty mapping is usually simpler than migrating it.
 
 ### When the bundle cannot be uploaded
 

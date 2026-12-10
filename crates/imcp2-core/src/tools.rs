@@ -1106,7 +1106,7 @@ impl IcCanisterTools {
         };
         let delegated = match self
             .identities
-            .delegated_identity_for(&session_id, &target.origin, account.as_deref())
+            .delegated_identity_for_now(&session_id, &target.origin, account.as_deref())
             .await
         {
             Ok(d) => d,
