@@ -9,8 +9,13 @@
 //! On top of the core surface it serves `icp_deploy` (from
 //! `imcp2_core::deploy`): deploying an icp project bundle through the icp CLI's own
 //! project library, as the user's default II account at the origin the
-//! target calls for — `https://opencloud.org` when the deploy creates on a
-//! Cloud Engine's subnet, `https://cli.id.ai` otherwise. Each is the
+//! deploy's target calls for — `https://opencloud.org` when it lands on a
+//! Cloud Engine, `https://cli.id.ai` when it lands on the public Internet
+//! Computer. Where it lands follows from the subnet it would create on AND
+//! from where each canister in `canister_ids` already sits, so a mapped
+//! engine app keeps the console identity with no `subnet` passed; a deploy
+//! that would span an engine and the public Internet Computer, or two
+//! engines, is refused before anything is created. Each origin is the
 //! principal `icp identity link web` links the CLI to (with and without
 //! `--auth`), so `icp` and this tool deploy as the same controller when the
 //! CLI's selected identity is that link at that origin (a local key,

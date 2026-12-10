@@ -358,8 +358,8 @@ upgrade canisters the `cli.id.ai` principal controls and also create on an
 engine that knows the console one. So is a deploy spanning *two engines* —
 the console principal is the same at every engine, so that one would
 otherwise go through unnoticed and leave one app half on each, enrolled
-twice and owned by neither. Either way, split the app into one bundle per
-engine and deploy each on its own.
+separately and upgradable only a half at a time. Either way, split the app
+into one bundle per engine and deploy each on its own.
 
 The rule is about where the app lands, not about what this particular call
 does. A `subnet` that contradicts the mapping is refused even when the call

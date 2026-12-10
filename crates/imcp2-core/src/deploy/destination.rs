@@ -9,10 +9,12 @@
 //!   Internet Computer's canisters answer to (their `cli.id.ai` principal).
 //!   A deploy spanning both could create on the engine and then fail,
 //!   halfway, on an upgrade it was never going to be allowed to make.
-//! - Two engines are two enrolments and two owners' worth of control over
-//!   one app. Nothing downstream would notice: the console principal is the
-//!   SAME at every engine, so a deploy spanning two would be signed
-//!   acceptably at both and leave the app half on each.
+//! - Two engines enrol separately, and a canister there answers to the
+//!   identity that created it, so one app spread over two can never be
+//!   deployed or upgraded as a whole. Nothing downstream would notice
+//!   either: the console principal is the SAME at every engine, so a deploy
+//!   spanning two would be signed acceptably at both and leave the app half
+//!   on each.
 //!
 //! The second is why [`OneEngine`] exists rather than a bare [`Principal`].
 //! Its field is private to this module and [`Destination::of`] is the only
@@ -142,9 +144,10 @@ fn at_most_one_engine(targets: &[Target]) -> Result<Option<Principal>, String> {
         [engine] => Ok(Some(*engine)),
         several => Err(format!(
             "this deploy spans {} Cloud Engines, on subnets {}, and a bundle belongs to one \
-             engine: {}. Each engine enrols its own developers and controls what it creates, so \
-             one app spread over two is owned by neither; nothing was created. Deploy each \
-             engine's canisters from its own bundle.",
+             engine: {}. Each engine enrols its own developers separately, and a canister \
+             there answers to the identity that created it, so one app spread over two cannot \
+             be deployed or upgraded as a whole; nothing was created. Deploy each engine's \
+             canisters from its own bundle.",
             several.len(),
             several.iter().map(|s| s.to_text()).collect::<Vec<_>>().join(" and "),
             named(targets, |t| t.engine.is_some())
@@ -161,11 +164,11 @@ fn nothing_off_the_engine(targets: &[Target], engine: Principal) -> Result<(), S
     }
     Err(format!(
         "this deploy spans the Cloud Engine on subnet {engine} and the public Internet \
-         Computer, and one identity cannot do both: {} on the engine, {} not. An engine's \
-         canisters are controlled by the identity that owns the engine in the Open Cloud \
-         console, and the rest by the cli.id.ai identity, so nothing was created. A bundle goes \
-         to one engine or to the public Internet Computer — split it in two and deploy each on \
-         its own.",
+         Computer, and one identity cannot do both. On the engine: {}. Not on it: {}. A deploy \
+         landing on an engine signs at the Open Cloud console origin and one landing off every \
+         engine at cli.id.ai, and upgrading a canister needs whichever identity already \
+         controls it — the one that created it. Nothing was created. A bundle goes to one \
+         engine or to the public Internet Computer: split it in two and deploy each on its own.",
         named(targets, |t| t.engine.is_some()),
         named(targets, |t| t.engine.is_none())
     ))
@@ -274,7 +277,7 @@ mod tests {
         assert!(why.contains("the subnet S to create on"), "{why}");
         assert!(why.contains("'legacy'"), "{why}");
         assert!(why.contains(&e.to_text()), "the engine is named: {why}");
-        assert!(why.contains("nothing was created"), "{why}");
+        assert!(why.to_lowercase().contains("nothing was created"), "{why}");
         assert!(why.contains("split it in two"), "{why}");
     }
 
@@ -289,7 +292,7 @@ mod tests {
         assert!(why.contains("spans 2 Cloud Engines"), "{why}");
         assert!(why.contains(&a.to_text()) && why.contains(&b.to_text()), "{why}");
         assert!(why.contains("'backend'") && why.contains("'frontend'"), "{why}");
-        assert!(why.contains("nothing was created"), "{why}");
+        assert!(why.to_lowercase().contains("nothing was created"), "{why}");
     }
 
     // Two engines are refused for being two engines, before anything is

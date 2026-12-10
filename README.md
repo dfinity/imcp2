@@ -562,9 +562,13 @@ Internet Computer as the user — every phase of `icp deploy`, creating the
 canisters that do not exist yet from the user's cycles balance and upgrading
 those named in `canister_ids` — and the `skill://deploy-with-mcp` resource
 walks an agent through the loop. It signs as the user's default Internet
-Identity account at `https://cli.id.ai`, the principal `icp identity link web`
-links an icp CLI identity to; `crates/imcp2-local/README.md` says what that
-means for sharing canisters and cycles with the CLI.
+Identity account at the origin the deploy lands on — `https://opencloud.org`
+for a [Cloud Engine](https://opencloud.org), `https://cli.id.ai` for the
+public Internet Computer — each the principal `icp identity link web` links an
+icp CLI identity to, with and without `--auth`. A deploy lands wholly in one
+or the other or it is refused, so one app's canisters never straddle the two;
+`crates/imcp2-local/README.md` says what that means for sharing canisters and
+cycles with the CLI.
 
 What the hosted composition adds to the local one:
 
