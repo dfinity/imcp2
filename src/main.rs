@@ -201,24 +201,25 @@ fn deploy_config_from(
         config.concurrent = deploy_concurrency(v)?;
     }
     let stored = max_stored_bytes.map(|v| bytes("MCP_DEPLOY_MAX_STORED_BYTES", v)).transpose()?;
+    let upload = max_upload_bytes.map(|v| bytes("MCP_DEPLOY_MAX_UPLOAD_BYTES", v)).transpose()?;
     // A cap that is not set gives way to one that is, so setting one alone
     // never contradicts a default; only two values that were both set can be
     // refused. Under a store that is set, the bundle's default is what leaves
     // the store room for one bundle for each deploy at once and one more —
-    // what the store's own default is of the bundle's, the other way round.
+    // what the store's own default is of the bundle's, the other way round —
+    // but no less than an archive cap that is set, and no more than the store.
     match max_extracted_bytes {
         Some(v) => config.max_extracted_bytes = bytes("MCP_DEPLOY_MAX_EXTRACTED_BYTES", v)?,
         None => {
             if let Some(stored) = stored {
                 let share = (stored / (config.concurrent.max(1) + 1)).max(1);
-                config.max_extracted_bytes = config.max_extracted_bytes.min(share);
+                let wanted = share.max(upload.unwrap_or(0)).min(stored);
+                config.max_extracted_bytes = config.max_extracted_bytes.min(wanted);
             }
         }
     }
-    match max_upload_bytes {
-        Some(v) => config.max_upload_bytes = bytes("MCP_DEPLOY_MAX_UPLOAD_BYTES", v)?,
-        None => config.max_upload_bytes = config.max_upload_bytes.min(config.max_extracted_bytes),
-    }
+    config.max_upload_bytes =
+        upload.unwrap_or_else(|| config.max_upload_bytes.min(config.max_extracted_bytes));
     anyhow::ensure!(
         config.max_upload_bytes <= config.max_extracted_bytes,
         "MCP_DEPLOY_MAX_UPLOAD_BYTES ({}) must be at most MCP_DEPLOY_MAX_EXTRACTED_BYTES ({}): \
@@ -844,6 +845,14 @@ mod tests {
         // Two running and one more still fit in the store that was set.
         assert_eq!((config.max_upload_bytes, config.max_extracted_bytes), (128 * MIB, 128 * MIB));
         assert_eq!(config.stored_bytes(), 384 * MIB as u64);
+        // An archive cap that is set holds the bundle's default up to it,
+        // inside the store; one the store cannot hold is still refused.
+        let config =
+            super::deploy_config_from([None, Some("67108864"), None, Some("134217728")]).unwrap();
+        assert_eq!((config.max_upload_bytes, config.max_extracted_bytes), (64 * MIB, 64 * MIB));
+        assert_eq!(config.stored_bytes(), 128 * MIB as u64);
+        let over_store = super::deploy_config_from([None, Some("2000"), None, Some("1000")]);
+        assert!(over_store.unwrap_err().to_string().contains("at most"));
         let config = super::deploy_config_from([Some("1"), None, None, Some("1000")]).unwrap();
         assert_eq!((config.max_upload_bytes, config.max_extracted_bytes), (500, 500));
         assert_eq!(config.stored_bytes(), 1000);
