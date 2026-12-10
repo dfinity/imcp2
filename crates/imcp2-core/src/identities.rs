@@ -1338,6 +1338,27 @@ impl Identities {
     /// for the unnamed one. A caller that must keep signing as the same
     /// principal across re-derivations (a long deploy) asks for this account
     /// explicitly from then on, rather than for "the default" again.
+    /// [`Self::delegated_identity_resolved`] for the default account, without
+    /// consulting the cache: the default is resolved against Internet Identity
+    /// as it stands now, and the result is cached as usual.
+    ///
+    /// The default account at an origin is the user's to change (see
+    /// [`AccountInfo`]), so a cached entry under `None` names whichever account
+    /// was the default when it was derived — up to a delegation's lifetime
+    /// earlier. A caller that will pin the resolved account for a long run (a
+    /// deploy) takes that pin from the current default rather than a recent
+    /// one, since everything it creates is controlled by the account it signs
+    /// as. The cost is one derivation at the start of such a run.
+    pub async fn delegated_identity_default_now(
+        &self,
+        session_id: &str,
+        domain: &str,
+    ) -> Result<(DelegatedIdentity, Option<u64>), String> {
+        self.ensure_session(session_id).await?;
+        let app = self.derive_app_delegation(session_id, domain, None).await?;
+        self.accept_derived(session_id, domain, None, app).await
+    }
+
     pub async fn delegated_identity_resolved(
         &self,
         session_id: &str,

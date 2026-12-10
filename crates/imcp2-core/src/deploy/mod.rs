@@ -69,11 +69,7 @@ use std::{
 
 use crate::{identities::Identities, SessionResolver};
 use camino::{Utf8Path, Utf8PathBuf};
-use candid::{Decode, Encode, Principal};
-use icp_canister_interfaces::engine_canister::{
-    engine_canister_id, GetEngineOperatorBySubnetArgs, GetEngineOperatorBySubnetResult,
-    GET_ENGINE_OPERATOR_BY_SUBNET_METHOD,
-};
+use candid::Principal;
 #[allow(deprecated)]
 use rmcp::model::{LoggingLevel, LoggingMessageNotificationParam};
 use rmcp::{
@@ -237,10 +233,14 @@ pub struct DeployBundleArgs {
     /// billed exactly like omitting it and reports `deployed`; a principal that
     /// names no subnet fails the deploy, and another engine's subnet reaches
     /// that engine's operator, which refuses an identity it has no enrolment
-    /// for. It also decides WHO WILL CONTROL the app: an engine's subnet has
-    /// the deploy sign as the user's Open Cloud console identity, the one they
-    /// own the engine with, and anything else as their `cli.id.ai` identity —
-    /// and the engine makes whoever created a canister its only controller.
+    /// for. It also bears on WHO WILL CONTROL the app, since the engine makes
+    /// whoever created a canister its only controller: a deploy landing wholly
+    /// on engine subnets signs as the user's Open Cloud console identity, the
+    /// one they own the engine with, and one landing wholly off them as their
+    /// `cli.id.ai` identity. That is judged on this subnet AND on where each
+    /// canister in `canister_ids` already sits, so a mapped engine app keeps
+    /// the console identity with no `subnet` passed, and a deploy that would
+    /// span both is refused before anything is created.
     /// It governs only the canisters a deploy CREATES: one already
     /// in `canister_ids` is upgraded where it stands, so passing this later
     /// does not move a misplaced app. `skill://deploy-with-mcp` has the Cloud
@@ -619,60 +619,102 @@ fn resolve_console_origin(env: Result<String, std::env::VarError>) -> String {
     }
 }
 
-/// The origin the deploy derives its identity at, for a deploy creating on
-/// `subnet`.
-///
-/// A Cloud Engine deploy signs at the console ([`CONSOLE_ORIGIN`]) and every
-/// other deploy at [`CLI_ORIGIN`], so which one this is turns on whether
-/// `subnet` is an engine's. `subnet` may name a public subnet as readily as
-/// an engine's, and the two are told apart only by asking the engine
-/// registry, which is what the deploy itself does later to find the operator
-/// that creates the canisters.
-///
-/// The question is asked anonymously, before there is an identity to ask it
-/// with. An answer that does not arrive leaves the deploy at `CLI_ORIGIN`,
-/// which is where it signed before this existed: on a public subnet that is
-/// right, and on an engine's it costs the deploy nothing it had — the engine
-/// refuses a principal it has no enrolment for, and says so.
-async fn deploy_origin(subnet: Option<Principal>) -> String {
-    let Some(subnet) = subnet else { return CLI_ORIGIN.to_string() };
-    origin_for(subnet, engine_operator_for(subnet).await)
+/// Where a deploy's identity has to work, named for a refusal: the subnet
+/// it will create on, and each canister it will upgrade where that canister
+/// already is. `engine` is whether that place is a Cloud Engine's subnet.
+struct Target {
+    what: String,
+    engine: bool,
 }
 
-/// The origin an engine lookup's answer calls for: the console where the
-/// registry named an operator for the subnet, and [`CLI_ORIGIN`] where it
-/// named none or could not be asked.
-fn origin_for(subnet: Principal, operator: Result<Option<Principal>, String>) -> String {
-    match operator {
-        Ok(Some(_)) => console_origin(),
-        Ok(None) => CLI_ORIGIN.to_string(),
-        Err(why) => {
-            tracing::warn!(
-                "cannot tell whether {subnet} is a cloud engine's subnet ({why}); deploying as \
-                 the {CLI_ORIGIN} identity"
-            );
-            CLI_ORIGIN.to_string()
-        }
+/// The origin the deploy derives its identity at.
+///
+/// One identity does the whole deploy, and it has to do two things: create
+/// on the subnet the deploy creates on, and `install_code` on every canister
+/// already in the mapping. On a Cloud Engine both need the console identity
+/// — the engine enrols it, and makes whoever created a canister its only
+/// controller — and off one they need the `cli.id.ai` identity. So the
+/// question is not what `subnet` says but where the whole deploy lands:
+///
+/// - Nothing to create on and nothing mapped: an ordinary first deploy to
+///   the Internet Computer, [`CLI_ORIGIN`], asking the network nothing.
+/// - Every target on engine subnets: [`CONSOLE_ORIGIN`]. A mapped app on an
+///   engine stays on the console identity even when the call passes no
+///   `subnet`, which it need not once the app exists.
+/// - No target on an engine subnet: [`CLI_ORIGIN`].
+/// - Some of each: refused, before anything is created. No one identity can
+///   upgrade canisters the `cli.id.ai` principal controls and also create on
+///   an engine that knows the console one.
+///
+/// A subnet is an engine's by the subnet type the Internet Computer itself
+/// reports, which is what the deploy keys on when it routes creation to an
+/// engine's operator ([`calls::AgentCalls::subnet_uses_engine_operator`]):
+/// the identity and the routing cannot disagree about what an engine is.
+///
+/// The lookups are anonymous, since there is no identity yet to make them
+/// with, and a lookup that fails **fails the deploy**. Guessing would be
+/// worse than stopping: the `cli.id.ai` principal is enrolled on the engines
+/// of everyone who deployed to one before this, so a guess at it would
+/// create canisters under a principal the user's next deploy cannot upgrade.
+async fn deploy_origin(
+    subnet: Option<Principal>,
+    canister_ids: &BTreeMap<String, Principal>,
+) -> Result<String, String> {
+    if subnet.is_none() && canister_ids.is_empty() {
+        return Ok(CLI_ORIGIN.to_string());
+    }
+    let agent = run::mainnet_agent(Arc::new(ic_agent::identity::AnonymousIdentity))?;
+    let mut targets = Vec::new();
+    if let Some(subnet) = subnet {
+        let engine = is_engine_subnet(&agent, subnet).await?;
+        targets.push(Target { what: format!("the subnet {subnet} to create on"), engine });
+    }
+    for (name, canister) in canister_ids {
+        let on = agent
+            .get_subnet_by_canister(canister)
+            .await
+            .map_err(|e| format!("cannot tell which subnet '{name}' ({canister}) is on: {e}"))?;
+        let engine = is_engine_subnet(&agent, on.id()).await?;
+        targets.push(Target { what: format!("'{name}' ({canister})"), engine });
+    }
+    origin_for(&targets)
+}
+
+/// The origin [`deploy_origin`]'s targets call for, or the refusal when they
+/// do not agree.
+fn origin_for(targets: &[Target]) -> Result<String, String> {
+    let named = |engine: bool| {
+        targets
+            .iter()
+            .filter(|t| t.engine == engine)
+            .map(|t| t.what.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match (targets.iter().any(|t| t.engine), targets.iter().any(|t| !t.engine)) {
+        (true, false) => Ok(console_origin()),
+        (true, true) => Err(format!(
+            "this deploy spans a Cloud Engine and the public Internet Computer, and one identity \
+             cannot do both: {} on an engine, {} not. An engine's canisters are controlled by the \
+             identity that owns the engine in the Open Cloud console, and the rest by the \
+             cli.id.ai identity, so nothing was created. Deploy the two separately.",
+            named(true),
+            named(false)
+        )),
+        // Nothing on an engine, and the no-target case the caller already
+        // answered: the Internet Computer, as before any of this.
+        (false, _) => Ok(CLI_ORIGIN.to_string()),
     }
 }
 
-/// The engine-operator the registry has for `subnet`, or `None` where no
-/// live engine runs it. Anonymous: the registry answers this to anyone, and
-/// the deploy has no identity yet when it asks.
-async fn engine_operator_for(subnet: Principal) -> Result<Option<Principal>, String> {
-    let registry = engine_canister_id()?;
-    let agent = run::mainnet_agent(Arc::new(ic_agent::identity::AnonymousIdentity))?;
-    let args = Encode!(&GetEngineOperatorBySubnetArgs { subnet_id: Some(subnet) })
-        .map_err(|e| format!("cannot encode the registry query: {e}"))?;
-    let reply = agent
-        .query(&registry, GET_ENGINE_OPERATOR_BY_SUBNET_METHOD)
-        .with_arg(args)
-        .call()
+/// Whether `subnet` is a Cloud Engine's, by the subnet type the Internet
+/// Computer reports for it.
+async fn is_engine_subnet(agent: &ic_agent::Agent, subnet: Principal) -> Result<bool, String> {
+    let info = agent
+        .get_subnet_by_id(&subnet)
         .await
-        .map_err(|e| format!("the engine registry {registry} did not answer: {e}"))?;
-    let result = Decode!(&reply, GetEngineOperatorBySubnetResult)
-        .map_err(|e| format!("the engine registry {registry} answered unreadably: {e}"))?;
-    Ok(result.engine_operator_id)
+        .map_err(|e| format!("cannot read the type of subnet {subnet}: {e}"))?;
+    Ok(matches!(info.subnet_type(), Some(ic_agent::agent::SubnetType::CloudEngine)))
 }
 
 #[tool_router(vis = "pub")]
@@ -973,9 +1015,10 @@ impl IcDeployTools {
         // asked before the identity is minted. Both waits are the network's
         // and both sit under the stop above.
         let subnet = request.subnet;
+        let canister_ids = request.canister_ids.clone();
         let identities = self.identities.clone();
         let starting = async move {
-            let origin = deploy_origin(subnet).await;
+            let origin = deploy_origin(subnet, &canister_ids).await?;
             RefreshingIdentity::start(identities, sid, origin).await
         };
         let identity = match until(&stop, starting).await {
@@ -1308,43 +1351,52 @@ fn schema_for_output<T: schemars::JsonSchema + std::any::Any>() -> Arc<rmcp::mod
 mod tests {
     use super::*;
 
-    /// A subnet principal, for the origin tests: which one it is never
-    /// matters, only what the registry says about it.
-    fn a_subnet() -> Principal {
-        Principal::from_text("gkkl3-q5m2s-ikakf-5fkjw-ajvk7-pu7iw-chzhh-ydd6t-htskz-zrszi-tqe")
-            .expect("a subnet principal")
+    fn target(what: &str, engine: bool) -> Target {
+        Target { what: what.to_string(), engine }
     }
 
-    // A deploy that names no subnet is a mainnet deploy, and signs where it
-    // always has — the registry is not asked at all.
+    // A deploy with nothing to create on and nothing mapped is an ordinary
+    // first deploy to the Internet Computer: it signs where it always has,
+    // and asks the network nothing to find that out.
     #[tokio::test]
-    async fn a_deploy_with_no_subnet_signs_at_the_cli_origin() {
-        assert_eq!(deploy_origin(None).await, CLI_ORIGIN);
+    async fn a_deploy_with_no_subnet_and_no_mapping_signs_at_the_cli_origin() {
+        assert_eq!(deploy_origin(None, &BTreeMap::new()).await.unwrap(), CLI_ORIGIN);
     }
 
-    // The engine's subnet is the whole of the difference: an operator in the
-    // registry's answer puts the deploy on the console identity, so the
-    // engine's owner controls what they deploy to it.
+    // Everything on an engine — whether that is a subnet to create on, an
+    // app already mapped there, or both — signs as the console identity, so
+    // the engine's owner controls what they deploy to it.
     #[test]
-    fn a_subnet_the_registry_gives_an_operator_for_signs_at_the_console() {
-        let operator = Principal::from_text("76ufr-daaaa-aaadx-qaaaa-cai").expect("an operator");
-        assert_eq!(origin_for(a_subnet(), Ok(Some(operator))), console_origin());
+    fn targets_all_on_an_engine_sign_at_the_console() {
+        for targets in [
+            vec![target("the subnet to create on", true)],
+            vec![target("'backend'", true)],
+            vec![target("the subnet to create on", true), target("'backend'", true)],
+        ] {
+            assert_eq!(origin_for(&targets).unwrap(), console_origin());
+        }
     }
 
-    // A public subnet id is as legal in `subnet` as an engine's, and must
-    // keep signing at the CLI origin: a mainnet app's controller does not
-    // change because the subnet was named rather than left out.
+    // A public subnet id is as legal in `subnet` as an engine's, and a
+    // mainnet app's controller does not change because the subnet was named
+    // rather than left out.
     #[test]
-    fn a_subnet_with_no_engine_signs_at_the_cli_origin() {
-        assert_eq!(origin_for(a_subnet(), Ok(None)), CLI_ORIGIN);
+    fn targets_off_an_engine_sign_at_the_cli_origin() {
+        let targets = vec![target("the subnet to create on", false), target("'backend'", false)];
+        assert_eq!(origin_for(&targets).unwrap(), CLI_ORIGIN);
     }
 
-    // The registry is asked anonymously and may not answer. Guessing the
-    // console there would hand the deploy a principal the engine may not
-    // know; falling back is where the deploy signed before this existed.
+    // The case Copilot caught: an engine subnet to create on and a mapped
+    // canister on a public subnet (or the reverse) cannot both be served by
+    // one identity. Refuse, naming both sides, before anything is created
+    // rather than halfway through.
     #[test]
-    fn an_unanswered_registry_leaves_the_deploy_at_the_cli_origin() {
-        assert_eq!(origin_for(a_subnet(), Err("no answer".into())), CLI_ORIGIN);
+    fn a_deploy_spanning_an_engine_and_the_public_ic_is_refused_naming_both() {
+        let targets = vec![target("the subnet S to create on", true), target("'legacy'", false)];
+        let why = origin_for(&targets).unwrap_err();
+        assert!(why.contains("the subnet S to create on"), "{why}");
+        assert!(why.contains("'legacy'"), "{why}");
+        assert!(why.contains("nothing was created"), "{why}");
     }
 
     // The override exists for a staging console, and an unset or blank

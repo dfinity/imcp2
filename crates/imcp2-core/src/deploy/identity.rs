@@ -52,11 +52,20 @@ impl RefreshingIdentity {
     /// is the user's to change, and a deploy must finish as the principal it
     /// started as.
     ///
-    /// A numbered account is asked for by number at each refresh, so the
-    /// deploy holds the account it started as whatever the user does with
-    /// their default meanwhile. The unnamed account has no number to ask
-    /// for, so a deploy that started as it asks for the default again each
-    /// time. At [`crate::deploy::CLI_ORIGIN`] that is always the same
+    /// The default is resolved against Internet Identity here and not taken
+    /// from the cache
+    /// ([`Identities::delegated_identity_default_now`]): everything the
+    /// deploy creates is controlled by the account it signs as, and a
+    /// cached entry can name whichever account was the default up to a
+    /// delegation's lifetime ago. At a console origin that matters, the
+    /// user having more than one account there and the default being
+    /// theirs to change.
+    ///
+    /// A numbered account is then asked for by number at each refresh, so
+    /// the deploy holds the account it started as whatever the user does
+    /// with their default meanwhile. The unnamed account has no number to
+    /// ask for, so a deploy that started as it asks for the default again
+    /// each time. At [`crate::deploy::CLI_ORIGIN`] that is always the same
     /// account, the user having no way to change the default there. At a
     /// console origin ([`crate::deploy::console_origin`]) they do, and a
     /// change mid-deploy has every later refresh refused
@@ -69,7 +78,7 @@ impl RefreshingIdentity {
     ) -> Result<Arc<Self>, String> {
         let origin = origin.into();
         let (initial, account) =
-            identities.delegated_identity_resolved(&session_id, &origin, None).await?;
+            identities.delegated_identity_default_now(&session_id, &origin).await?;
         let this = Arc::new(Self::over(Arc::new(initial))?);
         let weak = Arc::downgrade(&this);
         tokio::spawn(refresh_loop(weak, identities, session_id, origin, account));

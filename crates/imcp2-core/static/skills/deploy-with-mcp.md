@@ -330,10 +330,19 @@ is nothing to enrol**: owning it in the console is the enrolment, and the
 CLI picks the app up later with no origin override.
 
 A deploy to mainnet signs at `https://cli.id.ai` instead. Internet Identity
-derives one principal per origin, so these are different identities, and
-which one a deploy uses follows from `subnet`: an engine's subnet puts it on
-the console identity, anything else on the `cli.id.ai` one. Both are stable
+derives one principal per origin, so these are different identities. Which
+one a deploy uses follows from where the whole deploy lands, not from
+`subnet` alone: the subnet it would create on, and the subnet each canister
+already in `canister_ids` sits on. All on engine subnets and it signs as the
+console identity — so a mapped app on an engine keeps that identity even
+when the call passes no `subnet`, which it need not once the app exists.
+None on an engine and it signs as the `cli.id.ai` one. Both are stable
 across reconnects.
+
+A deploy that would span both is **refused before anything is created**: no
+one identity can upgrade canisters the `cli.id.ai` principal controls and
+also create on an engine that knows the console one. Deploy the engine's
+canisters and the rest separately.
 
 | Deploy path | Principal | How to get it |
 | --- | --- | --- |
