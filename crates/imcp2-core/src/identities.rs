@@ -312,7 +312,19 @@ pub struct SessionGauges {
 /// derivation — a dapp declaring a custom derivation origin via
 /// `/.well-known/ii-alternative-origins` is NOT handled here (a known limitation).
 pub(crate) fn target_origin(domain: &str) -> String {
-    let host = domain.trim().trim_start_matches("https://").trim_start_matches("http://");
+    let host = domain.trim();
+    // Case-insensitively: an origin can arrive from configuration rather
+    // than from a caller, and `HTTPS://x` left alone would split at the
+    // first `/` into the scheme, yielding `https://HTTPS:` as the host.
+    // Through `get`, which answers `None` for a length that falls inside a
+    // character rather than panicking: a bare internationalized domain can
+    // reach here, and enough bytes is not the same as a boundary. A match
+    // means the first bytes are that ASCII scheme, so the index it is then
+    // cut at is one.
+    let host = ["https://", "http://"]
+        .into_iter()
+        .find(|s| host.get(..s.len()).is_some_and(|p| p.eq_ignore_ascii_case(s)))
+        .map_or(host, |s| &host[s.len()..]);
     let host = host.split(['/', '?', '#']).next().unwrap_or(host);
     let host = host.strip_suffix(":443").unwrap_or(host);
     for gateway in [".icp0.io", ".icp.net"] {
@@ -1319,6 +1331,27 @@ impl Identities {
         self.delegated_identity(session_id, domain, account_number).await
     }
 
+    /// [`Self::delegated_identity_for`] for a caller that must agree with a
+    /// deploy about who it is. With no `account` named the default is resolved
+    /// against Internet Identity as it stands now
+    /// ([`Self::delegated_identity_default_now`]) rather than served from the
+    /// cache, so the principal this reports is the one a deploy starting now
+    /// would sign as — the guide has the user enrol what it reports, and
+    /// enrolling one account while the deploy signs as another leaves the
+    /// deploy unauthorised with nothing to see wrong. A named account is
+    /// already pinned by number and goes through the cache as before.
+    pub async fn delegated_identity_for_now(
+        &self,
+        session_id: &str,
+        domain: &str,
+        account: Option<&str>,
+    ) -> Result<DelegatedIdentity, String> {
+        if account.is_none() {
+            return Ok(self.delegated_identity_default_now(session_id, domain).await?.0);
+        }
+        self.delegated_identity_for(session_id, domain, account).await
+    }
+
     /// Build the `ic-agent` identity for a domain + account number, deriving the
     /// per-app account delegation on demand (and caching it) if there is no fresh
     /// cached one. `account_number == None` is the origin's default account.
@@ -1338,6 +1371,27 @@ impl Identities {
     /// for the unnamed one. A caller that must keep signing as the same
     /// principal across re-derivations (a long deploy) asks for this account
     /// explicitly from then on, rather than for "the default" again.
+    /// [`Self::delegated_identity_resolved`] for the default account, without
+    /// consulting the cache: the default is resolved against Internet Identity
+    /// as it stands now, and the result is cached as usual.
+    ///
+    /// The default account at an origin is the user's to change (see
+    /// [`AccountInfo`]), so a cached entry under `None` names whichever account
+    /// was the default when it was derived — up to a delegation's lifetime
+    /// earlier. A caller that will pin the resolved account for a long run (a
+    /// deploy) takes that pin from the current default rather than a recent
+    /// one, since everything it creates is controlled by the account it signs
+    /// as. The cost is one derivation at the start of such a run.
+    pub async fn delegated_identity_default_now(
+        &self,
+        session_id: &str,
+        domain: &str,
+    ) -> Result<(DelegatedIdentity, Option<u64>), String> {
+        self.ensure_session(session_id).await?;
+        let app = self.derive_app_delegation(session_id, domain, None).await?;
+        self.accept_derived(session_id, domain, None, app).await
+    }
+
     pub async fn delegated_identity_resolved(
         &self,
         session_id: &str,
@@ -2124,6 +2178,15 @@ mod tests {
     #[test]
     fn target_origin_normalizes_port_path_and_slash() {
         assert_eq!(target_origin("https://oisy.com:443"), "https://oisy.com");
+        // A scheme is a scheme whatever its case; one left in place would be
+        // taken for the host.
+        assert_eq!(target_origin("HTTPS://oisy.com"), "https://oisy.com");
+        assert_eq!(target_origin("Http://oisy.com/app"), "https://oisy.com");
+        // A bare internationalized domain long enough to reach into a
+        // scheme's worth of bytes, but whose eighth byte is inside a
+        // character: comparing that many bytes must not cut it there.
+        assert_eq!(target_origin("abcdefgé.com"), "https://abcdefgé.com");
+        assert_eq!(target_origin("HTTPS://abcdefgé.com/x"), "https://abcdefgé.com");
         assert_eq!(target_origin("https://oisy.com/"), "https://oisy.com");
         assert_eq!(target_origin("https://oisy.com/app/x"), "https://oisy.com");
         assert_eq!(target_origin("https://oisy.com?a=1"), "https://oisy.com");

@@ -896,10 +896,12 @@ fn insufficient_cycles(
         format!(
             " If this app was meant for a Cloud Engine, do not ask the user to pay, and do not \
              simply correct `subnet` and deploy again: {existing} {exist}{bought}.{mapped} A \
-             retargeted deploy creates the rest on the engine and upgrades each of these where \
-             it stands, so any that is not already on the engine leaves the app split across \
-             subnets. Check where each canister in the mapping actually is, tell the user what \
-             exists and where, and settle it with them before deploying again.{billing}"
+             retargeted deploy is refused before it creates anything while the mapping still \
+             holds a canister that is not on THIS engine — whether it is on a public subnet or \
+             on another engine — because a bundle goes to one Cloud Engine or to the public \
+             Internet Computer, and no one identity straddles that. Check where \
+             each canister in the mapping actually is, tell the user what exists and where, and \
+             settle it with them before deploying again.{billing}"
         )
     };
     let in_parts = if usd > CYCLEPAY_MAX_USD {
@@ -2171,7 +2173,7 @@ mod tests {
         assert!(mapped.contains("subnet of a canister already in the mapping"), "{mapped}");
         assert!(!mapped.contains("random public subnet"), "{mapped}");
         assert!(mapped.contains("1 canister already exists"), "{mapped}");
-        assert!(mapped.contains("leaves the app split across subnets"), "{mapped}");
+        assert!(mapped.contains("refused before it creates anything"), "{mapped}");
         assert!(!mapped.contains("created by this run"), "{mapped}");
 
         // Bought by this run, all of them: these ARE provably on the subnet

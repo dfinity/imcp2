@@ -284,9 +284,12 @@ Three consequences are worth holding on to, because the deploy reports
   you: on a first deploy `canister_ids` is empty.
 - **Passing `subnet` does not move an app that is already deployed.** The
   subnet governs creation only; a canister named in `canister_ids` is
-  upgraded where it already stands. A later `subnet` on a fully mapped
-  deploy changes nothing — it is still checked for being a principal, so a
-  malformed one fails the deploy, but no canister moves.
+  upgraded where it already stands. A later `subnet` moves nothing, but it
+  is not ignored either: it must parse as a principal, and it must name the
+  same place the mapped canisters are on — this engine, or the public
+  Internet Computer along with them. One that does neither fails the deploy
+  even on a fully mapped call that would never have used it. Pass this
+  engine's subnet, or none at all.
 - **A public `subnet` is billed like no `subnet` at all.** The deploy
   creates where you named, whatever that is: it asks whether that subnet
   is a Cloud Engine, and when it is a real subnet that is not one it buys
@@ -307,11 +310,12 @@ Three consequences are worth holding on to, because the deploy reports
 A third case is the nastiest, because it arrives mid-deploy. A deploy that
 runs out of cycles partway has already created and paid for some canisters
 on the public subnet, and they are in the mapping it returns. Correcting
-`subnet` and deploying again from that mapping creates the remaining
-canisters on the engine and upgrades the bought ones where they stand — one
-app split across two subnets, reported as `deployed`. The NOT ENOUGH CYCLES
-error says so when it happens. Do not retry past it: tell the user which
-canisters exist and where, and settle what to do with them first.
+`subnet` and deploying again from that mapping does **not** move them: the
+retry now spans an engine and the public Internet Computer, so it is refused
+before it creates anything (see *Enrolment* below for why one identity
+cannot do both). The NOT ENOUGH CYCLES error says so when it happens. Do not
+retry past it: tell the user which canisters exist and where, and settle
+what to do with them first.
 
 If an app was created in the wrong place, say so plainly and let the user
 decide. For a throwaway first deploy, deploying again from an empty mapping
@@ -322,39 +326,84 @@ anything.
 
 ### Enrolment
 
-The identity that deploys is the user's Internet Identity account at
-`https://cli.id.ai`, and it must hold a role on the engine before it can
-create canisters there. It is **not** the same principal as the one the user
-signs in with at the Open Cloud console, so owning the engine in the console
-does not by itself enrol the deploy identity. The principal is stable across
-reconnects, so this is a one-time step per engine per user, done by the user
-in their console.
+A deploy to a Cloud Engine signs as the user's Internet Identity account at
+the **Open Cloud console**, `https://opencloud.org` — the same principal
+they own the engine with, and the same one `icp identity link web --auth
+https://opencloud.org` gives the icp CLI. So for the engine's **owner there
+is nothing to enrol**: owning it in the console is the enrolment, and the
+CLI picks the app up later with no origin override.
 
-Which principal depends on how you will deploy, and the two are different
-identities. Enrolling the wrong one succeeds and then fails at the first call:
+(A deployment of this server can be pointed at a staging console instead of
+`https://opencloud.org`. Everything here then holds with that origin in its
+place, and a deploy's refusals name the console it actually signs at.)
 
-| Deploy path | Principal to enrol | How to get it |
+That holds as long as the account that owns the engine is the **unnamed**
+account at `https://opencloud.org` — the one you have there unless you set
+some other account as your default for that origin in Internet Identity. An
+engine deploy is held to the unnamed account and refuses rather than sign as
+any other, so if you have set a default there, the deploy stops before
+creating anything and tells you to clear it. Two reasons: `icp identity link
+web --auth https://opencloud.org` always picks the unnamed account, so
+anything created under another one the CLI could never upgrade; and a
+default is yours to change, while a canister on an engine answers to its
+creator alone, so changing it later would strand the app with no way back.
+
+If you own the engine with a *named* account at that origin, you are not the
+owner as far as a deploy is concerned: enrol the unnamed account's principal
+as a developer and it deploys from then on. That is the principal
+`get_app_principal` reports at the console once no default account is set
+there — with one set, it reports that account instead, and enrolling what it
+reports would not help, because the deploy refuses before it uses it.
+
+A deploy to mainnet signs at `https://cli.id.ai` instead. Internet Identity
+derives one principal per origin, so these are different identities. Which
+one a deploy uses follows from where the whole deploy lands, not from
+`subnet` alone: the subnet it would create on, and the subnet each canister
+already in `canister_ids` sits on. All on one engine's subnet and it signs
+as the console identity — so a mapped app on an engine keeps that identity even
+when the call passes no `subnet`, which it need not once the app exists.
+None on an engine and it signs as the `cli.id.ai` one. Both are stable
+across reconnects.
+
+**One bundle, one engine.** An app bundle goes to a single Cloud Engine, or
+to the public Internet Computer, and to nothing else. A deploy that would
+span both is **refused before anything is created**: no one identity can
+upgrade canisters the `cli.id.ai` principal controls and also create on an
+engine that knows the console one. So is a deploy spanning *two engines* —
+the console principal is the same at every engine, so that one would
+otherwise go through unnoticed and leave one app half on each, enrolled
+separately and upgradable only a half at a time. Either way, split the app
+into one bundle per engine and deploy each on its own.
+
+The rule is about where the app lands, not about what this particular call
+does. A `subnet` that contradicts the mapping is refused even when the call
+would never have used it — a fully mapped upgrade with the wrong `subnet` is
+a mistake worth stopping, and dropping `subnet` is the fix.
+
+| Deploy path | Principal | How to get it |
 | --- | --- | --- |
-| `icp_deploy` (this tool) | the `cli.id.ai` principal | `get_app_principal` with `derivation_origin: "https://cli.id.ai"` |
+| `icp_deploy` to a Cloud Engine | the console principal | `get_app_principal` with `derivation_origin: "https://opencloud.org"` |
+| `icp_deploy` to mainnet | the `cli.id.ai` principal | `get_app_principal` with `derivation_origin: "https://cli.id.ai"` |
 | the engine operator's `proxy` | the operator-origin principal | `get_app_principal` at `https://<engine_operator_id>.icp.net` |
 
-The operator-origin principal is also what operator reads and app management
-need, whichever path deployed the app, so an agent that deploys with
-`icp_deploy` and then manages the app wants both. An authorisation failure
-after a successful enrolment does not mean the principal rotated — check you
-enrolled the one for the path you are on.
-
-Get the principal before you do either of these, and get it the right way:
+Enrolment is still a step for anyone who is **not** the engine's owner: a
+developer deploying to someone else's engine is enrolled by that owner, by
+their console principal, one time per engine. Get it the right way:
 
 ```json
-{ "derivation_origin": "https://cli.id.ai" }
+{ "derivation_origin": "https://opencloud.org" }
 ```
 
-`get_app_principal` with that origin and the default account returns the
-principal that deploys. Do not use a session or login principal in its place
-— `auth_status` on the local server reports the signed-in session, which is a
-different principal at a different origin. Enrolling that one looks like it
-worked and leaves deploys unauthorised.
+Do not use a session or login principal in its place — `auth_status` on the
+local server reports the signed-in session, which is a different principal
+at a different origin. Enrolling that one looks like it worked and leaves
+deploys unauthorised.
+
+An authorisation failure after a successful enrolment does not mean the
+principal rotated — check you enrolled the one for the path you are on. The
+operator-origin principal is a third identity again, and operator reads
+(`canisterStatus` and the rest) need it enrolled whichever path deployed the
+app.
 
 Enrolment can be checked without acting as that identity, if the operator
 exposes a read-only query that takes a principal — the console calls this a
@@ -366,10 +415,27 @@ not the deploy's: on an engine subnet the deploy asks the registry which
 operator serves it and relays that operator's refusal unchanged. Upgrading a
 canister that already exists is a separate matter and does not go through
 the operator at all — it is `install_code` on that canister as the deploy
-principal, so that identity needs controller rights on it. Whether a
-canister the engine created lists it among the controllers is the operator's
-choice too; read `canister_status` or the console rather than assuming
-either way.
+principal, so that identity needs controller rights on it. At creation the
+engine gives a canister exactly one controller: the identity that created
+it. That is the isolation — a developer reaches the canisters they deployed
+to the engine and no one else's — and it is why the origin a deploy signs at
+decides who can upgrade the app afterwards. Neither the operator nor the
+engine's owner is a controller of a canister another developer created, so
+neither can upgrade it or relay a management call for it through `proxy`.
+
+Read that as *at creation*, not as a standing guarantee, on two counts.
+A canister's `canister.yaml` may declare `controllers`, and the deploy's
+settings phase adds them to the list (it only ever adds, never removes) — so
+an app can have more than one by design. And the identity that created a
+canister is whichever one did it at the time: a canister deployed to an
+engine before this server signed engine deploys at the console is controlled
+by the `cli.id.ai` principal, and one created through the operator's `proxy`
+by the operator-origin principal. Upgrading either from a mapping now fails
+as a non-controller, and no origin available here can fix that from outside
+— the current controller has to add the console principal (declaring it in
+`controllers` and deploying as itself, or an `update_settings` call as
+itself). For a test app from before the change, deploying again from an
+empty mapping is usually simpler than migrating it.
 
 ### When the bundle cannot be uploaded
 
@@ -386,8 +452,10 @@ create and install through it instead of deploying a bundle.
 
 Three things to know before taking it:
 
-- It acts as the **operator-origin** principal, not the `cli.id.ai` one, so
-  it needs its own enrolment (see the table above).
+- It acts as the **operator-origin** principal, not the console one, so it
+  needs its own enrolment (see the table above), and what it creates is
+  controlled by that principal rather than the one `icp_deploy` would have
+  used.
 - It relays management-canister calls only. It does not sync an asset
   canister's frontend files, so a project with a frontend is not fully
   deployed by it.

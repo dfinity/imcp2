@@ -21,6 +21,7 @@ use std::{
     time::Duration,
 };
 
+use super::destination::Destination;
 use crate::identities::{Identities, RECONNECT_MSG};
 use candid::Principal;
 use ic_agent::{
@@ -46,27 +47,44 @@ pub struct RefreshingIdentity {
 }
 
 impl RefreshingIdentity {
-    /// Derive the session's default identity at `origin` now, and keep it
-    /// fresh until the returned handle is dropped. The account that
+    /// Derive the session's default identity at `destination`'s origin now,
+    /// check that account is one the destination accepts
+    /// ([`Destination::accepts_account`] — an engine takes only the unnamed
+    /// one), and keep it fresh until the returned handle is dropped. The
+    /// refusal comes before any identity exists, so a deploy it stops has
+    /// signed nothing. The account that
     /// derivation resolves to is the one refreshed from then on: the default
     /// is the user's to change, and a deploy must finish as the principal it
     /// started as.
     ///
-    /// The unnamed account has no number to ask for, so a deploy that
-    /// started as it asks for the default again at each refresh. That is
-    /// the same account wherever the default cannot be changed, which is so
-    /// at the origin the deploy tools sign in at
-    /// ([`crate::deploy::CLI_ORIGIN`]): the user cannot change the default
-    /// account there. At an origin where they could, a change mid-deploy
-    /// would have every later refresh refused (see
-    /// [`Self::refresh_with`]).
-    pub async fn start(
+    /// The default is resolved against Internet Identity here and not taken
+    /// from the cache
+    /// ([`Identities::delegated_identity_default_now`]): everything the
+    /// deploy creates is controlled by the account it signs as, and a
+    /// cached entry can name whichever account was the default up to a
+    /// delegation's lifetime ago. At a console origin that matters, the
+    /// user having more than one account there and the default being
+    /// theirs to change.
+    ///
+    /// A numbered account is then asked for by number at each refresh, so
+    /// the deploy holds the account it started as whatever the user does
+    /// with their default meanwhile. The unnamed account has no number to
+    /// ask for, so a deploy that started as it asks for the default again
+    /// each time. At [`crate::deploy::CLI_ORIGIN`] that is always the same
+    /// account, the user having no way to change the default there. At a
+    /// console origin ([`crate::deploy::console_origin`]) they do, and a
+    /// change mid-deploy has every later refresh refused
+    /// ([`Self::refresh_with`]) — the deploy keeps the delegation it holds
+    /// and fails once that expires, rather than signing as anyone else.
+    pub(super) async fn start(
         identities: Identities,
         session_id: String,
-        origin: &'static str,
+        destination: Destination,
     ) -> Result<Arc<Self>, String> {
+        let origin = destination.origin();
         let (initial, account) =
-            identities.delegated_identity_resolved(&session_id, origin, None).await?;
+            identities.delegated_identity_default_now(&session_id, &origin).await?;
+        destination.accepts_account(account)?;
         let this = Arc::new(Self::over(Arc::new(initial))?);
         let weak = Arc::downgrade(&this);
         tokio::spawn(refresh_loop(weak, identities, session_id, origin, account));
@@ -113,13 +131,13 @@ async fn refresh_loop(
     identity: Weak<RefreshingIdentity>,
     identities: Identities,
     session_id: String,
-    origin: &'static str,
+    origin: String,
     account: Option<u64>,
 ) {
     loop {
         tokio::time::sleep(REFRESH_EVERY).await;
         let Some(identity) = identity.upgrade() else { return };
-        match identities.delegated_identity(&session_id, origin, account).await {
+        match identities.delegated_identity(&session_id, &origin, account).await {
             Ok(fresh) => {
                 if let Err(e) = identity.refresh_with(Arc::new(fresh)) {
                     tracing::warn!("deploy identity not refreshed: {e}");

@@ -10,13 +10,19 @@
 //! upgraded in place; every phase of `icp deploy` runs — including the sync
 //! steps that upload a frontend canister's assets.
 //!
-//! Calls are signed as the user's default Internet Identity account at
-//! [`CLI_ORIGIN`] (`https://cli.id.ai`), the origin `icp identity link web`
-//! links an `icp` identity to. When the CLI's selected identity is such a
-//! link to the same account, the two deploy as the same principal: the
-//! canisters are the ones `icp` lists and controls, and the cycles are the
-//! same balance. The CLI can also use a local key (`icp identity new`) or a
-//! link to another account, and those are other principals sharing neither.
+//! Calls are signed as the user's default Internet Identity account at the
+//! origin the deploy's target calls for, which `icp identity link web`
+//! links an `icp` identity to as well: [`CONSOLE_ORIGIN`] for a deploy
+//! landing on a Cloud Engine (`--auth https://opencloud.org`), and
+//! [`CLI_ORIGIN`] for one landing on the public Internet Computer (no
+//! `--auth`). A deploy lands wholly in one or the other, or is refused:
+//! [`destination`] has that rule. When the CLI's
+//! selected identity is such a link to the same account at the same origin,
+//! the two deploy as the same principal: the canisters are the ones `icp`
+//! lists and controls, and the cycles are the same balance. The CLI can
+//! also use a local key (`icp identity new`), a link to another account, or
+//! a link at the other origin, and those are other principals sharing
+//! neither.
 //!
 //! One deploy runs at a time per session: two at once for the same project,
 //! each with the mapping as it was before either, would create two sets of
@@ -80,6 +86,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 mod calls;
+mod destination;
 mod host;
 mod identity;
 mod observe;
@@ -87,6 +94,7 @@ mod run;
 mod server;
 mod uploads;
 
+use destination::{Destination, Target};
 pub use host::{
     occupies, AllowedPlugins, BundleLimits, PluginLimits, BLOCK_BYTES, ENTRY_BYTES, KNOWN_PLUGINS,
 };
@@ -229,7 +237,21 @@ pub struct DeployBundleArgs {
     /// billed exactly like omitting it and reports `deployed`; a principal that
     /// names no subnet fails the deploy, and another engine's subnet reaches
     /// that engine's operator, which refuses an identity it has no enrolment
-    /// for. It governs only the canisters a deploy CREATES: one already
+    /// for. It also bears on WHO WILL CONTROL the app, since the engine makes
+    /// whoever created a canister its only controller: a deploy landing wholly
+    /// on engine subnets signs as the user's UNNAMED account at the Open Cloud
+    /// console — normally the one they own the engine with, and where they own
+    /// it with a named account there instead, that unnamed principal has to be
+    /// enrolled as a developer; a console default naming an account is refused
+    /// rather than signed as. One landing wholly off every engine signs as
+    /// their `cli.id.ai` identity. That is judged on this subnet AND on where each
+    /// canister in `canister_ids` already sits, so a mapped engine app keeps
+    /// the console identity with no `subnet` passed. A bundle belongs to ONE
+    /// engine or to the public Internet Computer: a deploy spanning both, or
+    /// spanning two engines, is refused before anything is created, and so
+    /// is a `subnet` contradicting the mapping on a call that would never
+    /// have used it.
+    /// It governs only the canisters a deploy CREATES: one already
     /// in `canister_ids` is upgraded where it stands, so passing this later
     /// does not move a misplaced app. `skill://deploy-with-mcp` has the Cloud
     /// Engine procedure.
@@ -568,9 +590,121 @@ impl Drop for DeployClaim {
 /// The derivation origin of the identity the deploy tools act as: the one the
 /// icp CLI's `icp identity link web` (with no `--app`) signs in at. Internet
 /// Identity derives one principal per anchor per origin, so a delegation at
-/// this origin for the user's default account is the principal that link
-/// gives the CLI.
+/// this origin is the principal that link gives the CLI — for the anchor's
+/// UNNAMED account, which is the one the CLI asks for and the one a
+/// delegation here resolves to unless the user has configured a different
+/// default account for this origin. A deploy off an engine is not held to
+/// it the way [`destination::Destination::accepts_account`] holds an engine
+/// deploy: it creates nothing whose only controller it becomes, and the
+/// user pays cycles for what it does create.
 pub const CLI_ORIGIN: &str = "https://cli.id.ai";
+
+/// The derivation origin a Cloud Engine deploy acts as: the console the user
+/// administers their engine at.
+///
+/// An engine's canisters are controlled by whoever created them, and only by
+/// them. Signing here makes that the principal the user owns the engine with
+/// in the console — the same one `icp identity link web --auth
+/// <console-origin>` gives the CLI — so the owner controls what they deploy
+/// to their own engine, the CLI picks the app up with no origin override,
+/// and owning the engine is itself the enrolment. A second developer
+/// deploying to the same engine signs as *their* console principal, so each
+/// still controls only what they deployed.
+pub const CONSOLE_ORIGIN: &str = "https://opencloud.org";
+
+/// Environment variable that overrides [`CONSOLE_ORIGIN`], for a console
+/// that is not the main one (a staging deployment). Mirrors the
+/// `ENGINE_CANISTER_ID` override, and must be set to match it: a staging
+/// registry and the production console would derive a principal the engine
+/// has never heard of.
+pub const CONSOLE_ORIGIN_ENV: &str = "OPENCLOUD_CONSOLE_ORIGIN";
+
+/// [`CONSOLE_ORIGIN`], or the [`CONSOLE_ORIGIN_ENV`] override when it is set
+/// to something other than whitespace.
+pub fn console_origin() -> String {
+    resolve_console_origin(std::env::var(CONSOLE_ORIGIN_ENV))
+}
+
+/// [`console_origin`] with the environment read out, so the precedence can
+/// be tested without touching the process environment.
+fn resolve_console_origin(env: Result<String, std::env::VarError>) -> String {
+    match env {
+        // Through the same canonicalization a principal lookup applies to a
+        // caller-supplied origin (`identities::target_origin`), so that a
+        // staging console configured as `staging.example`, with a trailing
+        // slash or with an upper-case scheme derives the principal the user
+        // enrolled rather than a neighbouring one.
+        Ok(value) if !value.trim().is_empty() => crate::identities::target_origin(value.trim()),
+        _ => CONSOLE_ORIGIN.to_string(),
+    }
+}
+
+/// Where the deploy lands, which is what its identity follows from.
+///
+/// One identity does the whole deploy, and it has to do two things: create
+/// on the subnet the deploy creates on, and `install_code` on every canister
+/// already in the mapping. This asks the Internet Computer where each of
+/// those places is and hands the answers to [`destination`], which holds
+/// the rules — a bundle belongs to one Cloud Engine or to the public
+/// Internet Computer — and the refusals when they are not met. The rules
+/// live there and only there, so that this cannot drift from them.
+///
+/// What is decided here is which questions to ask. An ordinary first deploy
+/// to the Internet Computer, with no subnet and nothing mapped, asks none.
+///
+/// A subnet is an engine's by the subnet type the Internet Computer itself
+/// reports, which is what the deploy keys on when it routes creation to an
+/// engine's operator ([`calls::AgentCalls::subnet_uses_engine_operator`]):
+/// the identity and the routing cannot disagree about what an engine is.
+///
+/// The lookups are anonymous, since there is no identity yet to make them
+/// with, and a lookup that fails **fails the deploy**. Guessing would be
+/// worse than stopping: the `cli.id.ai` principal is enrolled on the engines
+/// of everyone who deployed to one before this, so a guess at it would
+/// create canisters under a principal the user's next deploy cannot upgrade.
+async fn deploy_destination(
+    no_create: bool,
+    subnet: Option<Principal>,
+    canister_ids: &BTreeMap<String, Principal>,
+) -> Result<Destination, String> {
+    if subnet.is_none() && canister_ids.is_empty() {
+        return Ok(Destination::PublicIc);
+    }
+    let agent = run::mainnet_agent(Arc::new(ic_agent::identity::AnonymousIdentity))?;
+    let mut targets = Vec::new();
+    if let Some(subnet) = subnet {
+        targets.push(Target::creating(subnet, is_engine_subnet(&agent, subnet).await?)?);
+    }
+    for (name, canister) in canister_ids {
+        let on = agent
+            .get_subnet_by_canister(canister)
+            .await
+            .map_err(|e| format!("cannot tell which subnet '{name}' ({canister}) is on: {e}"))?;
+        // An unreported type is tolerable here only when nothing can be
+        // created: `Target::existing` has why, and `no_create` is the only
+        // thing that rules creation out before the bundle is unpacked.
+        let engine = is_engine_subnet(&agent, on.id()).await?;
+        targets.push(Target::existing(name, *canister, on.id(), engine, !no_create)?);
+    }
+    let destination = Destination::of(&targets)?;
+    tracing::info!(%destination, "deploy destination");
+    Ok(destination)
+}
+
+/// Whether `subnet` is a Cloud Engine's, by the subnet type the Internet
+/// Computer reports for it — and `None` where it reports no type at all,
+/// which a subnet certifying below version 25 does not. Absent is not the
+/// same answer as public, and the two callers above treat it differently.
+async fn is_engine_subnet(
+    agent: &ic_agent::Agent,
+    subnet: Principal,
+) -> Result<Option<bool>, String> {
+    let info = agent
+        .get_subnet_by_id(&subnet)
+        .await
+        .map_err(|e| format!("cannot read the type of subnet {subnet}: {e}"))?;
+    Ok(info.subnet_type().map(|t| matches!(t, ic_agent::agent::SubnetType::CloudEngine)))
+}
 
 #[tool_router(vis = "pub")]
 impl IcDeployTools {
@@ -865,7 +999,18 @@ impl IcDeployTools {
         // deaf to a stop, would hold a stopping server with it.
         let stop = ctx.ct.child_token();
         let _link = link_stops(client_gone(&ctx).into_iter().chain(self.stopping.clone()), &stop);
-        let starting = RefreshingIdentity::start(self.identities.clone(), sid, CLI_ORIGIN);
+        // Which origin the identity is derived at turns on whether the
+        // deploy is creating on a Cloud Engine's subnet, so the registry is
+        // asked before the identity is minted. Both waits are the network's
+        // and both sit under the stop above.
+        let subnet = request.subnet;
+        let no_create = request.no_create;
+        let canister_ids = request.canister_ids.clone();
+        let identities = self.identities.clone();
+        let starting = async move {
+            let destination = deploy_destination(no_create, subnet, &canister_ids).await?;
+            RefreshingIdentity::start(identities, sid, destination).await
+        };
         let identity = match until(&stop, starting).await {
             Some(Ok(id)) => id,
             Some(Err(e)) => return rejected(e),
@@ -1196,6 +1341,30 @@ fn schema_for_output<T: schemars::JsonSchema + std::any::Any>() -> Arc<rmcp::mod
 mod tests {
     use super::*;
 
+    // The override exists for a staging console, and an unset or blank
+    // variable is not an override.
+    #[test]
+    fn the_console_origin_takes_an_override_and_ignores_a_blank_one() {
+        assert_eq!(
+            resolve_console_origin(Ok("https://staging.example".into())),
+            "https://staging.example"
+        );
+        assert_eq!(
+            resolve_console_origin(Ok("  https://trimmed.example  ".into())),
+            "https://trimmed.example"
+        );
+        // Canonicalized the way a principal lookup canonicalizes a
+        // caller's origin, so a staging console is the same origin on both
+        // sides and the enrolled principal is the one that signs.
+        assert_eq!(resolve_console_origin(Ok("staging.example".into())), "https://staging.example");
+        assert_eq!(
+            resolve_console_origin(Ok("HTTPS://staging.example/".into())),
+            "https://staging.example"
+        );
+        assert_eq!(resolve_console_origin(Ok("   ".into())), CONSOLE_ORIGIN);
+        assert_eq!(resolve_console_origin(Err(std::env::VarError::NotPresent)), CONSOLE_ORIGIN);
+    }
+
     fn args(json: serde_json::Value) -> DeployBundleArgs {
         serde_json::from_value(json).expect("valid args")
     }
@@ -1286,6 +1455,22 @@ mod tests {
             // "one payment is then not the whole bill", the guide has the
             // agent tell the user to split a payment that would have done.
             "not what a payment can carry",
+            // A Cloud Engine deploy signs as the console identity, so the
+            // owner has nothing to enrol and the CLI needs no override.
+            CONSOLE_ORIGIN,
+            "nothing to enrol",
+            // And what the engine creates is controlled by that identity
+            // alone, which is why the origin decides who can upgrade later —
+            // said *at creation*, since a manifest may name more and an
+            // older canister's creator was a different identity.
+            "exactly one controller",
+            "Read that as *at creation*",
+            // The rule that makes the rest of it statable: a bundle goes to
+            // one engine or to the public IC, never both and never two.
+            "One bundle, one engine",
+            // And which console account it signs as: the unnamed one, the
+            // only one at an origin that no setting can move.
+            "**unnamed**",
         ] {
             assert!(body.contains(needle), "the skill must mention `{needle}`");
         }
