@@ -1,0 +1,342 @@
+//! Where a deploy lands, and the preconditions that decide it.
+//!
+//! **One bundle, one engine.** An app belongs to a single Cloud Engine, or
+//! to the public Internet Computer, and to nothing else. Two reasons, and
+//! they are separate checks here because they fail for separate causes:
+//!
+//! - A deploy signs as ONE identity, and the identity an engine knows (the
+//!   user's Open Cloud console principal) is not the one the public
+//!   Internet Computer's canisters answer to (their `cli.id.ai` principal).
+//!   A deploy spanning both could create on the engine and then fail,
+//!   halfway, on an upgrade it was never going to be allowed to make.
+//! - Two engines are two enrolments and two owners' worth of control over
+//!   one app. Nothing downstream would notice: the console principal is the
+//!   SAME at every engine, so a deploy spanning two would be signed
+//!   acceptably at both and leave the app half on each.
+//!
+//! The second is why [`OneEngine`] exists rather than a bare [`Principal`].
+//! Its field is private to this module and [`Destination::of`] is the only
+//! thing that builds one, so holding an `OneEngine` anywhere downstream is
+//! itself the evidence that every target of that deploy was checked and
+//! found to be on that engine and no other. A later change that forgets the
+//! check cannot produce the value to go with it.
+
+use candid::Principal;
+
+use super::{console_origin, CLI_ORIGIN};
+
+/// Somewhere a deploy's identity has to work, named for a refusal: the
+/// subnet it will create on, and each canister it will upgrade where that
+/// canister already is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Target {
+    /// How a refusal names this target to the user.
+    what: String,
+    /// The Cloud Engine's subnet this target is on, or `None` for the
+    /// public Internet Computer.
+    engine: Option<Principal>,
+}
+
+impl Target {
+    /// The subnet a deploy would create on, or the refusal when the
+    /// Internet Computer did not say what kind of subnet it is.
+    ///
+    /// Creating is the one step of a deploy that cannot be taken back. Read
+    /// an engine's subnet as public here and the deploy creates canisters as
+    /// the `cli.id.ai` identity on an engine that gives whoever created a
+    /// canister its only controller — canisters the console identity, which
+    /// every later deploy there signs as, can never upgrade. So where the
+    /// type is unknown this stops rather than guesses, which is the same
+    /// rule the lookups themselves follow when they fail.
+    pub(super) fn creating(subnet: Principal, engine: Option<bool>) -> Result<Self, String> {
+        match engine {
+            Some(engine) => Ok(Self {
+                what: format!("the subnet {subnet} to create on"),
+                engine: engine.then_some(subnet),
+            }),
+            None => Err(format!(
+                "cannot tell whether subnet {subnet} belongs to a Cloud Engine: the Internet \
+                 Computer certified no type for it, which a subnet below certification version \
+                 25 does not. Nothing was created. Creating on a guess would put the canisters \
+                 under an identity that cannot upgrade them afterwards, which no later deploy \
+                 can undo, so this stops instead. Deploy again once that subnet reports its type."
+            )),
+        }
+    }
+
+    /// A canister the deploy will upgrade where it already stands, on
+    /// `engine`'s subnet or, for `None`, on the public Internet Computer.
+    pub(super) fn existing(name: &str, canister: Principal, engine: Option<Principal>) -> Self {
+        Self { what: format!("'{name}' ({canister})"), engine }
+    }
+}
+
+/// One Cloud Engine, by its subnet.
+///
+/// The field is private and [`Destination::of`] is its only constructor, so
+/// a value of this type is the proof that every target of the deploy it came
+/// from is on THIS engine: both preconditions held, or it would not exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct OneEngine(Principal);
+
+impl OneEngine {
+    /// The engine's subnet.
+    pub(super) fn subnet(self) -> Principal {
+        self.0
+    }
+}
+
+/// Where a whole deploy lands, once its targets have been checked to agree
+/// on one place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Destination {
+    /// The public Internet Computer. No target is on a Cloud Engine.
+    PublicIc,
+    /// A single Cloud Engine. Every target is on it.
+    Engine(OneEngine),
+}
+
+impl Destination {
+    /// The destination `targets` agree on, or the refusal when they do not.
+    ///
+    /// Both preconditions, in the order a reader needs them: which engine
+    /// this is (if any), and then whether anything is off it.
+    pub(super) fn of(targets: &[Target]) -> Result<Self, String> {
+        match at_most_one_engine(targets)? {
+            None => Ok(Self::PublicIc),
+            Some(engine) => {
+                nothing_off_the_engine(targets, engine)?;
+                Ok(Self::Engine(OneEngine(engine)))
+            }
+        }
+    }
+
+    /// The origin the deploy derives its Internet Identity at. A Cloud
+    /// Engine knows the user by their Open Cloud console principal; the
+    /// public Internet Computer, by their `cli.id.ai` one.
+    pub(super) fn origin(self) -> String {
+        match self {
+            Self::PublicIc => CLI_ORIGIN.to_string(),
+            Self::Engine(_) => console_origin(),
+        }
+    }
+}
+
+impl std::fmt::Display for Destination {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PublicIc => write!(f, "the public Internet Computer"),
+            Self::Engine(engine) => write!(f, "the Cloud Engine on subnet {}", engine.subnet()),
+        }
+    }
+}
+
+/// **Precondition: a deploy touches at most one Cloud Engine.** Which one,
+/// or `None` where no target is on an engine at all.
+fn at_most_one_engine(targets: &[Target]) -> Result<Option<Principal>, String> {
+    let mut engines: Vec<Principal> = targets.iter().filter_map(|t| t.engine).collect();
+    engines.sort();
+    engines.dedup();
+    match engines.as_slice() {
+        [] => Ok(None),
+        [engine] => Ok(Some(*engine)),
+        several => Err(format!(
+            "this deploy spans {} Cloud Engines, on subnets {}, and a bundle belongs to one \
+             engine: {}. Each engine enrols its own developers and controls what it creates, so \
+             one app spread over two is owned by neither; nothing was created. Deploy each \
+             engine's canisters from its own bundle.",
+            several.len(),
+            several.iter().map(|s| s.to_text()).collect::<Vec<_>>().join(" and "),
+            named(targets, |t| t.engine.is_some())
+        )),
+    }
+}
+
+/// **Precondition: a deploy on a Cloud Engine has nothing off it.** The
+/// companion to [`at_most_one_engine`]: that one allows a lone engine
+/// alongside public targets, and this is what rejects them.
+fn nothing_off_the_engine(targets: &[Target], engine: Principal) -> Result<(), String> {
+    if !targets.iter().any(|t| t.engine.is_none()) {
+        return Ok(());
+    }
+    Err(format!(
+        "this deploy spans the Cloud Engine on subnet {engine} and the public Internet \
+         Computer, and one identity cannot do both: {} on the engine, {} not. An engine's \
+         canisters are controlled by the identity that owns the engine in the Open Cloud \
+         console, and the rest by the cli.id.ai identity, so nothing was created. A bundle goes \
+         to one engine or to the public Internet Computer — split it in two and deploy each on \
+         its own.",
+        named(targets, |t| t.engine.is_some()),
+        named(targets, |t| t.engine.is_none())
+    ))
+}
+
+/// The targets a refusal is about, as the user named them.
+fn named(targets: &[Target], pick: impl Fn(&Target) -> bool) -> String {
+    targets.iter().filter(|t| pick(t)).map(|t| t.what.as_str()).collect::<Vec<_>>().join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A subnet id to stand for one engine or another. Which real subnet it
+    /// is does not matter — only that two of them are distinct.
+    fn subnet(n: u8) -> Principal {
+        Principal::from_slice(&[n; 8])
+    }
+
+    fn on_engine(what: &str, engine: Principal) -> Target {
+        Target { what: what.to_string(), engine: Some(engine) }
+    }
+
+    fn on_public(what: &str) -> Target {
+        Target { what: what.to_string(), engine: None }
+    }
+
+    // THE INVARIANT, stated as itself rather than as the refusals below: a
+    // target set is accepted only when it is uniform. Whatever a later
+    // change does to the preconditions, an accepted deploy is one whose
+    // targets are all public, or all on the engine the `Destination` names
+    // — and a `Destination::Engine` cannot be built any other way.
+    #[test]
+    fn an_accepted_deploy_is_always_wholly_in_one_place() {
+        let (a, b) = (subnet(1), subnet(2));
+        let every_target_set = [
+            vec![],
+            vec![on_public("p")],
+            vec![on_public("p"), on_public("q")],
+            vec![on_engine("x", a)],
+            vec![on_engine("x", a), on_engine("y", a)],
+            vec![on_engine("x", a), on_public("p")],
+            vec![on_engine("x", a), on_engine("y", b)],
+            vec![on_engine("x", a), on_engine("y", b), on_public("p")],
+        ];
+        for targets in every_target_set {
+            let Ok(destination) = Destination::of(&targets) else {
+                continue; // refused: nothing is created, so nothing to hold to
+            };
+            match destination {
+                // "A mainnet bundle contains no canisters within any CE."
+                Destination::PublicIc => {
+                    assert!(targets.iter().all(|t| t.engine.is_none()), "{targets:?}");
+                }
+                // "A CE bundle contains canisters within only one CE."
+                Destination::Engine(engine) => {
+                    assert!(
+                        targets.iter().all(|t| t.engine == Some(engine.subnet())),
+                        "{targets:?} is not wholly on {}",
+                        engine.subnet()
+                    );
+                    assert!(!targets.is_empty(), "an engine needs a target to have been found on");
+                }
+            }
+        }
+    }
+
+    // Nothing on an engine — the no-target case included — is the Internet
+    // Computer, as it was before Cloud Engines existed.
+    #[test]
+    fn no_engine_target_is_the_public_internet_computer() {
+        for targets in [vec![], vec![on_public("the subnet to create on"), on_public("'backend'")]]
+        {
+            let destination = Destination::of(&targets).unwrap();
+            assert_eq!(destination, Destination::PublicIc);
+            assert_eq!(destination.origin(), CLI_ORIGIN);
+        }
+    }
+
+    // Everything on an engine — a subnet to create on, an app already
+    // mapped there, or both — signs as the console identity, so the engine's
+    // owner controls what they deploy to it.
+    #[test]
+    fn targets_all_on_one_engine_sign_at_the_console() {
+        let e = subnet(1);
+        for targets in [
+            vec![on_engine("the subnet to create on", e)],
+            vec![on_engine("'backend'", e)],
+            vec![on_engine("the subnet to create on", e), on_engine("'backend'", e)],
+        ] {
+            let destination = Destination::of(&targets).unwrap();
+            assert_eq!(destination, Destination::Engine(OneEngine(e)));
+            assert_eq!(destination.origin(), console_origin());
+        }
+    }
+
+    // Precondition 2 on its own: an engine subnet to create on and a mapped
+    // canister on a public subnet (or the reverse) cannot both be served by
+    // one identity.
+    #[test]
+    fn an_engine_and_the_public_ic_are_refused_naming_both_sides() {
+        let e = subnet(1);
+        let targets = vec![on_engine("the subnet S to create on", e), on_public("'legacy'")];
+        let why = Destination::of(&targets).unwrap_err();
+        assert!(why.contains("the subnet S to create on"), "{why}");
+        assert!(why.contains("'legacy'"), "{why}");
+        assert!(why.contains(&e.to_text()), "the engine is named: {why}");
+        assert!(why.contains("nothing was created"), "{why}");
+        assert!(why.contains("split it in two"), "{why}");
+    }
+
+    // Precondition 1 on its own, and the reason it is not folded into the
+    // one above: the console principal is the same at every engine, so
+    // nothing downstream would catch this.
+    #[test]
+    fn two_engines_are_refused_naming_both_subnets() {
+        let (a, b) = (subnet(1), subnet(2));
+        let targets = vec![on_engine("'backend'", a), on_engine("'frontend'", b)];
+        let why = Destination::of(&targets).unwrap_err();
+        assert!(why.contains("spans 2 Cloud Engines"), "{why}");
+        assert!(why.contains(&a.to_text()) && why.contains(&b.to_text()), "{why}");
+        assert!(why.contains("'backend'") && why.contains("'frontend'"), "{why}");
+        assert!(why.contains("nothing was created"), "{why}");
+    }
+
+    // Two engines are refused for being two engines, before anything is
+    // said about public targets: the fix is a different one, so the message
+    // must not send the user after the wrong half.
+    #[test]
+    fn two_engines_are_refused_before_a_public_target_is_considered() {
+        let (a, b) = (subnet(1), subnet(2));
+        let targets =
+            vec![on_engine("'backend'", a), on_engine("'frontend'", b), on_public("'legacy'")];
+        let why = Destination::of(&targets).unwrap_err();
+        assert!(why.contains("spans 2 Cloud Engines"), "{why}");
+        assert!(!why.contains("and the public Internet Computer, and one identity"), "{why}");
+    }
+
+    // The same engine named twice is one engine, not two.
+    #[test]
+    fn one_engine_named_twice_is_not_two_engines() {
+        let e = subnet(1);
+        let targets = vec![on_engine("'backend'", e), on_engine("'frontend'", e)];
+        assert_eq!(Destination::of(&targets).unwrap(), Destination::Engine(OneEngine(e)));
+    }
+
+    // A subnet whose type the Internet Computer does not certify is not a
+    // public subnet — it is an unknown one, and creating under a guessed
+    // identity leaves canisters no later deploy can upgrade.
+    #[test]
+    fn a_creation_subnet_of_unknown_type_fails_the_deploy() {
+        let s = subnet(1);
+        let why = Target::creating(s, None).unwrap_err();
+        assert!(why.contains(&s.to_text()), "{why}");
+        assert!(why.contains("certification version 25"), "{why}");
+        assert!(why.contains("Nothing was created"), "{why}");
+        // A type that IS certified decides as it always did.
+        assert_eq!(Target::creating(s, Some(true)).unwrap().engine, Some(s));
+        assert_eq!(Target::creating(s, Some(false)).unwrap().engine, None);
+    }
+
+    // The destination is what the deploy logs and what refusals name, so it
+    // says which engine rather than just "an engine".
+    #[test]
+    fn a_destination_names_the_engine_it_is() {
+        let e = subnet(1);
+        assert_eq!(Destination::PublicIc.to_string(), "the public Internet Computer");
+        assert_eq!(
+            Destination::Engine(OneEngine(e)).to_string(),
+            format!("the Cloud Engine on subnet {e}")
+        );
+    }
+}
