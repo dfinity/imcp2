@@ -1542,7 +1542,9 @@ Steps:
    - Purges run one at a time: wait for `purge_job.done` in `get_status` before the next.
    - **Bound each replayed purge to `T_snap`:** its `created_to` becomes
      `variant { Is = (<T_SNAP> : nat64) }` (`T_snap` in Unix seconds), or stays the original's when
-     that is earlier; its other fields stay as they were. The load brought back only sessions
+     that is earlier; its other fields stay as they were. Skip a purge whose `created_from` is
+     after `T_snap`: the restored store holds nothing it matches, and bounded, its interval would
+     be empty, which `admin_purge_sessions` refuses (`InvalidArgument`). The load brought back only sessions
      created by `T_snap`, and by now the nodes store new sign-ins again: replayed unbounded, the
      purge would remove those too, and refuse matching sign-ins while it runs. (The revocation
      purges of step 5 run while the canister is fenced, so nothing new is stored then.)
