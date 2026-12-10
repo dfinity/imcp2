@@ -712,6 +712,7 @@ What the hosted composition adds to the local one:
   | `6deedcc2127a3bda014af9e08aff83ee58c95125050acb296676aa234906a08e` | static-site sync, v1.0.0 |
   | `afb5d626761e891a42e5c36e8799bf521823de9f55c5102860bd3a237d3b164f` | static-site sync, v0.4.3 |
   | `ca7cb5666c30d2875f8d5e10535f8a53f97a86c79c263f7d5bdac2fdd1bbf83c` | asset canister sync |
+  | `67164eb4fc7b0f8811170cd9aa248040b800960d34096e30eb6fc67a0ff5b41f` | [QuickJS sync](https://github.com/dfinity/icp-cli-quickjs-plugin/releases/tag/0.1.0) (`icp_js_plugin.wasm`), v0.1.0 |
 
   `$MCP_DEPLOY_ALLOWED_PLUGINS` adds to the list (hashes separated by commas
   or spaces), for a release newer than the build; an entry that is not a
