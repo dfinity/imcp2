@@ -63,6 +63,9 @@ pub(super) async fn guard(
         return (StatusCode::MISDIRECTED_REQUEST, "the peer's key is no longer accepted here")
             .into_response();
     }
+    // The peer is alive and connected now: the time it has failed to answer
+    // this node counts from here, so the fence never counts time before it.
+    guard.fleet.health.heard_from(&caller.name);
     if !guard.allows(request.method(), request.uri().path()) {
         return StatusCode::NOT_FOUND.into_response();
     }

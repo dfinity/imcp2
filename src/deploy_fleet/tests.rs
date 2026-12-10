@@ -2041,8 +2041,11 @@ async fn the_listener_judges_each_request_by_the_peer_keys_bytes() {
     let peers = "node-a=https://127.0.0.1:1,node-b=https://127.0.0.1:2";
     let config = FleetConfig::parse(peers, "node-a", "127.0.0.1:0", Some("1")).expect("config");
     let fleet = Fleet::with_keys(config, keys, PUBLIC_URL, timing()).expect("fleet");
+    // node-b has been failing to answer this node a while.
+    fleet.health.failed("node-b");
+    std::thread::sleep(Duration::from_millis(60));
     let guard = Arc::new(listener::Guard {
-        fleet,
+        fleet: fleet.clone(),
         mounts: vec![PROD.path.to_string()],
         host: axum::http::HeaderValue::from_static("mcp.test"),
     });
@@ -2058,6 +2061,9 @@ async fn the_listener_judges_each_request_by_the_peer_keys_bytes() {
         }
     };
     assert_eq!(call(spki.clone()).await, StatusCode::OK);
+    // Its request restarts the time it has been failing, which the fence reads.
+    let failing = fleet.health.failing_for("node-b").expect("still failing");
+    assert!(failing < Duration::from_millis(60), "counted from its request: {failing:?}");
     *list.lock().unwrap() = Some(Arc::new(checks(&[1])));
     assert_eq!(call(spki.clone()).await, StatusCode::OK, "still accepted under kid 2");
     *list.lock().unwrap() = Some(Arc::new(checks(&[1, 2])));

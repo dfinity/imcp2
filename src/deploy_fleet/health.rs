@@ -51,6 +51,19 @@ impl Health {
         self.peers().remove(name);
     }
 
+    /// `name` reached this node over the peer channel (an authenticated
+    /// request): it was alive and connected then, so the time it has been
+    /// failing counts from now, never from before that contact, which the
+    /// fence reads. Whether it is passed over stays as it was: that this
+    /// node can be reached says nothing of whether it can reach the peer.
+    pub(crate) fn heard_from(&self, name: &str) {
+        if let Some(peer) = self.peers().get_mut(name) {
+            if peer.failing_since.is_some() {
+                peer.failing_since = Some(Instant::now());
+            }
+        }
+    }
+
     /// For how long `name` has failed without a success between, if it is
     /// failing.
     pub(crate) fn failing_for(&self, name: &str) -> Option<Duration> {
@@ -71,6 +84,21 @@ impl Health {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A request from a failing peer restarts the time it has been failing,
+    // which the fence reads, and leaves it passed over as it was.
+    #[test]
+    fn hearing_from_a_failing_peer_restarts_its_failing_time() {
+        let health = Health::new(Duration::from_secs(30));
+        health.heard_from("b");
+        assert_eq!(health.failing_for("b"), None, "a peer not failing stays so");
+        health.failed("b");
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(health.failing_for("b").unwrap() >= Duration::from_millis(60));
+        health.heard_from("b");
+        assert!(health.failing_for("b").unwrap() < Duration::from_millis(60), "counts from now");
+        assert!(health.is_down("b"), "still passed over");
+    }
 
     #[test]
     fn a_failure_marks_a_peer_down_for_a_while_and_a_success_clears_it() {

@@ -494,7 +494,9 @@ it is gone. A holder above counts as gone when:
 - it answers `unknown` (it restarted);
 - it handed the upload back, which a stopping node does only once its own deploy of it has
   ended; or
-- this holder has been unable to reach it for **60 s**.
+- this holder has been unable to reach it for **60 s**, counted from its last contact either way:
+  an authenticated request from that holder (an upload, a copy, a `taken`) restarts the count, as
+  it was alive and connected then.
 
 A holder above that answers `held` or `running` is not gone: this one answers 421, and the client
 is sent to that holder or asked to retry. Every node that said it runs this upload (`taken`) is
@@ -696,7 +698,8 @@ These are independent of routing, and needed for the sizes in question either wa
   outside the list, and either end on another keyring are refused; nodes on different kids
   mid-rotation connect, and a retired kid is refused; a node without key checks takes no part;
   the same key under two kids survives retiring one, and the listener judges each request by the
-  peer key's bytes (421 once it is no longer accepted).
+  peer key's bytes (421 once it is no longer accepted), and a request from a failing peer restarts
+  the time it has been failing.
 - **Multi-node tests** (`src/deploy_fleet/tests.rs`: four servers on the memory canister, each
   with a real peer listener on `127.0.0.1:0`; client requests reach a node in process, the
   forwards cross real TLS):
