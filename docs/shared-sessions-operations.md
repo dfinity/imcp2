@@ -1540,6 +1540,12 @@ Steps:
    field, which step 3 or 5 restored; one that set nothing else is done), and `tag` = the release
    now installed.
    - Purges run one at a time: wait for `purge_job.done` in `get_status` before the next.
+   - **Bound each replayed purge to `T_snap`:** its `created_to` becomes
+     `variant { Is = (<T_SNAP> : nat64) }` (`T_snap` in Unix seconds), or stays the original's when
+     that is earlier; its other fields stay as they were. The load brought back only sessions
+     created by `T_snap`, and by now the nodes store new sign-ins again: replayed unbounded, the
+     purge would remove those too, and refuse matching sign-ins while it runs. (The revocation
+     purges of step 5 run while the canister is fenced, so nothing new is stored then.)
 9. **Redeploy when ready.** Once the cause is understood, deploy the release you want (7.1). That
    deploy replaces the loaded snapshot with one of the restored state.
 
