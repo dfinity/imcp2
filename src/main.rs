@@ -221,6 +221,11 @@ fn deploy_config_from(
     config.max_upload_bytes =
         upload.unwrap_or_else(|| config.max_upload_bytes.min(config.max_extracted_bytes));
     anyhow::ensure!(
+        config.max_extracted_bytes > 0,
+        "MCP_DEPLOY_MAX_EXTRACTED_BYTES and MCP_DEPLOY_MAX_STORED_BYTES must be more than 0: a \
+         server that holds no bundle takes no upload"
+    );
+    anyhow::ensure!(
         config.max_upload_bytes <= config.max_extracted_bytes,
         "MCP_DEPLOY_MAX_UPLOAD_BYTES ({}) must be at most MCP_DEPLOY_MAX_EXTRACTED_BYTES ({}): \
          an archive is never larger than what it extracts to",
@@ -851,6 +856,11 @@ mod tests {
             super::deploy_config_from([None, Some("67108864"), None, Some("134217728")]).unwrap();
         assert_eq!((config.max_upload_bytes, config.max_extracted_bytes), (64 * MIB, 64 * MIB));
         assert_eq!(config.stored_bytes(), 128 * MIB as u64);
+        // A cap of nothing is refused, not passed down to the caps under it.
+        for zero in [[None, None, Some("0"), None], [None, None, None, Some("0")]] {
+            let refused = super::deploy_config_from(zero).unwrap_err().to_string();
+            assert!(refused.contains("more than 0"), "{refused}");
+        }
         let over_store = super::deploy_config_from([None, Some("2000"), None, Some("1000")]);
         assert!(over_store.unwrap_err().to_string().contains("at most"));
         let config = super::deploy_config_from([Some("1"), None, None, Some("1000")]).unwrap();
