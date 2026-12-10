@@ -188,8 +188,8 @@ also serves the deploy tools (see the repository README, "Deploying a project
 bundle"): deploy directories and uploaded bundles go under the unit's state
 directory (`/var/lib/imcp2/deploys`), `MCP_DEPLOY_MAX_CONCURRENT` (default 2) caps
 the deploys running at once (across `/mcp` and `/mcp-beta` together),
-`MCP_DEPLOY_MAX_UPLOAD_BYTES` (default 64 MiB) an uploaded archive,
-`MCP_DEPLOY_MAX_EXTRACTED_BYTES` (default 128 MiB) what it extracts to — an
+`MCP_DEPLOY_MAX_UPLOAD_BYTES` (default 128 MiB) an uploaded archive,
+`MCP_DEPLOY_MAX_EXTRACTED_BYTES` (default 512 MiB) what it extracts to — an
 upload is extracted as it arrives and stopped at either — and
 `MCP_DEPLOY_MAX_STORED_BYTES` (default three bundles' worth: one for each
 deploy at once, and one more) every extracted bundle held at once. A bundle's

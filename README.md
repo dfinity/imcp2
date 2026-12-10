@@ -602,7 +602,7 @@ What the hosted composition adds to the local one:
   size is counted as what its files and directories occupy: each file in
   whole 4 KiB blocks, and 1 KiB for each file and directory (a quarter of a
   million one-byte files are a gigabyte of pages, not a quarter of a
-  megabyte). `$MCP_DEPLOY_MAX_EXTRACTED_BYTES` (default 128 MiB) holds one
+  megabyte). `$MCP_DEPLOY_MAX_EXTRACTED_BYTES` (default 512 MiB) holds one
   bundle to that, and with it the copy of each canister's module that its
   deploy keeps beside it — checked before the deploy makes any, so fifty
   canisters naming one module cannot have it written fifty times. Every
@@ -615,12 +615,12 @@ What the hosted composition adds to the local one:
   deploy's directory until that module's build returns, so a running deploy
   can pass `$MCP_DEPLOY_MAX_EXTRACTED_BYTES` for a moment by what its modules
   come to, at most half of it again (a bundle of one 60 MiB module passes
-  the 128 MiB check at 120 MiB and takes about 180 MiB while it builds).
+  the 512 MiB check at 120 MiB and takes about 180 MiB while it builds).
   Size a RAM-backed state directory with that headroom for each deploy that
-  runs at once: with the defaults, 384 MiB counted and 128 MiB more. Past
+  runs at once: with the defaults, 1536 MiB counted and 512 MiB more. Past
   the budget a `PUT` is refused (507), and so is a deploy with no room to
   run in, its upload kept for another try. So the most the deploy tools keep
-  under the state directory is that budget — 384 MiB by default — beside
+  under the state directory is that budget — 1536 MiB by default — beside
   what a running deploy holds on the heap (a module at a time, read to check
   it).
 - **The deploy call is answered as an event stream.** The endpoint answers a
@@ -795,8 +795,8 @@ cargo run
 # and $MCP_MAX_REQUEST_BODY (the cap on an MCP request body in bytes, default 4 MiB).
 # It also serves the deploy tools, with
 # $MCP_DEPLOY_MAX_CONCURRENT deploys at once (default 2), archives of at most
-# $MCP_DEPLOY_MAX_UPLOAD_BYTES (default 64 MiB) that extract to at most
-# $MCP_DEPLOY_MAX_EXTRACTED_BYTES (default 128 MiB), and
+# $MCP_DEPLOY_MAX_UPLOAD_BYTES (default 128 MiB) that extract to at most
+# $MCP_DEPLOY_MAX_EXTRACTED_BYTES (default 512 MiB), and
 # $MCP_DEPLOY_MAX_STORED_BYTES of extracted bundles in all (default: one for
 # each deploy at once, and one more), and running the sync plugins it knows
 # plus those named in $MCP_DEPLOY_ALLOWED_PLUGINS, each run held to
