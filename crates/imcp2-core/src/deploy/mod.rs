@@ -1002,6 +1002,29 @@ impl IcDeployTools {
         // deaf to a stop, would hold a stopping server with it.
         let stop = ctx.ct.child_token();
         let _link = link_stops(client_gone(&ctx).into_iter().chain(self.stopping.clone()), &stop);
+        let progress_token = ctx.meta.get_progress_token();
+        let log_messages = ctx.extensions.get::<LogMessages>().cloned();
+        // rmcp's streamable HTTP transport sends no response to a request
+        // that names its protocol version in `_meta` (every 2026-07-28
+        // request does, and one of an earlier revision may), not even its
+        // headers, until the handler's first message, and the deploy sends
+        // nothing until its first step is done: after the waits below, on
+        // the network, and the bundle's unpacking. With neither headers nor
+        // keep-alives, the client may give up. So such a call is first told
+        // that the deploy has begun, on the channel its lines will take, as
+        // progress 0 (they count from 1). A call that takes neither progress
+        // nor log messages is told nothing: a 2026-07-28 call without a
+        // progress token that does not ask for log messages may not be sent
+        // one, and the transport holds its response until the deploy
+        // answers. The test is the transport's own, so that the calls told
+        // are the calls it holds: `RequestContext::protocol_version` falls
+        // back on the `MCP-Protocol-Version` header, which rmcp reads for
+        // every stateless request, and a call the transport answers at once
+        // is sent nothing it was not. Told under the stop, as the waits are.
+        if ctx.meta.protocol_version().is_some() {
+            let channel = Channel::of(progress_token.as_ref(), log_messages.as_ref());
+            until(&stop, channel.send(&ctx.peer, 0.0, BEGUN.into())).await;
+        }
         // Which origin the identity is derived at turns on whether the
         // deploy is creating on a Cloud Engine's subnet, so the registry is
         // asked before the identity is minted. Both waits are the network's
@@ -1026,12 +1049,8 @@ impl IcDeployTools {
         // Each phase reaches the client as it completes, and the client's
         // cancellation of the request stops the deploy.
         let (lines, receiver) = tokio::sync::mpsc::unbounded_channel();
-        let forwarder = tokio::spawn(forward_lines(
-            ctx.peer.clone(),
-            ctx.meta.get_progress_token(),
-            ctx.extensions.get::<LogMessages>().cloned(),
-            receiver,
-        ));
+        let forwarder =
+            tokio::spawn(forward_lines(ctx.peer.clone(), progress_token, log_messages, receiver));
         let stopped = stop.clone();
         let watch = Watch { stop, lines: Some(lines) };
         let result = deploy_bundle(identity, request, watch).instrument(span.clone()).await;
@@ -1264,31 +1283,22 @@ impl<'a> Channel<'a> {
             None => Self::Nowhere,
         }
     }
-}
 
-/// Deliver each log line of a running deploy to the client as it is made,
-/// over the channel that is the line's as it is made ([`Channel::of`]). A
-/// client that cannot be reached is not an error here; the outcome carries
-/// every line regardless.
-// MCP logging is deprecated (SEP-2577) but still delivered; it is the
-// fallback for a client that sends no progress token, nothing more.
-#[allow(deprecated)]
-async fn forward_lines(
-    peer: Peer<RoleServer>,
-    progress_token: Option<ProgressToken>,
-    log_messages: Option<LogMessages>,
-    mut lines: tokio::sync::mpsc::UnboundedReceiver<String>,
-) {
-    let mut progress = 0.0;
-    while let Some(line) = lines.recv().await {
-        progress += 1.0;
-        let _ = match Channel::of(progress_token.as_ref(), log_messages.as_ref()) {
-            Channel::Progress(token) => {
+    /// Send `line` to the client this way: as the progress notification at
+    /// `progress`, as a log message, or not at all. A client that cannot be
+    /// reached is not an error here; the outcome carries every line
+    /// regardless.
+    // MCP logging is deprecated (SEP-2577) but still delivered; it is the
+    // fallback for a client that sends no progress token, nothing more.
+    #[allow(deprecated)]
+    async fn send(self, peer: &Peer<RoleServer>, progress: f64, line: String) {
+        let _ = match self {
+            Self::Progress(token) => {
                 let param =
                     ProgressNotificationParam::new(token.clone(), progress).with_message(line);
                 peer.notify_progress(param).await
             }
-            Channel::Log => {
+            Self::Log => {
                 let param = LoggingMessageNotificationParam::new(
                     LoggingLevel::Info,
                     serde_json::Value::String(line),
@@ -1296,9 +1306,31 @@ async fn forward_lines(
                 .with_logger(DEPLOY_TOOL);
                 peer.notify_logging_message(param).await
             }
-            // Read and dropped, so the run's sender never fills.
-            Channel::Nowhere => continue,
+            Self::Nowhere => return,
         };
+    }
+}
+
+/// What a deploy call is told before it waits on the network, when the
+/// transport holds its response until the deploy says something (see
+/// `deploy_in_slot`): that the deploy has begun, and what it waits on.
+const BEGUN: &str = "Deploy started: getting the identity it signs with";
+
+/// Deliver each log line of a running deploy to the client as it is made,
+/// over the channel that is the line's as it is made ([`Channel::of`]), as
+/// progress counted from 1.
+async fn forward_lines(
+    peer: Peer<RoleServer>,
+    progress_token: Option<ProgressToken>,
+    log_messages: Option<LogMessages>,
+    mut lines: tokio::sync::mpsc::UnboundedReceiver<String>,
+) {
+    let mut progress = 0.0;
+    // Every line is read, sent or not, so the run's sender never fills.
+    while let Some(line) = lines.recv().await {
+        progress += 1.0;
+        let channel = Channel::of(progress_token.as_ref(), log_messages.as_ref());
+        channel.send(&peer, progress, line).await;
     }
 }
 
@@ -1876,6 +1908,62 @@ mod tests {
         ] {
             assert_eq!(wants_info(level), wanted, "{level:?}");
         }
+    }
+
+    // A deploy call whose response the transport holds is first told that
+    // the deploy has begun, as progress 0 (see `deploy_in_slot`), and the
+    // deploy's own lines count on from 1: the progress the client is sent
+    // increases from that notification on, as MCP has it, one line after
+    // another.
+    #[tokio::test]
+    async fn a_deploys_lines_count_on_from_the_notification_that_it_began() {
+        use rmcp::{model::NumberOrString, ServiceExt};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        struct Bare;
+        impl rmcp::ServerHandler for Bare {}
+
+        // A server on a pipe, as stdio serves one, past its handshake.
+        let (client, server_io) = tokio::io::duplex(64 * 1024);
+        let serving = tokio::spawn(async move { Bare.serve(server_io).await.expect("served") });
+        let (read, mut write) = tokio::io::split(client);
+        let mut lines = BufReader::new(read).lines();
+        let initialize = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "protocolVersion": "2025-11-25", "capabilities": {},
+                        "clientInfo": { "name": "test", "version": "0" } } });
+        write.write_all(format!("{initialize}\n").as_bytes()).await.unwrap();
+        lines.next_line().await.unwrap().expect("the initialize result");
+        let initialized =
+            serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        write.write_all(format!("{initialized}\n").as_bytes()).await.unwrap();
+        let running = serving.await.unwrap();
+
+        // The notification, then two lines of the deploy's own.
+        let token = ProgressToken(NumberOrString::Number(1));
+        Channel::of(Some(&token), None).send(running.peer(), 0.0, BEGUN.into()).await;
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        for line in ["built", "installed"] {
+            sender.send(line.to_string()).unwrap();
+        }
+        drop(sender);
+        forward_lines(running.peer().clone(), Some(token), None, receiver).await;
+
+        let mut sent = Vec::new();
+        for _ in 0..3 {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+                .await
+                .expect("a notification")
+                .unwrap()
+                .expect("a line");
+            let message: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(message["method"], "notifications/progress", "{message}");
+            let params = &message["params"];
+            sent.push((params["progress"].as_f64().unwrap(), params["message"].clone()));
+        }
+        assert_eq!(
+            sent,
+            [(0.0, BEGUN.into()), (1.0, "built".into()), (2.0, "installed".into())],
+            "progress increases from the notification on"
+        );
     }
 
     // A deploy that has ended answers, and gives its slot back, whether or
