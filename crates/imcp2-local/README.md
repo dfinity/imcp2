@@ -172,10 +172,11 @@ and a level a call names in its own `_meta`
 revision 2026-07-28, which has no `logging/setLevel`, a call is sent log
 messages only if it names `info` or `debug` there. A call whose `_meta`
 names its protocol version is first told that the deploy has begun, the
-same way; should that message not get through for thirty seconds (the
-client has stopped reading and the pipe is full), the deploy stops before
-it begins and answers as interrupted. Cancelling the call interrupts the
-deploy at its next step. It answers with the status
+same way; should that message not get through (the client has closed the
+pipe it reads, or has stopped reading for thirty seconds with the pipe
+full), the deploy stops before it begins and answers as interrupted.
+Cancelling the call interrupts the deploy at its next step. It answers with
+the status
 (`deployed`, `failed`, `interrupted`, `nothing_to_deploy`), the resulting
 canister-id mapping — pass it back next time to upgrade — the canisters
 created, and a log of each phase. A failed or interrupted deploy still reports

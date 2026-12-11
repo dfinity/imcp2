@@ -79,7 +79,7 @@ use rmcp::{
     model::{CallToolResult, ContentBlock, ProgressNotificationParam, ProgressToken, Tool},
     schemars,
     service::{Peer, RequestContext},
-    tool, tool_router, ErrorData as McpError, RoleServer,
+    tool, tool_router, ErrorData as McpError, RoleServer, ServiceError,
 };
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -1035,21 +1035,46 @@ impl IcDeployTools {
         // otherwise hold the call, its slot and any upload it took, for
         // ever. A deploy whose notification cannot be written for that long
         // stops before it begins, as one whose client went away does, and
-        // says why.
+        // says why. So does one whose notification cannot be sent at all:
+        // over stdio, a client that has closed the pipe it reads and still
+        // writes to the server makes the write fail, while rmcp, reading its
+        // requests, serves on and stops nothing, and a deploy that went on
+        // would create canisters, paid for, whose ids its client could not
+        // be told. (A send that fails because the call is being stopped, as
+        // when rmcp's service loop has ended or a cancellation has closed
+        // the call's progress, fails with the stop or after it, and the stop
+        // is looked at first: either way such a deploy stops before it
+        // begins, as interrupted.) A call that is told nothing has no send
+        // here to fail: over stdio it runs on, as on main, and its record
+        // keeps the ids it creates (see `DeployRequest::workdir`).
         if ctx.meta.protocol_version().is_some() {
             let channel = Channel::of(progress_token.as_ref(), log_messages.as_ref());
             let telling = channel.send(&ctx.peer, 0.0, BEGUN.into());
-            if let Some(Err(_)) = until(&stop, tokio::time::timeout(FORWARD_GRACE, telling)).await {
-                let secs = FORWARD_GRACE.as_secs();
-                tracing::info!(
-                    parent: &span,
-                    "deploy stopped before it began: its client took no message in {secs} seconds"
-                );
-                let why = format!(
-                    "the deploy was interrupted before it began (its client took no message in \
-                     {secs} seconds); nothing was created"
-                );
-                return (err(why), Told::Ended(Ended::Interrupted));
+            match until(&stop, tokio::time::timeout(FORWARD_GRACE, telling)).await {
+                // Told; or stopped, which the first wait below meets.
+                Some(Ok(Ok(()))) | None => {}
+                Some(Ok(Err(e))) => {
+                    tracing::info!(
+                        parent: &span,
+                        "deploy stopped before it began: its client could not be sent a \
+                         message: {e}"
+                    );
+                    let why = "the deploy was interrupted before it began (its client could \
+                               not be sent a message); nothing was created";
+                    return (err(why.into()), Told::Ended(Ended::Interrupted));
+                }
+                Some(Err(_)) => {
+                    let secs = FORWARD_GRACE.as_secs();
+                    tracing::info!(
+                        parent: &span,
+                        "deploy stopped before it began: its client took no message in {secs} seconds"
+                    );
+                    let why = format!(
+                        "the deploy was interrupted before it began (its client took no message in \
+                         {secs} seconds); nothing was created"
+                    );
+                    return (err(why), Told::Ended(Ended::Interrupted));
+                }
             }
         }
         // The room the upload was let in on is made first: the lapsed
@@ -1320,14 +1345,24 @@ impl<'a> Channel<'a> {
     }
 
     /// Send `line` to the client this way: as the progress notification at
-    /// `progress`, as a log message, or not at all. A client that cannot be
-    /// reached is not an error here; the outcome carries every line
-    /// regardless.
+    /// `progress`, as a log message, or not at all. What the send returned
+    /// is returned, and `Ok` for [`Self::Nowhere`], which sends nothing: an
+    /// error when the transport could not write the notification, when
+    /// rmcp's service loop has ended, or when a cancellation has closed the
+    /// call's progress. What an error means is the caller's to say: a deploy
+    /// that cannot tell its client it has begun does not begin (see
+    /// `deploy_in_slot`), while the lines of one under way are sent as they
+    /// can be ([`forward_lines`]).
     // MCP logging is deprecated (SEP-2577) but still delivered; it is the
     // fallback for a client that sends no progress token, nothing more.
     #[allow(deprecated)]
-    async fn send(self, peer: &Peer<RoleServer>, progress: f64, line: String) {
-        let _ = match self {
+    async fn send(
+        self,
+        peer: &Peer<RoleServer>,
+        progress: f64,
+        line: String,
+    ) -> Result<(), ServiceError> {
+        match self {
             Self::Progress(token) => {
                 let param =
                     ProgressNotificationParam::new(token.clone(), progress).with_message(line);
@@ -1341,8 +1376,8 @@ impl<'a> Channel<'a> {
                 .with_logger(DEPLOY_TOOL);
                 peer.notify_logging_message(param).await
             }
-            Self::Nowhere => return,
-        };
+            Self::Nowhere => Ok(()),
+        }
     }
 }
 
@@ -1356,7 +1391,12 @@ const BEGUN: &str = "Deploy started: getting the identity it signs with";
 
 /// Deliver each log line of a running deploy to the client as it is made,
 /// over the channel that is the line's as it is made ([`Channel::of`]), as
-/// progress counted from 1.
+/// progress counted from 1. Each is sent as it can be: a line the client
+/// cannot be sent is dropped, and the deploy goes on, since its outcome
+/// carries every line regardless. A deploy under way is interrupted by its
+/// stop alone (the call cancelled, the client gone, the server stopping),
+/// never by a line that did not get through; it is a deploy whose client
+/// cannot be told it has begun that does not begin (see `deploy_in_slot`).
 async fn forward_lines(
     peer: Peer<RoleServer>,
     progress_token: Option<ProgressToken>,
@@ -1368,7 +1408,8 @@ async fn forward_lines(
     while let Some(line) = lines.recv().await {
         progress += 1.0;
         let channel = Channel::of(progress_token.as_ref(), log_messages.as_ref());
-        channel.send(&peer, progress, line).await;
+        // Sent as it can be (see above): a send that failed is let go.
+        let _ = channel.send(&peer, progress, line).await;
     }
 }
 
@@ -1975,7 +2016,8 @@ mod tests {
 
         // The notification, then two lines of the deploy's own.
         let token = ProgressToken(NumberOrString::Number(1));
-        Channel::of(Some(&token), None).send(running.peer(), 0.0, BEGUN.into()).await;
+        let told = Channel::of(Some(&token), None).send(running.peer(), 0.0, BEGUN.into()).await;
+        told.expect("the notification is written");
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         for line in ["built", "installed"] {
             sender.send(line.to_string()).unwrap();
@@ -2040,43 +2082,45 @@ mod tests {
         }
     }
 
-    /// The client's ends of a pipe a server is served on, as stdio serves
-    /// one, past its handshake.
+    /// The client's ends of the two pipes a server is served on, one each
+    /// way, as stdio serves one on stdin and stdout, past its handshake.
     struct Piped {
-        lines: tokio::io::Lines<tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
-        write: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        /// The end of the pipe the server writes to, which the client reads:
+        /// none once the client has closed it ([`Self::close_reading`]).
+        lines: Option<tokio::io::Lines<tokio::io::BufReader<tokio::io::DuplexStream>>>,
+        /// The end of the pipe the server reads, which the client writes to.
+        write: tokio::io::DuplexStream,
         _served: rmcp::service::RunningService<RoleServer, WithDeploy<Bare>>,
     }
 
     impl Piped {
-        /// `tools`, served beside [`Bare`] on a pipe that holds `buffer`
-        /// bytes each way, past an `initialize` that settles 2025-11-25.
+        /// `tools`, served beside [`Bare`] on two pipes that hold `buffer`
+        /// bytes each, past an `initialize` that settles 2025-11-25. The
+        /// server's transport is the pair of its ends, the one it reads and
+        /// the one it writes to, as imcp2-local's stdio is, so the client can
+        /// close the pipe it reads and still write to the other.
         async fn serve(tools: IcDeployTools, buffer: usize) -> Self {
             use rmcp::ServiceExt;
             use tokio::io::AsyncBufReadExt;
-            let (client, server_io) = tokio::io::duplex(buffer);
+            let (mut write, server_reads) = tokio::io::duplex(buffer);
+            let (server_writes, read) = tokio::io::duplex(buffer);
             let serving = tokio::spawn(async move {
-                WithDeploy::new(Bare, tools).serve(server_io).await.expect("served")
+                let transport = (server_reads, server_writes);
+                WithDeploy::new(Bare, tools).serve(transport).await.expect("served")
             });
-            let (read, write) = tokio::io::split(client);
-            let lines = tokio::io::BufReader::new(read).lines();
-            let mut handshake = (lines, write);
+            let mut lines = tokio::io::BufReader::new(read).lines();
             let initialize = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize",
                 "params": { "protocolVersion": "2025-11-25", "capabilities": {},
                             "clientInfo": { "name": "test", "version": "0" } } });
-            Self::write_to(&mut handshake.1, &initialize).await;
-            handshake.0.next_line().await.unwrap().expect("the initialize result");
+            Self::write_to(&mut write, &initialize).await;
+            lines.next_line().await.unwrap().expect("the initialize result");
             let initialized =
                 serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
-            Self::write_to(&mut handshake.1, &initialized).await;
-            let (lines, write) = handshake;
-            Self { lines, write, _served: serving.await.unwrap() }
+            Self::write_to(&mut write, &initialized).await;
+            Self { lines: Some(lines), write, _served: serving.await.unwrap() }
         }
 
-        async fn write_to(
-            write: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
-            message: &serde_json::Value,
-        ) {
+        async fn write_to(write: &mut tokio::io::DuplexStream, message: &serde_json::Value) {
             use tokio::io::AsyncWriteExt;
             write.write_all(format!("{message}\n").as_bytes()).await.unwrap();
         }
@@ -2086,9 +2130,17 @@ mod tests {
             Self::write_to(&mut self.write, &message).await;
         }
 
+        /// Close the client's end of the pipe the server writes to, and keep
+        /// the one it writes to the server: the server's writes fail from
+        /// here, while rmcp still reads what the client sends.
+        fn close_reading(&mut self) {
+            self.lines = None;
+        }
+
         /// The next message the server sends, within [`PROMPTLY`].
         async fn next(&mut self) -> serde_json::Value {
-            let line = tokio::time::timeout(PROMPTLY, self.lines.next_line())
+            let lines = self.lines.as_mut().expect("the client reads");
+            let line = tokio::time::timeout(PROMPTLY, lines.next_line())
                 .await
                 .unwrap_or_else(|_| panic!("no message in {PROMPTLY:?}"))
                 .unwrap()
@@ -2406,6 +2458,70 @@ mod tests {
         }
         assert_eq!(*tally.0.lock().unwrap(), ["ended:interrupted"]);
         drop(release);
+    }
+
+    // A deploy call that is told the deploy has begun (its `_meta` names its
+    // version), whose client has closed the pipe it reads and still writes
+    // to the server, cannot be told: the notification's write fails, and
+    // rmcp, which still reads the client's requests, serves on, so nothing
+    // else stops the call. Such a deploy would create canisters, paid for,
+    // whose ids its client could not be told. It stops before it begins
+    // instead, well within FORWARD_GRACE: it gives back its slot, and the
+    // room its upload held (the upload is removed), having asked nothing of
+    // the network, and is counted as interrupted. The same holds whether the
+    // call would have been told by progress, under its token, or by a log
+    // message, for want of one. (A call that is told nothing has no send to
+    // fail, and runs on, as on main.)
+    #[tokio::test(start_paused = true)]
+    async fn a_deploy_call_whose_client_cannot_be_told_it_began_stops_before_it_begins() {
+        for by_progress in [true, false] {
+            let by = if by_progress { "told by progress" } else { "told by a log message" };
+            let dir = tempfile::tempdir().unwrap();
+            let limits = BundleLimits::new(1 << 20, 1 << 20);
+            let uploads = Uploads::new(dir.path().join("uploads"), limits);
+            let bundle = uploads::tests::bundle(1);
+            let upload = uploads::tests::put(&uploads, "s", bundle).await.unwrap();
+            let tally = Arc::new(Tally::default());
+            let (tools, silent) = held_at_the_identity(&uploads);
+            let tools = tools.observed_by(tally.clone());
+            let slots = tools.slots.clone();
+            let mut piped = Piped::serve(tools, 64 * 1024).await;
+
+            piped.close_reading();
+            let mut call = deploy_call(7, &upload.upload_id);
+            if !by_progress {
+                call["params"]["_meta"].as_object_mut().unwrap().remove("progressToken");
+            }
+            piped.send(call).await;
+            // The clock is paused, so it moves only as the test sleeps here
+            // or as the deploy waits on a timer: a deploy that went on to
+            // ask for its identity would wait on its socket, and the bound
+            // would pass with the deploy still running. Half FORWARD_GRACE,
+            // so that a deploy that waited its notification out, and stopped
+            // on that bound, fails here by seconds, not by which of two
+            // timers due at the same instant is polled first.
+            let bound = FORWARD_GRACE / 2;
+            let ended = tokio::time::timeout(bound, async {
+                while tally.0.lock().unwrap().is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            assert!(ended.is_ok(), "{by}: the deploy still runs after {bound:?}");
+            assert_eq!(*tally.0.lock().unwrap(), ["ended:interrupted"], "{by}");
+            assert_eq!(slots.running(), 0, "{by}: the deploy still holds its slot");
+            assert!(asked(&silent).is_none(), "{by}: the deploy asked for its identity");
+            // The upload it took goes (its bundle removed, off this
+            // thread), and its room with it.
+            for _ in 0..100 {
+                if uploads.held().bytes == 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let held = uploads.held();
+            assert_eq!((held.bytes, held.uploads, held.receiving), (0, 0, 0), "{by}: {held:?}");
+        }
     }
 
     // A deploy that has ended answers, and gives its slot back, whether or
