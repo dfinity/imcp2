@@ -135,12 +135,15 @@ pub struct ClientGone(pub CancellationToken);
 
 /// Whether a deploy that was sent no progress token reports its phases as
 /// log messages: the word of the handler serving the tools ([`WithDeploy`]),
-/// from the level its client last asked for with `logging/setLevel`, left in
-/// the request's extensions. Absent, it does.
+/// left in the request's extensions. Absent, it does.
 ///
-/// It is the handler's own flag, shared, not what the flag read as the call
-/// began: a deploy lasts minutes, and a level the client sets while one runs
-/// holds for the lines that deploy has yet to send.
+/// A request that names in its own `_meta` the level it takes log messages
+/// from has a word of its own, fixed for the call, and so has a request of
+/// 2026-07-28, which can ask in no other way and takes none unless it asks.
+/// Any other request has the handler's own flag, from the level its client
+/// last asked for with `logging/setLevel`, shared, not what the flag read as
+/// the call began: a deploy lasts minutes, and a level the client sets while
+/// one runs holds for the lines that deploy has yet to send.
 #[derive(Clone, Debug)]
 pub struct LogMessages(pub Arc<std::sync::atomic::AtomicBool>);
 
@@ -1242,8 +1245,10 @@ enum Channel<'a> {
     /// As a log message at `info`, the one other thing a server may say
     /// mid-call: the fallback for a client that sent no progress token.
     Log,
-    /// Not at all: no token, and the client asks for log messages from a
-    /// level above `info` only. The outcome still carries every line.
+    /// Not at all: no token, and no log messages at `info` asked for (the
+    /// client asks for them from a level above `info` only, or, from
+    /// 2026-07-28, the request does not ask for them). The outcome still
+    /// carries every line.
     Nowhere,
 }
 

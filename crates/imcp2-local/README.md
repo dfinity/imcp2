@@ -165,7 +165,12 @@ It takes:
 The call lasts as long as the deploy, and reports each phase and canister
 step as it completes: as an MCP progress notification when the client's call
 carries a progress token (which also keeps the client's per-call timeout from
-expiring mid-deploy), else as a server log message. Cancelling the call
+expiring mid-deploy), else as a server log message at `info`, if the client
+takes those. A level set with `logging/setLevel` above `info` turns them off,
+and a level a call names in its own `_meta`
+(`io.modelcontextprotocol/logLevel`) holds for that call; under protocol
+revision 2026-07-28, which has no `logging/setLevel`, a call is sent log
+messages only if it names `info` or `debug` there. Cancelling the call
 interrupts the deploy at its next step. It answers with the status
 (`deployed`, `failed`, `interrupted`, `nothing_to_deploy`), the resulting
 canister-id mapping — pass it back next time to upgrade — the canisters

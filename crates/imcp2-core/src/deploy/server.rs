@@ -26,7 +26,7 @@ use rmcp::{
     model::{
         CallToolRequestParams, CallToolResponse, ListResourcesResult, ListToolsResult,
         PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse,
-        ReadResourceResult, Resource, ResourceContents, ServerConfig, Tool,
+        ReadResourceResult, RequestMetaObject, Resource, ResourceContents, ServerConfig, Tool,
     },
     service::RequestContext,
     ErrorData as McpError, RoleServer, ServerHandler,
@@ -53,7 +53,11 @@ impl<H: ServerHandler> WithDeploy<H> {
 
     /// Whether a deploy sent no progress token reports its phases as log
     /// messages: it does until the client asks, with `logging/setLevel`, for
-    /// messages from a level above theirs (`info`) only.
+    /// messages from a level above theirs (`info`) only. A call that names a
+    /// level in its own `_meta` (`io.modelcontextprotocol/logLevel`) goes by
+    /// that level instead, and a call of 2026-07-28, which has no
+    /// `logging/setLevel`, takes them only if it names `info` or `debug`
+    /// there.
     ///
     /// The level is this handler's, so it lasts as long as the handler does:
     /// the connection, on a server that keeps one (stdio), where it holds
@@ -62,6 +66,26 @@ impl<H: ServerHandler> WithDeploy<H> {
     /// set there is accepted and applies to no other call.
     pub fn sends_log_messages(&self) -> bool {
         self.log_messages.load(Ordering::Relaxed)
+    }
+
+    /// Whether a deploy call made with `meta` takes the log messages its
+    /// phases fall back on, which are at `info`. A request may name in its
+    /// own `_meta` the level it takes log messages from
+    /// (`io.modelcontextprotocol/logLevel`, SEP-2575), and then takes them
+    /// if that level is `info` or below, whatever its revision, for the
+    /// whole call. From 2026-07-28 that is the only way to ask, and a server
+    /// must not send a log message to a request that did not ask for it
+    /// (server/utilities/logging), so a request of that revision that names
+    /// no level takes none. Any other takes them at the connection's level
+    /// ([`Self::sends_log_messages`]), as it is when each line is sent.
+    #[allow(deprecated)]
+    fn log_messages_for(&self, meta: &RequestMetaObject) -> LogMessages {
+        let asked = match (meta.log_level(), meta.protocol_version()) {
+            (Some(level), _) => wants_info(level),
+            (None, Some(version)) if version >= ProtocolVersion::V_2026_07_28 => false,
+            (None, _) => return LogMessages(self.log_messages.clone()),
+        };
+        LogMessages(Arc::new(AtomicBool::new(asked)))
     }
 
     pub fn inner(&self) -> &H {
@@ -167,7 +191,8 @@ impl<H: ServerHandler> ServerHandler for WithDeploy<H> {
         mut context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         if self.deploy_tool(&request.name).is_some() {
-            context.extensions.insert(LogMessages(self.log_messages.clone()));
+            let log_messages = self.log_messages_for(&context.meta);
+            context.extensions.insert(log_messages);
             let tcc = ToolCallContext::new(&self.deploy, request, context);
             IcDeployTools::tool_router().call(tcc).await
         } else {
@@ -338,5 +363,50 @@ mod tests {
         let refused = &answered[0]["error"];
         assert_eq!(refused["code"], -32022, "{answered:?}");
         assert_eq!(refused["data"]["supported"], json!(["2025-03-26", "2025-06-18"]), "{refused}");
+    }
+
+    /// A deploy call takes the log messages its phases fall back on, which
+    /// are at `info`, from the level its own `_meta` names, if it names one,
+    /// whatever its revision. A call of 2026-07-28, which has no
+    /// `logging/setLevel`, takes none unless it asks: a server must not send
+    /// such a request a log message it did not ask for. Any other call takes
+    /// them at the connection's level, on the handler's own flag, so that a
+    /// level set while the deploy runs holds for the lines it has yet to send.
+    #[tokio::test]
+    async fn a_deploy_call_takes_log_messages_as_its_meta_asks() {
+        let tools = WithDeploy::new(Narrow, deploy_tools());
+        let with = |version: Option<&str>, level: Option<&str>| {
+            let mut sent = version.map_or_else(|| json!({}), meta);
+            if let Some(level) = level {
+                sent["io.modelcontextprotocol/logLevel"] = level.into();
+            }
+            serde_json::from_value::<RequestMetaObject>(sent).expect("a request's _meta")
+        };
+        let takes = |version, level| tools.log_messages_for(&with(version, level)).wanted();
+
+        // A call that names no level: the connection's, as it is now.
+        for version in [None, Some("2025-11-25")] {
+            let LogMessages(flag) = tools.log_messages_for(&with(version, None));
+            assert!(Arc::ptr_eq(&flag, &tools.log_messages), "the handler's own flag: {version:?}");
+        }
+        assert!(takes(None, None), "until the client says otherwise");
+        tools.log_messages.store(false, Ordering::Relaxed);
+        assert!(!takes(None, None) && !takes(Some("2025-11-25"), None), "after a level above info");
+        tools.log_messages.store(true, Ordering::Relaxed);
+
+        // Of 2026-07-28: none unless it asks, whatever the connection's level.
+        assert!(!takes(Some("2026-07-28"), None), "a 2026-07-28 call that does not ask");
+        assert!(!takes(Some("2026-07-28"), Some("verbose")), "nor one that names no known level");
+        for (level, wanted) in
+            [("debug", true), ("info", true), ("notice", false), ("error", false)]
+        {
+            assert_eq!(takes(Some("2026-07-28"), Some(level)), wanted, "2026-07-28 at {level}");
+        }
+
+        // A level a call names is its own at any revision, whatever the
+        // connection's.
+        assert!(!takes(None, Some("warning")) && !takes(Some("2025-11-25"), Some("error")));
+        tools.log_messages.store(false, Ordering::Relaxed);
+        assert!(takes(None, Some("info")) && takes(Some("2025-11-25"), Some("debug")));
     }
 }
