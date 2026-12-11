@@ -139,6 +139,10 @@ struct Inner {
     lease: std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
     /// Cancelled when the server begins to stop: see [`Uploads::stop`].
     stopping: CancellationToken,
+    /// What a test holds each removal of a bundle to: see
+    /// `Uploads::hold_removals`.
+    #[cfg(test)]
+    removals: tests::Removals,
 }
 
 impl Inner {
@@ -385,6 +389,10 @@ struct Leaving {
 
 impl Drop for Leaving {
     fn drop(&mut self) {
+        // A test holds the removal here, for one that takes as long as a
+        // tree of a quarter of a million entries takes to remove.
+        #[cfg(test)]
+        self.store.removals.wait();
         let _ = std::fs::remove_dir_all(&self.dir);
         let mut state = self.store.state();
         state.bytes = state.bytes.saturating_sub(self.bytes);
@@ -394,12 +402,44 @@ impl Drop for Leaving {
 /// Remove `leaving` on a thread that may block, when there is a runtime to
 /// lend one, and here when there is not.
 fn clear(leaving: Vec<Leaving>) {
+    // Not waited for: the removal goes on without the caller.
+    drop(removing(leaving));
+}
+
+/// [`clear`], saying when it is done: the removal running on its thread,
+/// for the caller to wait for, or nothing when there is nothing to wait for
+/// (nothing to remove, or no runtime, and it was removed here).
+fn removing(leaving: Vec<Leaving>) -> Option<tokio::task::JoinHandle<()>> {
     if leaving.is_empty() {
-        return;
+        return None;
     }
     match tokio::runtime::Handle::try_current() {
-        Ok(runtime) => drop(runtime.spawn_blocking(move || drop(leaving))),
-        Err(_) => drop(leaving),
+        Ok(runtime) => Some(runtime.spawn_blocking(move || drop(leaving))),
+        Err(_) => {
+            drop(leaving);
+            None
+        }
+    }
+}
+
+/// The room an upload handed to its deploy by [`Uploads::take_now`] was let
+/// in on, being made: the lapsed bundles it was counted from, being removed
+/// on a thread that may block, and their bytes released once they have
+/// gone. Await [`Self::made`] before the deploy writes a byte of its own.
+/// Dropped, it waits for nothing: the removal goes on regardless.
+#[derive(Debug)]
+#[must_use = "the room is made only once `made` has returned"]
+pub(crate) struct MakingWay(Option<tokio::task::JoinHandle<()>>);
+
+impl MakingWay {
+    /// Wait for the room to have been made: the lapsed bundles gone, and
+    /// their bytes released.
+    pub(crate) async fn made(self) {
+        if let Some(removing) = self.0 {
+            // A removal that panicked has ended too: there is nothing more
+            // to wait for.
+            let _ = removing.await;
+        }
     }
 }
 
@@ -457,6 +497,8 @@ impl Uploads {
                 state: Mutex::default(),
                 lease: std::sync::OnceLock::new(),
                 stopping: CancellationToken::new(),
+                #[cfg(test)]
+                removals: Default::default(),
             }),
         }
     }
@@ -698,8 +740,29 @@ impl Uploads {
     /// is charged the most its directory may come to, not what its bundle
     /// extracted to (see the module docs), so the hold grows here; an upload
     /// refused for want of that room is left as it was, to be asked for
-    /// again.
+    /// again. Returns once the room is made: the bundles that have lapsed,
+    /// which it counts as room, gone.
     pub async fn take(&self, upload_id: &str, session: &str) -> Result<TakenUpload, TakeError> {
+        let (taken, making_way) = self.take_now(upload_id, session)?;
+        making_way.made().await;
+        Ok(taken)
+    }
+
+    /// [`Self::take`], returning at once: whether the upload is the
+    /// session's and whether there is room for its deploy are decided here,
+    /// under the lock, as they are there, and so is a refusal. But the room
+    /// may be counted from bundles that have lapsed, whose removal takes as
+    /// long as their trees are large: on a runtime they are being removed,
+    /// on a thread that may block, when this returns (off one, before it
+    /// returns), and their bytes stay charged until they have gone. The
+    /// deploy is to wait for that (`MakingWay::made`) before it uses its
+    /// bundle, and may do what needs no room first, such as telling its
+    /// client that it has begun.
+    pub(crate) fn take_now(
+        &self,
+        upload_id: &str,
+        session: &str,
+    ) -> Result<(TakenUpload, MakingWay), TakeError> {
         let (taken, making_way) = self.locked(|state, lapsed| {
             let Some(bytes) =
                 state.uploads.get(upload_id).filter(|u| u.session == session).map(|u| u.bytes)
@@ -708,8 +771,8 @@ impl Uploads {
                 return Err(TakeError::NoSuchUpload);
             };
             let charged = self.inner.limits.extracted_bytes.max(bytes);
-            // What has lapsed is room, as it is for an arrival: removed
-            // before the deploy is handed its bundle.
+            // What has lapsed is room, as it is for an arrival: gone before
+            // the deploy uses its bundle (see `MakingWay`).
             let lapsing: u64 = lapsed.iter().map(|l| l.bytes).sum();
             let held = state.bytes.saturating_sub(lapsing);
             if held + (charged - bytes) > self.inner.max_total_bytes {
@@ -722,11 +785,7 @@ impl Uploads {
             let taken = TakenUpload { dir: upload.dir, bytes, charged, store: self.inner.clone() };
             Ok((taken, std::mem::take(lapsed)))
         })?;
-        if !making_way.is_empty() {
-            // Dropped where it runs, or with the closure if it never does.
-            let _ = tokio::task::spawn_blocking(move || drop(making_way)).await;
-        }
-        Ok(taken)
+        Ok((taken, MakingWay(removing(making_way))))
     }
 }
 
@@ -921,7 +980,7 @@ pub(crate) mod tests {
         (dir, uploads)
     }
 
-    async fn put(
+    pub(crate) async fn put(
         uploads: &Uploads,
         session: &str,
         body: Vec<u8>,
@@ -1323,7 +1382,92 @@ pub(crate) mod tests {
                 state: Mutex::default(),
                 lease: std::sync::OnceLock::new(),
                 stopping: CancellationToken::new(),
+                removals: Removals::default(),
             }),
+        }
+    }
+
+    /// What a test holds a store's removals to: while they are held, each
+    /// removal of a bundle waits before it begins, its bundle still there
+    /// and its bytes still charged, as the removal of a tree too large to
+    /// remove at once would.
+    #[derive(Default)]
+    pub(crate) struct Removals {
+        hold: Mutex<Hold>,
+        changed: std::sync::Condvar,
+    }
+
+    /// A store's hold on its removals, and what it has held.
+    #[derive(Default)]
+    struct Hold {
+        /// Whether removals are held.
+        held: bool,
+        /// How many are waiting.
+        waiting: usize,
+        /// Whether one went on regardless, held for [`HOLD_AT_MOST`].
+        outlasted: bool,
+    }
+
+    /// How long a removal waits on a hold before it goes on regardless: far
+    /// longer than a test holds one, so that a removal made on the thread
+    /// of the test's own runtime, which the test could then never let go,
+    /// fails the test instead of hanging it.
+    const HOLD_AT_MOST: Duration = Duration::from_secs(30);
+
+    impl Removals {
+        /// Wait, while removals are held, for them not to be, or for
+        /// [`HOLD_AT_MOST`].
+        pub(super) fn wait(&self) {
+            let mut hold = self.hold.lock().unwrap();
+            hold.waiting += 1;
+            let (mut hold, waited) =
+                self.changed.wait_timeout_while(hold, HOLD_AT_MOST, |hold| hold.held).unwrap();
+            hold.outlasted |= waited.timed_out();
+            hold.waiting -= 1;
+        }
+    }
+
+    /// The hold on a store's removals: let go when dropped.
+    pub(crate) struct HeldRemovals(Arc<Inner>);
+
+    impl HeldRemovals {
+        /// How many removals are waiting for the hold to be let go.
+        pub(crate) fn waiting(&self) -> usize {
+            self.0.removals.hold.lock().unwrap().waiting
+        }
+
+        /// Wait, for at most ten seconds, for `n` removals to be waiting. It
+        /// yields rather than sleeps: a held removal is a blocking task,
+        /// which keeps a paused clock from moving on its own.
+        pub(crate) async fn until_waiting(&self, n: usize) {
+            let started = Instant::now();
+            while self.waiting() < n {
+                assert!(started.elapsed() < Duration::from_secs(10), "no removal began");
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
+    impl Drop for HeldRemovals {
+        fn drop(&mut self) {
+            let mut hold = self.0.removals.hold.lock().unwrap();
+            hold.held = false;
+            self.0.removals.changed.notify_all();
+            let outlasted = std::mem::take(&mut hold.outlasted);
+            drop(hold);
+            if !std::thread::panicking() {
+                assert!(!outlasted, "a removal outlasted its hold: was it made on this thread?");
+            }
+        }
+    }
+
+    impl Uploads {
+        /// Hold every removal of a bundle this store makes, until what this
+        /// returns is dropped: a removal that is slow, for a test to make on
+        /// a tree of a few files.
+        pub(crate) fn hold_removals(&self) -> HeldRemovals {
+            self.inner.removals.hold.lock().unwrap().held = true;
+            HeldRemovals(self.inner.clone())
         }
     }
 
@@ -1525,7 +1669,7 @@ pub(crate) mod tests {
     }
 
     /// Make `upload_id` one that lapsed a second ago, and say where it is.
-    fn lapse(uploads: &Uploads, upload_id: &str) -> PathBuf {
+    pub(crate) fn lapse(uploads: &Uploads, upload_id: &str) -> PathBuf {
         let mut state = uploads.inner.state();
         let upload = state.uploads.get_mut(upload_id).unwrap();
         upload.expires = Instant::now() - Duration::from_secs(1);
@@ -1608,6 +1752,57 @@ pub(crate) mod tests {
         uploads.receive(&t.ticket, None, std::io::Cursor::new(bundle(1))).await.unwrap();
         assert!(!lapsed.exists());
         assert_eq!(uploads.held().bytes, 2 * U);
+    }
+
+    // A deploy can be handed its upload without waiting for the room it was
+    // let in on to be made: whether the upload is the session's and whether
+    // there is room for its deploy are decided at once, under the lock, and
+    // so is a refusal. What has lapsed is counted as room, as `take` counts
+    // it, but goes only as fast as its tree can be removed, and is charged
+    // until it has gone: the deploy is told when that is.
+    #[tokio::test]
+    async fn a_deploy_is_handed_its_upload_before_the_room_it_was_let_in_on_is_made() {
+        let dir = tempfile::tempdir().unwrap();
+        // One may come to ten of the smallest, `U`, and the store holds
+        // twenty-one: room for one deploy and two bundles waiting beside it.
+        let uploads =
+            Uploads::with_budget(dir.path().join("uploads"), limits(1 << 20, 10 * U), 21 * U);
+        let large = extracted(2 * 4096);
+        let a = put(&uploads, "a", bundle(1)).await.unwrap();
+        let b = put(&uploads, "b", bundle(2 * 4096)).await.unwrap();
+        let c = put(&uploads, "c", bundle(1)).await.unwrap();
+        assert_eq!(uploads.held().bytes, 2 * U + large);
+
+        // `b`'s lapses, and its removal is as slow as a tree of a quarter of
+        // a million entries: `a`'s deploy is handed its bundle all the same,
+        // charged the ten it may grow to, and `b`'s stays charged.
+        let lapsed = lapse(&uploads, &b.upload_id);
+        let removals = uploads.hold_removals();
+        let (taken, making_way) = uploads.take_now(&a.upload_id, "a").unwrap();
+        removals.until_waiting(1).await;
+        assert!(lapsed.exists(), "still being removed");
+        assert_eq!(uploads.held().bytes, 11 * U + large, "charged until it has gone");
+        let made = making_way.made();
+        tokio::pin!(made);
+        let early = tokio::time::timeout(Duration::from_millis(100), &mut made).await;
+        assert!(early.is_err(), "the room is not made while the removal runs");
+
+        // Refusals do not wait for it: an upload that is not there is
+        // refused at once, and so is a deploy the room `b`'s still takes
+        // leaves no room for.
+        assert_eq!(uploads.take_now(&a.upload_id, "a").unwrap_err(), TakeError::NoSuchUpload);
+        assert_eq!(uploads.take_now(&c.upload_id, "c").unwrap_err(), TakeError::NoRoom);
+
+        // Once `b`'s has gone, the room is made, and its bytes are free.
+        drop(removals);
+        made.await;
+        assert!(!lapsed.exists());
+        assert_eq!(uploads.held().bytes, 11 * U);
+        let (running, making_way) = uploads.take_now(&c.upload_id, "c").unwrap();
+        making_way.made().await;
+        assert_eq!(uploads.held().bytes, 20 * U);
+        drop((taken, running));
+        holds(&uploads, 0).await;
     }
 
     // A store's directory that was there already, open to other users, is

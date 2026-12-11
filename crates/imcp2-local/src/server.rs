@@ -12,8 +12,8 @@
 use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, ContentBlock, ListResourcesResult, ListToolsResult,
-    PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResult, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListResourcesResult,
+    ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse, Tool,
 };
 use rmcp::service::RequestContext;
 use rmcp::{schemars, tool, tool_router, ErrorData as McpError, RoleServer, ServerHandler};
@@ -127,10 +127,11 @@ fn ok_structured<T: serde::Serialize>(text: String, value: &T) -> CallToolResult
 }
 
 /// Same panic-at-router-construction posture as the core surface: a
-/// non-object output schema is a programming error.
+/// non-object output schema is a programming error. Generated as the core
+/// surface's are, with rmcp's `schema_for_input`, for the reason given there.
 fn schema_for_output<T: schemars::JsonSchema + std::any::Any>(
 ) -> std::sync::Arc<rmcp::model::JsonObject> {
-    rmcp::handler::server::tool::schema_for_output::<T>().unwrap_or_else(|e| {
+    rmcp::handler::server::tool::schema_for_input::<T>().unwrap_or_else(|e| {
         panic!("output schema for `{}` must be object-rooted: {e}", std::any::type_name::<T>())
     })
 }
@@ -261,7 +262,7 @@ impl LocalServer {
 }
 
 impl ServerHandler for LocalServer {
-    fn get_info(&self) -> rmcp::model::ServerInfo {
+    fn get_info(&self) -> rmcp::model::ServerConfig {
         let mut info = self.tools.get_info();
         info.server_info.name = "imcp2-local".into();
         info.server_info.version = env!("CARGO_PKG_VERSION").into();
@@ -303,7 +304,7 @@ impl ServerHandler for LocalServer {
         &self,
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
+    ) -> Result<CallToolResponse, McpError> {
         if Self::tool_router().has_route(&request.name) {
             let tcc = ToolCallContext::new(self, request, context);
             Self::tool_router().call(tcc).await
@@ -328,7 +329,7 @@ impl ServerHandler for LocalServer {
         &self,
         request: ReadResourceRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> Result<ReadResourceResult, McpError> {
+    ) -> Result<ReadResourceResponse, McpError> {
         self.tools.read_resource(request, context).await
     }
 }
@@ -426,6 +427,43 @@ mod tests {
         }
     }
 
+    // The login tools' outputSchemas follow core's rule (see its test of the
+    // same probe), generated here by a helper of their own.
+    #[test]
+    fn output_schemas_require_only_what_a_reply_cannot_do_without() {
+        /// The probe's own doc comment.
+        #[derive(serde::Serialize, schemars::JsonSchema)]
+        struct Probe {
+            /// Always there.
+            always: String,
+            maybe: Option<String>,
+            #[serde(default)]
+            defaulted: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            skipped: Option<u8>,
+        }
+        let schema = serde_json::Value::Object((*schema_for_output::<Probe>()).clone());
+        assert_eq!(
+            schema,
+            serde_json::json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {
+                    "always": { "description": "Always there.", "type": "string" },
+                    "maybe": { "type": ["string", "null"] },
+                    "defaulted": { "default": false, "type": "boolean" },
+                    "skipped": {
+                        "format": "uint8",
+                        "maximum": 255,
+                        "minimum": 0,
+                        "type": ["integer", "null"]
+                    }
+                },
+                "required": ["always"]
+            })
+        );
+    }
+
     // Expiry phrasing across the II consent screen's range (minutes → a month):
     // never a raw five-digit minute counter.
     #[test]
@@ -433,6 +471,98 @@ mod tests {
         assert_eq!(super::human_minutes(45), "45 min");
         assert_eq!(super::human_minutes(180), "3 hours");
         assert_eq!(super::human_minutes(30 * 24 * 60), "30 days");
+    }
+
+    // What a client reads off the pipe, taken as lines of JSON rather than
+    // through rmcp's own client, which would change along with the server
+    // and so not see a change: one message a line, a handshake that names
+    // this server and echoes the version asked for, and the envelope of each
+    // reply.
+    #[tokio::test]
+    async fn a_client_reads_the_replies_it_knows_off_the_pipe() {
+        use serde_json::{json, Value};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        fn keys(value: &Value) -> Vec<&str> {
+            let mut keys: Vec<&str> =
+                value.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+            keys.sort_unstable();
+            keys
+        }
+        let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+        let serving = tokio::spawn(async move {
+            let server = test_server().serve(server_io).await.expect("server up");
+            let _ = server.waiting().await;
+        });
+        let (read, mut write) = tokio::io::split(client_io);
+        let mut lines = BufReader::new(read).lines();
+        let mut replies = Vec::new();
+        for message in [
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "0" },
+            } }),
+            json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                "name": "get_canister_candid", "arguments": {},
+            } }),
+            json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+                "name": "no_such_tool", "arguments": {},
+            } }),
+            json!({ "jsonrpc": "2.0", "id": 5, "method": "ping", "params": {} }),
+        ] {
+            write.write_all(format!("{message}\n").as_bytes()).await.unwrap();
+            if message.get("id").is_none() {
+                continue;
+            }
+            let line = tokio::time::timeout(std::time::Duration::from_secs(20), lines.next_line())
+                .await
+                .expect("answered")
+                .unwrap()
+                .expect("a line");
+            let reply: Value = serde_json::from_str(&line).expect("one message a line");
+            assert_eq!(reply["id"], message["id"], "{reply}");
+            replies.push(reply);
+        }
+        let [handshake, listed, refused, unknown, pong] = &replies[..] else {
+            panic!("five replies: {replies:?}");
+        };
+        assert_eq!(keys(handshake), ["id", "jsonrpc", "result"]);
+        let result = &handshake["result"];
+        assert_eq!(keys(result), ["capabilities", "instructions", "protocolVersion", "serverInfo"]);
+        assert_eq!(result["protocolVersion"], "2025-06-18");
+        assert_eq!(result["capabilities"], json!({ "logging": {}, "resources": {}, "tools": {} }));
+        assert_eq!(
+            result["serverInfo"],
+            json!({ "name": "imcp2-local", "version": env!("CARGO_PKG_VERSION") })
+        );
+        assert_eq!(keys(listed), ["id", "jsonrpc", "result"]);
+        assert_eq!(keys(&listed["result"]), ["tools"]);
+        for tool in listed["result"]["tools"].as_array().unwrap() {
+            assert_eq!(
+                keys(tool),
+                ["annotations", "description", "inputSchema", "name", "outputSchema"],
+                "{}",
+                tool["name"]
+            );
+        }
+        assert_eq!(
+            refused["result"],
+            json!({
+                "content": [{
+                    "type": "text",
+                    "text": "failed to deserialize parameters: missing field `canister_id`",
+                }],
+                "isError": true,
+            })
+        );
+        assert_eq!(keys(unknown), ["error", "id", "jsonrpc"]);
+        assert_eq!(unknown["error"], json!({ "code": -32602, "message": "tool not found" }));
+        assert_eq!(pong["result"], json!({}));
+        drop(write);
+        drop(lines);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), serving).await;
     }
 
     // A REAL MCP round-trip over an in-process duplex pipe (the same
@@ -456,7 +586,7 @@ mod tests {
         // The server identifies as imcp2-local and teaches the login flow in
         // its instructions, on top of core's own text.
         let info = client.peer_info().expect("initialized");
-        assert_eq!(info.server_info.name, "imcp2-local");
+        assert_eq!(info.server_info.as_ref().expect("serverInfo").name, "imcp2-local");
         let instructions = info.instructions.as_deref().unwrap_or_default();
         assert!(instructions.contains("SIGNING IN"), "login guidance must be taught");
         assert!(instructions.contains("textual Candid"), "core guidance must survive the merge");

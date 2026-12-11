@@ -642,11 +642,22 @@ What the hosted composition adds to the local one:
   Server-Sent-Events responses, still stateless. Every other request keeps the
   JSON service. The stream carries each phase as it completes, which is also
   what keeps a client's per-call timeout from expiring on a minutes-long
-  deploy (send a progress token).
+  deploy (send a progress token). To a call that names its protocol version
+  in its `_meta`, as every 2026-07-28 request does, rmcp sends no response,
+  not even its headers, until the deploy has sent a message, so such a call
+  is first told that the deploy has begun, before the deploy waits on
+  anything (the removal of lapsed uploads it counted as room, then the
+  network for the identity it signs with): as progress 0 under its progress
+  token, or else as a log message at `info`, if the call takes those. A
+  2026-07-28 call takes log messages only if its `_meta` asks for `info` or
+  `debug` (`io.modelcontextprotocol/logLevel`), so one that carries no
+  progress token and does not ask is told nothing, and rmcp holds its
+  response until the deploy ends.
 - **A client that goes away stops its deploy.** The event stream's body is
   wrapped so that its drop — the client disconnecting — cancels a token the
-  deploy watches; the deploy stops at its next step, and its working directory
-  stays under `{state_dir}/deploys`, cut down to the ids it recorded
+  deploy watches (before the stream has begun, as for a call rmcp holds, rmcp
+  cancels the call itself); the deploy stops at its next step, and its working
+  directory stays under `{state_dir}/deploys`, cut down to the ids it recorded
   (`.icp/data/mappings/<environment>.ids.json`), for an operator to hand the
   user. A client that goes away while the bundle is still being extracted and
   checked stops the deploy there, before anything is created.

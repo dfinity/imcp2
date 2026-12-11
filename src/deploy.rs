@@ -491,8 +491,9 @@ pub(crate) struct DeployMcp {
 }
 
 /// The deploy calls whose response is still being sent, each by the session
-/// that made it and the JSON-RPC id it was made under — what a
-/// `notifications/cancelled` names — with the token that stops it.
+/// that made it and the JSON-RPC id it was made under, as rmcp reads it (see
+/// [`id_key`]) — what a `notifications/cancelled` names — with the token that
+/// stops it.
 /// Each entry carries the number its call was given, so that a call gives up
 /// its own place and not one a later call under the same id took.
 type InFlight = Arc<Mutex<HashMap<(String, String), (u64, CancellationToken)>>>;
@@ -647,23 +648,31 @@ impl Drop for Registered {
     }
 }
 
-/// The JSON-RPC id of the request in `body`, as its JSON text (the form a
-/// `notifications/cancelled` repeats it in), if it has one.
+/// The JSON-RPC id of the request in `body`, as its [`id_key`], if it has one.
 fn request_id(body: &[u8]) -> Option<String> {
     let message = serde_json::from_slice::<serde_json::Value>(body).ok()?;
-    let id = message.get("id").filter(|id| id.is_string() || id.is_number())?;
-    Some(id.to_string())
+    id_key(message.get("id")?)
 }
 
-/// The id of the request `body` cancels, as its JSON text, when `body` is a
+/// The id of the request `body` cancels, as its [`id_key`], when `body` is a
 /// `notifications/cancelled`.
 fn cancelled_request(body: &[u8]) -> Option<String> {
     let message = serde_json::from_slice::<serde_json::Value>(body).ok()?;
     if message["method"] != "notifications/cancelled" {
         return None;
     }
-    let id = &message["params"]["requestId"];
-    (id.is_string() || id.is_number()).then(|| id.to_string())
+    id_key(&message["params"]["requestId"])
+}
+
+/// The JSON-RPC id `id` as rmcp reads it, written back as JSON: one key for
+/// the one id rmcp answers a call under, however its client wrote it (`7`,
+/// `7.0` and `7e0` are all 7), with the number 7 kept apart from the string
+/// `"7"`. `None` for what rmcp does not take for an id: anything but a string
+/// or an integer, an integer past `i64`, or one in float form from 2^53 up in
+/// magnitude, which cannot say which integer it stands for.
+fn id_key(id: &serde_json::Value) -> Option<String> {
+    let id = <rmcp::model::RequestId as serde::Deserialize>::deserialize(id).ok()?;
+    serde_json::to_string(&id).ok()
 }
 
 /// Whether `body` is a JSON-RPC `tools/call` of `icp_deploy`.
@@ -1363,83 +1372,495 @@ mod tests {
         app.clone().oneshot(request.body(Body::from(body)).unwrap()).await.unwrap()
     }
 
-    /// A deploy call in flight is cancelled by its client the way MCP has
-    /// it: a `notifications/cancelled` naming the call's id, sent on its own
-    /// request while the call's event stream stays open. Over the composed
-    /// router — the bearer gate, the body cap, the dispatch and both
-    /// transports — with nothing stubbed but the network: the server's IC
-    /// endpoint is a listener that takes a connection and never answers, so
-    /// the deploy is held at the first thing it asks of the network, the
-    /// identity it would sign with.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_cancellation_notification_stops_the_deploy_call_in_flight() {
-        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let ic_url = format!("http://{}", silent.local_addr().unwrap());
-        let dir = tempfile::tempdir().unwrap();
-        let server = server_at(dir.path(), &ic_url).unwrap();
-        let deploys = server.deploys().clone();
-        let bearer = format!("Bearer {}", server.store.test_bearer().await);
-        let app = server.mcp_router();
+    /// How long a test waits for what a deploy call is sent at once: far
+    /// longer than that takes on a loaded machine, and far shorter than the
+    /// silent IC endpoint of [`HeldDeploy`] holds a deploy, which is until
+    /// the agent gives up on its request, after 360 seconds.
+    const PROMPTLY: Duration = Duration::from_secs(10);
 
-        let uploaded = put(&app, &ticket(&app, &bearer).await, bundle()).await;
-        assert_eq!(uploaded.status(), StatusCode::CREATED);
-        let uploaded: serde_json::Value = serde_json::from_str(&text(uploaded).await).unwrap();
+    /// Where a test's deploy call names the protocol version it is made in.
+    #[derive(Clone, Copy)]
+    enum Version {
+        /// Nowhere: a client that opened with `initialize` and sends no
+        /// `MCP-Protocol-Version` header.
+        Unnamed,
+        /// In the `MCP-Protocol-Version` header alone, as a client that
+        /// opened with `initialize` names the version it settled on.
+        InHeader(&'static str),
+        /// In the request's `_meta` too, with the headers rmcp then requires:
+        /// a client of 2026-07-28 names its version so in every request, and
+        /// rmcp's own client names so any version `server/discover` settled.
+        InMeta(&'static str),
+        /// As [`Self::InMeta`], the `_meta` also naming the level from which
+        /// the call takes log messages (`io.modelcontextprotocol/logLevel`),
+        /// which is how a 2026-07-28 call asks for them.
+        InMetaWithLogLevel(&'static str, &'static str),
+    }
 
-        // The deploy call, under an id of its own, left running.
-        let deploy = serde_json::json!({
-            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
-            "params": {
-                "name": "icp_deploy",
-                "arguments": { "bundle_upload": uploaded["upload_id"], "environment": "ic" }
+    /// The deploy call of `arguments` under the JSON-RPC id `id`, from the
+    /// session of `bearer`, naming its protocol version (and log level)
+    /// where `version` says and carrying `progress_token`, if any.
+    fn deploy_call(
+        bearer: &str,
+        id: serde_json::Value,
+        arguments: serde_json::Value,
+        version: Version,
+        progress_token: Option<serde_json::Value>,
+    ) -> Request<Body> {
+        let mut params = serde_json::json!({ "name": "icp_deploy", "arguments": arguments });
+        let mut request = Request::post("/")
+            .header("host", "mcp.example.com")
+            .header("authorization", bearer)
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream");
+        let mut meta = serde_json::Map::new();
+        match version {
+            Version::Unnamed => {}
+            Version::InHeader(version) => {
+                request = request.header("mcp-protocol-version", version);
             }
-        })
-        .to_string();
-        let mut deploying = tokio::spawn({
-            let (app, bearer) = (app.clone(), bearer.clone());
-            async move { text(post(&app, &bearer, deploy).await).await }
+            Version::InMeta(version) | Version::InMetaWithLogLevel(version, _) => {
+                request = request.header("mcp-protocol-version", version);
+                // From 2026-07-28 a request names its method, and a tool call
+                // its tool, in headers as well.
+                if version == "2026-07-28" {
+                    request =
+                        request.header("mcp-method", "tools/call").header("mcp-name", "icp_deploy");
+                }
+                meta.insert("io.modelcontextprotocol/protocolVersion".into(), version.into());
+                meta.insert(
+                    "io.modelcontextprotocol/clientCapabilities".into(),
+                    serde_json::json!({}),
+                );
+                meta.insert(
+                    "io.modelcontextprotocol/clientInfo".into(),
+                    serde_json::json!({ "name": "test", "version": "0" }),
+                );
+            }
+        }
+        if let Version::InMetaWithLogLevel(_, level) = version {
+            meta.insert("io.modelcontextprotocol/logLevel".into(), level.into());
+        }
+        if let Some(token) = progress_token {
+            meta.insert("progressToken".into(), token);
+        }
+        if !meta.is_empty() {
+            params["_meta"] = meta.into();
+        }
+        let call = serde_json::json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params
         });
-        let began = std::time::Instant::now();
-        while deploys.slots.running() == 0 {
-            assert!(began.elapsed() < Duration::from_secs(30), "the deploy never began");
-            assert!(!deploying.is_finished(), "the deploy ended before it could be cancelled");
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        request.body(Body::from(call.to_string())).unwrap()
+    }
+
+    /// A deploy call in flight, made over the composed router — the bearer
+    /// gate, the body cap, the dispatch and both transports — with nothing
+    /// stubbed but the network: the server's IC endpoint is a listener that
+    /// takes a connection and never answers, so the deploy is held at the
+    /// first thing it asks of the network, the identity it would sign with
+    /// (Internet Identity). The call names no subnet and maps no canister,
+    /// so the deploy makes no registry lookup before that: one goes to the
+    /// Internet Computer's mainnet endpoint itself, which this listener
+    /// cannot stand in for.
+    struct HeldDeploy {
+        app: Router,
+        bearer: String,
+        deploys: Deploys,
+        /// The status and content type of the call's response, once they
+        /// have come.
+        head: Option<tokio::sync::oneshot::Receiver<(StatusCode, String)>>,
+        /// The data of each event on the call's stream, as it arrives.
+        events: tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
+        /// The call's event stream, read to its end.
+        stream: tokio::task::JoinHandle<String>,
+        _silent: std::net::TcpListener,
+        _dir: tempfile::TempDir,
+    }
+
+    impl HeldDeploy {
+        /// The deploy call, under the JSON-RPC id `id`, once it holds its
+        /// slot: made with no protocol version named and no progress token.
+        async fn start(id: serde_json::Value) -> Self {
+            Self::start_as(id, Version::Unnamed, None).await
         }
 
-        let cancel = |id: u32| {
-            serde_json::json!({
+        /// The deploy call, under the JSON-RPC id `id`, naming its protocol
+        /// version where `version` says and carrying `progress_token`, once
+        /// it holds its slot.
+        async fn start_as(
+            id: serde_json::Value,
+            version: Version,
+            progress_token: Option<serde_json::Value>,
+        ) -> Self {
+            let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let ic_url = format!("http://{}", silent.local_addr().unwrap());
+            let dir = tempfile::tempdir().unwrap();
+            let server = server_at(dir.path(), &ic_url).unwrap();
+            let deploys = server.deploys().clone();
+            let bearer = format!("Bearer {}", server.store.test_bearer().await);
+            let app = server.mcp_router();
+
+            let uploaded = put(&app, &ticket(&app, &bearer).await, bundle()).await;
+            assert_eq!(uploaded.status(), StatusCode::CREATED);
+            let uploaded: serde_json::Value = serde_json::from_str(&text(uploaded).await).unwrap();
+            let arguments =
+                serde_json::json!({ "bundle_upload": uploaded["upload_id"], "environment": "ic" });
+            let request = deploy_call(&bearer, id, arguments, version, progress_token);
+
+            // The response is read as it comes: its head, then each event as
+            // it ends, then the whole of it once it has ended.
+            let (head_sent, head) = tokio::sync::oneshot::channel();
+            let (event_sent, events) = tokio::sync::mpsc::unbounded_channel();
+            let stream = tokio::spawn({
+                let app = app.clone();
+                async move {
+                    let resp = app.oneshot(request).await.unwrap();
+                    let kind =
+                        resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
+                    let _ = head_sent.send((resp.status(), kind.unwrap_or_default().to_string()));
+                    let mut body = resp.into_body().into_data_stream();
+                    let (mut read, mut ended) = (Vec::new(), 0);
+                    while let Some(chunk) = body.next().await {
+                        read.extend_from_slice(&chunk.unwrap());
+                        while let Some(end) = read[ended..].windows(2).position(|w| w == b"\n\n") {
+                            let event = std::str::from_utf8(&read[ended..ended + end]).unwrap();
+                            let data: String = event
+                                .lines()
+                                .filter_map(|l| l.strip_prefix("data:"))
+                                .map(str::trim)
+                                .collect();
+                            if !data.is_empty() {
+                                let _ = event_sent.send(serde_json::from_str(&data).unwrap());
+                            }
+                            ended += end + 2;
+                        }
+                    }
+                    String::from_utf8(read).unwrap()
+                }
+            });
+            let began = std::time::Instant::now();
+            while deploys.slots.running() == 0 {
+                assert!(began.elapsed() < Duration::from_secs(30), "the deploy never began");
+                assert!(!stream.is_finished(), "the deploy ended before it could be cancelled");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let head = Some(head);
+            Self { app, bearer, deploys, head, events, stream, _silent: silent, _dir: dir }
+        }
+
+        /// The call's response has come, within [`PROMPTLY`], while the
+        /// deploy is held: its head, an event stream's.
+        async fn opens_at_once(&mut self) {
+            let head = self.head.take().expect("one look at the head");
+            let (status, kind) = tokio::time::timeout(PROMPTLY, head)
+                .await
+                .unwrap_or_else(|_| panic!("no response in {PROMPTLY:?} while the deploy is held"))
+                .expect("the call was made");
+            assert_eq!(status, StatusCode::OK);
+            assert!(kind.starts_with("text/event-stream"), "{kind}");
+            assert_eq!(self.deploys.slots.running(), 1, "the deploy is held, not over");
+        }
+
+        /// The next event on the call's stream, which comes within
+        /// [`PROMPTLY`].
+        async fn next_event(&mut self) -> serde_json::Value {
+            tokio::time::timeout(PROMPTLY, self.events.recv())
+                .await
+                .unwrap_or_else(|_| panic!("no event on the stream in {PROMPTLY:?}"))
+                .expect("the stream ended")
+        }
+
+        /// Send the `notifications/cancelled` naming the request `id`, on a
+        /// request of its own, while the call's event stream stays open.
+        async fn cancel(&self, id: serde_json::Value) {
+            let cancel = serde_json::json!({
                 "jsonrpc": "2.0", "method": "notifications/cancelled",
                 "params": { "requestId": id, "reason": "the user stopped it" }
-            })
-            .to_string()
-        };
-        // A cancellation of some other call leaves this one running.
-        let other = post(&app, &bearer, cancel(8)).await;
-        assert_eq!(other.status(), StatusCode::ACCEPTED);
-        let still = tokio::time::timeout(Duration::from_millis(300), &mut deploying).await;
-        assert!(still.is_err(), "only the call named is cancelled");
-        assert_eq!(deploys.slots.running(), 1);
+            });
+            let sent = post(&self.app, &self.bearer, cancel.to_string()).await;
+            assert_eq!(sent.status(), StatusCode::ACCEPTED);
+        }
 
+        /// The call goes on: 300 ms on, it has not ended, and the deploy
+        /// holds its slot (after a cancellation that did not name it, say).
+        async fn goes_on(&mut self) {
+            let still = tokio::time::timeout(Duration::from_millis(300), &mut self.stream).await;
+            assert!(still.is_err(), "the call goes on, as only the call named is cancelled");
+            assert_eq!(self.deploys.slots.running(), 1);
+        }
+
+        /// The result the call answers with on the stream it was given, once
+        /// it has stopped, its slot given back.
+        async fn answer(self) -> serde_json::Value {
+            let stream = tokio::time::timeout(Duration::from_secs(30), self.stream)
+                .await
+                .expect("the cancelled deploy answers")
+                .unwrap();
+            let data = stream
+                .lines()
+                .filter_map(|l| l.strip_prefix("data:"))
+                .map(str::trim)
+                .find(|d| d.contains("\"result\""))
+                .unwrap_or_else(|| panic!("the stream carries the result: {stream}"));
+            assert_eq!(self.deploys.slots.running(), 0, "the cancelled deploy gives its slot back");
+            serde_json::from_str(data).unwrap()
+        }
+    }
+
+    /// A deploy call in flight is cancelled by its client the way MCP has
+    /// it: a `notifications/cancelled` naming the call's id, sent on its own
+    /// request while the call's event stream stays open (see [`HeldDeploy`]).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancellation_notification_stops_the_deploy_call_in_flight() {
+        let mut deploy = HeldDeploy::start(serde_json::json!(7)).await;
+        // A cancellation of some other call leaves this one running.
+        deploy.cancel(serde_json::json!(8)).await;
+        deploy.goes_on().await;
         // Its own stops it: the call answers, on the stream it was given,
         // that it was interrupted, and its slot is free.
-        let own = post(&app, &bearer, cancel(7)).await;
-        assert_eq!(own.status(), StatusCode::ACCEPTED);
-        let stream = tokio::time::timeout(Duration::from_secs(30), deploying)
-            .await
-            .expect("the cancelled deploy answers")
-            .unwrap();
-        let data = stream
-            .lines()
-            .filter_map(|l| l.strip_prefix("data:"))
-            .map(str::trim)
-            .find(|d| d.contains("\"result\""))
-            .unwrap_or_else(|| panic!("the stream carries the result: {stream}"));
-        let answer: serde_json::Value = serde_json::from_str(data).unwrap();
+        deploy.cancel(serde_json::json!(7)).await;
+        let answer = deploy.answer().await;
         assert_eq!(answer["id"], 7, "{answer}");
         assert_eq!(answer["result"]["isError"], true, "{answer}");
         let said = answer["result"]["content"][0]["text"].as_str().unwrap();
         assert!(said.contains("interrupted before it began"), "{said}");
-        assert_eq!(deploys.slots.running(), 0, "the cancelled deploy gives its slot back");
-        drop(silent);
+    }
+
+    /// The call a cancellation names is the call rmcp answered under that
+    /// id, however the client wrote it: rmcp answers a call made under
+    /// `7.0` as call 7, so a cancellation naming 7 stops it, while one
+    /// naming `"7"`, a string and so another id, does not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancellation_names_a_deploy_call_by_its_id_however_written() {
+        let mut deploy = HeldDeploy::start(serde_json::json!(7.0)).await;
+        deploy.cancel(serde_json::json!("7")).await;
+        deploy.goes_on().await;
+        deploy.cancel(serde_json::json!(7)).await;
+        let answer = deploy.answer().await;
+        assert_eq!(answer["id"], 7, "{answer}");
+        assert_eq!(answer["result"]["isError"], true, "{answer}");
+        let said = answer["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(said.contains("interrupted before it began"), "{said}");
+    }
+
+    /// The first thing a deploy call naming its protocol version in `_meta`
+    /// (`version`), with `progress_token`, is sent while the deploy is held
+    /// at the network. rmcp's transport sends no response to such a call,
+    /// not even its head, until the handler's first message, so the stream
+    /// opens with that message, at once; and it is the one message before
+    /// the answer, the deploy running on until it is cancelled.
+    async fn first_word_of_a_held_deploy(
+        version: Version,
+        progress_token: Option<serde_json::Value>,
+    ) -> serde_json::Value {
+        let mut deploy = HeldDeploy::start_as(serde_json::json!(7), version, progress_token).await;
+        deploy.opens_at_once().await;
+        let first = deploy.next_event().await;
+        deploy.goes_on().await;
+        deploy.cancel(serde_json::json!(7)).await;
+        let next = deploy.next_event().await;
+        assert_eq!(next["id"], 7, "the answer, and nothing else, comes next: {next}");
+        let answer = deploy.answer().await;
+        assert_eq!(answer["result"]["isError"], true, "{answer}");
+        let said = answer["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(said.contains("interrupted before it began"), "{said}");
+        first
+    }
+
+    /// A 2026-07-28 deploy call is told at once that the deploy has begun,
+    /// as progress 0 under its progress token: the deploy's own lines count
+    /// from 1.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_2026_07_28_deploy_call_is_told_at_once_that_the_deploy_began() {
+        let token = serde_json::json!("deploy-7");
+        let first =
+            first_word_of_a_held_deploy(Version::InMeta("2026-07-28"), Some(token.clone())).await;
+        assert_eq!(first["method"], "notifications/progress", "{first}");
+        assert_eq!(first["params"]["progressToken"], token, "{first}");
+        assert_eq!(first["params"]["progress"].as_f64(), Some(0.0), "{first}");
+        let said = first["params"]["message"].as_str().expect("a message");
+        assert!(said.starts_with("Deploy started"), "{said}");
+    }
+
+    /// So is a deploy call that names an earlier version in its `_meta`, as
+    /// rmcp's client does once `server/discover` has settled on it: the
+    /// transport holds the response to it all the same.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deploy_call_naming_2025_11_25_in_its_meta_is_told_at_once_too() {
+        let token = serde_json::json!(3);
+        let first =
+            first_word_of_a_held_deploy(Version::InMeta("2025-11-25"), Some(token.clone())).await;
+        assert_eq!(first["method"], "notifications/progress", "{first}");
+        assert_eq!(first["params"]["progressToken"], token, "{first}");
+        assert_eq!(first["params"]["progress"].as_f64(), Some(0.0), "{first}");
+        let said = first["params"]["message"].as_str().expect("a message");
+        assert!(said.starts_with("Deploy started"), "{said}");
+    }
+
+    /// Without a progress token, the call is told as its lines would be: as
+    /// a log message at `info`, from the deploy tool, if it takes those. A
+    /// 2026-07-28 call takes them if its `_meta` asks for `info` or below; a
+    /// call of an earlier revision, unless its client asked otherwise.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deploy_call_without_a_progress_token_is_told_by_a_log_message() {
+        for version in [
+            Version::InMetaWithLogLevel("2026-07-28", "info"),
+            Version::InMetaWithLogLevel("2026-07-28", "debug"),
+            Version::InMeta("2025-11-25"),
+        ] {
+            let first = first_word_of_a_held_deploy(version, None).await;
+            assert_eq!(first["method"], "notifications/message", "{first}");
+            assert_eq!(first["params"]["level"], "info", "{first}");
+            assert_eq!(first["params"]["logger"], "icp_deploy", "{first}");
+            let said = first["params"]["data"].as_str().expect("a message");
+            assert!(said.starts_with("Deploy started"), "{said}");
+        }
+    }
+
+    /// A 2026-07-28 deploy call that carries no progress token and does not
+    /// ask for log messages at `info` — it names no level, or one above it —
+    /// is sent none: a server may send such a request log messages only from
+    /// the level it names. So it is told nothing while the deploy is held,
+    /// and its answer is the first event on its stream. Told nothing, its
+    /// response is held by the transport until the deploy answers, as the
+    /// README says.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_2026_07_28_deploy_call_asking_for_no_log_messages_is_sent_none() {
+        for version in
+            [Version::InMeta("2026-07-28"), Version::InMetaWithLogLevel("2026-07-28", "notice")]
+        {
+            let mut deploy = HeldDeploy::start_as(serde_json::json!(7), version, None).await;
+            deploy.goes_on().await;
+            let head = deploy.head.as_mut().expect("not looked at yet");
+            assert!(head.try_recv().is_err(), "no response while the deploy is held and silent");
+            deploy.cancel(serde_json::json!(7)).await;
+            let first = deploy.next_event().await;
+            assert_eq!(first["id"], 7, "the answer is the first thing on the stream: {first}");
+            let answer = deploy.answer().await;
+            let said = answer["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(said.contains("interrupted before it began"), "{said}");
+        }
+    }
+
+    /// A held deploy call whose client goes away stops, and gives its slot
+    /// back: closing the response stream is how a client cancels a request
+    /// over 2026-07-28's streamable HTTP, and how any client that goes away
+    /// leaves. Whether its stream had opened — with the notification, or at
+    /// once for a call that names no version in its `_meta` — or not, for a
+    /// call told nothing, whose response the transport holds, the deploy
+    /// stops once the client drops the response, or its wait for one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_held_deploy_call_whose_client_goes_away_stops() {
+        // What each call names and carries, whether its stream opens while
+        // the deploy is held, and whether the notification opens it.
+        for (version, progress_token, opens, told) in [
+            (Version::InMeta("2026-07-28"), Some(serde_json::json!("t")), true, true),
+            (Version::InMetaWithLogLevel("2026-07-28", "info"), None, true, true),
+            (Version::InMeta("2025-11-25"), Some(serde_json::json!(3)), true, true),
+            (Version::Unnamed, None, true, false),
+            (Version::InMeta("2026-07-28"), None, false, false),
+        ] {
+            let mut deploy =
+                HeldDeploy::start_as(serde_json::json!(7), version, progress_token).await;
+            if opens {
+                deploy.opens_at_once().await;
+            }
+            if told {
+                let first = deploy.next_event().await;
+                assert!(first["method"].is_string() && first.get("id").is_none(), "{first}");
+            }
+            // Held while its client is there...
+            deploy.goes_on().await;
+            // ...and not once the client goes away: the task reading the
+            // response is dropped, and the response, or the wait for it,
+            // with it.
+            deploy.stream.abort();
+            let gone = std::time::Instant::now();
+            while deploy.deploys.slots.running() != 0 {
+                assert!(gone.elapsed() < PROMPTLY, "the deploy runs on after its client went away");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    /// A deploy call that names no version in its `_meta` — none at all, or
+    /// one in the header alone, as a client that opened with `initialize`
+    /// does — has its event stream at once from the transport, as it always
+    /// had, and is sent nothing it was not before: held, the deploy says
+    /// nothing until its answer, progress token or none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deploy_call_naming_no_version_in_its_meta_is_answered_as_before() {
+        for (version, progress_token) in [
+            (Version::Unnamed, None),
+            (Version::InHeader("2025-11-25"), Some(serde_json::json!(5))),
+        ] {
+            let mut deploy =
+                HeldDeploy::start_as(serde_json::json!(7), version, progress_token).await;
+            deploy.opens_at_once().await;
+            deploy.goes_on().await;
+            assert!(deploy.events.try_recv().is_err(), "nothing is said while the deploy is held");
+            deploy.cancel(serde_json::json!(7)).await;
+            let first = deploy.next_event().await;
+            assert_eq!(first["id"], 7, "the answer is the first thing on the stream: {first}");
+            let answer = deploy.answer().await;
+            let said = answer["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(said.contains("interrupted before it began"), "{said}");
+        }
+    }
+
+    /// A deploy call refused before the deploy waits on the network — for
+    /// what it names or for who is asking — is answered with the refusal
+    /// alone, a 2026-07-28 call too: nothing is said first of a deploy that
+    /// was never begun.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deploy_call_refused_before_it_begins_is_told_nothing_first() {
+        /// The refusal a 2026-07-28 deploy call of `arguments` from the
+        /// session of `bearer` is answered with: the one event on its stream.
+        async fn refusal(app: &Router, bearer: &str, arguments: serde_json::Value) -> String {
+            let call = deploy_call(
+                bearer,
+                serde_json::json!(7),
+                arguments,
+                Version::InMeta("2026-07-28"),
+                Some(serde_json::json!(1)),
+            );
+            let resp = tokio::time::timeout(PROMPTLY, app.clone().oneshot(call))
+                .await
+                .expect("answered at once")
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let stream =
+                tokio::time::timeout(PROMPTLY, text(resp)).await.expect("the refusal ends it");
+            let events: Vec<serde_json::Value> = stream
+                .lines()
+                .filter_map(|l| l.strip_prefix("data:"))
+                .map(|data| serde_json::from_str(data.trim()).unwrap())
+                .collect();
+            let [answer] = &events[..] else { panic!("the refusal alone: {stream}") };
+            assert_eq!(answer["result"]["isError"], true, "{answer}");
+            answer["result"]["content"][0]["text"].as_str().unwrap().to_string()
+        }
+        let no_upload = serde_json::json!({ "bundle_upload": "nope", "environment": "ic" });
+
+        // For what it names: no upload at all, or one that is not there.
+        let (_dir, server) = server();
+        let bearer = format!("Bearer {}", server.store.test_bearer().await);
+        let app = server.mcp_router();
+        let said = refusal(&app, &bearer, serde_json::json!({ "environment": "ic" })).await;
+        assert!(said.contains("as bundle_upload"), "{said}");
+        let said = refusal(&app, &bearer, no_upload.clone()).await;
+        assert!(said.contains("no upload 'nope'"), "{said}");
+
+        // For who is asking: a session already running a deploy, and one
+        // that may only read.
+        let running = HeldDeploy::start(serde_json::json!(8)).await;
+        let said = refusal(&running.app, &running.bearer, no_upload.clone()).await;
+        assert!(said.contains("already running for this session"), "{said}");
+        running.cancel(serde_json::json!(8)).await;
+        running.answer().await;
+        server.identities.set_permissions("test-session", "queries").await;
+        let said = refusal(&app, &bearer, no_upload).await;
+        assert!(said.contains("Questions only"), "{said}");
     }
 
     /// The dispatch buffers a request to read its method, and reads as much
@@ -1485,6 +1906,165 @@ mod tests {
         let answer: serde_json::Value = serde_json::from_str(&text(resp).await).unwrap();
         assert!(answer["result"].is_object(), "{answer}");
         assert!(answer["error"].is_null(), "{answer}");
+    }
+
+    /// What a client of a protocol version before 2026-07-28 is answered,
+    /// where the MCP SDK rather than this crate decides it: the version an
+    /// `initialize` settles on and what it declares, no session handed out
+    /// (the transport is stateless), and the envelope of each reply, which
+    /// carries nothing a later version added, whether or not the request
+    /// names its version in the header a client sends after the handshake.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_hosted_endpoint_answers_in_the_shapes_a_client_knows() {
+        use serde_json::json;
+        async fn ask(
+            app: &Router,
+            bearer: &str,
+            version: Option<&str>,
+            body: String,
+        ) -> (StatusCode, serde_json::Value) {
+            let mut request = Request::post("/")
+                .header("host", "mcp.example.com")
+                .header("authorization", bearer)
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream");
+            if let Some(version) = version {
+                request = request.header("mcp-protocol-version", version);
+            }
+            let resp = app.clone().oneshot(request.body(Body::from(body)).unwrap()).await.unwrap();
+            let status = resp.status();
+            let body = text(resp).await;
+            (status, serde_json::from_str(&body).unwrap_or(serde_json::Value::String(body)))
+        }
+        fn keys(value: &serde_json::Value) -> Vec<&str> {
+            let mut keys: Vec<&str> =
+                value.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+            keys.sort_unstable();
+            keys
+        }
+        let (_dir, server) = server();
+        let bearer = format!("Bearer {}", server.store.test_bearer().await);
+        let app = server.mcp_router();
+
+        // A version the server knows is echoed; any other is answered with
+        // the latest of them.
+        for (asked, settled) in [
+            ("2024-11-05", "2024-11-05"),
+            ("2025-03-26", "2025-03-26"),
+            ("2025-06-18", "2025-06-18"),
+            ("2025-11-25", "2025-11-25"),
+            ("2099-01-01", "2025-11-25"),
+        ] {
+            let params = json!({
+                "protocolVersion": asked,
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "0" },
+            });
+            let resp = post(&app, &bearer, rpc("initialize", params)).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{asked}");
+            assert!(content_type(&resp).starts_with("application/json"), "{asked}");
+            assert!(resp.headers().get("mcp-session-id").is_none(), "{asked}: no session");
+            let answer: serde_json::Value = serde_json::from_str(&text(resp).await).unwrap();
+            assert_eq!(keys(&answer), ["id", "jsonrpc", "result"], "{answer}");
+            let result = &answer["result"];
+            assert_eq!(result["protocolVersion"], settled, "{asked}");
+            assert_eq!(
+                result["capabilities"],
+                json!({ "logging": {}, "resources": {}, "tools": {} }),
+                "{asked}"
+            );
+            assert_eq!(
+                keys(result),
+                ["capabilities", "instructions", "protocolVersion", "serverInfo"],
+                "{asked}"
+            );
+        }
+
+        for version in [None, Some("2025-06-18"), Some("2025-11-25")] {
+            let result = |(status, answer): (StatusCode, serde_json::Value)| {
+                assert_eq!(status, StatusCode::OK, "{version:?}: {answer}");
+                assert_eq!(keys(&answer), ["id", "jsonrpc", "result"], "{version:?}: {answer}");
+                answer["result"].clone()
+            };
+            let error = |(status, answer): (StatusCode, serde_json::Value)| {
+                assert_eq!(status, StatusCode::OK, "{version:?}: {answer}");
+                assert_eq!(keys(&answer), ["error", "id", "jsonrpc"], "{version:?}: {answer}");
+                answer["error"].clone()
+            };
+            let call = |name: &str, arguments: serde_json::Value| {
+                rpc("tools/call", json!({ "name": name, "arguments": arguments }))
+            };
+            let read = |uri: &str| rpc("resources/read", json!({ "uri": uri }));
+
+            let listed = result(ask(&app, &bearer, version, rpc("tools/list", json!({}))).await);
+            assert_eq!(keys(&listed), ["tools"], "{version:?}");
+            // Each entry too: what the SDK writes for a tool or a resource.
+            for tool in listed["tools"].as_array().unwrap() {
+                assert_eq!(
+                    keys(tool),
+                    ["annotations", "description", "inputSchema", "name", "outputSchema"],
+                    "{version:?}: {}",
+                    tool["name"]
+                );
+            }
+            let resources =
+                result(ask(&app, &bearer, version, rpc("resources/list", json!({}))).await);
+            assert_eq!(keys(&resources), ["resources"], "{version:?}");
+            for resource in resources["resources"].as_array().unwrap() {
+                assert_eq!(keys(resource), ["name", "uri"], "{version:?}: {resource}");
+            }
+            let templates = result(
+                ask(&app, &bearer, version, rpc("resources/templates/list", json!({}))).await,
+            );
+            assert_eq!(templates, json!({ "resourceTemplates": [] }), "{version:?}");
+            let read_back = result(ask(&app, &bearer, version, read("oql://usage")).await);
+            assert_eq!(keys(&read_back), ["contents"], "{version:?}");
+            assert_eq!(keys(&read_back["contents"][0]), ["mimeType", "text", "uri"], "{version:?}");
+            let pong = result(ask(&app, &bearer, version, rpc("ping", json!({}))).await);
+            assert_eq!(pong, json!({}), "{version:?}");
+
+            // A tool's reply, an error it reports, and the protocol errors
+            // for what is not there.
+            let guide =
+                result(ask(&app, &bearer, version, call("candid_syntax_guide", json!({}))).await);
+            assert_eq!(keys(&guide), ["content", "isError", "structuredContent"], "{version:?}");
+            assert_eq!(guide["isError"], false, "{version:?}");
+            let refused =
+                result(ask(&app, &bearer, version, call("get_canister_candid", json!({}))).await);
+            assert_eq!(
+                refused,
+                json!({
+                    "content": [{
+                        "type": "text",
+                        "text": "failed to deserialize parameters: missing field `canister_id`",
+                    }],
+                    "isError": true,
+                }),
+                "{version:?}"
+            );
+            let unknown = error(ask(&app, &bearer, version, call("no_such_tool", json!({}))).await);
+            assert_eq!(unknown, json!({ "code": -32602, "message": "tool not found" }));
+            let missing = error(ask(&app, &bearer, version, read("nope://x")).await);
+            assert_eq!(
+                missing,
+                json!({
+                    "code": -32002,
+                    "message": "resource_not_found",
+                    "data": { "uri": "nope://x" },
+                })
+            );
+
+            // A notification is accepted, with nothing to say.
+            let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+            let (status, said) = ask(&app, &bearer, version, initialized.to_string()).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{version:?}: {said}");
+            assert_eq!(said, json!(""), "{version:?}");
+        }
+
+        // A version the server does not know, named in the header, is refused.
+        let (status, said) =
+            ask(&app, &bearer, Some("1999-01-01"), rpc("tools/list", json!({}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{said}");
     }
 
     /// A stopping server takes no upload: the `PUT` is refused as the
@@ -1695,6 +2275,84 @@ mod tests {
         assert!(in_flight.lock().unwrap().is_empty());
 
         assert!(register(&in_flight, "alice".into(), b"{\"method\":\"x\"}", &first).is_none());
+    }
+
+    // An id is read as rmcp reads it, so that the call a cancellation names
+    // is the call rmcp answered under that id: a string as its text, an
+    // integer however it is written, and nothing rmcp would refuse as an id.
+    // The key keeps the number 7 and the string "7" apart.
+    #[test]
+    fn a_request_id_is_read_as_rmcp_reads_it() {
+        for (id, key) in [
+            ("7", Some("7")),
+            ("7.0", Some("7")),
+            ("7e0", Some("7")),
+            ("1e1", Some("10")),
+            ("-3", Some("-3")),
+            ("\"7\"", Some("\"7\"")),
+            ("\"7.0\"", Some("\"7.0\"")),
+            ("9223372036854775807", Some("9223372036854775807")),
+            ("-9223372036854775808", Some("-9223372036854775808")),
+            ("9007199254740991e0", Some("9007199254740991")),
+            // Past i64, and the first float that cannot say which integer it is.
+            ("9223372036854775808", None),
+            ("9007199254740992e0", None),
+            ("7.5", None),
+            ("true", None),
+            ("null", None),
+            ("{}", None),
+            ("[7]", None),
+        ] {
+            let call = format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"icp_deploy"}}}}"#
+            );
+            // The key is the id rmcp answers the call under.
+            let answered = match serde_json::from_str::<rmcp::model::ClientJsonRpcMessage>(&call) {
+                Ok(rmcp::model::JsonRpcMessage::Request(call)) => {
+                    Some(serde_json::to_string(&call.id).unwrap())
+                }
+                _ => None,
+            };
+            assert_eq!(answered.as_deref(), key, "rmcp reads id {id}");
+            assert_eq!(request_id(call.as_bytes()).as_deref(), key, "id {id}");
+            let cancel = format!(
+                r#"{{"jsonrpc":"2.0","method":"notifications/cancelled","params":{{"requestId":{id}}}}}"#
+            );
+            assert_eq!(cancelled_request(cancel.as_bytes()).as_deref(), key, "requestId {id}");
+        }
+        assert_eq!(request_id(br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#), None);
+        assert_eq!(request_id(b"not json"), None);
+        let unnamed = br#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{}}"#;
+        assert_eq!(cancelled_request(unnamed), None);
+        let not_a_cancellation =
+            br#"{"jsonrpc":"2.0","id":7,"method":"ping","params":{"requestId":7}}"#;
+        assert_eq!(cancelled_request(not_a_cancellation), None);
+    }
+
+    // However the call and the cancellation write the id, a cancellation
+    // finds the call rmcp answers under it, and only that call.
+    #[test]
+    fn a_cancellation_finds_the_call_however_either_writes_its_id() {
+        let call = |id: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"icp_deploy"}}}}"#
+            )
+        };
+        let cancel = |id: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"notifications/cancelled","params":{{"requestId":{id}}}}}"#
+            )
+        };
+        for (made, named) in [("7.0", "7"), ("7", "7.0"), ("7e0", "7.0"), ("10", "1e1")] {
+            let in_flight = InFlight::default();
+            let stop = CancellationToken::new();
+            let registered = register(&in_flight, "alice".into(), call(made).as_bytes(), &stop);
+            assert!(registered.is_some(), "{made} is an id");
+            cancel_named(&in_flight, "alice", cancel(&format!("\"{made}\"")).as_bytes());
+            assert!(!stop.is_cancelled(), "the string \"{made}\" is not the number {made}");
+            cancel_named(&in_flight, "alice", cancel(named).as_bytes());
+            assert!(stop.is_cancelled(), "call {made} is cancelled by {named}");
+        }
     }
 
     // The deploy tools work in UTF-8 paths alone: a state directory whose
