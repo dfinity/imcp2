@@ -4,7 +4,10 @@
 //! `tools/call` to the deploy router first and the inner handler otherwise,
 //! listing and reading the deploy skill next to the inner resources, and
 //! putting, where the inner instructions say that nothing here deploys, the
-//! paragraph that says how deploying works.
+//! paragraph that says how deploying works. Both lists are served, and
+//! declared, whether or not the inner handler has either, and a tool or a
+//! resource that neither has is answered as one not found, not as a method
+//! the server lacks.
 //!
 //! Both servers compose this: the local one around its login tools, the
 //! hosted one around the core surface. What differs between them in what an
@@ -24,7 +27,7 @@ use rmcp::model::SetLevelRequestParams;
 use rmcp::{
     handler::server::tool::ToolCallContext,
     model::{
-        CallToolRequestParams, CallToolResponse, ListResourcesResult, ListToolsResult,
+        CallToolRequestParams, CallToolResponse, ErrorCode, ListResourcesResult, ListToolsResult,
         PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse,
         ReadResourceResult, RequestMetaObject, Resource, ResourceContents, ServerConfig, Tool,
     },
@@ -143,6 +146,13 @@ impl<H: ServerHandler> ServerHandler for WithDeploy<H> {
         // only expects from a server that declares it. Declaring it is also
         // taking `logging/setLevel`: see `set_level`.
         info.capabilities.logging = Some(Default::default());
+        // The deploy tools and their skill are listed whatever the inner
+        // handler lists, so both lists are declared: a client asks only for
+        // what is, and rmcp's default list methods, which an inner handler
+        // without them keeps, serve only what is. What the inner handler
+        // declares of them itself stands.
+        info.capabilities.tools.get_or_insert_with(Default::default);
+        info.capabilities.resources.get_or_insert_with(Default::default);
         // The inner surface closes by saying it deploys nothing; here that
         // paragraph gives way to the one on how deploying works.
         let inner = info.instructions.take().unwrap_or_default();
@@ -165,7 +175,7 @@ impl<H: ServerHandler> ServerHandler for WithDeploy<H> {
         request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        let mut result = self.inner.list_tools(request, context).await?;
+        let mut result = or_empty(self.inner.list_tools(request, context).await)?;
         result.tools.extend(self.deploy.tools());
         Ok(result)
     }
@@ -196,7 +206,16 @@ impl<H: ServerHandler> ServerHandler for WithDeploy<H> {
             let tcc = ToolCallContext::new(&self.deploy, request, context);
             IcDeployTools::tool_router().call(tcc).await
         } else {
-            self.inner.call_tool(request, context).await
+            // A tool the inner handler does not call, when it calls none at
+            // all, is one this server does not have: the router's answer,
+            // which the deploy tools and the core give for one.
+            self.inner.call_tool(request, context).await.map_err(|e| {
+                if not_served(&e) {
+                    McpError::invalid_params("tool not found", None)
+                } else {
+                    e
+                }
+            })
         }
     }
 
@@ -210,7 +229,7 @@ impl<H: ServerHandler> ServerHandler for WithDeploy<H> {
         context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
         let first_page = request.as_ref().and_then(|r| r.cursor.as_ref()).is_none();
-        let mut result = self.inner.list_resources(request, context).await?;
+        let mut result = or_empty(self.inner.list_resources(request, context).await)?;
         // The one skill the deploy tools add, next to the inner skills. Core
         // lists everything on one page today; should it ever page, the skill
         // belongs on the first page alone, not on every one.
@@ -233,7 +252,38 @@ impl<H: ServerHandler> ServerHandler for WithDeploy<H> {
                 ReadResourceResult::new(vec![ResourceContents::text(md, request.uri)]).into()
             );
         }
-        self.inner.read_resource(request, context).await
+        // Likewise a resource the inner handler does not read, when it reads
+        // none at all: the core's answer for a resource it does not have.
+        let uri = request.uri.clone();
+        self.inner.read_resource(request, context).await.map_err(|e| {
+            if not_served(&e) {
+                let data = serde_json::json!({ "uri": uri });
+                McpError::resource_not_found("resource_not_found", Some(data))
+            } else {
+                e
+            }
+        })
+    }
+}
+
+/// Whether the inner handler's error `e` says it serves no such method at
+/// all: `-32601`, which rmcp's defaults answer for a method the handler does
+/// not implement, and, since rmcp 3.11, for a list whose capability it does
+/// not declare. This server serves each method it hands the inner handler
+/// (it lists and calls the deploy tools, and lists and reads their skill),
+/// so that is no answer of its own to give. Any other error is the inner
+/// handler's answer.
+fn not_served(e: &McpError) -> bool {
+    e.code == ErrorCode::METHOD_NOT_FOUND
+}
+
+/// What the inner handler `listed`, or an empty list when it serves no such
+/// list ([`not_served`]). The deploy tools and their skill are listed all
+/// the same.
+fn or_empty<T: Default>(listed: Result<T, McpError>) -> Result<T, McpError> {
+    match listed {
+        Err(e) if not_served(&e) => Ok(T::default()),
+        listed => listed,
     }
 }
 
@@ -270,6 +320,62 @@ mod tests {
             _context: RequestContext<RoleServer>,
         ) -> Result<ListToolsResult, McpError> {
             Ok(ListToolsResult::default())
+        }
+    }
+
+    /// An inner handler that serves no list of its own: it declares no
+    /// capability, and keeps rmcp's default list methods, which answer
+    /// -32601 for a capability the handler does not declare.
+    struct Plain;
+
+    impl ServerHandler for Plain {}
+
+    /// An inner handler that declares what it lists, as more than rmcp's
+    /// builder gives by default, and whose lists, calls and reads fail.
+    struct Failing;
+
+    impl ServerHandler for Failing {
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(
+                rmcp::model::ServerCapabilities::builder()
+                    .enable_tools()
+                    .enable_tool_list_changed()
+                    .enable_resources()
+                    .enable_resources_subscribe()
+                    .build(),
+            )
+        }
+
+        async fn list_tools(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ListToolsResult, McpError> {
+            Err(McpError::internal_error("the inner tools are unavailable", None))
+        }
+
+        async fn list_resources(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ListResourcesResult, McpError> {
+            Err(McpError::internal_error("the inner resources are unavailable", None))
+        }
+
+        async fn call_tool(
+            &self,
+            _request: CallToolRequestParams,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<CallToolResponse, McpError> {
+            Err(McpError::internal_error("the inner tool failed", None))
+        }
+
+        async fn read_resource(
+            &self,
+            _request: ReadResourceRequestParams,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ReadResourceResponse, McpError> {
+            Err(McpError::internal_error("the inner resource failed", None))
         }
     }
 
@@ -325,6 +431,139 @@ mod tests {
             "capabilities": {},
             "clientInfo": { "name": "test", "version": "0" },
         } })
+    }
+
+    fn initialized() -> Value {
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })
+    }
+
+    /// The request `method`, with no params, under the id `id`.
+    fn request(id: u64, method: &str) -> Value {
+        json!({ "jsonrpc": "2.0", "id": id, "method": method })
+    }
+
+    /// A call, under the id `id`, of the tool `name`, which no one lists.
+    fn call(id: u64, name: &str) -> Value {
+        json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": name, "arguments": {} } })
+    }
+
+    /// A read, under the id `id`, of the resource `uri`, which no one lists.
+    fn read(id: u64, uri: &str) -> Value {
+        json!({ "jsonrpc": "2.0", "id": id, "method": "resources/read", "params": { "uri": uri } })
+    }
+
+    /// The `key` of each entry of the list `list` that `answer` carries, or,
+    /// for an error, its code.
+    fn listed(answer: &Value, list: &str, key: &str) -> Value {
+        match answer["result"][list].as_array() {
+            Some(entries) => entries.iter().map(|entry| entry[key].clone()).collect(),
+            None => json!({ "error": answer["error"]["code"] }),
+        }
+    }
+
+    /// The deploy tools and their skill are listed beside an inner handler
+    /// that lists nothing: one that keeps rmcp's default list methods, which
+    /// since rmcp 3.11 answer -32601 for a capability the handler does not
+    /// declare. The wrapper declares both lists for it, in `initialize` and
+    /// in `server/discover`, takes an inner list that is not served as
+    /// empty, and answers a tool or a resource that no one has as one not
+    /// found, where rmcp's default call and read would answer -32601.
+    #[tokio::test]
+    async fn the_deploy_tools_are_listed_beside_an_inner_handler_that_lists_nothing() {
+        let messages = [
+            initialize("2025-11-25"),
+            initialized(),
+            request(3, "tools/list"),
+            request(4, "resources/list"),
+            request(5, "resources/templates/list"),
+            request(6, "prompts/list"),
+            call(7, "no_such_tool"),
+            read(8, "file:///no-such-resource"),
+        ];
+        let answered = answers(WithDeploy::new(Plain, deploy_tools()), &messages).await;
+        let [init, tools, resources, templates, prompts, called, read] = &answered[..] else {
+            panic!("seven answers: {answered:?}")
+        };
+        let discover = json!({ "jsonrpc": "2.0", "id": 9, "method": "server/discover",
+            "params": { "_meta": meta("2025-11-25") } });
+        let discovered = answers(WithDeploy::new(Plain, deploy_tools()), &[discover]).await;
+        let capabilities = &init["result"]["capabilities"];
+        let advertised = &discovered[0]["result"]["capabilities"];
+        assert_eq!(
+            json!({
+                "capabilities.tools": capabilities["tools"],
+                "capabilities.resources": capabilities["resources"],
+                "discovered.tools": advertised["tools"],
+                "discovered.resources": advertised["resources"],
+                "tools/list": listed(tools, "tools", "name"),
+                "resources/list": listed(resources, "resources", "uri"),
+                "resources/templates/list": listed(templates, "resourceTemplates", "uriTemplate"),
+                "prompts/list": listed(prompts, "prompts", "name"),
+                "tools/call": called["error"],
+                "resources/read": read["error"]["code"],
+            }),
+            json!({
+                "capabilities.tools": {},
+                "capabilities.resources": {},
+                "discovered.tools": {},
+                "discovered.resources": {},
+                "tools/list": ["icp_deploy"],
+                "resources/list": ["skill://deploy-with-mcp"],
+                // What declaring resources serves besides: no templates.
+                "resources/templates/list": [],
+                // Prompts are no more declared, or served, than before.
+                "prompts/list": { "error": -32601 },
+                "tools/call": { "code": -32602, "message": "tool not found" },
+                "resources/read": -32002,
+            })
+        );
+        assert!(capabilities["logging"].is_object(), "{init}");
+        assert!(advertised["logging"].is_object(), "{discovered:?}");
+    }
+
+    /// What an inner handler declares of its lists stands beside the deploy
+    /// tools, and an error of its own from a list, a call or a read is still
+    /// its answer.
+    #[tokio::test]
+    async fn an_inner_handlers_own_declarations_and_list_errors_stand() {
+        let declared = WithDeploy::new(Failing, deploy_tools()).get_info().capabilities;
+        let declared = serde_json::to_value(declared).unwrap();
+        assert_eq!(declared["tools"], json!({ "listChanged": true }), "{declared}");
+        assert_eq!(declared["resources"], json!({ "subscribe": true }), "{declared}");
+
+        let messages = [
+            initialize("2025-11-25"),
+            initialized(),
+            request(3, "tools/list"),
+            request(4, "resources/list"),
+            call(5, "no_such_tool"),
+            read(6, "file:///no-such-resource"),
+        ];
+        let answered = answers(WithDeploy::new(Failing, deploy_tools()), &messages).await;
+        let [_, tools, resources, called, read] = &answered[..] else {
+            panic!("five answers: {answered:?}")
+        };
+        // Each answer shown is what was listed, or the error, not the whole
+        // answer: a list served in place of the error carries the deploy
+        // tool's whole description and schemas.
+        let errors = json!({
+            "tools/list": listed(tools, "tools", "name"),
+            "resources/list": listed(resources, "resources", "uri"),
+            "tools/call": called["error"],
+            "resources/read": read["error"],
+        });
+        assert_eq!(
+            errors,
+            json!({
+                "tools/list": { "error": -32603 },
+                "resources/list": { "error": -32603 },
+                "tools/call": { "code": -32603, "message": "the inner tool failed" },
+                "resources/read": { "code": -32603, "message": "the inner resource failed" },
+            })
+        );
+        assert_eq!(tools["error"]["message"], "the inner tools are unavailable", "{errors}");
+        assert_eq!(resources["error"]["message"], "the inner resources are unavailable");
     }
 
     /// The deploy tools are served in the protocol revisions the inner
