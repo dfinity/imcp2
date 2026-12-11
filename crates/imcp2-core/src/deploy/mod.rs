@@ -946,15 +946,18 @@ impl IcDeployTools {
         // for a running deploy until it has returned. A bundle named by path
         // is the user's own file on the user's own machine, and is held to
         // what such a server takes — any sync plugin it brings among it,
-        // where an upload's are the ones its server knows.
-        let (source, (limits, plugins), _upload) = match &self.uploads {
+        // where an upload's are the ones its server knows. The upload is
+        // taken, or refused, at once; the room it is let in on may still be
+        // in the making (`making_way`, waited for below).
+        let (source, (limits, plugins), _upload, making_way) = match &self.uploads {
             None => (
                 BundleSource::Path(Utf8PathBuf::from(bundle)),
                 (BundleLimits::LOCAL, AllowedPlugins::Any),
                 None,
+                None,
             ),
             Some((uploads, _)) => {
-                let taken = match uploads.take(&bundle, &sid).await {
+                let (taken, making_way) = match uploads.take_now(&bundle, &sid) {
                     Ok(taken) => taken,
                     Err(TakeError::NoSuchUpload) => {
                         return rejected(format!(
@@ -978,7 +981,8 @@ impl IcDeployTools {
                 match Utf8PathBuf::from_path_buf(taken.dir().to_path_buf()) {
                     Ok(dir) => {
                         let source = BundleSource::Extracted { dir, bytes: taken.bytes() };
-                        (source, (uploads.limits(), uploads.plugins()), Some(taken))
+                        let settings = (uploads.limits(), uploads.plugins());
+                        (source, settings, Some(taken), Some(making_way))
                     }
                     Err(p) => {
                         return rejected(format!("upload path is not UTF-8: {}", p.display()))
@@ -997,9 +1001,10 @@ impl IcDeployTools {
         let span = tracing::info_span!("deploy", session = %sid);
         // The stop: the client cancelling the request, or (on a server that
         // says so) going away, or the server itself stopping. In place
-        // before the first wait on the network, which is the identity's:
-        // a request that held its slot and its upload through that wait,
-        // deaf to a stop, would hold a stopping server with it.
+        // before the deploy's first wait, for the room its upload was let in
+        // on, and those on the network after it: a request that held its
+        // slot and its upload through them, deaf to a stop, would hold a
+        // stopping server with it.
         let stop = ctx.ct.child_token();
         let _link = link_stops(client_gone(&ctx).into_iter().chain(self.stopping.clone()), &stop);
         let progress_token = ctx.meta.get_progress_token();
@@ -1008,10 +1013,12 @@ impl IcDeployTools {
         // that names its protocol version in `_meta` (every 2026-07-28
         // request does, and one of an earlier revision may), not even its
         // headers, until the handler's first message, and the deploy sends
-        // nothing until its first step is done: after the waits below, on
-        // the network, and the bundle's unpacking. With neither headers nor
-        // keep-alives, the client may give up. So such a call is first told
-        // that the deploy has begun, on the channel its lines will take, as
+        // nothing until its first step is done: after the waits below (for
+        // the room its upload was let in on, which may be lapsed bundles of
+        // a quarter of a million entries to remove, then on the network),
+        // and the bundle's unpacking. With neither headers nor keep-alives,
+        // the client may give up. So such a call is first told that the
+        // deploy has begun, on the channel its lines will take, as
         // progress 0 (they count from 1). A call that takes neither progress
         // nor log messages is told nothing: a 2026-07-28 call without a
         // progress token that does not ask for log messages may not be sent
@@ -1025,15 +1032,21 @@ impl IcDeployTools {
             let channel = Channel::of(progress_token.as_ref(), log_messages.as_ref());
             until(&stop, channel.send(&ctx.peer, 0.0, BEGUN.into())).await;
         }
-        // Which origin the identity is derived at turns on whether the
-        // deploy is creating on a Cloud Engine's subnet, so the registry is
-        // asked before the identity is minted. Both waits are the network's
-        // and both sit under the stop above.
+        // The room the upload was let in on is made first: the lapsed
+        // bundles it was counted from gone, and their bytes with them,
+        // before the deploy writes a byte of its own. Which origin the
+        // identity is derived at turns on whether the deploy is creating on
+        // a Cloud Engine's subnet, so the registry is asked before the
+        // identity is minted. Those two waits are the network's, and all
+        // three sit under the stop above.
         let subnet = request.subnet;
         let no_create = request.no_create;
         let canister_ids = request.canister_ids.clone();
         let identities = self.identities.clone();
         let starting = async move {
+            if let Some(making_way) = making_way {
+                making_way.made().await;
+            }
             let destination = deploy_destination(no_create, subnet, &canister_ids).await?;
             RefreshingIdentity::start(identities, sid, destination).await
         };
@@ -1311,9 +1324,12 @@ impl<'a> Channel<'a> {
     }
 }
 
-/// What a deploy call is told before it waits on the network, when the
+/// What a deploy call is told before it waits on anything, when the
 /// transport holds its response until the deploy says something (see
-/// `deploy_in_slot`): that the deploy has begun, and what it waits on.
+/// `deploy_in_slot`): that the deploy has begun, and the first step of its
+/// own, the identity it signs with. A deploy of an upload may wait first for
+/// the room it was let in on (lapsed bundles being removed), which is the
+/// store's work, not a step of the deploy's, and is not named here.
 const BEGUN: &str = "Deploy started: getting the identity it signs with";
 
 /// Deliver each log line of a running deploy to the client as it is made,
@@ -1919,8 +1935,6 @@ mod tests {
     async fn a_deploys_lines_count_on_from_the_notification_that_it_began() {
         use rmcp::{model::NumberOrString, ServiceExt};
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        struct Bare;
-        impl rmcp::ServerHandler for Bare {}
 
         // A server on a pipe, as stdio serves one, past its handshake.
         let (client, server_io) = tokio::io::duplex(64 * 1024);
@@ -1964,6 +1978,267 @@ mod tests {
             [(0.0, BEGUN.into()), (1.0, "built".into()), (2.0, "installed".into())],
             "progress increases from the notification on"
         );
+    }
+
+    /// An inner handler with nothing of its own, for the deploy tools to be
+    /// served beside.
+    struct Bare;
+    impl rmcp::ServerHandler for Bare {}
+
+    /// How long a test waits for what a deploy call is sent at once: far
+    /// longer than that takes on a loaded machine, and far shorter than the
+    /// IC endpoint of [`held_at_the_identity`] holds a deploy, which is until
+    /// the agent gives up on its request, after 360 seconds.
+    const PROMPTLY: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// Deploy tools that take their bundles from `uploads`, act for the
+    /// session `s` in every call, and sign with an identity got from an IC
+    /// endpoint that takes a connection and never answers: the listener
+    /// returned, which says whether the identity was asked for. A deploy
+    /// that names no subnet and maps no canister asks the network nothing
+    /// before that, so it is held there, at its first wait on the network.
+    fn held_at_the_identity(uploads: &Uploads) -> (IcDeployTools, std::net::TcpListener) {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        silent.set_nonblocking(true).unwrap();
+        let ic_url = format!("http://{}", silent.local_addr().unwrap());
+        let agent = crate::Agent::builder().with_url(ic_url).build().expect("agent");
+        let identities = Identities::new(crate::IiInstance::prod().expect("prod II"), agent);
+        let tools = IcDeployTools::new(identities, Arc::new(|_: &_| Some("s".to_string())))
+            .with_uploads(uploads.clone(), "https://mcp.example/upload".into());
+        (tools, silent)
+    }
+
+    /// What `silent` has been asked for since it was last looked at: the
+    /// connection, for the caller to hold open and never answer, or none.
+    fn asked(silent: &std::net::TcpListener) -> Option<std::net::TcpStream> {
+        match silent.accept() {
+            Ok((connection, _)) => Some(connection),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => None,
+            Err(e) => panic!("the listener failed: {e}"),
+        }
+    }
+
+    /// The client's ends of a pipe a server is served on, as stdio serves
+    /// one, past its handshake.
+    struct Piped {
+        lines: tokio::io::Lines<tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+        write: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        _served: rmcp::service::RunningService<RoleServer, WithDeploy<Bare>>,
+    }
+
+    impl Piped {
+        /// `tools`, served beside [`Bare`] on a pipe that holds `buffer`
+        /// bytes each way, past an `initialize` that settles 2025-11-25.
+        async fn serve(tools: IcDeployTools, buffer: usize) -> Self {
+            use rmcp::ServiceExt;
+            use tokio::io::AsyncBufReadExt;
+            let (client, server_io) = tokio::io::duplex(buffer);
+            let serving = tokio::spawn(async move {
+                WithDeploy::new(Bare, tools).serve(server_io).await.expect("served")
+            });
+            let (read, write) = tokio::io::split(client);
+            let lines = tokio::io::BufReader::new(read).lines();
+            let mut handshake = (lines, write);
+            let initialize = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": { "protocolVersion": "2025-11-25", "capabilities": {},
+                            "clientInfo": { "name": "test", "version": "0" } } });
+            Self::write_to(&mut handshake.1, &initialize).await;
+            handshake.0.next_line().await.unwrap().expect("the initialize result");
+            let initialized =
+                serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+            Self::write_to(&mut handshake.1, &initialized).await;
+            let (lines, write) = handshake;
+            Self { lines, write, _served: serving.await.unwrap() }
+        }
+
+        async fn write_to(
+            write: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+            message: &serde_json::Value,
+        ) {
+            use tokio::io::AsyncWriteExt;
+            write.write_all(format!("{message}\n").as_bytes()).await.unwrap();
+        }
+
+        /// Send the server `message`.
+        async fn send(&mut self, message: serde_json::Value) {
+            Self::write_to(&mut self.write, &message).await;
+        }
+
+        /// The next message the server sends, within [`PROMPTLY`].
+        async fn next(&mut self) -> serde_json::Value {
+            let line = tokio::time::timeout(PROMPTLY, self.lines.next_line())
+                .await
+                .unwrap_or_else(|_| panic!("no message in {PROMPTLY:?}"))
+                .unwrap()
+                .expect("a line");
+            serde_json::from_str(&line).expect("one message a line")
+        }
+    }
+
+    /// A deploy call of the upload `upload`, under the JSON-RPC id `id`, as
+    /// a client of the per-request lifecycle makes it: its `_meta` names
+    /// 2025-11-25, and carries a progress token, `id` again.
+    fn deploy_call(id: u64, upload: &str) -> serde_json::Value {
+        serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+            "name": DEPLOY_TOOL,
+            "arguments": { "bundle_upload": upload, "environment": "ic" },
+            "_meta": {
+                "progressToken": id,
+                "io.modelcontextprotocol/protocolVersion": "2025-11-25",
+                "io.modelcontextprotocol/clientCapabilities": {},
+                "io.modelcontextprotocol/clientInfo": { "name": "test", "version": "0" },
+            },
+        } })
+    }
+
+    /// The cancellation of the call under the JSON-RPC id `id`.
+    fn cancel(id: u64) -> serde_json::Value {
+        serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/cancelled",
+            "params": { "requestId": id } })
+    }
+
+    /// The text of the tool result `answer` carries, which is an error.
+    fn refusal(answer: &serde_json::Value) -> &str {
+        assert_eq!(answer["result"]["isError"], true, "{answer}");
+        answer["result"]["content"][0]["text"].as_str().expect("a text")
+    }
+
+    // A deploy call whose response the transport holds is told that the
+    // deploy has begun before the deploy waits for the room its upload was
+    // let in on: the removal of the lapsed uploads that room was counted
+    // from, which takes as long as their trees are large, and a valid
+    // upload can sit beside a lapsed one of a quarter of a million entries.
+    // The deploy goes no further until they have gone, so it never writes
+    // into room that is still taken: it asks for its identity, the first
+    // thing it does past that wait, only then.
+    #[tokio::test]
+    async fn a_deploy_call_is_told_it_began_before_the_room_it_takes_is_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = BundleLimits::new(1 << 20, 1 << 20);
+        let uploads = Uploads::new(dir.path().join("uploads"), limits);
+        let upload = uploads::tests::put(&uploads, "s", uploads::tests::bundle(1)).await.unwrap();
+        let other = uploads::tests::put(&uploads, "t", uploads::tests::bundle(1)).await.unwrap();
+        let (tools, silent) = held_at_the_identity(&uploads);
+        let slots = tools.slots.clone();
+        let mut piped = Piped::serve(tools, 64 * 1024).await;
+
+        // The other upload lapses, and its removal is held, as a tree that
+        // large holds it.
+        let lapsed = uploads::tests::lapse(&uploads, &other.upload_id);
+        let removals = uploads.hold_removals();
+        piped.send(deploy_call(7, &upload.upload_id)).await;
+        let told = piped.next().await;
+        assert_eq!(told["method"], "notifications/progress", "{told}");
+        assert_eq!(told["params"]["progress"], 0.0, "{told}");
+        assert_eq!(told["params"]["message"], BEGUN, "{told}");
+        removals.until_waiting(1).await;
+        assert!(lapsed.exists(), "told while the lapsed upload is being removed");
+
+        // The deploy waits there, holding its slot, and asks for nothing
+        // (here a deploy that went on would have asked for its identity in
+        // a millisecond)...
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(asked(&silent).is_none(), "the deploy went on before the room was made");
+        assert_eq!(slots.running(), 1);
+        // ...until the lapsed upload has gone.
+        drop(removals);
+        let began = std::time::Instant::now();
+        let _asked = loop {
+            if let Some(connection) = asked(&silent) {
+                break connection;
+            }
+            assert!(began.elapsed() < PROMPTLY, "the deploy never asked for its identity");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        };
+        assert!(!lapsed.exists());
+
+        piped.send(cancel(7)).await;
+        tokio::time::timeout(PROMPTLY, slots.idle()).await.expect("stopped by the cancellation");
+    }
+
+    // A deploy call stopped while the room its upload was let in on is
+    // still being made stops there, before it begins: that wait is under
+    // the stop, as the waits on the network after it are. The deploy gives
+    // back its slot having asked nothing of the network, and the removal
+    // goes on without it.
+    #[tokio::test]
+    async fn a_deploy_call_stopped_while_its_room_is_made_stops_before_it_begins() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = BundleLimits::new(1 << 20, 1 << 20);
+        let uploads = Uploads::new(dir.path().join("uploads"), limits);
+        let upload = uploads::tests::put(&uploads, "s", uploads::tests::bundle(1)).await.unwrap();
+        let other = uploads::tests::put(&uploads, "t", uploads::tests::bundle(1)).await.unwrap();
+        let tally = Arc::new(Tally::default());
+        let (tools, silent) = held_at_the_identity(&uploads);
+        let tools = tools.observed_by(tally.clone());
+        let slots = tools.slots.clone();
+        let mut piped = Piped::serve(tools, 64 * 1024).await;
+
+        // The other upload has lapsed: the deploy's take counts it as room
+        // and starts its removal, which is held.
+        let lapsed = uploads::tests::lapse(&uploads, &other.upload_id);
+        let removals = uploads.hold_removals();
+        piped.send(deploy_call(7, &upload.upload_id)).await;
+        let told = piped.next().await;
+        assert_eq!(told["params"]["message"], BEGUN, "{told}");
+        removals.until_waiting(1).await;
+        assert_eq!(slots.running(), 1);
+
+        // A cancellation ends it there.
+        piped.send(cancel(7)).await;
+        let stopped = tokio::time::timeout(PROMPTLY, slots.idle()).await;
+        assert!(stopped.is_ok(), "the deploy did not stop while its room was being made");
+        assert_eq!(*tally.0.lock().unwrap(), ["ended:interrupted"]);
+        assert!(asked(&silent).is_none(), "the deploy asked for its identity");
+        // The removal goes on without it, as long as it takes.
+        assert!(lapsed.exists(), "still held");
+        drop(removals);
+        let released = std::time::Instant::now();
+        while lapsed.exists() {
+            assert!(released.elapsed() < PROMPTLY, "the lapsed upload was not removed");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    // A deploy call the store refuses is refused at once, with its one
+    // error and nothing before it, whatever the store is removing: whether
+    // there is such an upload, and room for its deploy, is decided under
+    // the store's lock, and waits for no removal.
+    #[tokio::test]
+    async fn a_deploy_call_the_store_refuses_is_refused_at_once_and_told_nothing_first() {
+        let dir = tempfile::tempdir().unwrap();
+        // Room, besides what is waiting, for one bundle arriving or being
+        // deployed (which may come to a mebibyte), and not quite two.
+        let limits = BundleLimits::new(1 << 20, 1 << 20);
+        let uploads = Uploads::with_budget(dir.path().join("uploads"), limits, (2 << 20) - 1);
+        let upload = uploads::tests::put(&uploads, "s", uploads::tests::bundle(1)).await.unwrap();
+        let running = uploads::tests::put(&uploads, "t", uploads::tests::bundle(1)).await.unwrap();
+        let lapsing = uploads::tests::put(&uploads, "u", uploads::tests::bundle(1)).await.unwrap();
+        // Another session's deploy is running, so the store has room for
+        // no other, even with the room a lapsed upload frees once it has
+        // gone; and that one's removal is held.
+        let _running = uploads.take(&running.upload_id, "t").await.unwrap();
+        let lapsed = uploads::tests::lapse(&uploads, &lapsing.upload_id);
+        let removals = uploads.hold_removals();
+        let (tools, silent) = held_at_the_identity(&uploads);
+        let slots = tools.slots.clone();
+        let mut piped = Piped::serve(tools, 64 * 1024).await;
+
+        piped.send(deploy_call(7, &upload.upload_id)).await;
+        let answer = piped.next().await;
+        assert_eq!(answer["id"], 7, "the refusal, and nothing before it: {answer}");
+        assert!(refusal(&answer).contains("no room to run another deploy"), "{answer}");
+        assert!(lapsed.exists(), "refused without waiting for the removal");
+        removals.until_waiting(1).await;
+
+        piped.send(deploy_call(8, &"0".repeat(64))).await;
+        let answer = piped.next().await;
+        assert_eq!(answer["id"], 8, "the refusal, and nothing before it: {answer}");
+        assert!(refusal(&answer).contains("for this session"), "{answer}");
+
+        assert_eq!(slots.running(), 0);
+        assert!(asked(&silent).is_none());
+        drop(removals);
     }
 
     // A deploy that has ended answers, and gives its slot back, whether or

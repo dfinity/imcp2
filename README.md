@@ -645,8 +645,9 @@ What the hosted composition adds to the local one:
   deploy (send a progress token). To a call that names its protocol version
   in its `_meta`, as every 2026-07-28 request does, rmcp sends no response,
   not even its headers, until the deploy has sent a message, so such a call
-  is first told that the deploy has begun, before the deploy waits on the
-  network for the identity it signs with: as progress 0 under its progress
+  is first told that the deploy has begun, before the deploy waits on
+  anything (the removal of lapsed uploads it counted as room, then the
+  network for the identity it signs with): as progress 0 under its progress
   token, or else as a log message at `info`, if the call takes those. A
   2026-07-28 call takes log messages only if its `_meta` asks for `info` or
   `debug` (`io.modelcontextprotocol/logLevel`), so one that carries no
