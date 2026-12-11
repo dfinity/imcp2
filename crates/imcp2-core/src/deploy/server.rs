@@ -29,7 +29,7 @@ use rmcp::{
     model::{
         CallToolRequestParams, CallToolResponse, ErrorCode, ListResourcesResult, ListToolsResult,
         PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse,
-        ReadResourceResult, RequestMetaObject, Resource, ResourceContents, ServerConfig, Tool,
+        ReadResourceResult, Resource, ResourceContents, ServerConfig, Tool,
     },
     service::RequestContext,
     ErrorData as McpError, RoleServer, ServerHandler,
@@ -60,7 +60,7 @@ impl<H: ServerHandler> WithDeploy<H> {
     /// level in its own `_meta` (`io.modelcontextprotocol/logLevel`) goes by
     /// that level instead, and a call of 2026-07-28, which has no
     /// `logging/setLevel`, takes them only if it names `info` or `debug`
-    /// there.
+    /// there: the deploy tool reads that word itself (see [`LogMessages`]).
     ///
     /// The level is this handler's, so it lasts as long as the handler does:
     /// the connection, on a server that keeps one (stdio), where it holds
@@ -71,24 +71,13 @@ impl<H: ServerHandler> WithDeploy<H> {
         self.log_messages.load(Ordering::Relaxed)
     }
 
-    /// Whether a deploy call made with `meta` takes the log messages its
-    /// phases fall back on, which are at `info`. A request may name in its
-    /// own `_meta` the level it takes log messages from
-    /// (`io.modelcontextprotocol/logLevel`, SEP-2575), and then takes them
-    /// if that level is `info` or below, whatever its revision, for the
-    /// whole call. From 2026-07-28 that is the only way to ask, and a server
-    /// must not send a log message to a request that did not ask for it
-    /// (server/utilities/logging), so a request of that revision that names
-    /// no level takes none. Any other takes them at the connection's level
-    /// ([`Self::sends_log_messages`]), as it is when each line is sent.
-    #[allow(deprecated)]
-    fn log_messages_for(&self, meta: &RequestMetaObject) -> LogMessages {
-        let asked = match (meta.log_level(), meta.protocol_version()) {
-            (Some(level), _) => wants_info(level),
-            (None, Some(version)) if version >= ProtocolVersion::V_2026_07_28 => false,
-            (None, _) => return LogMessages(self.log_messages.clone()),
-        };
-        LogMessages(Arc::new(AtomicBool::new(asked)))
+    /// This handler's word on log messages, which it leaves in a deploy
+    /// call's extensions for the deploy tool, for a call that has no word of
+    /// its own: its own flag, shared, not what the flag reads now, so that a
+    /// level the client sets while a deploy runs holds for the lines that
+    /// deploy has yet to send (see [`LogMessages`]).
+    fn word_on_log_messages(&self) -> LogMessages {
+        LogMessages(self.log_messages.clone())
     }
 
     pub fn inner(&self) -> &H {
@@ -201,8 +190,9 @@ impl<H: ServerHandler> ServerHandler for WithDeploy<H> {
         mut context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         if self.deploy_tool(&request.name).is_some() {
-            let log_messages = self.log_messages_for(&context.meta);
-            context.extensions.insert(log_messages);
+            // This handler's word on log messages, for a call that has none
+            // of its own: the deploy tool reads the call's own itself.
+            context.extensions.insert(self.word_on_log_messages());
             let tcc = ToolCallContext::new(&self.deploy, request, context);
             IcDeployTools::tool_router().call(tcc).await
         } else {
@@ -604,48 +594,16 @@ mod tests {
         assert_eq!(refused["data"]["supported"], json!(["2025-03-26", "2025-06-18"]), "{refused}");
     }
 
-    /// A deploy call takes the log messages its phases fall back on, which
-    /// are at `info`, from the level its own `_meta` names, if it names one,
-    /// whatever its revision. A call of 2026-07-28, which has no
-    /// `logging/setLevel`, takes none unless it asks: a server must not send
-    /// such a request a log message it did not ask for. Any other call takes
-    /// them at the connection's level, on the handler's own flag, so that a
-    /// level set while the deploy runs holds for the lines it has yet to send.
-    #[tokio::test]
-    async fn a_deploy_call_takes_log_messages_as_its_meta_asks() {
+    /// The word on log messages that the wrapper leaves for the deploy tool,
+    /// for a call that has none of its own, is its own flag, shared, not what
+    /// the flag reads as the call begins: a level the client sets with
+    /// `logging/setLevel` while a deploy runs holds for the lines that deploy
+    /// has yet to send. (What a call's own `_meta` says comes first: see the
+    /// deploy module's `a_deploy_call_takes_log_messages_as_its_meta_asks`.)
+    #[test]
+    fn with_deploy_leaves_the_deploy_tool_its_own_flag() {
         let tools = WithDeploy::new(Narrow, deploy_tools());
-        let with = |version: Option<&str>, level: Option<&str>| {
-            let mut sent = version.map_or_else(|| json!({}), meta);
-            if let Some(level) = level {
-                sent["io.modelcontextprotocol/logLevel"] = level.into();
-            }
-            serde_json::from_value::<RequestMetaObject>(sent).expect("a request's _meta")
-        };
-        let takes = |version, level| tools.log_messages_for(&with(version, level)).wanted();
-
-        // A call that names no level: the connection's, as it is now.
-        for version in [None, Some("2025-11-25")] {
-            let LogMessages(flag) = tools.log_messages_for(&with(version, None));
-            assert!(Arc::ptr_eq(&flag, &tools.log_messages), "the handler's own flag: {version:?}");
-        }
-        assert!(takes(None, None), "until the client says otherwise");
-        tools.log_messages.store(false, Ordering::Relaxed);
-        assert!(!takes(None, None) && !takes(Some("2025-11-25"), None), "after a level above info");
-        tools.log_messages.store(true, Ordering::Relaxed);
-
-        // Of 2026-07-28: none unless it asks, whatever the connection's level.
-        assert!(!takes(Some("2026-07-28"), None), "a 2026-07-28 call that does not ask");
-        assert!(!takes(Some("2026-07-28"), Some("verbose")), "nor one that names no known level");
-        for (level, wanted) in
-            [("debug", true), ("info", true), ("notice", false), ("error", false)]
-        {
-            assert_eq!(takes(Some("2026-07-28"), Some(level)), wanted, "2026-07-28 at {level}");
-        }
-
-        // A level a call names is its own at any revision, whatever the
-        // connection's.
-        assert!(!takes(None, Some("warning")) && !takes(Some("2025-11-25"), Some("error")));
-        tools.log_messages.store(false, Ordering::Relaxed);
-        assert!(takes(None, Some("info")) && takes(Some("2025-11-25"), Some("debug")));
+        let LogMessages(flag) = tools.word_on_log_messages();
+        assert!(Arc::ptr_eq(&flag, &tools.log_messages), "the handler's own flag");
     }
 }

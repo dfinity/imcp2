@@ -76,7 +76,10 @@ use candid::Principal;
 use rmcp::model::{LoggingLevel, LoggingMessageNotificationParam};
 use rmcp::{
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, ContentBlock, ProgressNotificationParam, ProgressToken, Tool},
+    model::{
+        CallToolResult, ContentBlock, ProgressNotificationParam, ProgressToken, ProtocolVersion,
+        RequestMetaObject, Tool,
+    },
     schemars,
     service::{Peer, RequestContext},
     tool, tool_router, ErrorData as McpError, RoleServer, ServiceError,
@@ -135,15 +138,22 @@ pub struct ClientGone(pub CancellationToken);
 
 /// Whether a deploy that was sent no progress token reports its phases as
 /// log messages: the word of the handler serving the tools ([`WithDeploy`]),
-/// left in the request's extensions. Absent, it does.
+/// from the level its client last asked for with `logging/setLevel`, left in
+/// the request's extensions, for a call that has no word of its own. Absent,
+/// such a call does: a server that mounts the tools' router without
+/// `WithDeploy` declares the `logging` capability, or leaves
+/// `LogMessages(false)` there for such calls to be sent none.
+///
+/// It is the handler's own flag, shared, not what the flag read as the call
+/// began: a deploy lasts minutes, and a level the client sets while one runs
+/// holds for the lines that deploy has yet to send.
 ///
 /// A request that names in its own `_meta` the level it takes log messages
-/// from has a word of its own, fixed for the call, and so has a request of
-/// 2026-07-28, which can ask in no other way and takes none unless it asks.
-/// Any other request has the handler's own flag, from the level its client
-/// last asked for with `logging/setLevel`, shared, not what the flag read as
-/// the call began: a deploy lasts minutes, and a level the client sets while
-/// one runs holds for the lines that deploy has yet to send.
+/// from (`io.modelcontextprotocol/logLevel`) has a word of its own, fixed for
+/// the call, and so has a request of 2026-07-28, which can ask in no other
+/// way and takes none unless it asks. The deploy tool reads that word itself,
+/// whatever handler serves it, the tools' router mounted alone
+/// (`IcDeployTools::tool_router()`) too.
 #[derive(Clone, Debug)]
 pub struct LogMessages(pub Arc<std::sync::atomic::AtomicBool>);
 
@@ -151,6 +161,27 @@ impl LogMessages {
     /// Whether log messages at `info` are wanted now.
     fn wanted(&self) -> bool {
         self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The word on log messages of a deploy call made with `meta`, served by
+    /// a handler whose own word is `handlers`. A request may name in its own
+    /// `_meta` the level it takes log messages from
+    /// (`io.modelcontextprotocol/logLevel`, SEP-2575), and then takes them if
+    /// that level is `info` or below, whatever its revision, for the whole
+    /// call. From 2026-07-28 that is the only way to ask, and a server must
+    /// not send a log message to a request that did not ask for it
+    /// (server/utilities/logging), so a request of that revision that names
+    /// no level takes none. Any other has the handler's word, as it is when
+    /// each line is sent, or, under a handler that gives none, no word at
+    /// all, and takes them (see [`Channel::of`]).
+    #[allow(deprecated)]
+    fn for_call(meta: &RequestMetaObject, handlers: Option<&LogMessages>) -> Option<LogMessages> {
+        let asked = match (meta.log_level(), meta.protocol_version()) {
+            (Some(level), _) => wants_info(level),
+            (None, Some(version)) if version >= ProtocolVersion::V_2026_07_28 => false,
+            (None, _) => return handlers.cloned(),
+        };
+        Some(LogMessages(Arc::new(std::sync::atomic::AtomicBool::new(asked))))
     }
 }
 
@@ -1008,7 +1039,10 @@ impl IcDeployTools {
         let stop = ctx.ct.child_token();
         let _link = link_stops(client_gone(&ctx).into_iter().chain(self.stopping.clone()), &stop);
         let progress_token = ctx.meta.get_progress_token();
-        let log_messages = ctx.extensions.get::<LogMessages>().cloned();
+        // Whether the call takes log messages: its own word, from its
+        // `_meta`, else the word the handler serving the tools left, read
+        // here so that the call's own word holds under any handler.
+        let log_messages = LogMessages::for_call(&ctx.meta, ctx.extensions.get::<LogMessages>());
         // rmcp's streamable HTTP transport sends no response to a request
         // that names its protocol version in `_meta` (every 2026-07-28
         // request does, and one of an earlier revision may), not even its
@@ -1105,7 +1139,10 @@ impl IcDeployTools {
             }
         };
         // Each phase reaches the client as it completes, and the client's
-        // cancellation of the request stops the deploy.
+        // cancellation of the request stops the deploy. The lines go by the
+        // call's word on log messages, as the notification did
+        // (`log_messages`, above), never by the handler's alone, which is
+        // what the request's extensions hold.
         let (lines, receiver) = tokio::sync::mpsc::unbounded_channel();
         let forwarder =
             tokio::spawn(forward_lines(ctx.peer.clone(), progress_token, log_messages, receiver));
@@ -1989,6 +2026,88 @@ mod tests {
         }
     }
 
+    // A deploy call takes the log messages its phases fall back on, which
+    // are at `info`, from the level its own `_meta` names, if it names one,
+    // whatever its revision. A call of 2026-07-28, which has no
+    // `logging/setLevel`, takes none unless it asks: a server must not send
+    // such a request a log message it did not ask for. Any other call takes
+    // them at the connection's level, on the handler's own flag, so that a
+    // level set while the deploy runs holds for the lines it has yet to
+    // send, and, served by a handler that leaves no flag, takes them. The
+    // deploy tool applies this itself, under whatever handler serves it.
+    #[test]
+    fn a_deploy_call_takes_log_messages_as_its_meta_asks() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // The handler's own flag, as WithDeploy leaves it in each call's
+        // extensions.
+        let handlers = LogMessages(Arc::new(AtomicBool::new(true)));
+        let with = |version: Option<&str>, level: Option<&str>| {
+            let mut sent = serde_json::json!({});
+            if let Some(version) = version {
+                sent["io.modelcontextprotocol/protocolVersion"] = version.into();
+                sent["io.modelcontextprotocol/clientCapabilities"] = serde_json::json!({});
+                sent["io.modelcontextprotocol/clientInfo"] =
+                    serde_json::json!({ "name": "test", "version": "0" });
+            }
+            if let Some(level) = level {
+                sent["io.modelcontextprotocol/logLevel"] = level.into();
+            }
+            serde_json::from_value::<RequestMetaObject>(sent).expect("a request's _meta")
+        };
+        // Whether a call without a progress token is sent its lines as log
+        // messages, under a handler whose word is `handlers`.
+        let under = |handlers: Option<&LogMessages>, version, level| {
+            let log_messages = LogMessages::for_call(&with(version, level), handlers);
+            Channel::of(None, log_messages.as_ref()) == Channel::Log
+        };
+        let takes = |version, level| under(Some(&handlers), version, level);
+
+        // A call that names no level: the connection's, as it is now.
+        for version in [None, Some("2025-11-25")] {
+            let LogMessages(flag) = LogMessages::for_call(&with(version, None), Some(&handlers))
+                .expect("the handler's word");
+            assert!(Arc::ptr_eq(&flag, &handlers.0), "the handler's own flag: {version:?}");
+        }
+        assert!(takes(None, None), "until the client says otherwise");
+        handlers.0.store(false, Ordering::Relaxed);
+        assert!(!takes(None, None) && !takes(Some("2025-11-25"), None), "after a level above info");
+        handlers.0.store(true, Ordering::Relaxed);
+
+        // Of 2026-07-28: none unless it asks, whatever the connection's level.
+        assert!(!takes(Some("2026-07-28"), None), "a 2026-07-28 call that does not ask");
+        assert!(!takes(Some("2026-07-28"), Some("verbose")), "nor one that names no known level");
+        for (level, wanted) in
+            [("debug", true), ("info", true), ("notice", false), ("error", false)]
+        {
+            assert_eq!(takes(Some("2026-07-28"), Some(level)), wanted, "2026-07-28 at {level}");
+        }
+
+        // A level a call names is its own at any revision, whatever the
+        // connection's.
+        assert!(!takes(None, Some("warning")) && !takes(Some("2025-11-25"), Some("error")));
+        handlers.0.store(false, Ordering::Relaxed);
+        assert!(takes(None, Some("info")) && takes(Some("2025-11-25"), Some("debug")));
+
+        // Served by a handler that leaves no flag, as the router mounted
+        // alone is: a call of an earlier revision that names no level has no
+        // word at all, and takes them; the call's own word holds all the
+        // same.
+        let alone = |version, level| under(None, version, level);
+        for version in [None, Some("2025-11-25")] {
+            assert!(LogMessages::for_call(&with(version, None), None).is_none(), "{version:?}");
+            assert!(alone(version, None), "no word at all: {version:?}");
+        }
+        assert!(!alone(Some("2026-07-28"), None), "a 2026-07-28 call that does not ask");
+        assert!(!alone(Some("2026-07-28"), Some("verbose")), "nor one that names no known level");
+        for (level, wanted) in
+            [("debug", true), ("info", true), ("notice", false), ("error", false)]
+        {
+            assert_eq!(alone(Some("2026-07-28"), Some(level)), wanted, "alone, at {level}");
+        }
+        assert!(!alone(None, Some("warning")) && !alone(Some("2025-11-25"), Some("error")));
+        assert!(alone(None, Some("info")) && alone(Some("2025-11-25"), Some("debug")));
+    }
+
     // A deploy call whose response the transport holds is first told that
     // the deploy has begun, as progress 0 (see `deploy_in_slot`), and the
     // deploy's own lines count on from 1: the progress the client is sent
@@ -2049,6 +2168,31 @@ mod tests {
     struct Bare;
     impl rmcp::ServerHandler for Bare {}
 
+    /// An embedder's handler that mounts the deploy tools' router itself
+    /// (`IcDeployTools::tool_router()`, which is public), without
+    /// [`WithDeploy`]: it declares tools, and logging, which the log
+    /// messages the deploy tool may send need, routes each tools/call to the
+    /// router, and leaves no word of its own on log messages.
+    struct Mounted(IcDeployTools);
+
+    impl rmcp::ServerHandler for Mounted {
+        fn get_info(&self) -> rmcp::model::ServerConfig {
+            let mut capabilities =
+                rmcp::model::ServerCapabilities::builder().enable_tools().build();
+            capabilities.logging = Some(Default::default());
+            rmcp::model::ServerConfig::new(capabilities)
+        }
+
+        async fn call_tool(
+            &self,
+            request: rmcp::model::CallToolRequestParams,
+            context: RequestContext<RoleServer>,
+        ) -> Result<rmcp::model::CallToolResponse, McpError> {
+            let call = rmcp::handler::server::tool::ToolCallContext::new(&self.0, request, context);
+            IcDeployTools::tool_router().call(call).await
+        }
+    }
+
     /// How long a test waits for what a deploy call is sent at once: far
     /// longer than that takes on a loaded machine, and far shorter than the
     /// IC endpoint of [`held_at_the_identity`] holds a deploy, which is until
@@ -2084,29 +2228,35 @@ mod tests {
 
     /// The client's ends of the two pipes a server is served on, one each
     /// way, as stdio serves one on stdin and stdout, past its handshake.
-    struct Piped {
+    struct Piped<H: rmcp::ServerHandler = WithDeploy<Bare>> {
         /// The end of the pipe the server writes to, which the client reads:
         /// none once the client has closed it ([`Self::close_reading`]).
         lines: Option<tokio::io::Lines<tokio::io::BufReader<tokio::io::DuplexStream>>>,
         /// The end of the pipe the server reads, which the client writes to.
         write: tokio::io::DuplexStream,
-        _served: rmcp::service::RunningService<RoleServer, WithDeploy<Bare>>,
+        _served: rmcp::service::RunningService<RoleServer, H>,
     }
 
     impl Piped {
-        /// `tools`, served beside [`Bare`] on two pipes that hold `buffer`
-        /// bytes each, past an `initialize` that settles 2025-11-25. The
-        /// server's transport is the pair of its ends, the one it reads and
-        /// the one it writes to, as imcp2-local's stdio is, so the client can
-        /// close the pipe it reads and still write to the other.
+        /// `tools`, served beside [`Bare`] (see [`Self::serving`]).
         async fn serve(tools: IcDeployTools, buffer: usize) -> Self {
+            Self::serving(WithDeploy::new(Bare, tools), buffer).await
+        }
+    }
+
+    impl<H: rmcp::ServerHandler> Piped<H> {
+        /// `handler`, served on two pipes that hold `buffer` bytes each, past
+        /// an `initialize` that settles 2025-11-25. The server's transport is
+        /// the pair of its ends, the one it reads and the one it writes to,
+        /// as imcp2-local's stdio is, so the client can close the pipe it
+        /// reads and still write to the other.
+        async fn serving(handler: H, buffer: usize) -> Self {
             use rmcp::ServiceExt;
             use tokio::io::AsyncBufReadExt;
             let (mut write, server_reads) = tokio::io::duplex(buffer);
             let (server_writes, read) = tokio::io::duplex(buffer);
             let serving = tokio::spawn(async move {
-                let transport = (server_reads, server_writes);
-                WithDeploy::new(Bare, tools).serve(transport).await.expect("served")
+                handler.serve((server_reads, server_writes)).await.expect("served")
             });
             let mut lines = tokio::io::BufReader::new(read).lines();
             let initialize = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -2521,6 +2671,145 @@ mod tests {
             }
             let held = uploads.held();
             assert_eq!((held.bytes, held.uploads, held.receiving), (0, 0, 0), "{by}: {held:?}");
+        }
+    }
+
+    // A deploy call takes log messages as its own `_meta` asks, whatever
+    // handler serves the tools: the tool reads that word itself. Here the
+    // router is mounted without WithDeploy, as an embedder may mount it, so
+    // no handler leaves a word of its own. A 2026-07-28 call that carries
+    // no progress token and names no level is sent nothing, as that
+    // revision requires, and one that names a level above info is sent
+    // nothing at any revision. One that asks for info is told by a log
+    // message that the deploy has begun, and so is a call of an earlier
+    // revision that names no level: with no handler's word, such a call
+    // takes log messages.
+    #[tokio::test]
+    async fn a_deploy_call_through_the_router_alone_takes_log_messages_as_its_meta_asks() {
+        let calls = [
+            ("2026-07-28", None, false),
+            ("2026-07-28", Some("info"), true),
+            ("2025-11-25", None, true),
+            ("2025-11-25", Some("warning"), false),
+        ];
+        let (mut sent, mut expected) = (Vec::new(), Vec::new());
+        for (version, level, told) in calls {
+            let call = format!("{version}, logLevel {level:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let limits = BundleLimits::new(1 << 20, 1 << 20);
+            let uploads = Uploads::new(dir.path().join("uploads"), limits);
+            let bundle = uploads::tests::bundle(1);
+            let upload = uploads::tests::put(&uploads, "s", bundle).await.unwrap();
+            let (tools, silent) = held_at_the_identity(&uploads);
+            let slots = tools.slots.clone();
+            let mut piped = Piped::serving(Mounted(tools), 64 * 1024).await;
+
+            let deploy = untokened_call(&upload.upload_id, version, level);
+            let notifications = sent_until_stopped(&mut piped, deploy, &silent, &slots).await;
+            sent.push(serde_json::json!({ "call": call, "sent": notifications }));
+            let told = if told { vec![begun_as_a_log_message()] } else { vec![] };
+            expected.push(serde_json::json!({ "call": call, "sent": told }));
+        }
+        assert_eq!(sent, expected);
+    }
+
+    // Served by WithDeploy, a deploy call that names no level of its own
+    // takes log messages at the level its client set with logging/setLevel,
+    // the handler's word, which WithDeploy leaves for the tool, while one
+    // that names a level goes by it, and a 2026-07-28 call that names none
+    // takes none, whatever that level: the same answers as when WithDeploy
+    // read the call's own word itself.
+    #[tokio::test]
+    async fn a_deploy_call_through_with_deploy_takes_log_messages_at_its_clients_level() {
+        let calls = [
+            (None, "2025-11-25", None, true),
+            (Some("warning"), "2025-11-25", None, false),
+            (Some("warning"), "2025-11-25", Some("info"), true),
+            (Some("debug"), "2026-07-28", None, false),
+        ];
+        let (mut sent, mut expected) = (Vec::new(), Vec::new());
+        for (set, version, level, told) in calls {
+            let call = format!("level set {set:?}; {version}, logLevel {level:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let limits = BundleLimits::new(1 << 20, 1 << 20);
+            let uploads = Uploads::new(dir.path().join("uploads"), limits);
+            let bundle = uploads::tests::bundle(1);
+            let upload = uploads::tests::put(&uploads, "s", bundle).await.unwrap();
+            let (tools, silent) = held_at_the_identity(&uploads);
+            let slots = tools.slots.clone();
+            let mut piped = Piped::serve(tools, 64 * 1024).await;
+            if let Some(set) = set {
+                piped
+                    .send(serde_json::json!({ "jsonrpc": "2.0", "id": 2,
+                        "method": "logging/setLevel", "params": { "level": set } }))
+                    .await;
+                let answer = piped.next().await;
+                assert_eq!(answer, serde_json::json!({ "jsonrpc": "2.0", "id": 2, "result": {} }));
+            }
+
+            let deploy = untokened_call(&upload.upload_id, version, level);
+            let notifications = sent_until_stopped(&mut piped, deploy, &silent, &slots).await;
+            sent.push(serde_json::json!({ "call": call, "sent": notifications }));
+            let told = if told { vec![begun_as_a_log_message()] } else { vec![] };
+            expected.push(serde_json::json!({ "call": call, "sent": told }));
+        }
+        assert_eq!(sent, expected);
+    }
+
+    /// A deploy call of the upload `upload` under the JSON-RPC id 7 that
+    /// carries no progress token, of the revision `version`, naming in its
+    /// `_meta` the level `level` it takes log messages from, if any.
+    fn untokened_call(upload: &str, version: &str, level: Option<&str>) -> serde_json::Value {
+        let mut call = deploy_call(7, upload);
+        let meta = call["params"]["_meta"].as_object_mut().unwrap();
+        meta.remove("progressToken");
+        meta.insert("io.modelcontextprotocol/protocolVersion".into(), version.into());
+        if let Some(level) = level {
+            meta.insert("io.modelcontextprotocol/logLevel".into(), level.into());
+        }
+        call
+    }
+
+    /// The notification that a deploy has begun, as a log message.
+    fn begun_as_a_log_message() -> serde_json::Value {
+        serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/message",
+            "params": { "level": "info", "logger": DEPLOY_TOOL, "data": BEGUN } })
+    }
+
+    /// The notifications the deploy call `deploy`, under the JSON-RPC id 7,
+    /// is sent on `piped` until it is stopped where the deploy asks `silent`
+    /// for its identity, which it does once past the notification that it
+    /// has begun: written by then if the call takes one. It is cancelled
+    /// there, and what it was sent is read up to the answer to a ping sent
+    /// once its slot, of `slots`, is free, which comes after all of it.
+    async fn sent_until_stopped<H: rmcp::ServerHandler>(
+        piped: &mut Piped<H>,
+        deploy: serde_json::Value,
+        silent: &std::net::TcpListener,
+        slots: &DeploySlots,
+    ) -> Vec<serde_json::Value> {
+        piped.send(deploy).await;
+        let began = std::time::Instant::now();
+        let _asked = loop {
+            if let Some(connection) = asked(silent) {
+                break connection;
+            }
+            assert!(began.elapsed() < PROMPTLY, "no identity asked for");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        };
+        piped.send(cancel(7)).await;
+        let stopped = tokio::time::timeout(PROMPTLY, slots.idle()).await;
+        assert!(stopped.is_ok(), "the deploy did not stop");
+        piped.send(serde_json::json!({ "jsonrpc": "2.0", "id": 8, "method": "ping" })).await;
+        let mut notifications = Vec::new();
+        loop {
+            let message = piped.next().await;
+            if message["id"] == 8 {
+                return notifications;
+            }
+            if message.get("method").is_some() {
+                notifications.push(message);
+            }
         }
     }
 
