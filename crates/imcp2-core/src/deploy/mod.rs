@@ -1027,10 +1027,30 @@ impl IcDeployTools {
         // are the calls it holds: `RequestContext::protocol_version` falls
         // back on the `MCP-Protocol-Version` header, which rmcp reads for
         // every stateless request, and a call the transport answers at once
-        // is sent nothing it was not. Told under the stop, as the waits are.
+        // is sent nothing it was not. Told under the stop, as the waits are,
+        // and for no longer than [`FORWARD_GRACE`]: the send returns only
+        // once the transport has written the notification, as the sends of
+        // the deploy's last lines do (see [`delivered`]), and over stdio a
+        // client that has stopped reading lets its pipe fill, which would
+        // otherwise hold the call, its slot and any upload it took, for
+        // ever. A deploy whose notification cannot be written for that long
+        // stops before it begins, as one whose client went away does, and
+        // says why.
         if ctx.meta.protocol_version().is_some() {
             let channel = Channel::of(progress_token.as_ref(), log_messages.as_ref());
-            until(&stop, channel.send(&ctx.peer, 0.0, BEGUN.into())).await;
+            let telling = channel.send(&ctx.peer, 0.0, BEGUN.into());
+            if let Some(Err(_)) = until(&stop, tokio::time::timeout(FORWARD_GRACE, telling)).await {
+                let secs = FORWARD_GRACE.as_secs();
+                tracing::info!(
+                    parent: &span,
+                    "deploy stopped before it began: its client took no message in {secs} seconds"
+                );
+                let why = format!(
+                    "the deploy was interrupted before it began (its client took no message in \
+                     {secs} seconds); nothing was created"
+                );
+                return (err(why), Told::Ended(Ended::Interrupted));
+            }
         }
         // The room the upload was let in on is made first: the lapsed
         // bundles it was counted from gone, and their bytes with them,
@@ -1243,8 +1263,10 @@ pub struct UploadTicketOutput {
     pub curl: String,
 }
 
-/// How long a deploy that has ended waits for its last progress lines to be
-/// delivered before it answers without them.
+/// How long a deploy waits for what it sends its client to be delivered: the
+/// notification that it has begun, before it stops without beginning, and,
+/// once it has ended, its last progress lines, before it answers without
+/// them. A client that reads at all takes either in far less.
 const FORWARD_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Wait for `forwarder` to have delivered a finished deploy's last lines,
@@ -2239,6 +2261,151 @@ mod tests {
         assert_eq!(slots.running(), 0);
         assert!(asked(&silent).is_none());
         drop(removals);
+    }
+
+    // A deploy call whose client has stopped reading, its pipe full, is not
+    // held for ever by the notification that the deploy has begun, which
+    // cannot be written then: given up on after FORWARD_GRACE, as a
+    // finished deploy's last lines are, the deploy stops before it begins.
+    // It gives back its slot, and the room its upload held (the upload is
+    // removed), having asked nothing of the network, and answers as
+    // interrupted, saying why, which the client reads once it reads again.
+    // The same holds whether the call is told by progress, under its token,
+    // or by a log message, for want of one.
+    #[tokio::test(start_paused = true)]
+    async fn a_deploy_call_whose_client_reads_nothing_stops_before_it_begins() {
+        for by_progress in [true, false] {
+            let by = if by_progress { "told by progress" } else { "told by a log message" };
+            let dir = tempfile::tempdir().unwrap();
+            let limits = BundleLimits::new(1 << 20, 1 << 20);
+            let uploads = Uploads::new(dir.path().join("uploads"), limits);
+            let bundle = uploads::tests::bundle(1);
+            let upload = uploads::tests::put(&uploads, "s", bundle).await.unwrap();
+            let tally = Arc::new(Tally::default());
+            let (tools, silent) = held_at_the_identity(&uploads);
+            let tools = tools.observed_by(tally.clone());
+            let slots = tools.slots.clone();
+            // A pipe that holds less than the notification: with nothing
+            // read from it, the notification cannot be written whole.
+            let mut piped = Piped::serve(tools, 64).await;
+
+            let mut call = deploy_call(7, &upload.upload_id);
+            if !by_progress {
+                call["params"]["_meta"].as_object_mut().unwrap().remove("progressToken");
+            }
+            piped.send(call).await;
+            for _ in 0..10_000 {
+                if slots.running() == 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(slots.running(), 1, "{by}: the deploy began");
+            let started = tokio::time::Instant::now();
+            let bound = FORWARD_GRACE + std::time::Duration::from_secs(1);
+            let ended = tokio::time::timeout(bound, slots.idle()).await;
+            assert!(ended.is_ok(), "{by}: the deploy still holds its slot after {bound:?}");
+            let given_up = started.elapsed();
+            assert!(given_up >= FORWARD_GRACE, "{by}: given up on after {given_up:?}");
+            assert_eq!(*tally.0.lock().unwrap(), ["ended:interrupted"], "{by}");
+            assert!(asked(&silent).is_none(), "{by}: the deploy asked for its identity");
+            // The upload it took goes (its bundle removed, off this
+            // thread), and its room with it.
+            for _ in 0..100 {
+                if uploads.held().bytes == 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let held = uploads.held();
+            assert_eq!((held.bytes, held.uploads, held.receiving), (0, 0, 0), "{by}: {held:?}");
+
+            // The client reads again: the notification, then the answer.
+            let told = piped.next().await;
+            let (method, said) = if by_progress {
+                ("notifications/progress", &told["params"]["message"])
+            } else {
+                ("notifications/message", &told["params"]["data"])
+            };
+            assert_eq!(told["method"], method, "{told}");
+            assert_eq!(*said, BEGUN, "{told}");
+            let answer = piped.next().await;
+            assert_eq!(answer["id"], 7, "{answer}");
+            let why = refusal(&answer);
+            assert!(why.contains("interrupted before it began"), "{answer}");
+            assert!(why.contains("its client took no message in 30 seconds"), "{answer}");
+        }
+    }
+
+    // A client that reads is not held to that bound: the notification goes
+    // at once, and the waits after it have none of their own. The deploy
+    // waits for the room its upload was let in on (a lapsed upload's
+    // removal, held) past FORWARD_GRACE, then asks for its identity and
+    // waits for that past FORWARD_GRACE as well, until it is cancelled.
+    #[tokio::test(start_paused = true)]
+    async fn a_deploy_call_whose_client_reads_runs_on_past_that_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = BundleLimits::new(1 << 20, 1 << 20);
+        let uploads = Uploads::new(dir.path().join("uploads"), limits);
+        let upload = uploads::tests::put(&uploads, "s", uploads::tests::bundle(1)).await.unwrap();
+        let other = uploads::tests::put(&uploads, "t", uploads::tests::bundle(1)).await.unwrap();
+        let tally = Arc::new(Tally::default());
+        let (tools, silent) = held_at_the_identity(&uploads);
+        let tools = tools.observed_by(tally.clone());
+        let slots = tools.slots.clone();
+        let mut piped = Piped::serve(tools, 64).await;
+        let past_the_bound = FORWARD_GRACE + std::time::Duration::from_secs(1);
+        let within = |since: std::time::Instant, what: &str| {
+            assert!(since.elapsed() < PROMPTLY, "{what} in {PROMPTLY:?}");
+        };
+
+        // The other upload has lapsed, and the removal the deploy's take
+        // starts is held. A held removal is a blocking task, which keeps
+        // the paused clock where it is (see `tokio::time::pause`) until the
+        // test moves it by hand, so each wait below is counted in real time.
+        uploads::tests::lapse(&uploads, &other.upload_id);
+        let removals = uploads.hold_removals();
+        piped.send(deploy_call(7, &upload.upload_id)).await;
+        let told = piped.next().await;
+        assert_eq!(told["method"], "notifications/progress", "{told}");
+        assert_eq!(told["params"]["message"], BEGUN, "{told}");
+        removals.until_waiting(1).await;
+        tokio::time::advance(past_the_bound).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(slots.running(), 1, "the deploy stopped waiting for its room");
+        assert!(asked(&silent).is_none(), "the deploy went on before the room was made");
+
+        // From here the deploy waits on a socket, which a paused clock
+        // would run ahead of on its own, to the agent's timeout: another
+        // blocking task keeps it where it is once the removal has gone.
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let _still = tokio::task::spawn_blocking(move || hold.recv());
+        drop(removals);
+        let began = std::time::Instant::now();
+        let _asked = loop {
+            if let Some(connection) = asked(&silent) {
+                break connection;
+            }
+            within(began, "no identity asked for");
+            tokio::task::yield_now().await;
+        };
+        tokio::time::advance(past_the_bound).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(slots.running(), 1, "the deploy stopped waiting for its identity");
+        assert!(tally.0.lock().unwrap().is_empty());
+
+        piped.send(cancel(7)).await;
+        let cancelled = std::time::Instant::now();
+        while slots.running() != 0 {
+            within(cancelled, "the deploy did not stop");
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(*tally.0.lock().unwrap(), ["ended:interrupted"]);
+        drop(release);
     }
 
     // A deploy that has ended answers, and gives its slot back, whether or
