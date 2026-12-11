@@ -491,8 +491,9 @@ pub(crate) struct DeployMcp {
 }
 
 /// The deploy calls whose response is still being sent, each by the session
-/// that made it and the JSON-RPC id it was made under — what a
-/// `notifications/cancelled` names — with the token that stops it.
+/// that made it and the JSON-RPC id it was made under, as rmcp reads it (see
+/// [`id_key`]) — what a `notifications/cancelled` names — with the token that
+/// stops it.
 /// Each entry carries the number its call was given, so that a call gives up
 /// its own place and not one a later call under the same id took.
 type InFlight = Arc<Mutex<HashMap<(String, String), (u64, CancellationToken)>>>;
@@ -647,23 +648,31 @@ impl Drop for Registered {
     }
 }
 
-/// The JSON-RPC id of the request in `body`, as its JSON text (the form a
-/// `notifications/cancelled` repeats it in), if it has one.
+/// The JSON-RPC id of the request in `body`, as its [`id_key`], if it has one.
 fn request_id(body: &[u8]) -> Option<String> {
     let message = serde_json::from_slice::<serde_json::Value>(body).ok()?;
-    let id = message.get("id").filter(|id| id.is_string() || id.is_number())?;
-    Some(id.to_string())
+    id_key(message.get("id")?)
 }
 
-/// The id of the request `body` cancels, as its JSON text, when `body` is a
+/// The id of the request `body` cancels, as its [`id_key`], when `body` is a
 /// `notifications/cancelled`.
 fn cancelled_request(body: &[u8]) -> Option<String> {
     let message = serde_json::from_slice::<serde_json::Value>(body).ok()?;
     if message["method"] != "notifications/cancelled" {
         return None;
     }
-    let id = &message["params"]["requestId"];
-    (id.is_string() || id.is_number()).then(|| id.to_string())
+    id_key(&message["params"]["requestId"])
+}
+
+/// The JSON-RPC id `id` as rmcp reads it, written back as JSON: one key for
+/// the one id rmcp answers a call under, however its client wrote it (`7`,
+/// `7.0` and `7e0` are all 7), with the number 7 kept apart from the string
+/// `"7"`. `None` for what rmcp does not take for an id: anything but a string
+/// or an integer, an integer past `i64`, or one in float form from 2^53 up in
+/// magnitude, which cannot say which integer it stands for.
+fn id_key(id: &serde_json::Value) -> Option<String> {
+    let id = <rmcp::model::RequestId as serde::Deserialize>::deserialize(id).ok()?;
+    serde_json::to_string(&id).ok()
 }
 
 /// Whether `body` is a JSON-RPC `tools/call` of `icp_deploy`.
@@ -1363,83 +1372,127 @@ mod tests {
         app.clone().oneshot(request.body(Body::from(body)).unwrap()).await.unwrap()
     }
 
-    /// A deploy call in flight is cancelled by its client the way MCP has
-    /// it: a `notifications/cancelled` naming the call's id, sent on its own
-    /// request while the call's event stream stays open. Over the composed
-    /// router — the bearer gate, the body cap, the dispatch and both
-    /// transports — with nothing stubbed but the network: the server's IC
-    /// endpoint is a listener that takes a connection and never answers, so
-    /// the deploy is held at the first thing it asks of the network, the
-    /// identity it would sign with.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_cancellation_notification_stops_the_deploy_call_in_flight() {
-        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let ic_url = format!("http://{}", silent.local_addr().unwrap());
-        let dir = tempfile::tempdir().unwrap();
-        let server = server_at(dir.path(), &ic_url).unwrap();
-        let deploys = server.deploys().clone();
-        let bearer = format!("Bearer {}", server.store.test_bearer().await);
-        let app = server.mcp_router();
+    /// A deploy call in flight, made over the composed router — the bearer
+    /// gate, the body cap, the dispatch and both transports — with nothing
+    /// stubbed but the network: the server's IC endpoint is a listener that
+    /// takes a connection and never answers, so the deploy is held at the
+    /// first thing it asks of the network, the identity it would sign with.
+    struct HeldDeploy {
+        app: Router,
+        bearer: String,
+        deploys: Deploys,
+        /// The call's event stream, read to its end.
+        stream: tokio::task::JoinHandle<String>,
+        _silent: std::net::TcpListener,
+        _dir: tempfile::TempDir,
+    }
 
-        let uploaded = put(&app, &ticket(&app, &bearer).await, bundle()).await;
-        assert_eq!(uploaded.status(), StatusCode::CREATED);
-        let uploaded: serde_json::Value = serde_json::from_str(&text(uploaded).await).unwrap();
+    impl HeldDeploy {
+        /// The deploy call, under the JSON-RPC id `id`, once it holds its
+        /// slot.
+        async fn start(id: serde_json::Value) -> Self {
+            let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let ic_url = format!("http://{}", silent.local_addr().unwrap());
+            let dir = tempfile::tempdir().unwrap();
+            let server = server_at(dir.path(), &ic_url).unwrap();
+            let deploys = server.deploys().clone();
+            let bearer = format!("Bearer {}", server.store.test_bearer().await);
+            let app = server.mcp_router();
 
-        // The deploy call, under an id of its own, left running.
-        let deploy = serde_json::json!({
-            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
-            "params": {
-                "name": "icp_deploy",
-                "arguments": { "bundle_upload": uploaded["upload_id"], "environment": "ic" }
+            let uploaded = put(&app, &ticket(&app, &bearer).await, bundle()).await;
+            assert_eq!(uploaded.status(), StatusCode::CREATED);
+            let uploaded: serde_json::Value = serde_json::from_str(&text(uploaded).await).unwrap();
+            let deploy = serde_json::json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {
+                    "name": "icp_deploy",
+                    "arguments": { "bundle_upload": uploaded["upload_id"], "environment": "ic" }
+                }
+            })
+            .to_string();
+            let stream = tokio::spawn({
+                let (app, bearer) = (app.clone(), bearer.clone());
+                async move { text(post(&app, &bearer, deploy).await).await }
+            });
+            let began = std::time::Instant::now();
+            while deploys.slots.running() == 0 {
+                assert!(began.elapsed() < Duration::from_secs(30), "the deploy never began");
+                assert!(!stream.is_finished(), "the deploy ended before it could be cancelled");
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
-        })
-        .to_string();
-        let mut deploying = tokio::spawn({
-            let (app, bearer) = (app.clone(), bearer.clone());
-            async move { text(post(&app, &bearer, deploy).await).await }
-        });
-        let began = std::time::Instant::now();
-        while deploys.slots.running() == 0 {
-            assert!(began.elapsed() < Duration::from_secs(30), "the deploy never began");
-            assert!(!deploying.is_finished(), "the deploy ended before it could be cancelled");
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            Self { app, bearer, deploys, stream, _silent: silent, _dir: dir }
         }
 
-        let cancel = |id: u32| {
-            serde_json::json!({
+        /// Send the `notifications/cancelled` naming the request `id`, on a
+        /// request of its own, while the call's event stream stays open.
+        async fn cancel(&self, id: serde_json::Value) {
+            let cancel = serde_json::json!({
                 "jsonrpc": "2.0", "method": "notifications/cancelled",
                 "params": { "requestId": id, "reason": "the user stopped it" }
-            })
-            .to_string()
-        };
-        // A cancellation of some other call leaves this one running.
-        let other = post(&app, &bearer, cancel(8)).await;
-        assert_eq!(other.status(), StatusCode::ACCEPTED);
-        let still = tokio::time::timeout(Duration::from_millis(300), &mut deploying).await;
-        assert!(still.is_err(), "only the call named is cancelled");
-        assert_eq!(deploys.slots.running(), 1);
+            });
+            let sent = post(&self.app, &self.bearer, cancel.to_string()).await;
+            assert_eq!(sent.status(), StatusCode::ACCEPTED);
+        }
 
+        /// The call goes on, after a cancellation that did not name it.
+        async fn goes_on(&mut self) {
+            let still = tokio::time::timeout(Duration::from_millis(300), &mut self.stream).await;
+            assert!(still.is_err(), "only the call named is cancelled");
+            assert_eq!(self.deploys.slots.running(), 1);
+        }
+
+        /// The result the call answers with on the stream it was given, once
+        /// it has stopped, its slot given back.
+        async fn answer(self) -> serde_json::Value {
+            let stream = tokio::time::timeout(Duration::from_secs(30), self.stream)
+                .await
+                .expect("the cancelled deploy answers")
+                .unwrap();
+            let data = stream
+                .lines()
+                .filter_map(|l| l.strip_prefix("data:"))
+                .map(str::trim)
+                .find(|d| d.contains("\"result\""))
+                .unwrap_or_else(|| panic!("the stream carries the result: {stream}"));
+            assert_eq!(self.deploys.slots.running(), 0, "the cancelled deploy gives its slot back");
+            serde_json::from_str(data).unwrap()
+        }
+    }
+
+    /// A deploy call in flight is cancelled by its client the way MCP has
+    /// it: a `notifications/cancelled` naming the call's id, sent on its own
+    /// request while the call's event stream stays open (see [`HeldDeploy`]).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancellation_notification_stops_the_deploy_call_in_flight() {
+        let mut deploy = HeldDeploy::start(serde_json::json!(7)).await;
+        // A cancellation of some other call leaves this one running.
+        deploy.cancel(serde_json::json!(8)).await;
+        deploy.goes_on().await;
         // Its own stops it: the call answers, on the stream it was given,
         // that it was interrupted, and its slot is free.
-        let own = post(&app, &bearer, cancel(7)).await;
-        assert_eq!(own.status(), StatusCode::ACCEPTED);
-        let stream = tokio::time::timeout(Duration::from_secs(30), deploying)
-            .await
-            .expect("the cancelled deploy answers")
-            .unwrap();
-        let data = stream
-            .lines()
-            .filter_map(|l| l.strip_prefix("data:"))
-            .map(str::trim)
-            .find(|d| d.contains("\"result\""))
-            .unwrap_or_else(|| panic!("the stream carries the result: {stream}"));
-        let answer: serde_json::Value = serde_json::from_str(data).unwrap();
+        deploy.cancel(serde_json::json!(7)).await;
+        let answer = deploy.answer().await;
         assert_eq!(answer["id"], 7, "{answer}");
         assert_eq!(answer["result"]["isError"], true, "{answer}");
         let said = answer["result"]["content"][0]["text"].as_str().unwrap();
         assert!(said.contains("interrupted before it began"), "{said}");
-        assert_eq!(deploys.slots.running(), 0, "the cancelled deploy gives its slot back");
-        drop(silent);
+    }
+
+    /// The call a cancellation names is the call rmcp answered under that
+    /// id, however the client wrote it: rmcp answers a call made under
+    /// `7.0` as call 7, so a cancellation naming 7 stops it, while one
+    /// naming `"7"`, a string and so another id, does not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancellation_names_a_deploy_call_by_its_id_however_written() {
+        let mut deploy = HeldDeploy::start(serde_json::json!(7.0)).await;
+        deploy.cancel(serde_json::json!("7")).await;
+        deploy.goes_on().await;
+        deploy.cancel(serde_json::json!(7)).await;
+        let answer = deploy.answer().await;
+        assert_eq!(answer["id"], 7, "{answer}");
+        assert_eq!(answer["result"]["isError"], true, "{answer}");
+        let said = answer["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(said.contains("interrupted before it began"), "{said}");
     }
 
     /// The dispatch buffers a request to read its method, and reads as much
@@ -1854,6 +1907,84 @@ mod tests {
         assert!(in_flight.lock().unwrap().is_empty());
 
         assert!(register(&in_flight, "alice".into(), b"{\"method\":\"x\"}", &first).is_none());
+    }
+
+    // An id is read as rmcp reads it, so that the call a cancellation names
+    // is the call rmcp answered under that id: a string as its text, an
+    // integer however it is written, and nothing rmcp would refuse as an id.
+    // The key keeps the number 7 and the string "7" apart.
+    #[test]
+    fn a_request_id_is_read_as_rmcp_reads_it() {
+        for (id, key) in [
+            ("7", Some("7")),
+            ("7.0", Some("7")),
+            ("7e0", Some("7")),
+            ("1e1", Some("10")),
+            ("-3", Some("-3")),
+            ("\"7\"", Some("\"7\"")),
+            ("\"7.0\"", Some("\"7.0\"")),
+            ("9223372036854775807", Some("9223372036854775807")),
+            ("-9223372036854775808", Some("-9223372036854775808")),
+            ("9007199254740991e0", Some("9007199254740991")),
+            // Past i64, and the first float that cannot say which integer it is.
+            ("9223372036854775808", None),
+            ("9007199254740992e0", None),
+            ("7.5", None),
+            ("true", None),
+            ("null", None),
+            ("{}", None),
+            ("[7]", None),
+        ] {
+            let call = format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"icp_deploy"}}}}"#
+            );
+            // The key is the id rmcp answers the call under.
+            let answered = match serde_json::from_str::<rmcp::model::ClientJsonRpcMessage>(&call) {
+                Ok(rmcp::model::JsonRpcMessage::Request(call)) => {
+                    Some(serde_json::to_string(&call.id).unwrap())
+                }
+                _ => None,
+            };
+            assert_eq!(answered.as_deref(), key, "rmcp reads id {id}");
+            assert_eq!(request_id(call.as_bytes()).as_deref(), key, "id {id}");
+            let cancel = format!(
+                r#"{{"jsonrpc":"2.0","method":"notifications/cancelled","params":{{"requestId":{id}}}}}"#
+            );
+            assert_eq!(cancelled_request(cancel.as_bytes()).as_deref(), key, "requestId {id}");
+        }
+        assert_eq!(request_id(br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#), None);
+        assert_eq!(request_id(b"not json"), None);
+        let unnamed = br#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{}}"#;
+        assert_eq!(cancelled_request(unnamed), None);
+        let not_a_cancellation =
+            br#"{"jsonrpc":"2.0","id":7,"method":"ping","params":{"requestId":7}}"#;
+        assert_eq!(cancelled_request(not_a_cancellation), None);
+    }
+
+    // However the call and the cancellation write the id, a cancellation
+    // finds the call rmcp answers under it, and only that call.
+    #[test]
+    fn a_cancellation_finds_the_call_however_either_writes_its_id() {
+        let call = |id: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"icp_deploy"}}}}"#
+            )
+        };
+        let cancel = |id: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"notifications/cancelled","params":{{"requestId":{id}}}}}"#
+            )
+        };
+        for (made, named) in [("7.0", "7"), ("7", "7.0"), ("7e0", "7.0"), ("10", "1e1")] {
+            let in_flight = InFlight::default();
+            let stop = CancellationToken::new();
+            let registered = register(&in_flight, "alice".into(), call(made).as_bytes(), &stop);
+            assert!(registered.is_some(), "{made} is an id");
+            cancel_named(&in_flight, "alice", cancel(&format!("\"{made}\"")).as_bytes());
+            assert!(!stop.is_cancelled(), "the string \"{made}\" is not the number {made}");
+            cancel_named(&in_flight, "alice", cancel(named).as_bytes());
+            assert!(stop.is_cancelled(), "call {made} is cancelled by {named}");
+        }
     }
 
     // The deploy tools work in UTF-8 paths alone: a state directory whose
