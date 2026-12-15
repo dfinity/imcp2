@@ -24,8 +24,15 @@
 //! | `IMCP2_SHARED_MIRROR_CAP` | Records mirrored, all namespaces | 500 000 |
 //! | `IMCP2_SHARED_ADOPTED_CAP` | Sessions each server keeps opened | 50 000 |
 //! | `IMCP2_SHARED_POLL_MS` | Interval of the change-feed poll | 1000 |
+//! | `IMCP2_DEPLOY_PEERS` | The deploy fleet's nodes, `name=https://host:port,…`, this one included | unset: no fleet |
+//! | `IMCP2_DEPLOY_SELF` | This node's name in that list | with the peers |
+//! | `IMCP2_DEPLOY_PEER_LISTEN` | The address this node's peer listener binds | with the peers |
+//! | `IMCP2_DEPLOY_UPLOAD_COPIES` | How many nodes hold each upload, the home included | 3 |
 //!
-//! A blank value counts as unset everywhere.
+//! The `IMCP2_DEPLOY_*` settings make a deploy fleet
+//! ([`imcp2::deploy_fleet`], `docs/scoping-shared-deploys.md`): given with
+//! sharing on, the first three together. A blank value counts as unset
+//! everywhere.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -37,8 +44,10 @@ use anyhow::{anyhow, bail, Context as _};
 use axum::{routing::get, Router};
 use base64::Engine as _;
 use candid::Principal;
+use imcp2::deploy_fleet::{FleetConfig, FleetConfigError};
 use imcp2::ic_agent::identity::{BasicIdentity, PemError, Secp256k1Identity};
 use imcp2::ic_agent::Identity;
+use imcp2::shared::peer_key_fingerprint;
 use imcp2::{Agent, SealingKeys, SharedSessions, SharedSessionsConfig, IC_URL};
 use zeroize::Zeroizing;
 
@@ -62,9 +71,18 @@ pub(crate) const ADOPTED_CAP: &str = "IMCP2_SHARED_ADOPTED_CAP";
 /// [`SharedSessionsConfig::poll_interval`], in milliseconds.
 pub(crate) const POLL_MS: &str = "IMCP2_SHARED_POLL_MS";
 
+/// The deploy fleet's nodes, `name=https://host:port,…`, this one included.
+pub(crate) const DEPLOY_PEERS: &str = "IMCP2_DEPLOY_PEERS";
+/// This node's name in [`DEPLOY_PEERS`].
+pub(crate) const DEPLOY_SELF: &str = "IMCP2_DEPLOY_SELF";
+/// The address this node's peer listener binds.
+pub(crate) const DEPLOY_PEER_LISTEN: &str = "IMCP2_DEPLOY_PEER_LISTEN";
+/// How many nodes hold each upload, the home included.
+pub(crate) const DEPLOY_UPLOAD_COPIES: &str = "IMCP2_DEPLOY_UPLOAD_COPIES";
+
 /// Every shared-sessions variable, to say which are ignored while sharing is
 /// off (a canister id forgotten in a drop-in is easier to spot that way).
-const ALL_VARS: [&str; 9] = [
+const ALL_VARS: [&str; 13] = [
     CANISTER_ID,
     IDENTITY_PEM_FILE,
     KEYS_FILE,
@@ -74,6 +92,10 @@ const ALL_VARS: [&str; 9] = [
     MIRROR_CAP,
     ADOPTED_CAP,
     POLL_MS,
+    DEPLOY_PEERS,
+    DEPLOY_SELF,
+    DEPLOY_PEER_LISTEN,
+    DEPLOY_UPLOAD_COPIES,
 ];
 
 /// The accepted [`MIRROR_CAP`]: at about 300 B a record, 1000 records is a
@@ -232,6 +254,8 @@ pub(crate) struct Settings {
     pub(crate) mirror_cap: Option<usize>,
     pub(crate) adopted_cap: Option<usize>,
     pub(crate) poll_interval: Option<Duration>,
+    /// The deploy fleet this node is part of, `None` when it is not.
+    pub(crate) fleet: Option<FleetConfig>,
 }
 
 impl Settings {
@@ -266,8 +290,48 @@ impl Settings {
             mirror_cap: bounded(env, MIRROR_CAP, MIRROR_CAP_RANGE)?,
             adopted_cap: bounded(env, ADOPTED_CAP, ADOPTED_CAP_RANGE)?,
             poll_interval: bounded(env, POLL_MS, POLL_MS_RANGE)?.map(Duration::from_millis),
+            fleet: fleet_from_env(env)?,
         }))
     }
+}
+
+/// The deploy fleet `env` describes: [`DEPLOY_PEERS`], [`DEPLOY_SELF`] and
+/// [`DEPLOY_PEER_LISTEN`] together, or none of them (no fleet), and
+/// [`DEPLOY_UPLOAD_COPIES`] only with them. Each error names the variable.
+fn fleet_from_env(env: Env) -> anyhow::Result<Option<FleetConfig>> {
+    let peers = text(env, DEPLOY_PEERS)?;
+    let own = text(env, DEPLOY_SELF)?;
+    let listen = text(env, DEPLOY_PEER_LISTEN)?;
+    let copies = text(env, DEPLOY_UPLOAD_COPIES)?;
+    let (peers, own, listen) = match (peers, own, listen) {
+        (Some(peers), Some(own), Some(listen)) => (peers, own, listen),
+        (None, None, None) if copies.is_none() => return Ok(None),
+        (None, None, None) => bail!(
+            "{DEPLOY_UPLOAD_COPIES} is set without a deploy fleet: set {DEPLOY_PEERS}, \
+             {DEPLOY_SELF} and {DEPLOY_PEER_LISTEN} as well, or unset it"
+        ),
+        (peers, own, listen) => {
+            let unset: Vec<&str> =
+                [(DEPLOY_PEERS, peers), (DEPLOY_SELF, own), (DEPLOY_PEER_LISTEN, listen)]
+                    .into_iter()
+                    .filter_map(|(name, value)| value.is_none().then_some(name))
+                    .collect();
+            bail!(
+                "a deploy fleet needs {DEPLOY_PEERS}, {DEPLOY_SELF} and {DEPLOY_PEER_LISTEN} \
+                 together: {} unset",
+                unset.join(" and ")
+            )
+        }
+    };
+    FleetConfig::parse(&peers, &own, &listen, copies.as_deref()).map(Some).map_err(|e| {
+        let name = match e {
+            FleetConfigError::Peers(_) => DEPLOY_PEERS,
+            FleetConfigError::Own(_) => DEPLOY_SELF,
+            FleetConfigError::Listen(_) => DEPLOY_PEER_LISTEN,
+            FleetConfigError::Copies(_) => DEPLOY_UPLOAD_COPIES,
+        };
+        anyhow!("{name}: {e}")
+    })
 }
 
 /// The shared-sessions variables set while sharing is off, which are then
@@ -795,7 +859,53 @@ pub(crate) fn shared_config_check(env: Env, out: &mut dyn Write) -> anyhow::Resu
     writeln!(out, "ic_url: {}", settings.ic_url)?;
     writeln!(out, "fetch_root_key: {}", if settings.fetch_root_key { "on" } else { "off" })?;
     writeln!(out, "keyring: {}", describe_keyring(&keys))?;
+    let Some(fleet) = &settings.fleet else {
+        writeln!(out, "deploy fleet: off ({DEPLOY_PEERS} is unset)")?;
+        return Ok(());
+    };
+    for line in describe_fleet(fleet, &keys) {
+        writeln!(out, "{line}")?;
+    }
     Ok(())
+}
+
+/// What `imcp2 shared-config-check` says of a fleet: its nodes, the listener,
+/// the copies, and this node's peer-key fingerprint under each kid (the one a
+/// peer would see, to compare across nodes).
+fn describe_fleet(fleet: &FleetConfig, keys: &SealingKeys) -> Vec<String> {
+    let nodes: Vec<String> = fleet
+        .peers
+        .iter()
+        .map(|p| {
+            let this = if p.name == fleet.own { ", this node" } else { "" };
+            // An IPv6 host in brackets, as in a URL, so its port is not read
+            // as one more group of the address.
+            let host = match p.host.parse::<std::net::Ipv6Addr>() {
+                Ok(ip) => format!("[{ip}]"),
+                Err(_) => p.host.clone(),
+            };
+            format!("{} ({host}:{}{this})", p.name, p.port)
+        })
+        .collect();
+    let copies = match fleet.copies_in_effect() {
+        n if n < fleet.copies => {
+            format!("{}, in effect {n}: there are only {n} nodes", fleet.copies)
+        }
+        n => format!("{n} (the home and {} more)", n - 1),
+    };
+    let fingerprints: Vec<String> = keys
+        .kids()
+        .map(|kid| {
+            let fingerprint = peer_key_fingerprint(keys, kid, &fleet.own).unwrap_or_default();
+            format!("kid {kid} (fingerprint {fingerprint})")
+        })
+        .collect();
+    vec![
+        format!("deploy fleet: {}", nodes.join(", ")),
+        format!("peer listener: {}", fleet.listen),
+        format!("upload copies: {copies}"),
+        format!("peer key of {}: {}", fleet.own, fingerprints.join(", ")),
+    ]
 }
 
 /// `imcp2 shared-key-check`: the keyring from [`KEYS_FILE`] or [`KEYS`] (the
@@ -872,6 +982,18 @@ mod tests {
     const K2: &str = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8";
     /// A canister id (production II's, as good as any for parsing).
     const CANISTER: &str = "rdmx6-jaaaa-aaaaa-aaadq-cai";
+
+    // The check names each node with its host and port, an IPv6 host in
+    // brackets, so the port is not read as a group of the address.
+    #[test]
+    fn the_fleet_check_brackets_ipv6_hosts() {
+        let peers = "node-a=https://a.example:8443,node-c=https://[fd00::3]:443";
+        let fleet = FleetConfig::parse(peers, "node-a", "0.0.0.0:8443", None).expect("valid");
+        let keys = SealingKeys::parse(&format!("1:{K1}")).expect("keys");
+        let nodes = describe_fleet(&fleet, &keys).join("\n");
+        assert!(nodes.contains("node-c ([fd00::3]:443)"), "{nodes}");
+        assert!(nodes.contains("node-a (a.example:8443, this node)"), "{nodes}");
+    }
 
     /// An [`Env`] over `vars`.
     fn env_of(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
@@ -990,6 +1112,12 @@ mod tests {
             (&[(POLL_MS, "30001")], "IMCP2_SHARED_POLL_MS"),
             (&[(POLL_MS, "1.5")], "IMCP2_SHARED_POLL_MS"),
             (&[(POLL_MS, "1_000")], "IMCP2_SHARED_POLL_MS"),
+            (&[(DEPLOY_PEERS, "a=https://a:1")], "a deploy fleet needs IMCP2_DEPLOY_PEERS, IMCP2_DEPLOY_SELF and IMCP2_DEPLOY_PEER_LISTEN together: IMCP2_DEPLOY_SELF and IMCP2_DEPLOY_PEER_LISTEN unset"),
+            (&[(DEPLOY_UPLOAD_COPIES, "2")], "IMCP2_DEPLOY_UPLOAD_COPIES is set without a deploy fleet"),
+            (&[(DEPLOY_PEERS, "a=http://a:1"), (DEPLOY_SELF, "a"), (DEPLOY_PEER_LISTEN, "0.0.0.0:1")], "IMCP2_DEPLOY_PEERS: a: `http://a:1` must be https"),
+            (&[(DEPLOY_PEERS, "a=https://a:1"), (DEPLOY_SELF, "b"), (DEPLOY_PEER_LISTEN, "0.0.0.0:1")], "IMCP2_DEPLOY_SELF: `b` is not in the peers list"),
+            (&[(DEPLOY_PEERS, "a=https://a:1"), (DEPLOY_SELF, "a"), (DEPLOY_PEER_LISTEN, "1")], "IMCP2_DEPLOY_PEER_LISTEN: `1` is not a socket address"),
+            (&[(DEPLOY_PEERS, "a=https://a:1"), (DEPLOY_SELF, "a"), (DEPLOY_PEER_LISTEN, "0.0.0.0:1"), (DEPLOY_UPLOAD_COPIES, "0")], "IMCP2_DEPLOY_UPLOAD_COPIES: `0` is not a whole number in 1..=255"),
         ];
         for (extra, expected) in cases {
             let message = error(&on_with(extra));
@@ -1448,7 +1576,8 @@ mod tests {
                  node_principal: {principal} (Ed25519); the canister's allow-list must hold it\n\
                  ic_url: https://icp-api.io/\n\
                  fetch_root_key: off\n\
-                 {keyring}"
+                 {keyring}\
+                 deploy fleet: off (IMCP2_DEPLOY_PEERS is unset)\n"
             )
         );
 
@@ -1572,6 +1701,39 @@ mod tests {
             let vars = on_with(extra);
             assert_eq!(config_check(&vars).unwrap_err(), error(&vars), "{extra:?}");
         }
+    }
+
+    /// A fleet is printed whole: its nodes, the listener, the copies (capped
+    /// at the number of nodes), and this node's peer-key fingerprints under
+    /// each kid, in keyring order (golden, see `src/shared/peer_tls.rs`).
+    #[test]
+    fn shared_config_check_prints_the_fleet_and_this_nodes_peer_key() {
+        let dir = scratch("config-check-fleet");
+        let (keys, identity) = (dir.join("keys"), dir.join("identity.pem"));
+        std::fs::write(&keys, format!("1:{K1}\n2:{K2}\n")).unwrap();
+        std::fs::write(&identity, pem("PRIVATE KEY", &rfc8410_pkcs8(0x70, &random::<32>())))
+            .unwrap();
+        let fleet = |copies: &'static str| {
+            on_with(&[
+                (KEYS_FILE, keys.to_str().unwrap()),
+                (IDENTITY_PEM_FILE, identity.to_str().unwrap()),
+                (DEPLOY_PEERS, "node-a=https://10.0.0.1:8443,node-b=https://b.example.com:8443"),
+                (DEPLOY_SELF, "node-a"),
+                (DEPLOY_PEER_LISTEN, "0.0.0.0:8443"),
+                (DEPLOY_UPLOAD_COPIES, copies),
+            ])
+        };
+        let output = config_check(&fleet("")).unwrap();
+        let expected = "deploy fleet: node-a (10.0.0.1:8443, this node), node-b \
+                        (b.example.com:8443)\n\
+                        peer listener: 0.0.0.0:8443\n\
+                        upload copies: 3, in effect 2: there are only 2 nodes\n\
+                        peer key of node-a: kid 1 (fingerprint 228310f6c20a28a1), kid 2 \
+                        (fingerprint 133c5565141cd223)\n";
+        assert!(output.ends_with(expected), "{output}");
+        let output = config_check(&fleet("1")).unwrap();
+        assert!(output.contains("upload copies: 1 (the home and 0 more)\n"), "{output}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// With sharing off there is nothing to check: it says so, names what a

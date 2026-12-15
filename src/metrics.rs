@@ -97,6 +97,11 @@ pub struct Metrics {
     /// The deploy state [`Metrics::refresh`] republishes the gauges of, with
     /// the collectors: when a server serves the deploy tools.
     deploys: Option<(crate::deploy::Deploys, deploy::DeployMetrics)>,
+    /// The fleet the deploy state is in, if any, and its collectors.
+    fleet: Option<(
+        std::sync::Arc<crate::deploy_fleet::Fleet>,
+        crate::deploy_fleet::metrics::FleetMetrics,
+    )>,
 }
 
 impl Metrics {
@@ -226,6 +231,16 @@ impl Metrics {
             }
             None => None,
         };
+        // And so is the fleet it deploys in, if any.
+        let fleet = match deploys.as_ref().and_then(|(deploys, _)| deploys.fleet().cloned()) {
+            Some(fleet) => {
+                let collectors = crate::deploy_fleet::metrics::FleetMetrics::register(registry)?;
+                fleet.report_to(collectors.clone());
+                collectors.refresh(&fleet);
+                Some((fleet, collectors))
+            }
+            None => None,
+        };
 
         Ok(Self {
             requests,
@@ -235,6 +250,7 @@ impl Metrics {
             scrapes,
             servers: servers.iter().map(|s| (*s).clone()).collect(),
             deploys,
+            fleet,
         })
     }
 
@@ -263,6 +279,9 @@ impl Metrics {
         }
         if let Some((deploys, collectors)) = &self.deploys {
             collectors.refresh(deploys);
+        }
+        if let Some((fleet, collectors)) = &self.fleet {
+            collectors.refresh(fleet);
         }
     }
 

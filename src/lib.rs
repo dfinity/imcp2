@@ -154,6 +154,7 @@ mod auth;
 mod body_limit;
 mod branding;
 pub mod deploy;
+pub mod deploy_fleet;
 // Docs live in the module itself (`//!` in src/metrics.rs): an outer doc
 // comment here would resolve its intra-doc links in *this* scope rather than
 // the module's, silently breaking the links to `Registry` and `MatchedPath`.
@@ -937,7 +938,7 @@ fn normalize_mount_path(path: &str) -> String {
 /// issuers/callbacks or a wrongly-dropped `Secure` flag. Self-corrects rather than
 /// failing: an `https` scheme is assumed when none is given, and if parsing can't
 /// yield a host the trimmed input is returned unchanged (best effort).
-fn normalize_public_url(raw: &str) -> String {
+pub(crate) fn normalize_public_url(raw: &str) -> String {
     let raw = raw.trim();
     // Give `Url::parse` a scheme to work with; a bare host isn't a valid URL.
     let candidate = if raw.contains("://") { raw.to_string() } else { format!("https://{raw}") };
