@@ -40,6 +40,7 @@ members = [
     "crates/imcp2-core",
     "crates/imcp2-local",
     "crates/imcp2-session-api",
+    "crates/imcp2-session-canister",
 ]
 
 # The hosted server releases to crates.io (publish-crate.yml), never as dist
@@ -53,6 +54,13 @@ dist = false
 [workspace.dependencies]
 httpdate = "1.0.3"
 imcp2-core = { path = "crates/imcp2-core", version = "0.9.0" }
+# The session canister's Candid contract (types, constants, shared rules), used
+# by the canister and by imcp2's shared-sessions client.
+imcp2-session-api = { path = "crates/imcp2-session-api", version = "0.9.0" }
+# Session canister (crates/imcp2-session-canister) only.
+ic-cdk = "0.20"
+ic-cdk-timers = "1.0"
+ic-stable-structures = "0.7"
 thiserror = "2"
 # Candid `blob` fields encode as one byte string, not element by element.
 serde_bytes = "0.11"

@@ -35,10 +35,25 @@ install-updater = true
 tag-namespace = "v"
 # Whether to enable GitHub Attestations
 github-attestations = true
-# Prepend a plain-language summary of what the install scripts do to the
-# release notes. dist writes the body itself and has no setting for extra
-# prose, so this rides its custom-job seam; see the workflow for the text.
-post-announce-jobs = ["./imcp2-local-install-note", "./imcp2-local-mcpb"]
+# Jobs that run once the release exists, through dist's custom-job seam (each
+# is a reusable workflow under .github/workflows/; see its header):
+#   * imcp2-local-install-note prepends a plain-language summary of what the
+#     install scripts do to the release notes, which dist writes itself and
+#     has no setting for extra prose in;
+#   * imcp2-local-mcpb builds, attests and attaches the Claude Desktop bundle;
+#   * imcp2-session-canister-assets attaches the session canister's module,
+#     its .sha256, its .did and build-info.txt, as imcp2-session-canister-verify
+#     (below) rebuilt and checked them.
+# After editing this list, regenerate v-release.yml with `dist generate`.
+post-announce-jobs = ["./imcp2-local-install-note", "./imcp2-local-mcpb", "./imcp2-session-canister-assets"]
+# Jobs `host` waits for, and runs only if they succeeded, before it creates
+# the release: imcp2-session-canister-verify requires a deployed candidate
+# (its prerelease whole, as publish-crate.yml does), rebuilds the session
+# canister and checks it against the candidates', so a release that promotes
+# no deployed candidate, or whose canister does not check out, is never
+# created (its files are attached after the announcement, by
+# imcp2-session-canister-assets above).
+global-artifacts-jobs = ["./imcp2-session-canister-verify"]
 # The bundle workflow attests what it builds, which needs an OIDC token and
 # write access to attestations beyond this workflow's default
 # `contents: write`. This grants the union; inside, the job that builds gets

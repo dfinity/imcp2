@@ -156,13 +156,14 @@ gates, the scripts that check them, and the API details behind them.
 
 ## Releasing
 
-A release takes two human actions, both tag pushes, and all three crates
-(`imcp2`, `imcp2-core`, `imcp2-local`) share one version.
+A release takes two human actions, both tag pushes, and every crate of the
+workspace (`imcp2`, `imcp2-core`, `imcp2-local`, `imcp2-session-api`,
+`imcp2-session-canister`) shares one version.
 
-1. **Land the version bump on `main`.** Set `version` in `Cargo.toml`,
-   `crates/imcp2-core/Cargo.toml` and `crates/imcp2-local/Cargo.toml`, plus the
-   workspace's `imcp2-core` pin, refresh `Cargo.lock` (`cargo update -w`), and
-   merge that like any other change.
+1. **Land the version bump on `main`.** Set `version` in `Cargo.toml` and in
+   the `Cargo.toml` of each crate under `crates/`, plus the workspace's
+   `imcp2-core` and `imcp2-session-api` pins, refresh `Cargo.lock`
+   (`cargo update -w`), and merge that like any other change.
 2. **Cut a candidate.** Tag that commit `rc-X.Y.Z-1` and push the tag.
    `.github/workflows/deploy-candidate.yml` checks that the tag names the
    manifests' version and that the commit is on `main`, deploys it to staging,
