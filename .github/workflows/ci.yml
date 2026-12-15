@@ -4,8 +4,9 @@
 # (`identities::tests::read_only_delegation_scopes_signed_requests_end_to_end`)
 # and the rest of the `cargo test` suite run in CI, alongside the canister
 # tools' PocketIC end-to-end suite in its own job below, the rustfmt check,
-# the reproducible build of the session canister, and the internal-identifier
-# scan — the deploy workflow only runs the status-dashboard's npm tests.
+# the reproducible build of the session canister with the shared-sessions
+# PocketIC suite that runs against it, and the internal-identifier scan — the
+# deploy workflow only runs the status-dashboard's npm tests.
 name: CI
 
 on:
@@ -81,8 +82,8 @@ jobs:
   # PocketIC server binary — which cargo does not fetch, and without which the
   # suite skips itself — and because compiling `pocket-ic` would otherwise slow
   # the main build down for every change. The Internet Identity handshake suite
-  # (`src/e2e_handshake.rs`) is NOT run here: it additionally needs an II
-  # release wasm, which this workflow has no supported way to pin.
+  # (`src/e2e_handshake.rs`) is NOT run here; the `e2e-shared-sessions` job below
+  # fetches a digest-pinned II release wasm and could run it too.
   e2e:
     name: End-to-end (PocketIC)
     runs-on: ubuntu-24.04
@@ -128,6 +129,7 @@ jobs:
   # The `test` job already compiles and tests both session crates natively
   # through --workspace (the canister's .did equality test included), and
   # `fmt` covers them through --all; this is the wasm32 build neither does.
+  # Its artifact is what the shared-sessions suite below runs against.
   canister:
     name: Session canister (reproducible wasm)
     runs-on: ubuntu-24.04
@@ -155,6 +157,94 @@ jobs:
           path: build-out/session-canister/
           retention-days: 7
           if-no-files-found: error
+
+  # The shared-sessions suite (src/e2e_shared_sessions.rs): imcp2 backends
+  # sharing sessions through the real session canister in PocketIC, and two
+  # tests against real Internet Identity: a consented sign-in that hops across
+  # two servers, and an ordinary II login that passes the root check and is
+  # refused by II with nothing stored. It runs against the module the
+  # `canister` job built and checked, not a rebuild of its own, so what is
+  # tested is what a release ships. Like the suite above it skips itself unless
+  # its artifacts are provided: here POCKET_IC_BIN (fetched exactly as above),
+  # SESSION_CANISTER_WASM and, for the two II tests, II_WASM.
+  e2e-shared-sessions:
+    # No comma in the name: pr-gates.conf lists required checks by name,
+    # separated by commas.
+    name: End-to-end shared sessions (PocketIC)
+    needs: canister
+    runs-on: ubuntu-24.04
+    # A from-scratch build with pocket-ic plus a few minutes of tests (the
+    # 10 000-session purge is the longest); a wedged replica should fail the
+    # run rather than hold it for the 6-hour default.
+    timeout-minutes: 45
+    # As for `canister`: a read-only token, no credential left in the checkout.
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust toolchain
+        run: |
+          rustup update --no-self-update stable
+          rustup default stable
+          rustc --version && cargo --version
+
+      # The same pinned server, verified by the same digest, as the e2e job.
+      - name: Fetch the PocketIC server
+        run: |
+          curl -fsSL -o pocket-ic.gz \
+            https://github.com/dfinity/pocketic/releases/download/15.0.0/pocket-ic-x86_64-linux.gz
+          echo "972d592975bdd0f046b05b5414ed6f9a044c676ef912b8ac81d359dd4982b038  pocket-ic.gz" \
+            | sha256sum --check --strict
+          gunzip pocket-ic.gz
+          chmod +x pocket-ic
+
+      # Internet Identity's release module, for the sign-in that crosses two
+      # servers (the end-to-end proof that II's real registration chains pass
+      # the shared redeem's root check) and for the ordinary login that passes
+      # it too and only II refuses. Pinned to a release AND to that asset's
+      # digest, like the server above.
+      - name: Fetch Internet Identity
+        run: |
+          curl -fsSL -o internet_identity_backend.wasm.gz \
+            https://github.com/dfinity/internet-identity/releases/download/release-2026-07-17/internet_identity_backend.wasm.gz
+          echo "37d293d20330ca7c18328530f57bb33deb1670e13aa1a4b6d052ba4490a70382  internet_identity_backend.wasm.gz" \
+            | sha256sum --check --strict
+
+      - name: Download the session canister
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: session-canister
+          path: session-canister
+
+      - name: Check the module's digest
+        working-directory: session-canister
+        run: sha256sum --check --strict imcp2-session-canister.wasm.gz.sha256
+
+      # A name filter that matches nothing passes with zero tests run, and a
+      # test that skips itself passes too; either would look exactly like a
+      # green suite. List first and refuse no match, then refuse any skip.
+      - name: Test
+        run: |
+          set -euo pipefail
+          export POCKET_IC_BIN="$PWD/pocket-ic"
+          export SESSION_CANISTER_WASM="$PWD/session-canister/imcp2-session-canister.wasm.gz"
+          export II_WASM="$PWD/internet_identity_backend.wasm.gz"
+          cargo test --locked -p imcp2 --features e2e e2e_shared_sessions -- --list \
+            > "$RUNNER_TEMP/shared-sessions-tests.txt"
+          if ! grep -q ': test$' "$RUNNER_TEMP/shared-sessions-tests.txt"; then
+            echo "::error::no test matches e2e_shared_sessions (src/e2e_shared_sessions.rs)"
+            exit 1
+          fi
+          cargo test --locked -p imcp2 --features e2e e2e_shared_sessions -- --nocapture 2>&1 \
+            | tee "$RUNNER_TEMP/shared-sessions-output.txt"
+          if grep -Eq 'skipping [a-z_]+: set POCKET_IC_BIN' "$RUNNER_TEMP/shared-sessions-output.txt"; then
+            echo "::error::a shared-sessions test skipped itself: an artifact is missing"
+            exit 1
+          fi
 
   # Block new internal network identifiers from entering the repository. Secret
   # scanning and push protection already cover credentials; this covers the

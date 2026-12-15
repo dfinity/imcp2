@@ -254,6 +254,16 @@ jobs:
           # empty string, which the server reads as on. A roll-out kill switch
           # only, to be removed.
           OAUTH_CIMD_ENABLED: ${{ vars.OAUTH_CIMD_ENABLED }}
+          # Shared sessions: when this environment defines the
+          # IMCP2_SHARED_CANISTER_ID variable, deploy.sh installs a systemd
+          # drop-in that points imcp2 at that session canister, with the
+          # keyring and node identity the operator provisioned on the host
+          # (/etc/imcp2/{keys,identity.pem}, root-only). It refuses to deploy
+          # if they are missing, and, before installing anything, if the new
+          # binary's `imcp2 shared-config-check` cannot use them. Unset (or
+          # empty) removes the drop-in: no sharing. Neither credential ever
+          # passes through this workflow.
+          IMCP2_SHARED_CANISTER_ID: ${{ vars.IMCP2_SHARED_CANISTER_ID }}
         run: deploy/native/deploy.sh
 
       # Confirm the host is actually running the commit we just shipped, rather
