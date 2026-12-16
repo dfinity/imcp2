@@ -280,6 +280,8 @@ struct Upload {
     /// it began ([`Uploads::note_begun`]). Greater than `deploys`, a deploy
     /// began whose end was not heard.
     begun: u8,
+    /// The holder that said it began that deploy.
+    begun_by: Option<String>,
 }
 
 impl Upload {
@@ -297,6 +299,7 @@ impl Upload {
             handed_back: false,
             deploys: 0,
             begun: 0,
+            begun_by: None,
         }
     }
 }
@@ -1516,13 +1519,15 @@ impl Uploads {
 
     /// Take in that the holder `from` has said what every deploy of the
     /// upload `key` it began came to, without saying how many there were (a
-    /// node that restarted no longer knows): nothing of its deploys is left
-    /// unheard ([`CopyView::unsettled`]).
+    /// node that restarted no longer knows): nothing of ITS deploys is left
+    /// unheard ([`CopyView::unsettled`]). That settles the upload only if
+    /// the latest deploy heard to begin was that holder's: another holder's
+    /// deploy is not accounted for by what this one says of its own.
     pub fn note_settled(&self, key: &str, from: &str) {
         let key = upload_key(key);
         self.locked(|state, _| {
             if let Some(upload) = state.uploads.get_mut(key) {
-                if upload.holders.iter().any(|h| h == from) {
+                if upload.begun_by.as_deref() == Some(from) {
                     upload.deploys = upload.deploys.max(upload.begun);
                 }
             }
@@ -1539,8 +1544,9 @@ impl Uploads {
         self.locked(|state, _| {
             if let Some(upload) = state.uploads.get_mut(key) {
                 let holds = upload.holders.iter().any(|h| h == from);
-                if holds && !upload.gone.contains(from) {
-                    upload.begun = upload.begun.max(deploys);
+                if holds && !upload.gone.contains(from) && deploys > upload.begun {
+                    upload.begun = deploys;
+                    upload.begun_by = Some(from.to_string());
                 }
             }
         });
@@ -2091,6 +2097,12 @@ pub(crate) mod tests {
         assert!(unsettled());
         // A holder that restarted says all its deploys of it are over.
         uploads.note_settled(&key, "a");
+        assert!(!unsettled());
+        // Which says nothing of a deploy another holder began since.
+        uploads.note_begun(&key, "c", 3);
+        uploads.note_settled(&key, "a");
+        assert!(unsettled(), "the third deploy is another holder's");
+        uploads.note_settled(&key, "c");
         assert!(!unsettled());
 
         // A `taken` that gives no number (a node from before it did) leaves
