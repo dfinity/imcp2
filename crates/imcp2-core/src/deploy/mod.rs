@@ -1218,17 +1218,41 @@ impl IcDeployTools {
         // Arguments that name no place a deploy could land (a canister id
         // that is no principal) are no deploy anybody ran: the call goes on
         // to be refused for them, as its first was.
+        //
+        // Established once for a session: its next calls for the deploy are
+        // served from what was found, and wait on no identity.
+        let own = job_key(&sid, &asked);
+        let theirs = match self.jobs.get(&own) {
+            Some(_) => None,
+            None => self.jobs.found_before(&own),
+        };
+        if let Some(job) = theirs {
+            return Ok(self.follow(&job, &ctx, deadline).await);
+        }
         let lands = Lands::of(&args).ok();
-        if let Some(lands) = lands.filter(|_| {
-            self.jobs.get(&job_key(&sid, &asked)).is_none() && self.jobs.knows_asked(&asked)
-        }) {
+        if let Some(lands) =
+            lands.filter(|_| self.jobs.get(&own).is_none() && self.jobs.knows_asked(&asked))
+        {
+            // Ended with the call, however the transport says the call is
+            // over: the waits here are on the network.
+            let gone = client_gone(&ctx);
+            let client_gone = async {
+                match &gone {
+                    Some(gone) => gone.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            };
             let theirs = tokio::select! {
                 theirs = self.begun_by_the_user_of(&sid, &asked, &lands) => theirs,
                 _ = ctx.ct.cancelled() => Err(WHO_IS_ASKING.into()),
+                () = client_gone => Err(WHO_IS_ASKING.into()),
                 () = tokio::time::sleep_until(deadline) => Err(WHO_IS_ASKING.into()),
             };
             match theirs {
-                Ok(Some(job)) => return Ok(self.follow(&job, &ctx, deadline).await),
+                Ok(Some(job)) => {
+                    self.jobs.found_as(own, &job);
+                    return Ok(self.follow(&job, &ctx, deadline).await);
+                }
                 Ok(None) => {}
                 // Not told that there is no such deploy, which nobody has
                 // established: a caller told so would upload and deploy
@@ -2898,10 +2922,17 @@ mod tests {
             let asked = asked(&args, attempt_of(&args).unwrap(), tools.has_uploads());
             (asked, Lands::of(&args).unwrap())
         };
-        if tools.jobs.get(&job_key(session, &asked)).is_none() && tools.jobs.knows_asked(&asked) {
-            let theirs = tools.begun_by_the_user_of(session, &asked, &lands).await.unwrap();
-            if let Some(theirs) = theirs {
+        let own = job_key(session, &asked);
+        if tools.jobs.get(&own).is_none() {
+            if let Some(theirs) = tools.jobs.found_before(&own) {
                 return theirs.view();
+            }
+            if tools.jobs.knows_asked(&asked) {
+                let theirs = tools.begun_by_the_user_of(session, &asked, &lands).await.unwrap();
+                if let Some(theirs) = theirs {
+                    tools.jobs.found_as(own, &theirs);
+                    return theirs.view();
+                }
             }
         }
         begun_and_run(tools, session, json).await
@@ -2990,6 +3021,14 @@ mod tests {
         // The same user under another session is answered with the deploy
         // they began: the principal they deploy as names it too.
         let theirs = deployed(&tools, "a-later-session", call(1)).await;
+        assert_eq!(ended(&theirs).0, output);
+        assert_eq!(tally.0.lock().unwrap().len(), 3, "nothing ran");
+        // Established once for that session: its next call waits on no
+        // identity, shown here by one that would no longer name the deploy.
+        let mut unasked = tools.clone();
+        unasked.signing_as =
+            Some(Arc::new(ic_agent::identity::BasicIdentity::from_raw_key(&[9; 32])));
+        let theirs = deployed(&unasked, "a-later-session", call(1)).await;
         assert_eq!(ended(&theirs).0, output);
         assert_eq!(tally.0.lock().unwrap().len(), 3, "nothing ran");
         // Found before anything is begun for the call: a server with no

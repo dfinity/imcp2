@@ -397,6 +397,10 @@ struct Inner {
     /// Each job's other key ([`Jobs::claim_alias`]), to the key it is kept
     /// under.
     aliases: Mutex<HashMap<JobKey, JobKey>>,
+    /// The key a caller asks under, to the key of the job that caller was
+    /// found to mean ([`Jobs::found_as`]). Taken after the two above, never
+    /// before them.
+    found: Mutex<HashMap<JobKey, JobKey>>,
     /// Where each job's record is written, when records are kept.
     dir: Option<PathBuf>,
     /// The lock on `dir` that makes this process its one owner, for as long
@@ -519,6 +523,7 @@ impl Jobs {
             inner: Arc::new(Inner {
                 jobs: Mutex::new(jobs),
                 aliases: Mutex::new(aliases),
+                found: Default::default(),
                 dir: Some(dir.to_path_buf()),
                 _owned: Some(owned),
                 retained: retained.into(),
@@ -538,6 +543,37 @@ impl Jobs {
 
     fn jobs(&self) -> MutexGuard<'_, HashMap<JobKey, Arc<Job>>> {
         self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn found(&self) -> MutexGuard<'_, HashMap<JobKey, JobKey>> {
+        self.inner.found.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Remember that what is asked for under `key` is `job`, a job kept
+    /// under another key: for a caller established to be the one who began
+    /// it (by [`Self::by_alias`]), so that their next call is not put
+    /// through establishing it again. Nothing of the job is kept twice, and
+    /// what is remembered goes when the job does. In memory alone: after a
+    /// restart the caller is established once more.
+    pub fn found_as(&self, key: JobKey, job: &Arc<Job>) {
+        let jobs = self.jobs();
+        // Only for a job still kept: one forgotten meanwhile has nothing
+        // left that would take this back.
+        if !jobs.get(&job.key).is_some_and(|held| Arc::ptr_eq(held, job)) {
+            return;
+        }
+        let mut found = self.found();
+        // Bounded as the jobs are. Past it nothing is lost but the shortcut.
+        if found.len() < MAX_JOBS || found.contains_key(&key) {
+            found.insert(key, job.key.clone());
+        }
+    }
+
+    /// The job that what is asked for under `key` was found to be
+    /// ([`Self::found_as`]), if it is still kept.
+    pub fn found_before(&self, key: &JobKey) -> Option<Arc<Job>> {
+        let of = self.found().get(key).cloned()?;
+        self.get(&of)
     }
 
     /// The job `key` names, if there is one.
@@ -768,7 +804,21 @@ impl Jobs {
     ///
     /// A result is written before it can be read here, as this node's own
     /// are: a call is answered with nothing a restart would not answer with.
+    ///
+    /// The taking-in is the server's own, on a task of its own: whoever asks
+    /// for it may be a call, and a call that is cancelled between a result's
+    /// place being taken and the result being shown would otherwise leave
+    /// there a job that never ends, which every later call would follow.
     pub async fn adopt(&self, results: Vec<serde_json::Value>) -> usize {
+        let jobs = self.clone();
+        let adopting = tokio::spawn(async move { jobs.adopt_all(results).await });
+        adopting.await.unwrap_or_else(|e| {
+            tracing::error!(%e, "taking in the results of another node's deploys failed");
+            0
+        })
+    }
+
+    async fn adopt_all(&self, results: Vec<serde_json::Value>) -> usize {
         // One hand-over at a time: the same results come from more than one
         // node, and by more than one way, and two takings-in of one would
         // write one file.
@@ -857,6 +907,7 @@ impl Jobs {
             return;
         }
         jobs.remove(&job.key);
+        self.found().retain(|_, of| of != &job.key);
         let bytes = job.bytes.swap(0, std::sync::atomic::Ordering::SeqCst);
         self.inner.retained.fetch_sub(bytes, std::sync::atomic::Ordering::SeqCst);
         if let Some(alias) = alias {
@@ -992,7 +1043,13 @@ fn write_record(dir: &Path, record: &Record) -> std::io::Result<()> {
         file.write_all(&bytes)?;
         file.sync_all()?;
     }
-    std::fs::rename(&partial, &path)
+    std::fs::rename(&partial, &path)?;
+    // The new name is the directory's to keep: until that is on disk too, a
+    // host that goes down can come back with the record under its old name,
+    // which the next start takes for a write that never finished.
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
 }
 
 fn make_private_dir(dir: &Path) -> std::io::Result<()> {
@@ -1461,6 +1518,63 @@ mod tests {
         assert!(!running.lost_contact());
         ours.interrupt("abc");
         assert!(running.lost_contact() && running.stop().is_cancelled());
+    }
+
+    // A taking-in is the server's own: the call it was asked for in may be
+    // cancelled at any wait, and a result whose place was taken and never
+    // filled would be a deploy that every later call follows and that never
+    // ends.
+    #[tokio::test]
+    async fn a_result_is_taken_in_whole_when_whoever_asked_is_gone() {
+        let (dir, theirs) = (tempfile::tempdir().unwrap(), Jobs::new());
+        let ended = begun(&theirs, key("s", "1"));
+        theirs.end(&ended, ran("failed")).await;
+        let ours = Jobs::kept_in(dir.path()).unwrap();
+        // Asked for, polled once, and dropped: as by a call that is cancelled
+        // while the record is being written.
+        tokio::select! {
+            biased;
+            _ = ours.adopt(theirs.results_of("abc")) => panic!("not written at its first step"),
+            () = std::future::ready(()) => {}
+        }
+        let taken_in = async {
+            loop {
+                if ours.get(ended.key()).is_some_and(|job| job.has_ended()) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), taken_in)
+            .await
+            .expect("the result was left with no end");
+        assert!(record_path(dir.path(), ended.key().as_str()).exists());
+    }
+
+    // A caller established once to be the one who began a deploy is served
+    // from that for as long as the deploy is kept, and no longer: nothing of
+    // it is kept under the caller's key, and a job that is gone is not found.
+    #[tokio::test]
+    async fn a_job_found_for_a_caller_is_found_again_until_it_is_forgotten() {
+        let jobs = Jobs::new();
+        let (first, later) = (key("s", "1"), key("t", "1"));
+        let job = begun(&jobs, first.clone());
+        assert!(jobs.found_before(&later).is_none());
+        jobs.found_as(later.clone(), &job);
+        assert!(jobs.found_before(&later).is_some_and(|found| Arc::ptr_eq(&found, &job)));
+        assert!(jobs.get(&later).is_none(), "no second job, and no second result");
+        assert_eq!(jobs.len(), 1);
+        jobs.end(&job, ran("deployed")).await;
+        assert!(jobs.found_before(&later).is_some_and(|found| found.has_ended()));
+        jobs.forget(&job);
+        assert!(jobs.found_before(&later).is_none());
+        // Nor is a job that is gone remembered for anybody.
+        jobs.found_as(key("u", "1"), &job);
+        assert!(jobs.found_before(&key("u", "1")).is_none());
+        // The job begun under the first key since is another deploy.
+        let again = begun(&jobs, first);
+        assert!(jobs.found_before(&later).is_none());
+        assert!(!Arc::ptr_eq(&again, &job));
     }
 
     // A record that cannot be read is set aside, not removed: it is the one

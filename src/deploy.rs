@@ -990,9 +990,17 @@ async fn deploy_at_holder(
     // costs a second set of canisters: a deploy this call began, or follows,
     // may be running on a node that could not be reached just now.
     let text = match (refusal, unreachable) {
+        // The call may be the one a running deploy was begun with, or one
+        // with other arguments that came while that deploy runs. Told only to
+        // call again, the second would later deploy from the mapping it
+        // carries, which names nothing the running deploy created.
         (Some(why), _) => format!(
-            "{why}. Nothing was begun by this call: call icp_deploy again with the same \
-             arguments when it says to. Do not upload again meanwhile."
+            "{why}. Nothing was begun by this call. If a deploy of this upload is running \
+             that was asked for with other arguments than these (another mapping or attempt), \
+             do not make this call again: call icp_deploy with that deploy's exact arguments \
+             to follow it to its end, write the mapping it returns into the project, and \
+             deploy again from that. Otherwise call icp_deploy again with the same arguments \
+             when it says to. Do not upload again meanwhile."
         ),
         (None, Some(why)) => format!(
             "{why}. If a deploy was begun with these arguments (this call follows one, or an \
