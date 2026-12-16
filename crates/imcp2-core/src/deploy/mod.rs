@@ -1801,11 +1801,14 @@ impl IcDeployTools {
                 output.elapsed_secs = job.view().elapsed.as_secs();
                 let how = Told::Ended(how_it_ended(Ok(status)));
                 let unfinished = matches!(status, Status::Failed | Status::Interrupted);
+                // A run that failed under the deploy says so itself, and
+                // says to deploy nothing more before the user has checked.
+                let gave_way = output.error.as_deref() == Some(GAVE_WAY);
                 if unfinished {
                     keep(&mut upload);
                     let passed = timed_out.load(std::sync::atomic::Ordering::SeqCst)
                         && status == Status::Interrupted
-                        && output.error.as_deref() != Some(GAVE_WAY);
+                        && !gave_way;
                     if passed {
                         output.error = Some(format!(
                             "the deploy passed the {} minutes a deploy is given on this server \
@@ -1822,7 +1825,10 @@ impl IcDeployTools {
                         (true, Some(_)) => Some(UPLOAD_NOT_KEPT_HERE.to_string()),
                         (_, about) => about.clone(),
                     };
-                    output.next = Some(deploy_again(job.attempt(), about.as_deref()));
+                    output.next = match gave_way {
+                        true => None,
+                        false => Some(deploy_again(job.attempt(), about.as_deref())),
+                    };
                 }
                 // In this order. The result is written, and can be read. Then
                 // the upload goes back to its store (or on to another node,
@@ -1900,9 +1906,14 @@ impl IcDeployTools {
     }
 }
 
-/// What a deploy whose run failed under it is said to have ended in.
+/// What a deploy whose run failed under it is said to have ended in. A call
+/// may have been in flight: what it did was recorded nowhere, so the result
+/// says what a cut-off deploy's says ([`jobs::CUT_OFF`]), in the words the
+/// skill tells an agent to stop at ("went unanswered").
 const GAVE_WAY: &str = "this server failed while it ran the deploy, which went no further; \
-    `canister_ids` holds every canister the deploy had recorded as created by then";
+    `canister_ids` holds every canister the deploy had recorded as created by then. A call that \
+    was in flight as it failed went unanswered, and may have created one more canister that \
+    nothing lists: tell the user so, and have them check before deploying again";
 
 /// The result of a deploy of `job` whose run failed under it (a panic):
 /// interrupted, with what it had recorded, its own id store read once more
@@ -3325,6 +3336,9 @@ mod tests {
         assert_eq!(output.status, "interrupted");
         assert_eq!(output.canister_ids.get("backend").map(String::as_str), Some("aaaaa-aa"));
         assert_eq!(output.error.as_deref(), Some(GAVE_WAY));
+        // In the words the skill tells an agent to stop at, and with no word
+        // of deploying again: a call in flight may have created a canister.
+        assert!(GAVE_WAY.contains("went unanswered") && GAVE_WAY.contains("before deploying"));
         assert!(output.next.is_none());
     }
 

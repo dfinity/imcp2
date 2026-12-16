@@ -839,10 +839,16 @@ impl Jobs {
         for result in results {
             let Ok(record) = serde_json::from_value::<Record>(result) else { continue };
             let ended = record.ended_at.is_some() && matches!(record.end, Some(JobEnd::Ran { .. }));
+            // One past its time is not taken in: it would be forgotten at
+            // the next look, and answers no call meanwhile.
+            let lapsed = record
+                .ended_at
+                .is_some_and(|at| now().saturating_sub(at) > JOB_RECORD_TTL.as_secs());
             // A key is a digest in hex: nothing else is taken for one, since
             // it names the record's file.
             let named = record.key.len() == 64 && record.key.bytes().all(|b| b.is_ascii_hexdigit());
-            if !ended || !named || self.jobs().contains_key(&JobKey(record.key.clone())) {
+            let known = self.jobs().contains_key(&JobKey(record.key.clone()));
+            if !ended || lapsed || !named || known {
                 continue;
             }
             // Its place is taken first, with nothing yet to read in it: a
@@ -874,11 +880,14 @@ impl Jobs {
                 tracing::warn!(%e, "a result taken in from another node is kept in memory alone");
             }
             drop(saving);
+            // Counted before it shows as ended: from then on it can be
+            // forgotten, which gives back what was counted for it, and what
+            // was counted after that would be given back by nothing.
+            self.retain(&job, bytes);
             {
                 let mut state = job.state();
                 (state.end, state.ended_at) = (end, ended_at);
             }
-            self.retain(&job, bytes);
             job.bump();
             adopted += 1;
         }
@@ -1534,6 +1543,27 @@ mod tests {
         assert!(!running.lost_contact());
         ours.interrupt("abc");
         assert!(running.lost_contact() && running.stop().is_cancelled());
+    }
+
+    // A result past its time is not taken in, and what is counted for one
+    // that is taken in is given back when it is forgotten.
+    #[tokio::test]
+    async fn a_result_taken_in_is_counted_once_and_given_back() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let theirs = Jobs::new();
+        let ended = begun(&theirs, key("s", "1"));
+        theirs.end(&ended, ran("failed")).await;
+        let results = theirs.results_of("abc");
+        let ours = Jobs::new();
+        let mut lapsed = results[0].clone();
+        lapsed["ended_at"] = (now() - JOB_RECORD_TTL.as_secs() - 60).into();
+        assert_eq!(ours.adopt(vec![lapsed]).await, 0, "past its time");
+        assert_eq!(ours.inner.retained.load(SeqCst), 0);
+        assert_eq!(ours.adopt(results).await, 1);
+        assert!(ours.inner.retained.load(SeqCst) > 0);
+        let job = ours.get(ended.key()).unwrap();
+        ours.forget(&job);
+        assert_eq!(ours.inner.retained.load(SeqCst), 0, "given back");
     }
 
     // A deploy found cut off says how long it had run by then, never less
