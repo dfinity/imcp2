@@ -577,8 +577,16 @@ inside the call: a call answers within `DeployConfig::answer_within` (25
 seconds by default, under the minute the hosted AI clients give a tool call),
 with the result if the deploy has ended and with status `in_progress` and the
 canisters created so far if not, and the same call made again follows the same
-deploy or reads its result again. So a call that timed out is safe to repeat,
-and never deploys twice.
+deploy or reads its result again. So a call that timed out is repeated, not
+started over: while a server that knows of the deploy answers, the same call
+begins no second one. That is weaker than idempotent, and the tool says so
+(`idempotent_hint` is false): a node that crashes mid-deploy hands nothing
+on, and the same call can then run the deploy again on another node
+(`docs/scoping-shared-deploys.md`, §7.9, lists what is and is not covered).
+In a fleet, upgrade every node to this version before agents rely on
+repeating a call: a node of the version before it runs a deploy the old way,
+for as long as its call, and knows nothing of the deploys of the others
+(§7.9, *Versions*).
 
 It signs as the Internet Identity account
 the user has made their default at the origin the deploy lands on —
@@ -701,7 +709,11 @@ What the hosted composition adds to the local one:
   ahead of it). At most 4096 jobs are remembered, 128 of one session's, and
   256 MiB of results in all; past any of these no deploy begins until a
   result lapses, since one given up
-  early would let the same call deploy again. A deploy's
+  early would let the same call deploy again. These bound the deploys a
+  node begins. The results it takes in from other nodes of a fleet are kept
+  beside them and are not refused for the count: a result turned away is a
+  deploy that could run twice. They are counted in the 256 MiB all the
+  same, so a node that has taken many in begins fewer deploys of its own. A deploy's
   working directory also stays under `{state_dir}/deploys`, cut down to the
   ids it recorded (`.icp/data/mappings/<environment>.ids.json`), for an
   operator to read.

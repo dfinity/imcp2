@@ -128,9 +128,9 @@ pub use server::WithDeploy;
 pub use uploads::{
     upload_key, Admitted, CopyView, HandBack, Held, HolderMessage, HolderState, NamedHolders,
     ReceiveError, Received, TakeError, TakenUpload, UploadEvents, Uploads,
-    DEFAULT_MAX_EXTRACTED_BYTES, DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_STORED_BUNDLES,
-    MAX_DEPLOYS_PER_UPLOAD, PENDING_COPY_TTL, TICKET_HEADER, TICKET_TTL, UPLOAD_IDLE, UPLOAD_TIME,
-    UPLOAD_TTL,
+    DEFAULT_MAX_EXTRACTED_BYTES, DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_STORED_BUNDLES, HANDED_BACK,
+    HANDED_BACK_BARE, MAX_DEPLOYS_PER_UPLOAD, PENDING_COPY_TTL, TICKET_HEADER, TICKET_TTL,
+    UPLOAD_IDLE, UPLOAD_TIME, UPLOAD_TTL,
 };
 
 /// The name of the deploy tool.
@@ -1195,8 +1195,8 @@ impl IcDeployTools {
     }
 
     #[tool(
-        description = "Deploy an ICP app to the Internet Computer. The steps: (1) bundle the project in the user's environment with `icp project bundle --output <file>.tar.gz`; (2) upload that bundle via icp_deploy_upload; (3) call this tool, and while it answers `in_progress` call it again with EXACTLY the same arguments; (4) save the `canister_ids` the final answer returns, unchanged, into `.icp/data/mappings/<environment>.ids.json` file of the project. Skipping step 4 makes the next deploy create a new set of canisters instead of upgrading these. The deploy runs on the server, not inside the call: each call answers within about half a minute, with the final result if the deploy has ended and otherwise with status `in_progress` and what has been created so far. A deploy is identified by its arguments, so REPEATING A CALL IS ALWAYS SAFE: the same call made again follows the same deploy or returns its result again, and never deploys twice. A call that timed out, was cancelled, lost its connection or errored without an answer did not stop the deploy and says nothing of how it went: make the same call again before anything else, and do not upload again or start over. The final statuses are `deployed`, `failed`, `interrupted` and `nothing_to_deploy`, each with the resulting canister-id mapping and a log of each phase; on failure or interruption the mapping still holds every canister that was created, so write it back then too. To deploy again after a failure, fix its cause and call again: the updated `canister_ids` make it a new deploy, and if no argument changes pass `attempt` one higher (5 at the most). An upload stays usable for five minutes after a deploy that did not succeed, for 5 deploys in all, so deploying again needs no new upload; a deploy that succeeds uses it up. This tool deploys either to a Cloud Engine or to the Internet Computer mainnet. To deploy to a Cloud Engine, pass the engine's subnet id as `subnet`. To deploy to the mainnet, either omit `subnet` (with an empty mapping the protocol picks an application subnet; with a mapping, new canisters join the subnet of the mapped canister whose name sorts first, which is why omitting it does not move an app off an engine it is wholly on) or specify an ID of the subnet the user wants. If a mainnet deploy fails with NOT ENOUGH CYCLES, the error says what the funds needed are estimated at ($4 per canister still to be created, $5 at the least) and gives a CyclePay link, for the principal to fund and for that amount — above $100 the link preselects $100, the most CyclePay takes by card without a sign-in, and the error says so — where the user can buy cycles by card: relay both to the user as given and do not deploy again until they say they have paid. On a deploy that reached a Cloud Engine's operator that error should not appear, because the engine funds the canisters rather than the user: seeing it on a deploy meant for one almost always means `subnet` was missing or wrong and the deploy is about to create billed canisters on a public subnet, so check `subnet` before relaying the link. The resource `skill://deploy-with-mcp` has the full guide.",
-        annotations(title = "Deploy a project bundle", read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = true),
+        description = "Deploy an ICP app to the Internet Computer. The steps: (1) bundle the project in the user's environment with `icp project bundle --output <file>.tar.gz`; (2) upload that bundle via icp_deploy_upload; (3) call this tool, and while it answers `in_progress` call it again with EXACTLY the same arguments; (4) save the `canister_ids` the final answer returns, unchanged, into `.icp/data/mappings/<environment>.ids.json` file of the project. Skipping step 4 makes the next deploy create a new set of canisters instead of upgrading these. The deploy runs on the server, not inside the call: each call answers within about half a minute, with the final result if the deploy has ended and otherwise with status `in_progress` and what has been created so far. A deploy is identified by its arguments: the same call made again follows the same deploy or returns its result again, for as long as the server knows of that deploy (a day), and begins no second one. A call that timed out, was cancelled, lost its connection or errored without an answer did not stop the deploy and says nothing of how it went: make the same call again before anything else, and do not upload again or start over. This is not a guarantee against every failure: a server that crashed while it deployed may no longer answer for that deploy, and the same call may then run it again. Keep the `canister_ids` of every answer, `in_progress` ones included: if a later answer to the same call lists fewer of them, or a smaller `elapsed_secs`, the first run created canisters this answer does not list, so tell the user before deploying again. The final statuses are `deployed`, `failed`, `interrupted` and `nothing_to_deploy`, each with the resulting canister-id mapping and a log of each phase; on failure or interruption the mapping still holds every canister that was created, so write it back then too. To deploy again after a failure, fix its cause and call again: the updated `canister_ids` make it a new deploy, and if no argument changes pass `attempt` one higher (5 at the most). An upload stays usable for five minutes after a deploy that did not succeed, for 5 deploys in all, so deploying again needs no new upload; a deploy that succeeds uses it up. This tool deploys either to a Cloud Engine or to the Internet Computer mainnet. To deploy to a Cloud Engine, pass the engine's subnet id as `subnet`. To deploy to the mainnet, either omit `subnet` (with an empty mapping the protocol picks an application subnet; with a mapping, new canisters join the subnet of the mapped canister whose name sorts first, which is why omitting it does not move an app off an engine it is wholly on) or specify an ID of the subnet the user wants. If a mainnet deploy fails with NOT ENOUGH CYCLES, the error says what the funds needed are estimated at ($4 per canister still to be created, $5 at the least) and gives a CyclePay link, for the principal to fund and for that amount — above $100 the link preselects $100, the most CyclePay takes by card without a sign-in, and the error says so — where the user can buy cycles by card: relay both to the user as given and do not deploy again until they say they have paid. On a deploy that reached a Cloud Engine's operator that error should not appear, because the engine funds the canisters rather than the user: seeing it on a deploy meant for one almost always means `subnet` was missing or wrong and the deploy is about to create billed canisters on a public subnet, so check `subnet` before relaying the link. The resource `skill://deploy-with-mcp` has the full guide.",
+        annotations(title = "Deploy a project bundle", read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = true),
         output_schema = schema_for_output::<DeployBundleOutput>(),
     )]
     async fn icp_deploy(
@@ -1733,7 +1733,7 @@ impl IcDeployTools {
             })
         };
         let (dir, mut placed) = tokio::sync::watch::channel(None::<Utf8PathBuf>);
-        let (noted, dir_noted) = tokio::sync::watch::channel(false);
+        let (noted, dir_noted) = tokio::sync::watch::channel(None);
         let placing = {
             let (job, jobs) = (job.clone(), self.jobs.clone());
             tokio::spawn(async move {
@@ -1741,11 +1741,11 @@ impl IcDeployTools {
                     let dir = placed.borrow_and_update().clone();
                     if let Some(dir) = dir {
                         job.set_workdir(dir.as_str());
-                        checkpoint(job.clone(), jobs.clone()).await;
-                        // The run waits for this before its first step: a
-                        // canister created sooner would be recorded under a
+                        // The run waits for this before its first step, and
+                        // takes none if the record was not written: a
+                        // canister created then would be recorded under a
                         // directory a restart does not know of.
-                        noted.send_replace(true);
+                        noted.send_replace(Some(jobs.save(&job).await));
                     }
                 }
             })
@@ -1784,10 +1784,11 @@ impl IcDeployTools {
             Err(refused) => {
                 tracing::warn!("deploy refused: {refused}");
                 let how = how_it_ended(Err(&refused));
-                // A stop is the server's doing, not the call's: its refusal
-                // says to call again, and the upload is left for that call
-                // (or handed on, by a store that stops).
-                let why = match refused.was_interrupted() {
+                // A stop is the server's doing, not the call's, and so is a
+                // step of its own that failed: the refusal says to call
+                // again, and the upload is left for that call (or handed on,
+                // by a store that stops).
+                let why = match refused.was_interrupted() || refused.is_server_fault() {
                     true => {
                         keep(&mut upload);
                         refused.0

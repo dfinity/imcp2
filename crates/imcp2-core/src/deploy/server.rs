@@ -100,8 +100,8 @@ impl<H: ServerHandler> WithDeploy<H> {
              {bundle} It needs an \"Actions & \
              questions\" session. The deploy runs on the server, and a call answers within \
              about half a minute: while it answers `in_progress`, call it again with exactly \
-             the same arguments, which follows the same deploy and never starts a second \
-             one. Do the same after a call that timed out or was cut off: it did not stop \
+             the same arguments, which follows the same deploy instead of starting a \
+             second one. Do the same after a call that timed out or was cut off: it did not stop \
              the deploy. The final answer returns `canister_ids`, the app's development \
              metadata: write it \
              unchanged to the project's `.icp/data/mappings/<environment>.ids.json` and pass \

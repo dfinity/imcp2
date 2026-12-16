@@ -171,10 +171,11 @@ token, else as a server log message), and then answers: with the result if
 the deploy has ended, and with the status `in_progress` and the canisters
 created so far if it has not. The agent then makes the same call again. A
 call is the same deploy as long as its arguments are the same, so repeating
-one never deploys twice: it follows the deploy that is running, or returns
-the result of the one that ended (kept for a day). That is also what a call
-that timed out in the client, was cancelled, or lost its connection calls
-for; none of those stops the deploy.
+one follows the deploy that is running, or returns the result of the one
+that ended (kept for a day), and begins no second one. That is also what a
+call that timed out in the client, was cancelled, or lost its connection
+calls for; none of those stops the deploy. It holds within one running
+server: see below for two MCP clients at once.
 
 The final answer has the status (`deployed`, `failed`, `interrupted`,
 `nothing_to_deploy`), the resulting canister-id mapping (pass it back next
@@ -233,9 +234,11 @@ also kept under `deploys/jobs/`, which is what a repeated call is answered
 from, after a restart of the server and a new sign-in too, as long as you
 sign in to the same Internet Identity account (a deploy the server was
 stopped in answers `interrupted`, with the canisters it had recorded). One
-running server keeps those records at a time: a second one started
-meanwhile, by another MCP client, remembers its own deploys only until it
-ends. The directory is
+running server keeps those records at a time. Each MCP client starts a
+server of its own, so with two clients open the second server remembers its
+own deploys only until it ends, and the two know nothing of each other's:
+the same deploy asked for in both runs twice. Follow a deploy to its end in
+the client that began it. The directory is
 a second record for you to read, and can be deleted once the project's
 mapping has the ids. Nothing is written to the project the
 bundle came from.

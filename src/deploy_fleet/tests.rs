@@ -2451,3 +2451,163 @@ async fn the_peers_down_are_probed_at_once() {
         .sum();
     assert!(failed >= (NODES - 1) as u64, "{failed} probes failed:\n{text}");
 }
+
+// ---- A person's review ------------------------------------------------------
+
+impl Fleets {
+    /// A deploy of `upload_id` that ran at `session`'s home, created a
+    /// canister, failed, and left the upload waiting there for another: its
+    /// result as the home recorded it, and the upload taken and kept, which
+    /// is what tells the other holders.
+    async fn failed_at_home(&self, session: &Session, upload_id: &str) {
+        let home = &self.d.nodes[self.ranking(session)[0]].server;
+        let arguments = json!({ "bundle_upload": upload_id, "environment": "ic" });
+        let named = home.deploy_tools(home.deploys()).names(&session.sid, &arguments).unwrap();
+        let now =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let output = json!({
+            "status": "failed", "environment": "ic", "network": "ic",
+            "canisters": ["backend", "frontend"],
+            "created": [{ "name": "backend", "canister_id": "aaaaa-aa" }],
+            "canister_ids": { "backend": "aaaaa-aa" },
+            "error": "installing the frontend failed", "log": ["  create backend: ok"],
+            "attempt": 1, "elapsed_secs": 3,
+        });
+        let record = json!({
+            "key": named, "bundle": upload_key(upload_id), "environment": "ic", "attempt": 1,
+            "began_at": now - 3, "ended_at": now,
+            "given": {}, "ids": { "backend": "aaaaa-aa" }, "log": ["  create backend: ok"],
+            "end": { "Ran": { "output": output, "is_error": true } },
+        });
+        assert_eq!(home.deploys().jobs().adopt(vec![record]).await, 1);
+        let store = home.deploys().fleet().unwrap().store().unwrap();
+        let hand_back = imcp2_core::deploy::HandBack::default();
+        let mut taken = store.take_for(upload_id, &session.sid, hand_back).await.unwrap();
+        taken.keep();
+        drop(taken);
+    }
+
+    /// The results of the deploys of the upload `key` that node `i` knows.
+    fn results_on(&self, i: usize, key: &str) -> usize {
+        self.d.nodes[i].server.deploys().jobs().results_of(key).len()
+    }
+
+    /// Wait until node `i` knows `count` results of the upload `key`.
+    async fn until_results(&self, i: usize, key: &str, count: usize, what: &str) {
+        let started = std::time::Instant::now();
+        while self.results_on(i, key) != count {
+            assert!(started.elapsed() < Duration::from_secs(20), "{what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+// A deploy that ended and left its upload waiting at the home says so to the
+// copies, with its result and how many deploys the upload has had: the home
+// may be unreachable by the time the same call is made again, and a copy
+// that knew nothing of the deploy would run it once the fence let it, from a
+// mapping that names nothing the first run created.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deploy_that_leaves_its_upload_tells_the_copies_what_it_came_to() {
+    let f = Fleets::new("3").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let upload_id = f.uploaded(rank[3], &session).await;
+    let key = upload_key(&upload_id).to_string();
+    f.until_held(&held_by(&rank[..3]), "the home and two copies hold it").await;
+
+    f.failed_at_home(&session, &upload_id).await;
+    assert_eq!(f.state_on(rank[0], &key), HolderState::Held, "it waits at the home again");
+    for copy in &rank[1..3] {
+        f.until_results(*copy, &key, 1, "the copy has the result").await;
+        let store = f.d.nodes[*copy].server.deploys().fleet().unwrap().store().unwrap();
+        assert_eq!(store.deploys_of(&key), 1, "and how many deploys the upload has had");
+    }
+
+    // The home is gone, with nothing more said. The same call, through a
+    // node that holds nothing, is answered by the first copy with the home's
+    // result, fence or no fence, and nothing runs anywhere.
+    f.cut_off(rank[0]).await;
+    let answer = f.deploy(rank[3], &session, &upload_id).await;
+    assert!(answer.contains("FAILED") || answer.contains("failed"), "{answer}");
+    assert!(answer.contains("aaaaa-aa"), "{answer}");
+    assert_eq!(f.running(), [0; NODES], "nothing ran");
+}
+
+/// A node from before results were handed on, as its peers find it: it
+/// refuses what it is told of an upload in a word it does not know.
+async fn as_an_older_node(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let told = request.method() == axum::http::Method::POST
+        && request.uri().path().starts_with("/peer/v1/replicas/")
+        && request.uri().path().ends_with("/state");
+    if !told {
+        return next.run(request).await;
+    }
+    let (parts, body) = request.into_parts();
+    let bytes = axum::body::to_bytes(body, 16 * 1024 * 1024).await.unwrap();
+    let said: Value = serde_json::from_slice(&bytes).unwrap();
+    if !["taken", "done", "handed_back"].contains(&said["state"].as_str().unwrap_or_default()) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    next.run(axum::extract::Request::from_parts(parts, Body::from(bytes))).await
+}
+
+// A node from before results were handed on would take a hand-back, drop the
+// results that came with it, and deploy its copy again. It is not asked to:
+// the hand-back goes under a word it does not know, and when it refuses that
+// it is told `done`, which has it drop its copy. A node of this version
+// takes the hand-back and the results.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_cannot_take_results_is_told_to_drop_its_copy() {
+    let mut f = Fleets::new("3").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let upload_id = f.uploaded(rank[3], &session).await;
+    let key = upload_key(&upload_id).to_string();
+    f.until_held(&held_by(&rank[..3]), "the home and two copies hold it").await;
+    f.serve_through(rank[1], as_an_older_node).await;
+
+    // A deploy that left the upload: the older node's copy goes, the other's
+    // stays, with the result.
+    f.failed_at_home(&session, &upload_id).await;
+    f.until_results(rank[2], &key, 1, "the copy of this version has the result").await;
+    f.until_held(&held_by(&[rank[0], rank[2]]), "the older node dropped its copy").await;
+
+    // And a hand-back: the same, for an upload that waited, of a session
+    // that has the older node as a copy.
+    let older = rank[1];
+    let mut found = None;
+    for _ in 0..64 {
+        let session = f.d.sign_in(1, 1, 1).await;
+        let ranked = f.ranking(&session);
+        if ranked[1..3].contains(&older) {
+            found = Some((session, ranked));
+            break;
+        }
+    }
+    let (second, ranked) = found.expect("a session with the older node as a copy");
+    let waiting = f.uploaded(ranked[3], &second).await;
+    let waiting_key = upload_key(&waiting).to_string();
+    let other = ranked[1..3].iter().copied().find(|i| *i != older).unwrap();
+    f.until_state(older, &waiting_key, HolderState::Held, "the older node holds a copy").await;
+    f.until_state(other, &waiting_key, HolderState::Held, "and so does the other").await;
+    f.d.nodes[ranked[0]].server.deploys().stop();
+    f.fleets[ranked[0]].flush(Duration::from_secs(5)).await;
+    f.until_state(older, &waiting_key, HolderState::Done, "the older node dropped its copy").await;
+    assert_eq!(f.state_on(other, &waiting_key), HolderState::Held, "this version keeps its copy");
+}
+
+// The word for a hand-back is not the one a node from before results were
+// handed on knows, and that node's word is still read.
+#[test]
+fn a_hand_back_is_said_in_a_word_older_nodes_do_not_know() {
+    use imcp2_core::deploy::{HANDED_BACK, HANDED_BACK_BARE};
+    assert_eq!(HolderState::HandedBack.label(), HANDED_BACK);
+    assert_ne!(HANDED_BACK, HANDED_BACK_BARE);
+    assert_eq!(HolderState::from_label(HANDED_BACK), Some(HolderState::HandedBack));
+    assert_eq!(HolderState::from_label(HANDED_BACK_BARE), Some(HolderState::HandedBack));
+    assert_eq!(HANDED_BACK_BARE, "handed_back", "what the version before this one says");
+}

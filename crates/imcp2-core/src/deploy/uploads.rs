@@ -340,6 +340,18 @@ pub enum HolderState {
     Unknown,
 }
 
+/// What a hand-back is called between nodes that hand on, with an upload,
+/// the results of its deploys and how many there were. Not the name a node
+/// from before results were handed on knows ([`HANDED_BACK_BARE`]), on
+/// purpose: such a node would take the hand-back, drop what came with it,
+/// and deploy its copy again from a mapping that names nothing the first
+/// run created. A name it does not know it refuses, and deploys nothing.
+pub const HANDED_BACK: &str = "handed_back_with_results";
+
+/// A hand-back as a node from before results were handed on says it: still
+/// read, since that node has no results to send.
+pub const HANDED_BACK_BARE: &str = "handed_back";
+
 impl HolderState {
     /// The state's name on the wire.
     pub fn label(self) -> &'static str {
@@ -349,13 +361,16 @@ impl HolderState {
             Self::Running => "running",
             Self::RunningElsewhere => "running_elsewhere",
             Self::Done => "done",
-            Self::HandedBack => "handed_back",
+            Self::HandedBack => HANDED_BACK,
             Self::Unknown => "unknown",
         }
     }
 
     /// The state a [`Self::label`] names.
     pub fn from_label(label: &str) -> Option<Self> {
+        if label == HANDED_BACK_BARE {
+            return Some(Self::HandedBack);
+        }
         [
             Self::Pending,
             Self::Held,
@@ -408,7 +423,8 @@ pub trait UploadEvents: Send + Sync {
     fn ended(&self, key: &str, holders: &[String], by_stop: bool);
     /// The deploy of `key` ended and left the upload as it was, waiting here
     /// again for the session's next deploy of it ([`TakenUpload::keep`]):
-    /// the other holders are told nothing, and are no longer told it runs.
+    /// the other holders are no longer told it runs, and are told what its
+    /// deploys here came to.
     fn kept(&self, key: &str, holders: &[String]);
     /// The upload `key`, held by `holders` and waiting here, is handed back:
     /// this store is stopping, and the last deploy of its session that ran
@@ -608,8 +624,13 @@ impl Drop for TakenUpload {
             let mut state = self.store.state();
             // Handed back by a stop, unless this was the last deploy it gets:
             // an upload that has had them all is used up wherever it ends.
-            let by_stop =
-                (self.hand_back.asked() || self.store.stopping.is_cancelled()) && !self.is_last();
+            // And only one its deploy left for another: a deploy that
+            // succeeded as the server stopped used the upload up like any
+            // other, and so did one refused for what it asked. Handed on, it
+            // would be there for a call with other arguments to deploy again.
+            let by_stop = self.keep
+                && (self.hand_back.asked() || self.store.stopping.is_cancelled())
+                && !self.is_last();
             // Left for another deploy: asked for, not the last one it gets,
             // not a stop's to hand back, and still the session's bundle (a
             // newer upload of the session, arrived or arriving, replaces it
@@ -2089,10 +2110,12 @@ pub(crate) mod tests {
         assert_eq!(uploads.set_holders(&waiting, holders()), NamedHolders::Waiting);
         let running = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
         assert_eq!(uploads.set_holders(&running, holders()), NamedHolders::Waiting);
-        let taken = uploads.take(&running, "s").await.unwrap();
+        let mut taken = uploads.take(&running, "s").await.unwrap();
         uploads.stop();
         assert_eq!(uploads.hand_back_waiting(), vec![(waiting.clone(), holders())]);
         assert_eq!(uploads.state_of(&waiting), HolderState::HandedBack);
+        // Its deploy was cut short by the stop, and left it for another.
+        taken.keep();
         drop(taken);
         assert_eq!(uploads.state_of(&running), HolderState::HandedBack);
         assert_eq!(
@@ -2126,7 +2149,8 @@ pub(crate) mod tests {
 
         assert_eq!(uploads.set_holders(&second, holders()), NamedHolders::Waiting);
         let call = HandBack::default();
-        let taken = uploads.take_for(&format!("a.b.c.{second}"), "s", call.clone()).await.unwrap();
+        let mut taken =
+            uploads.take_for(&format!("a.b.c.{second}"), "s", call.clone()).await.unwrap();
         // A retry of the same upload, refused while this deploy runs, and
         // stopped by its relay: its word is its own.
         let retry = HandBack::default();
@@ -2135,6 +2159,7 @@ pub(crate) mod tests {
         drop(retry);
         call.ask();
         drop(call);
+        taken.keep();
         drop(taken);
         assert_eq!(uploads.state_of(&second), HolderState::HandedBack);
 
@@ -2143,8 +2168,19 @@ pub(crate) mod tests {
         assert_eq!(uploads.set_holders(&third, holders()), NamedHolders::Waiting);
         let call = HandBack::default();
         call.ask();
-        drop(uploads.take_for(&third, "s", call).await.unwrap());
+        let mut taken = uploads.take_for(&third, "s", call).await.unwrap();
+        taken.keep();
+        drop(taken);
         assert_eq!(uploads.state_of(&third), HolderState::HandedBack);
+
+        // One its deploy did not leave is used up, asked or not: the deploy
+        // succeeded, or was refused for what it asked.
+        let used = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
+        assert_eq!(uploads.set_holders(&used, holders()), NamedHolders::Waiting);
+        let call = HandBack::default();
+        call.ask();
+        drop(uploads.take_for(&used, "s", call).await.unwrap());
+        assert_eq!(uploads.state_of(&used), HolderState::Done);
 
         // A refused retry's word, asked while another deploy runs, leaves
         // that deploy's end as it is: used up.
@@ -2422,8 +2458,9 @@ pub(crate) mod tests {
             taken.keep();
         }
         assert_eq!(home.deploys_of(&id), 3, "of one that waits");
-        let taken = home.take(&id, "s").await.unwrap();
+        let mut taken = home.take(&id, "s").await.unwrap();
         home.stop();
+        taken.keep();
         drop(taken);
         assert_eq!(home.state_of(&id), HolderState::HandedBack);
         assert_eq!(home.deploys_of(&id), 4, "of one handed back");

@@ -470,8 +470,8 @@ The node that takes an upload for a deploy tells the other holders
 |---|---|---|
 | `taken`, with the session | the deploy starts, and every 20 s while it runs | keep the copy, pinned: it lapses `UPLOAD_TTL` (5 min) after the last `taken`, not after the upload. Whether they hold a copy or not, they start no other deploy of the session meanwhile (§7.4) |
 | `done`, with the results of the upload's deploys there (§7.9) | the upload is used up: its deploy succeeded, was refused before it ran, or was its fifth; or a newer upload of the session replaced it | take in the results, and remove the copy |
-| (nothing) | a deploy ran and ended failed or interrupted, other than by the node stopping: the upload waits at that node again, for another deploy (§7.9) | are no longer sent `taken`. Their copies stay pinned to that node, which answers `held`, and lapse `UPLOAD_TTL` after the last `taken`, about when the upload does there |
-| `handed back`, with the results of the upload's deploys there (§7.9) and how many deploys have taken it | the node is stopping: at once for each upload waiting there (one whose session still has a deploy running there once that deploy has ended, see *One deploy per session* in §7.4), and for each deploy its stop interrupted once that deploy has ended | take in the results, and may deploy the copy (§7.4), for `UPLOAD_TTL` |
+| `kept`, with the results of the upload's deploys there (§7.9) and how many deploys have taken it | a deploy ran and ended failed or interrupted, other than by the node stopping: the upload waits at that node again, for another deploy (§7.9) | take in the results and the count, and are no longer sent `taken`. Their copies stay pinned to that node, which answers `held`, and lapse `UPLOAD_TTL` after the last `taken`, about when the upload does there |
+| `handed back` (on the wire `handed_back_with_results`, see *Versions* in §7.9), with the results of the upload's deploys there (§7.9) and how many deploys have taken it | the node is stopping: at once for each upload waiting there (one whose session still has a deploy running there once that deploy has ended, see *One deploy per session* in §7.4), and for each deploy its stop interrupted once that deploy has ended | take in the results, and may deploy the copy (§7.4), for `UPLOAD_TTL` |
 
 Every node of a fleet remembers each upload it took or a newer one replaced, running or done, for
 as long as a copy of it may live, an upload whose id names no copy included: a copy whose commit went unconfirmed still
@@ -683,7 +683,7 @@ What that changes in this design:
   tool settles with the caller's identity. Such a call begins nothing either way, an upload
   being its session's alone.
 - **A relay's stop** ends the calls it relays and leaves their deploys running (§6).
-- **Results travel with the upload.** A `done` and a `handed back` carry the results of the
+- **Results travel with the upload.** A `done`, a `kept` and a `handed back` carry the results of the
   upload's deploys on the node that sends them (`Jobs::results_of`: each with the end of its
   log alone, the newest first, and 6 MiB of them at the most, a mapping going whole or not at
   all), and a holder takes them in before it acts on the message (`Jobs::adopt`). A node asked for an upload's state answers with them too, since a
@@ -691,9 +691,25 @@ What that changes in this design:
   by any holder when its node cannot be reached, and a copy handed an upload does not run
   again a deploy whose result it has. A record carries the job's key, the upload's key, the
   mapping and the log: nothing of the session but the digest.
+- **Results go as soon as a deploy ends**, not only when the upload is used up or handed back:
+  a deploy that ends and leaves its upload says `kept`. A node that ends a deploy and then
+  cannot be reached is, after the fence, a node whose copies are deployed, and a holder that
+  did not have the result would run the same deploy again.
 - **Records on disk.** Each node writes its jobs under `{state_dir}/deploys/jobs`, and reads
   them as it starts: the start that removes leftover uploads keeps the results. A deploy the
   process was stopped in is read back as `interrupted`, with the canisters it had recorded.
+  A deploy takes no step before its working directory is in its record, and none at all if
+  that could not be written: the ids it creates are recorded under that directory.
+- **Versions.** A node from before results were handed on reads a `handed back`, drops the
+  results and the count that came with it, and deploys its copy. So a hand-back is no longer
+  said in the word that node knows (`handed_back`), in what is pushed or in what is answered
+  when a holder asks: it is `handed_back_with_results`, and so is `kept` a new word. An older
+  node refuses both (400), and is then told `done`, which has it drop its copy; asked, it
+  cannot read the state and deploys nothing. A node of this version still reads `handed_back`
+  from an older one, which has no results to send. What a mixed fleet cannot do is make an
+  older node answer for a deploy, or keep it from running one a client asks it for the old
+  way: **roll every node to this version before agents are told that a call can be repeated**
+  (the tool's description says so from the first node that has it).
 - **The fence** counts on the node that runs a deploy ending it when it is cut off (§7.4).
 
 What it leaves:
@@ -710,6 +726,8 @@ What it leaves:
   would: the node that is back gives way while the copy's `taken` names the upload, takes the
   copy's result over its own when it is handed on, and the result that stands lists the
   canisters of the run it replaced.
+- A fleet with nodes of the version before this one is the old fleet for any call that reaches
+  one of them (*Versions* above): an upgrade is finished before repeated calls are relied on.
 - Results reach holders only. With `IMCP2_DEPLOY_UPLOAD_COPIES=1`, or for an upload that got
   no copy, a call for a deploy whose node is down is told to call again in a minute, and not
   to upload again.

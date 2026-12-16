@@ -20,10 +20,14 @@ it, bundle it, and keep its canister ids.
 
 The deploy runs on the server, not inside your call. A call answers within
 about half a minute: with the final result if the deploy has ended by then,
-and otherwise with status `in_progress`. **The same call made again never
-deploys twice**: it follows the deploy already running, or returns its
-result again. That is how a deploy longer than one call is followed to its
-end, and what to do after any call that timed out or was cut off.
+and otherwise with status `in_progress`. **The same call made again follows
+the deploy already running, or returns its result again**, for as long as
+the server knows of that deploy (a day); it does not begin a second one.
+That is how a deploy longer than one call is followed to its end, and what
+to do after any call that timed out or was cut off. It is the safest thing
+to do, not a guarantee: see "A server that lost track of a deploy" under the
+pitfalls for the one case where the same call can run a deploy again, and
+how to tell.
 
 A deploy is three steps, in order:
 
@@ -675,3 +679,19 @@ deploy itself does.
     effect only for the canisters a deploy creates. Adding it to a deploy whose
     canisters are all in `canister_ids` changes nothing, and reports
     `deployed`. See "Deploying to a Cloud Engine" for what to do instead.
+13. **A server that lost track of a deploy.** Making the same call again is
+    the right thing after any call that did not answer, but it is not a
+    guarantee. A server that crashed while it deployed (not one that was
+    stopped or restarted in the ordinary way, which records what it did) may
+    no longer answer for that deploy, and the same call can then run it
+    again from the mapping you passed. So remember the `canister_ids` of
+    every answer, `in_progress` ones included, though you write only a final
+    answer's to the project. If a later answer to the same call lists fewer
+    ids than an earlier one did, names other ids for the same canisters, or
+    has a smaller `elapsed_secs`, a second run began: the canisters the
+    first run created exist and are funded, and this answer does not list
+    them. Follow the run to its end, then tell the user both sets of ids and
+    let them decide what to keep before anything is deployed again. The same
+    holds on the local server when two MCP clients are open at once: each
+    starts a server of its own, and one does not know of the other's
+    deploys.

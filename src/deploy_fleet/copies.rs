@@ -31,7 +31,7 @@ use futures_util::future::join_all;
 use futures_util::{StreamExt, TryStreamExt};
 use imcp2_core::deploy::{
     upload_key, HolderMessage, HolderState, NamedHolders, ReceiveError, Received, UploadEvents,
-    Uploads, UPLOAD_TTL,
+    Uploads, HANDED_BACK, HANDED_BACK_BARE, UPLOAD_TTL,
 };
 use serde::{Deserialize, Serialize};
 use sha2_010::{Digest as _, Sha256};
@@ -81,6 +81,15 @@ struct Commit {
 /// inside this, where the default limit on a JSON body (2 MiB) is not sure
 /// to be, and a word refused for its size would never be taken.
 const STATE_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// What a holder says when a deploy of an upload ended there and left the
+/// upload waiting there again: with the results of its deploys and how many
+/// there were, as a hand-back has them. A word of its own, and not one a
+/// node from before it knows: see [`Fleet::tell_as`].
+const KEPT: &str = "kept";
+
+/// What makes a request, each time it is sent.
+type Requests = Box<dyn Fn() -> axum::http::Request<Body> + Send>;
 
 /// What a holder tells, or answers, of an upload.
 #[derive(Serialize, Deserialize)]
@@ -209,9 +218,9 @@ impl UploadEvents for Events {
         }
     }
 
-    fn kept(&self, key: &str, _holders: &[String]) {
+    fn kept(&self, key: &str, holders: &[String]) {
         if let Some(fleet) = self.0.upgrade() {
-            fleet.on_kept(key);
+            fleet.on_kept(key, holders);
         }
     }
 
@@ -943,15 +952,23 @@ impl Fleet {
 
     /// The deploy of `key` ended and left the upload waiting here again
     /// ([`imcp2_core::deploy::TakenUpload::keep`]): the other holders are no
-    /// longer told it runs, and nothing else. Their copies stay pinned to
-    /// this node, which answers `held` when they ask, and lapse
-    /// [`UPLOAD_TTL`] after the last `taken`, about when the upload does
-    /// here.
-    fn on_kept(&self, key: &str) {
+    /// longer told it runs, and are told what its deploys here came to and
+    /// how many there were ([`KEPT`]). Their copies stay pinned to this
+    /// node, which answers `held` when they ask, and lapse [`UPLOAD_TTL`]
+    /// after the last `taken`, about when the upload does here.
+    ///
+    /// The results go now, not only with a `done` or a hand-back that may
+    /// never be said: a node that ends a deploy and then cannot be reached
+    /// is, after the fence, a node whose copies are deployed. A holder with
+    /// the result answers the same call with it; one without would run the
+    /// deploy again, from a mapping that names nothing the first run
+    /// created.
+    fn on_kept(self: &Arc<Self>, key: &str, holders: &[String]) {
         if let Some(refreshing) = lock(&self.refreshing).remove(key) {
             refreshing.cancel();
         }
         lock(&self.watched).remove(key);
+        self.tell_as(key, holders, KEPT);
     }
 
     /// `holder` handed the upload `key` back: it deploys it no more, so a
@@ -998,22 +1015,41 @@ impl Fleet {
         let label = match message {
             HolderMessage::Taken => "taken",
             HolderMessage::Done => "done",
-            HolderMessage::HandedBack => "handed_back",
+            HolderMessage::HandedBack => HANDED_BACK,
         };
+        self.tell_as(key, holders, label);
+    }
+
+    /// [`Self::tell`], by the word that is said.
+    ///
+    /// A hand-back and a [`KEPT`] go under words a node from before results
+    /// were handed on does not know, and refuses. Such a node is then told
+    /// `done`, the word it does know that has it drop its copy: it could
+    /// take neither the results nor the count, and a copy it kept it would
+    /// deploy without them.
+    fn tell_as(self: &Arc<Self>, key: &str, holders: &[String], label: &'static str) {
         for holder in holders.iter().filter(|h| *h != self.own()) {
             let path = replica_path(key, "/state");
             let (fleet, key) = (Arc::downgrade(self), upload_key(key).to_string());
-            self.deliver(holder, label != "taken", move || {
+            let say = move |label: &'static str| {
                 let mut said = Said::state(label);
                 if let (true, Some(fleet)) = (label != "taken", fleet.upgrade()) {
                     let jobs = fleet.jobs.get();
                     said.results = jobs.map(|jobs| jobs.results_of(&key)).unwrap_or_default();
-                    if label == "handed_back" {
+                    if label == HANDED_BACK || label == KEPT {
                         said.deploys = fleet.store().map_or(0, |store| store.deploys_of(&key));
                     }
                 }
                 json_request(Method::POST, &path, &said)
-            });
+            };
+            let unknown: Option<Requests> = match label == HANDED_BACK || label == KEPT {
+                true => {
+                    let say = say.clone();
+                    Some(Box::new(move || say("done")))
+                }
+                false => None,
+            };
+            self.deliver(holder, label != "taken", move || say(label), unknown);
         }
     }
 
@@ -1024,32 +1060,52 @@ impl Fleet {
     fn withdraw(self: &Arc<Self>, key: &str, targets: &[String]) {
         for target in targets {
             let path = replica_path(key, "");
-            self.deliver(target, true, move || {
+            let withdrawal = move || {
                 axum::http::Request::delete(path.as_str()).body(Body::empty()).expect("a request")
-            });
+            };
+            self.deliver(target, true, withdrawal, None);
         }
     }
 
     /// Send the request `request` makes to `holder`, in the background:
     /// once, or with `retry` again with growing pauses until it is taken or
     /// [`UPLOAD_TTL`] has passed. Counted for [`Self::flush`].
+    ///
+    /// A holder that answers that it cannot read the request (400: it is
+    /// from before the word the request says) is sent what `unknown` makes
+    /// from then on, if anything.
     fn deliver(
         self: &Arc<Self>,
         holder: &str,
         retry: bool,
         request: impl Fn() -> axum::http::Request<Body> + Send + 'static,
+        mut unknown: Option<Requests>,
     ) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
         let (fleet, holder) = (self.clone(), holder.to_string());
         fleet.sending.count.fetch_add(1, Ordering::SeqCst);
+        let mut request: Requests = Box::new(request);
         runtime.spawn(async move {
             let until = Instant::now() + UPLOAD_TTL;
             let mut pause = Duration::from_secs(1);
             loop {
-                let delivered = matches!(
-                    fleet.send(&holder, request(), Some(fleet.timing.head)).await,
-                    Ok(response) if response.status().is_success()
-                );
+                let status = fleet
+                    .send(&holder, request(), Some(fleet.timing.head))
+                    .await
+                    .ok()
+                    .map(|response| response.status());
+                if status == Some(StatusCode::BAD_REQUEST) {
+                    if let Some(known) = unknown.take() {
+                        tracing::warn!(
+                            %holder,
+                            "a holder does not know what it was told of an upload (it runs an \
+                             older version): it is told to drop its copy instead"
+                        );
+                        request = known;
+                        continue;
+                    }
+                }
+                let delivered = status.is_some_and(|status| status.is_success());
                 if delivered || !retry || Instant::now() + pause > until {
                     break;
                 }
@@ -1300,7 +1356,8 @@ async fn commit(
 async fn state_of(State(fleet): State<Arc<Fleet>>, Path(key): Path<String>) -> Response {
     let state = fleet.store().map_or(HolderState::Unknown, |uploads| uploads.state_of(&key));
     let mut said = Said::state(state.label());
-    if matches!(state, HolderState::Done | HolderState::HandedBack) {
+    // Of one that waits here too: a deploy of it may have ended and left it.
+    if matches!(state, HolderState::Done | HolderState::HandedBack | HolderState::Held) {
         let jobs = fleet.jobs.get();
         said.results = jobs.map(|jobs| jobs.results_of(upload_key(&key))).unwrap_or_default();
         said.deploys = fleet.store().map_or(0, |store| store.deploys_of(&key));
@@ -1330,23 +1387,29 @@ async fn note(
     Json(said): Json<Said>,
 ) -> Response {
     let Some(uploads) = fleet.store() else { return StatusCode::NOT_FOUND.into_response() };
+    // `None` for a [`KEPT`]: the upload waits at the sender again, and the
+    // copy here stays as it is.
     let message = match said.state.as_str() {
-        "taken" => HolderMessage::Taken,
-        "done" => HolderMessage::Done,
-        "handed_back" => HolderMessage::HandedBack,
+        "taken" => Some(HolderMessage::Taken),
+        "done" => Some(HolderMessage::Done),
+        HANDED_BACK | HANDED_BACK_BARE => Some(HolderMessage::HandedBack),
+        KEPT => None,
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
     match (&message, said.session.as_deref()) {
-        (HolderMessage::Taken, Some(session)) => fleet.runs(session, &from.name, upload_key(&key)),
-        (HolderMessage::Taken, None) => {}
-        (HolderMessage::Done | HolderMessage::HandedBack, _) => {
+        (Some(HolderMessage::Taken), Some(session)) => {
+            fleet.runs(session, &from.name, upload_key(&key))
+        }
+        (Some(HolderMessage::Taken), None) => {}
+        (Some(HolderMessage::Done | HolderMessage::HandedBack) | None, _) => {
             fleet.ran(&from.name, upload_key(&key));
         }
     }
     // What the deploys of the upload came to on the node that ran them,
-    // taken in before a handed-back copy here may be deployed: a call for one
-    // of those deploys is then answered with its result, and begins nothing.
-    let ended = matches!(message, HolderMessage::Done | HolderMessage::HandedBack);
+    // taken in before a handed-back copy here may be deployed, and as soon
+    // as a deploy has ended there: a call for one of those deploys is then
+    // answered with its result, and begins nothing.
+    let ended = !matches!(message, Some(HolderMessage::Taken));
     if let (true, Some(jobs)) = (ended, fleet.jobs.get()) {
         let adopted = jobs.adopt(said.results).await;
         if adopted > 0 {
@@ -1358,12 +1421,16 @@ async fn note(
             );
         }
     }
-    if matches!(message, HolderMessage::HandedBack) {
+    if !matches!(message, Some(HolderMessage::Taken | HolderMessage::Done)) {
         uploads.note_deploys(&key, said.deploys);
+    }
+    if matches!(message, Some(HolderMessage::HandedBack)) {
         // A deploy of it running here has one holder fewer to lose.
         fleet.unwatch(&key, &from.name);
     }
-    uploads.note(&key, &from.name, message);
+    if let Some(message) = message {
+        uploads.note(&key, &from.name, message);
+    }
     StatusCode::NO_CONTENT.into_response()
 }
 
