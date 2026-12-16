@@ -695,3 +695,11 @@ deploy itself does.
     holds on the local server when two MCP clients are open at once: each
     starts a server of its own, and one does not know of the other's
     deploys.
+    A hosted server may also refuse outright, saying that a deploy of the
+    upload **was begun on a server that cannot be reached** (or that no
+    longer has what it came to) and may have created canisters. Do what it
+    says: make the call that began that deploy again in a minute, which is
+    answered with its result once that server can give it, and if that does
+    not come within a few minutes, tell the user. Do not upload again and
+    deploy from the mapping you have to get past it: that is the second set
+    of canisters the refusal is there to prevent.

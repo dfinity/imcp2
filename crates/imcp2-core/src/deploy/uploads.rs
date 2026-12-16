@@ -273,7 +273,13 @@ struct Upload {
     /// has the greater.
     generation: u64,
     /// How many deploys have taken it so far ([`MAX_DEPLOYS_PER_UPLOAD`]).
+    /// Of a copy: as far as the holders that ran them have said, each as
+    /// its deploy ended.
     deploys: u8,
+    /// Of a copy: the number of the latest deploy of it another holder said
+    /// it began ([`Uploads::note_begun`]). Greater than `deploys`, a deploy
+    /// began whose end was not heard.
+    begun: u8,
 }
 
 impl Upload {
@@ -290,6 +296,7 @@ impl Upload {
             gone: BTreeSet::new(),
             handed_back: false,
             deploys: 0,
+            begun: 0,
         }
     }
 }
@@ -409,15 +416,25 @@ pub struct CopyView {
     pub pinned_by: Option<String>,
     /// The holders that handed it back.
     pub gone: BTreeSet<String>,
+    /// A deploy of it began on another holder and nothing was heard of its
+    /// end: what it came to, and what it created, is not known here.
+    pub unsettled: bool,
 }
 
 /// What a store says of the uploads with copies it hands to a deploy: the
 /// server tells the other holders. Called off the store's lock.
 pub trait UploadEvents: Send + Sync {
     /// The upload `key` of `session`, held by `holders`, was taken for a
-    /// deploy here. `gone` are the holders that handed it back, as they
-    /// stopped: they deploy it no more.
-    fn taken(&self, key: &str, session: &str, holders: &[String], gone: &BTreeSet<String>);
+    /// deploy here, its deploy number `deploys`. `gone` are the holders
+    /// that handed it back, as they stopped: they deploy it no more.
+    fn taken(
+        &self,
+        key: &str,
+        session: &str,
+        holders: &[String],
+        gone: &BTreeSet<String>,
+        deploys: u8,
+    );
     /// The deploy of `key` ended: cut short by this node stopping when
     /// `by_stop`, and otherwise in any way that uses the upload up.
     fn ended(&self, key: &str, holders: &[String], by_stop: bool);
@@ -1413,7 +1430,7 @@ impl Uploads {
         })?;
         if taken.holders.len() > 1 {
             if let Some(events) = self.inner.events.get() {
-                events.taken(&taken.key, session, &taken.holders, &taken.gone);
+                events.taken(&taken.key, session, &taken.holders, &taken.gone, taken.deploys);
             }
         }
         if !making_way.is_empty() {
@@ -1488,8 +1505,45 @@ impl Uploads {
                 pending: upload.pending,
                 pinned_by: upload.pinned_by.clone(),
                 gone: upload.gone.clone(),
+                // A `taken` that gave no number is one from a node that
+                // tells of no end either.
+                unsettled: upload.begun > upload.deploys
+                    || (upload.begun == 0
+                        && upload.pinned_by.as_ref().is_some_and(|by| !upload.gone.contains(by))),
             })
         })
+    }
+
+    /// Take in that the holder `from` has said what every deploy of the
+    /// upload `key` it began came to, without saying how many there were (a
+    /// node that restarted no longer knows): nothing of its deploys is left
+    /// unheard ([`CopyView::unsettled`]).
+    pub fn note_settled(&self, key: &str, from: &str) {
+        let key = upload_key(key);
+        self.locked(|state, _| {
+            if let Some(upload) = state.uploads.get_mut(key) {
+                if upload.holders.iter().any(|h| h == from) {
+                    upload.deploys = upload.deploys.max(upload.begun);
+                }
+            }
+        });
+    }
+
+    /// Take in that the holder `from` began deploy number `deploys` of the
+    /// upload `key`, as its `taken` said, if this store holds a copy: until
+    /// that holder says how many deploys the upload has had, and it is that
+    /// many ([`Self::note_deploys`]), what that deploy came to is not known
+    /// here ([`CopyView::unsettled`]).
+    pub fn note_begun(&self, key: &str, from: &str, deploys: u8) {
+        let key = upload_key(key);
+        self.locked(|state, _| {
+            if let Some(upload) = state.uploads.get_mut(key) {
+                let holds = upload.holders.iter().any(|h| h == from);
+                if holds && !upload.gone.contains(from) {
+                    upload.begun = upload.begun.max(deploys);
+                }
+            }
+        });
     }
 
     /// How many deploys have taken the upload `key`, as far as this store
@@ -1893,7 +1947,7 @@ pub(crate) mod tests {
     struct Told(Mutex<Vec<String>>);
 
     impl UploadEvents for Told {
-        fn taken(&self, key: &str, _: &str, holders: &[String], _gone: &BTreeSet<String>) {
+        fn taken(&self, key: &str, _: &str, holders: &[String], _gone: &BTreeSet<String>, _: u8) {
             self.0.lock().unwrap().push(format!("taken {} {}", &key[..4], holders.join(",")));
         }
         fn ended(&self, key: &str, holders: &[String], by_stop: bool) {
@@ -2008,6 +2062,48 @@ pub(crate) mod tests {
     // deploy, a `handed back` counts its sender gone for good (a `taken` it
     // sent before, arriving late, changes nothing), a `done` removes it;
     // only a holder is listened to.
+    // A copy knows a deploy of it began elsewhere from the number its
+    // `taken` gives, and that it ended once its holder says the upload has
+    // had that many: until then what the deploy came to is not known here.
+    #[tokio::test]
+    async fn a_copy_knows_a_deploy_began_until_it_hears_it_ended() {
+        let (_dir, uploads) = store(limits(1 << 20, 1 << 20));
+        let key = Uploads::new_key();
+        copy(&uploads, &key).await;
+        uploads.commit(&key, holders());
+        let unsettled = || uploads.copy_view(&key, "s").unwrap().unsettled;
+        assert!(!unsettled(), "nothing began");
+
+        uploads.note(&key, "a", HolderMessage::Taken);
+        uploads.note_begun(&key, "a", 1);
+        assert!(unsettled(), "the first deploy began");
+        uploads.note_deploys(&key, 1);
+        assert!(!unsettled(), "and ended");
+
+        // The next one began; a word of the first one's end that comes late
+        // says nothing of it.
+        uploads.note_begun(&key, "a", 2);
+        uploads.note_deploys(&key, 1);
+        assert!(unsettled(), "the second deploy began, and only the first is heard to end");
+        // Nor does one that gives no count, or a holder that is none.
+        uploads.note_deploys(&key, 0);
+        uploads.note_settled(&key, "z");
+        assert!(unsettled());
+        // A holder that restarted says all its deploys of it are over.
+        uploads.note_settled(&key, "a");
+        assert!(!unsettled());
+
+        // A `taken` that gives no number (a node from before it did) leaves
+        // it not known for as long as that node is the one deploying it.
+        let other = Uploads::new_key();
+        copy(&uploads, &other).await;
+        uploads.commit(&other, holders());
+        uploads.note(&other, "a", HolderMessage::Taken);
+        assert!(uploads.copy_view(&other, "s").unwrap().unsettled);
+        uploads.note(&other, "a", HolderMessage::HandedBack);
+        assert!(!uploads.copy_view(&other, "s").unwrap().unsettled, "it handed the upload back");
+    }
+
     #[tokio::test]
     async fn the_holders_messages_pin_free_and_remove_a_copy() {
         let (_dir, uploads) = store(limits(1 << 20, 1 << 20));

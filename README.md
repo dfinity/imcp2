@@ -581,7 +581,9 @@ deploy or reads its result again. So a call that timed out is repeated, not
 started over: while a server that knows of the deploy answers, the same call
 begins no second one. That is weaker than idempotent, and the tool says so
 (`idempotent_hint` is false): a node that crashes mid-deploy hands nothing
-on, and the same call can then run the deploy again on another node
+on. A node that heard that deploy begin refuses to run it again and says
+so, until the first can be asked what it came to; one that never heard of
+it can still run the same call again
 (`docs/scoping-shared-deploys.md`, §7.9, lists what is and is not covered).
 In a fleet, upgrade every node to this version before agents rely on
 repeating a call: a node of the version before it runs a deploy the old way,

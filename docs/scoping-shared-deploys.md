@@ -468,7 +468,7 @@ The node that takes an upload for a deploy tells the other holders
 
 | Message | Sent when | The other holders |
 |---|---|---|
-| `taken`, with the session | the deploy starts, and every 20 s while it runs | keep the copy, pinned: it lapses `UPLOAD_TTL` (5 min) after the last `taken`, not after the upload. Whether they hold a copy or not, they start no other deploy of the session meanwhile (§7.4) |
+| `taken`, with the session and the number of this deploy of the upload | the deploy starts, and every 20 s while it runs | keep the copy, pinned: it lapses `UPLOAD_TTL` (5 min) after the last `taken`, not after the upload. Whether they hold a copy or not, they start no other deploy of the session meanwhile (§7.4) |
 | `done`, with the results of the upload's deploys there (§7.9) | the upload is used up: its deploy succeeded, was refused before it ran, or was its fifth; or a newer upload of the session replaced it | take in the results, and remove the copy |
 | `kept`, with the results of the upload's deploys there (§7.9) and how many deploys have taken it | a deploy ran and ended failed or interrupted, other than by the node stopping: the upload waits at that node again, for another deploy (§7.9) | take in the results and the count, and are no longer sent `taken`. Their copies stay pinned to that node, which answers `held`, and lapse `UPLOAD_TTL` after the last `taken`, about when the upload does there |
 | `handed back` (on the wire `handed_back_with_results`, see *Versions* in §7.9), with the results of the upload's deploys there (§7.9) and how many deploys have taken it | the node is stopping: at once for each upload waiting there (one whose session still has a deploy running there once that deploy has ended, see *One deploy per session* in §7.4), and for each deploy its stop interrupted once that deploy has ended | take in the results, and may deploy the copy (§7.4), for `UPLOAD_TTL` |
@@ -618,7 +618,7 @@ home back from a cut hears of the run before it could start its own.
 |---|---|---|
 | restarts while an upload waits there | upload again | the deploy runs from the first copy at once: the home handed the upload back while stopping, or answers `unknown` once restarted |
 | stops during a deploy (a rolling restart) | upload again | the same call is answered with the interrupted deploy's result, by the home while it stops and by a copy's node after; `icp_deploy` with the same id and the `canister_ids` returned then runs from a copy |
-| crashes during a deploy | upload again | the same call: answered from the home's record once it has restarted, or run again from a copy after 60 s if it stays down (which may create again what the first run created) |
+| crashes during a deploy | upload again | the same call: answered from the home's record once it has restarted. While it stays down, a copy that heard the deploy begin refuses to run it again and says so (§7.9); one that never heard of it deploys after 60 s (which may create again what the first run created) |
 | is on a host that goes down | upload again | retry after 60 s |
 | dies while the archive is arriving | upload again | upload again (no resumable uploads, and tickets are not copied) |
 | ends the deploy, deployed | the upload is used up | the same; the holders keep the result |
@@ -700,6 +700,23 @@ What that changes in this design:
   process was stopped in is read back as `interrupted`, with the canisters it had recorded.
   A deploy takes no step before its working directory is in its record, and none at all if
   that could not be written: the ids it creates are recorded under that directory.
+- **A deploy that began is not run again unheard.** A `taken` gives the number of its
+  deploy of the upload, and a `kept`, a `handed back` and a holder asked while it holds the
+  upload give how many deploys the upload has had. A copy that has heard a deploy begin and
+  not heard that many end does not deploy the upload when the node that began it cannot be
+  reached, fence or no fence, nor when that node is back without its records: the deploy may
+  have created canisters, and run again from the call's mapping it would create and fund them
+  twice. The call is told that a deploy began there, to make the call that began it again
+  (answered with the result once the node can give it), and to bring it to the user if that
+  does not come. A node that never took the upload is passed over after the fence as before:
+  nothing of it was deployed. A node back from a restart with its records answers with what
+  its deploys came to, which settles them.
+- **Who ranks first.** A holder is asked by those below it, and a node that said it runs the
+  upload by everyone. A deploy that runs anywhere is said before any other reason. A holder
+  that ran a deploy and holds the upload again (`held`) keeps no holder above it from
+  deploying: left to, the two would each wait on the other for as long as the upload lives.
+  A node asked to deploy an upload whose deploy runs on that very node refuses, and says so:
+  passed over as absent, a relayed call would be told the upload is held nowhere.
 - **Versions.** A node from before results were handed on reads a `handed back`, drops the
   results and the count that came with it, and deploys its copy. So a hand-back is no longer
   said in the word that node knows (`handed_back`), in what is pushed or in what is answered
@@ -714,18 +731,12 @@ What that changes in this design:
 
 What it leaves:
 
-- A node that crashes hands nothing on. While it is down the same call reaches a copy after
-  the fence and runs the deploy again from the same mapping, as a retry after a crash always
-  did (§7.4). Sending the mapping so far with each `taken` would narrow this to the canisters
-  created in the last 20 s.
-- After such a crash and re-run, the two nodes disagree about the deploy once the first is
-  back. It reads its record back as `interrupted`, with the canisters it had recorded, and
-  answers the same call with that; the copy answers it with its own run. Which one a call
-  gets depends on the node it reaches (a node that knows the deploy answers before the fence
-  is asked), and neither answer names the other run's canisters. Not reconciled yet. What
-  would: the node that is back gives way while the copy's `taken` names the upload, takes the
-  copy's result over its own when it is handed on, and the result that stands lists the
-  canisters of the run it replaced.
+- A node that crashes hands nothing on, and what its deploy created is known to nobody while
+  it is down. A copy that heard the deploy begin does not run it again (below); the call is
+  told so, and is answered from the node's record once it is back. What is left is a copy
+  that never heard the `taken` at all (the node was cut off from it from the moment the
+  deploy began, which also has the node end that deploy within half the fence): that copy
+  deploys the upload once the fence lets it, as before.
 - A fleet with nodes of the version before this one is the old fleet for any call that reaches
   one of them (*Versions* above): an upgrade is finished before repeated calls are relied on.
 - Results reach holders only. With `IMCP2_DEPLOY_UPLOAD_COPIES=1`, or for an upload that got

@@ -108,8 +108,11 @@ struct Said {
     /// a mapping that does not name what it created.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     results: Vec<serde_json::Value>,
-    /// With a `handed back`: how many deploys have taken the upload so far.
-    /// The most one upload gets is counted across its holders, not on each.
+    /// With a `handed back` or a [`KEPT`]: how many deploys have taken the
+    /// upload so far. The most one upload gets is counted across its
+    /// holders, not on each. With a `taken`: the number of the deploy that
+    /// began, which the holder told holds against that count
+    /// ([`imcp2_core::deploy::CopyView::unsettled`]).
     #[serde(default, skip_serializing_if = "is_zero")]
     deploys: u8,
 }
@@ -134,6 +137,22 @@ enum Asked {
     Unusable(String),
     /// No answer in time (held against its health, which the fence reads).
     Unreachable,
+}
+
+const NO_LONGER_HAS: &str = "which no longer has what it came to";
+const CANNOT_BE_REACHED: &str = "which cannot be reached, so what it came to is not known here";
+
+/// The refusal of an upload that `node` began a deploy of, when what that
+/// deploy came to cannot be had, for the reason `lost` gives.
+fn not_settled(node: &str, lost: &str) -> String {
+    format!(
+        "a deploy of this upload was begun on {node}, {lost}: it may have \
+         created canisters, and this upload is not deployed again without knowing. Make the \
+         call that began that deploy again in a minute, with its exact arguments: it is \
+         answered with the result once {node} can give it. If it still is not after a few \
+         minutes, tell the user that canisters may exist that nothing here lists, and have \
+         them check before the project is deployed again, which then takes a new upload"
+    )
 }
 
 /// The refusal when `node` gave no usable answer (`why`) about the upload.
@@ -206,9 +225,10 @@ impl UploadEvents for Events {
         session: &str,
         holders: &[String],
         gone: &std::collections::BTreeSet<String>,
+        deploys: u8,
     ) {
         if let Some(fleet) = self.0.upgrade() {
-            fleet.on_taken(key, session, holders, gone);
+            fleet.on_taken(key, session, holders, gone, deploys);
         }
     }
 
@@ -548,9 +568,17 @@ impl Fleet {
         let Some(uploads) = self.store() else { return Verdict::Serve };
         let key = upload_key(upload_id);
         let state = uploads.state_of(key);
+        // Its deploy runs here. A call that follows that deploy never comes
+        // this far ([`imcp2_core::deploy::IcDeployTools::follows`]); this one
+        // asks for another, and is told of the one that runs. Passed over as
+        // absent, a call relayed here would be told the upload is held
+        // nowhere, and to upload again.
+        if state == HolderState::Running {
+            return Verdict::Refuse(format!("a deploy of it is running on {}", self.own()));
+        }
         // Not held here, or handed back to the other holders: theirs to run.
-        let gone = [HolderState::Unknown, HolderState::Done, HolderState::Running];
-        if gone.contains(&state) || state == HolderState::HandedBack {
+        let gone = [HolderState::Unknown, HolderState::Done, HolderState::HandedBack];
+        if gone.contains(&state) {
             return Verdict::NotHere;
         }
         if uploads.is_stopping() {
@@ -613,21 +641,45 @@ impl Fleet {
             join_all(asked.iter().map(|holder| self.ask_state(holder, key, wait))),
             self.session_busy(elsewhere, wait),
         );
+        // Read again: what the holders answered may have said how the
+        // deploys they ran ended.
+        let unsettled = uploads.copy_view(key, sid).is_some_and(|view| view.unsettled);
+        // A deploy that runs is said before anything else is: it is what the
+        // caller can follow, whatever another holder cannot answer for.
+        let runs = asked.iter().zip(&said).find_map(|(holder, said)| {
+            matches!(said, Asked::Said(HolderState::Running)).then_some(*holder)
+        });
+        if let Some(holder) = runs {
+            self.count_failover("held_above");
+            return Verdict::Refuse(format!(
+                "its deploy is running on {holder}; retry in {} seconds",
+                self.timing.fence.as_secs()
+            ));
+        }
         for (holder, said) in asked.iter().zip(said) {
+            // A holder asked only because it said it runs the upload, and
+            // ranked below this node (or not named among the holders at all).
+            let below = view.holders.iter().position(|h| h == holder).is_none_or(|at| at > rank);
+            let began = running.contains(holder);
             match said {
+                // It no longer holds the upload, and began a deploy of it
+                // whose end was never heard (it restarted in it): what that
+                // deploy created is not known here.
+                Asked::Said(HolderState::Unknown) if began && unsettled => {
+                    self.count_failover("unsettled");
+                    return Verdict::Refuse(not_settled(holder, NO_LONGER_HAS));
+                }
                 Asked::Said(HolderState::Unknown | HolderState::HandedBack) => continue,
                 Asked::Said(HolderState::Done) => {
                     uploads.discard(key);
                     self.count_failover("used_up");
                     return Verdict::Refuse("it was deployed already".into());
                 }
-                Asked::Said(HolderState::Running) => {
-                    self.count_failover("held_above");
-                    return Verdict::Refuse(format!(
-                        "its deploy is running on {holder}; retry in {} seconds",
-                        self.timing.fence.as_secs()
-                    ));
-                }
+                // A holder below that ran a deploy of it and holds it again
+                // (or waits on another's run): it is not running, and this
+                // node ranks above it. Left to refuse, the two would each
+                // wait on the other for as long as the upload lives.
+                Asked::Said(_) if below => continue,
                 Asked::Said(_) => {
                     self.count_failover("held_above");
                     return Verdict::Refuse(format!(
@@ -647,6 +699,16 @@ impl Fleet {
                         return Verdict::Refuse(format!(
                             "{holder}, which holds it, is unreachable; retry in {wait} seconds"
                         ));
+                    }
+                    // Past the fence. A holder that never took the upload is
+                    // passed over: nothing of it was deployed. One that
+                    // began a deploy of it whose end was never heard is not:
+                    // the deploy may have created canisters that the mapping
+                    // of the call does not name, and a copy deployed now
+                    // would create and fund them again.
+                    if began && unsettled {
+                        self.count_failover("unsettled");
+                        return Verdict::Refuse(not_settled(holder, CANNOT_BE_REACHED));
                     }
                 }
             }
@@ -697,11 +759,19 @@ impl Fleet {
                 // What that node's deploys of the upload came to, and how
                 // many there were, taken in before its state is acted on: its
                 // own push of them may still be on its way.
+                let recovered = !said.results.is_empty();
                 if let Some(jobs) = self.jobs.get() {
                     jobs.adopt(said.results).await;
                 }
                 if let Some(store) = self.store() {
                     store.note_deploys(key, said.deploys);
+                    // A node that no longer holds the upload (it restarted)
+                    // and still answers with what its deploys of it came to
+                    // has read its records back: each deploy writes one
+                    // before it creates anything, so they are all there.
+                    if state == HolderState::Unknown && recovered {
+                        store.note_settled(key, holder);
+                    }
                     // A hand-back learnt by asking is the hand-back its own
                     // word would have brought, had it arrived: the holder is
                     // counted gone here too.
@@ -820,6 +890,7 @@ impl Fleet {
         session: &str,
         holders: &[String],
         gone: &std::collections::BTreeSet<String>,
+        deploys: u8,
     ) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
         let stop = CancellationToken::new();
@@ -908,11 +979,14 @@ impl Fleet {
             runtime.spawn(async move {
                 let mut retry = TAKEN_RETRY_FIRST;
                 loop {
+                    // With the number of this deploy of the upload: a holder
+                    // that hears it knows a deploy began, and holds the
+                    // upload back until it has heard that many have ended.
                     let said = Said {
                         state: "taken".to_string(),
                         session: Some(session.clone()),
                         results: Vec::new(),
-                        deploys: 0,
+                        deploys,
                     };
                     let request = json_request(Method::POST, &replica_path(&key, "/state"), &said);
                     let sent_at = tokio::time::Instant::now();
@@ -1361,7 +1435,11 @@ async fn state_of(State(fleet): State<Arc<Fleet>>, Path(key): Path<String>) -> R
     let state = fleet.store().map_or(HolderState::Unknown, |uploads| uploads.state_of(&key));
     let mut said = Said::state(state.label());
     // Of one that waits here too: a deploy of it may have ended and left it.
-    if matches!(state, HolderState::Done | HolderState::HandedBack | HolderState::Held) {
+    // And of one this node no longer holds: a node that restarted in a
+    // deploy has what the deploy came to in its records, and nothing else.
+    let ended =
+        [HolderState::Done, HolderState::HandedBack, HolderState::Held, HolderState::Unknown];
+    if ended.contains(&state) {
         let jobs = fleet.jobs.get();
         said.results = jobs.map(|jobs| jobs.results_of(upload_key(&key))).unwrap_or_default();
         said.deploys = fleet.store().map_or(0, |store| store.deploys_of(&key));
@@ -1440,6 +1518,9 @@ async fn note(
     }
     if let Some(message) = message {
         uploads.note(&key, &from.name, message);
+    }
+    if matches!(message, Some(HolderMessage::Taken)) {
+        uploads.note_begun(&key, &from.name, said.deploys);
     }
     StatusCode::NO_CONTENT.into_response()
 }
