@@ -121,8 +121,8 @@ pub use jobs::{
 };
 pub use observe::{DeployObserver, Ended, Refused};
 pub use run::{
-    deploy_bundle, prune_abandoned_deploys, remove_old_deploy_records, BundleSource, DeployOutcome,
-    DeployRequest, RequestError, Status, Watch, STOP_GRACE,
+    deploy_bundle, may_have_created_unlisted, prune_abandoned_deploys, remove_old_deploy_records,
+    BundleSource, DeployOutcome, DeployRequest, RequestError, Status, Watch, STOP_GRACE,
 };
 pub use server::WithDeploy;
 pub use uploads::{
@@ -1825,10 +1825,14 @@ impl IcDeployTools {
                         (true, Some(_)) => Some(UPLOAD_NOT_KEPT_HERE.to_string()),
                         (_, about) => about.clone(),
                     };
-                    output.next = match gave_way {
-                        true => None,
-                        false => Some(deploy_again(job.attempt(), about.as_deref())),
-                    };
+                    // No word of deploying again where a canister may exist
+                    // that the mapping does not list: the next move is the
+                    // user's, not another deploy.
+                    let unlisted = output.error.as_deref().is_some_and(may_have_created_unlisted);
+                    output.next = Some(match unlisted {
+                        true => CHECK_FIRST.to_string(),
+                        false => deploy_again(job.attempt(), about.as_deref()),
+                    });
                 }
                 // In this order. The result is written, and can be read. Then
                 // the upload goes back to its store (or on to another node,
@@ -2156,6 +2160,14 @@ fn about_upload(upload: &TakenUpload) -> String {
         )
     }
 }
+
+/// What comes next after a deploy that may have created a canister its
+/// result does not list ([`may_have_created_unlisted`]).
+const CHECK_FIRST: &str = "This result is final, and the same call returns it again. Write \
+    `canister_ids` above to the project, and do not deploy again yet: a canister may exist that \
+    this result does not list, and a deploy from this mapping would create and fund it a second \
+    time. Tell the user what happened, and have them check which canisters exist before \
+    anything is deployed again.";
 
 /// How to deploy again after `attempt` of a deploy did not finish, on a
 /// server whose word on the upload is `upload` (one that takes a path has
@@ -3340,6 +3352,11 @@ mod tests {
         // of deploying again: a call in flight may have created a canister.
         assert!(GAVE_WAY.contains("went unanswered") && GAVE_WAY.contains("before deploying"));
         assert!(output.next.is_none());
+        // Every result that warns of a canister it may not list is told
+        // apart from one that does not, by what it says.
+        assert!(may_have_created_unlisted(GAVE_WAY));
+        assert!(!may_have_created_unlisted("installing the frontend failed"));
+        assert!(CHECK_FIRST.contains("do not deploy again yet"));
     }
 
     // An upload is not used up by a deploy that did not succeed: the next

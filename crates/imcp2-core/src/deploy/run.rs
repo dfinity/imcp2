@@ -781,6 +781,14 @@ fn interrupted_with(interrupted: &str, ended: &str) -> String {
 const UNANSWERED: &str = ". A call went unanswered: if it was creating a canister, that canister \
                           may exist without being listed, so check before deploying again";
 
+/// Whether `error`, what a deploy that did not finish says of itself, warns
+/// that a canister may exist that its mapping does not list: a call went
+/// unanswered, or was given up on as the deploy was stopped. Deployed again
+/// from that mapping, the canister would be created, and funded, twice.
+pub fn may_have_created_unlisted(error: &str) -> bool {
+    error.contains("went unanswered") || error.contains("was given up on")
+}
+
 /// What a deploy that failed says of itself when its run ended in `ended`
 /// (an error chain): the chain, and the warning it calls for when a call
 /// went unanswered — a timeout or a dropped connection after the call was
@@ -2166,7 +2174,18 @@ mod tests {
             let said = interrupted_with(base, &ended);
             assert!(said.contains("went unanswered"), "{said}");
             assert!(said.contains("may exist without being listed"), "{said}");
+            // Told apart from a result that lists everything, by whoever
+            // says what comes next.
+            assert!(may_have_created_unlisted(&said), "{said}");
+            assert!(may_have_created_unlisted(&failed_with(&ended)));
         }
+        assert!(!may_have_created_unlisted(&rejected), "{rejected}");
+        assert!(!may_have_created_unlisted(base));
+        // And the call given up on after the grace: the words that says it in.
+        assert!(may_have_created_unlisted(
+            "interrupted — except that a call was still unanswered 20 seconds after the stop and \
+             was given up on"
+        ));
     }
 
     // A deploy that failed with a call unanswered was not stopped, and its
