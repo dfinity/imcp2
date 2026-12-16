@@ -65,8 +65,8 @@ pub enum Ended {
     /// and nothing was wrong with the request. A rate of these is the
     /// server's trouble, not its users'.
     SetupFailed,
-    /// Stopped before it finished: the call cancelled, the client gone, or
-    /// the server stopping.
+    /// Stopped before it finished: the server stopping, or the deploy
+    /// passing the time one is given.
     Interrupted,
 }
 

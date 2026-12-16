@@ -160,18 +160,31 @@ It takes:
 - optionally the **canister ids** from an earlier deploy (`canister_ids`, a
   name → id map: the contents of the CLI's `<environment>.ids.json`, or what a
   previous call returned). Canisters named there are upgraded in place; the
-  rest are created.
+  rest are created;
+- optionally an **attempt** number (`attempt`, 1 to 5), to deploy again with
+  nothing else changed.
 
-The call lasts as long as the deploy, and reports each phase and canister
-step as it completes: as an MCP progress notification when the client's call
-carries a progress token (which also keeps the client's per-call timeout from
-expiring mid-deploy), else as a server log message. Cancelling the call
-interrupts the deploy at its next step. It answers with the status
-(`deployed`, `failed`, `interrupted`, `nothing_to_deploy`), the resulting
-canister-id mapping — pass it back next time to upgrade — the canisters
-created, and a log of each phase. A failed or interrupted deploy still reports
-every canister it created before that, so the run can be picked up rather than
-repeated. A deploy that fails because the deploy account cannot pay for a new
+The deploy runs in the server, not inside the call. A call follows it for
+about half a minute, reporting each phase and canister step as it completes
+(as an MCP progress notification when the client's call carries a progress
+token, else as a server log message), and then answers: with the result if
+the deploy has ended, and with the status `in_progress` and the canisters
+created so far if it has not. The agent then makes the same call again. A
+call is the same deploy as long as its arguments are the same, so repeating
+one never deploys twice: it follows the deploy that is running, or returns
+the result of the one that ended (kept for a day). That is also what a call
+that timed out in the client, was cancelled, or lost its connection calls
+for; none of those stops the deploy.
+
+The final answer has the status (`deployed`, `failed`, `interrupted`,
+`nothing_to_deploy`), the resulting canister-id mapping (pass it back next
+time to upgrade), the canisters created, and a log of each phase. A failed
+or interrupted deploy still reports every canister it created before that,
+so the run can be picked up rather than repeated. A deploy is interrupted by
+the server stopping, or by lasting more than thirty minutes. To deploy again
+after a failure, the agent passes the updated mapping; when nothing in the
+call would change (a bundle is told apart by its file's size and time of
+writing, so one built again is a new deploy), it passes the next `attempt`. A deploy that fails because the deploy account cannot pay for a new
 canister says so with an error starting `NOT ENOUGH CYCLES`: it says what the
 funds needed are estimated at, $4 for each canister still to be created and $5
 at the least, and gives a [CyclePay](https://www.cyclepay.org) link that buys
@@ -205,9 +218,9 @@ key (`icp identity new`), a link to another account, or a link at the other
 origin is a different principal, which shares neither. The session must have
 been granted "Actions & questions" at sign-in.
 
-One deploy runs at a time: a second call while one is running is refused
-rather than queued, since the mapping it carries would be stale by the time
-it ran. The bundle is extracted into a working directory under your local
+One deploy runs at a time: a call for another deploy while one is running is
+refused rather than queued, since the mapping it carries would be stale by
+the time it ran. The bundle is extracted into a working directory under your local
 data directory — `~/.local/share/imcp2-local/deploys/` on Linux,
 `~/Library/Application Support/imcp2-local/deploys/` on macOS,
 `%LOCALAPPDATA%\imcp2-local\deploys\` on Windows — removed once the deploy
@@ -215,9 +228,16 @@ has returned its answer, unless it created canisters. A deploy that created
 canisters, that never returns (the server stopped mid-way) or that is
 interrupted leaves its directory there, cut down to
 `.icp/data/mappings/<environment>.ids.json`, which records every canister the
-deploy had created: if your agent never received the deploy's answer, merge it
-into the project's mapping before deploying again. Once the project's mapping
-has the ids, the directory can be deleted. Nothing is written to the project the
+deploy had created. The agent does not need it: what each deploy came to is
+also kept under `deploys/jobs/`, which is what a repeated call is answered
+from, after a restart of the server and a new sign-in too, as long as you
+sign in to the same Internet Identity account (a deploy the server was
+stopped in answers `interrupted`, with the canisters it had recorded). One
+running server keeps those records at a time: a second one started
+meanwhile, by another MCP client, remembers its own deploys only until it
+ends. The directory is
+a second record for you to read, and can be deleted once the project's
+mapping has the ids. Nothing is written to the project the
 bundle came from.
 
 The server also serves a skill for the agent, `skill://deploy-with-mcp`,

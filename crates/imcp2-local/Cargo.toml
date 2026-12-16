@@ -25,6 +25,8 @@ dist = true
 imcp2-core = { workspace = true }
 rmcp = { workspace = true, features = ["server", "macros", "transport-io"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "signal", "time"] }
+# The token that tells a running deploy the server is stopping.
+tokio-util = "0.7"
 # The transient loopback login listener (component 5 of the design): three
 # routes for one handshake, then torn down. The MCP tool surface never rides
 # HTTP here.

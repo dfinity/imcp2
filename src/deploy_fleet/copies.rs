@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{header, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{post, put};
@@ -75,6 +75,13 @@ struct Commit {
     holders: Vec<String>,
 }
 
+/// The most a holder's word on an upload may come to, told or answered. It
+/// carries the results of the upload's deploys, five at the most, each with
+/// the end of its log alone ([`imcp2_core::deploy::Jobs::results_of`]): well
+/// inside this, where the default limit on a JSON body (2 MiB) is not sure
+/// to be, and a word refused for its size would never be taken.
+const STATE_BODY_BYTES: usize = 8 * 1024 * 1024;
+
 /// What a holder tells, or answers, of an upload.
 #[derive(Serialize, Deserialize)]
 struct Said {
@@ -83,11 +90,28 @@ struct Said {
     /// other deploy of it meanwhile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session: Option<String>,
+    /// With a `done` or a `handed back`: the results of the deploys of the
+    /// upload that ran on the node saying so
+    /// ([`imcp2_core::deploy::Jobs::results_of`]). A holder is asked for
+    /// the same deploys by a client that never read those results, while
+    /// that node cannot be reached: it answers with them, and the holder
+    /// that deploys a handed-back upload next does not run each again from
+    /// a mapping that does not name what it created.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    results: Vec<serde_json::Value>,
+    /// With a `handed back`: how many deploys have taken the upload so far.
+    /// The most one upload gets is counted across its holders, not on each.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    deploys: u8,
+}
+
+fn is_zero(n: &u8) -> bool {
+    *n == 0
 }
 
 impl Said {
     fn state(state: &str) -> Self {
-        Self { state: state.to_string(), session: None }
+        Self { state: state.to_string(), session: None, results: Vec::new(), deploys: 0 }
     }
 }
 
@@ -129,6 +153,16 @@ pub(crate) enum Verdict {
     Refuse(String),
 }
 
+/// Whom a node that runs a deploy has to be able to tell so, for one upload.
+#[derive(Default)]
+pub(crate) struct Watched {
+    /// The holders that could deploy the upload themselves.
+    others: std::collections::BTreeSet<String>,
+    /// The holders that handed it back: they deploy it no more, and are not
+    /// counted again however reachable they are.
+    left: std::collections::BTreeSet<String>,
+}
+
 /// The messages to other holders still in flight, for [`Fleet::flush`].
 #[derive(Default)]
 pub(crate) struct Sending {
@@ -157,15 +191,27 @@ fn spent_since(mut received: Received, stored_at: tokio::time::Instant) -> Recei
 }
 
 impl UploadEvents for Events {
-    fn taken(&self, key: &str, session: &str, holders: &[String]) {
+    fn taken(
+        &self,
+        key: &str,
+        session: &str,
+        holders: &[String],
+        gone: &std::collections::BTreeSet<String>,
+    ) {
         if let Some(fleet) = self.0.upgrade() {
-            fleet.on_taken(key, session, holders);
+            fleet.on_taken(key, session, holders, gone);
         }
     }
 
     fn ended(&self, key: &str, holders: &[String], by_stop: bool) {
         if let Some(fleet) = self.0.upgrade() {
             fleet.on_ended(key, holders, by_stop);
+        }
+    }
+
+    fn kept(&self, key: &str, _holders: &[String]) {
+        if let Some(fleet) = self.0.upgrade() {
+            fleet.on_kept(key);
         }
     }
 
@@ -186,6 +232,12 @@ impl Fleet {
 
     pub(crate) fn store(&self) -> Option<&Uploads> {
         self.uploads.get()
+    }
+
+    /// Hand the results in `jobs` over with each upload this node hands
+    /// back, and take in there the ones another node hands over.
+    pub(crate) fn attach_jobs(&self, jobs: imcp2_core::deploy::Jobs) {
+        let _ = self.jobs.set(jobs);
     }
 
     /// How many nodes hold each upload in effect: 1 when copies are off.
@@ -624,13 +676,33 @@ impl Fleet {
         // over or stalls is an answer this node cannot use, not an unreachable
         // node whose fence would run down, and restart at each try.
         let left = wait.saturating_sub(started.elapsed());
-        match tokio::time::timeout(left, axum::body::to_bytes(response.into_body(), 4096)).await {
+        let body = axum::body::to_bytes(response.into_body(), STATE_BODY_BYTES);
+        match tokio::time::timeout(left, body).await {
             Ok(Ok(bytes)) => {
-                let said = serde_json::from_slice::<Said>(&bytes).ok();
-                match said.and_then(|said| HolderState::from_label(&said.state)) {
-                    Some(state) => Asked::Said(state),
-                    None => Asked::Unusable("a state this node cannot read".into()),
+                let Ok(said) = serde_json::from_slice::<Said>(&bytes) else {
+                    return Asked::Unusable("a state this node cannot read".into());
+                };
+                let Some(state) = HolderState::from_label(&said.state) else {
+                    return Asked::Unusable("a state this node cannot read".into());
+                };
+                // What that node's deploys of the upload came to, and how
+                // many there were, taken in before its state is acted on: its
+                // own push of them may still be on its way.
+                if let Some(jobs) = self.jobs.get() {
+                    jobs.adopt(said.results).await;
                 }
+                if let Some(store) = self.store() {
+                    store.note_deploys(key, said.deploys);
+                    // A hand-back learnt by asking is the hand-back its own
+                    // word would have brought, had it arrived: the holder is
+                    // counted gone here too.
+                    if state == HolderState::HandedBack {
+                        store.note(key, holder, HolderMessage::HandedBack);
+                        self.ran(holder, upload_key(key));
+                        self.unwatch(key, holder);
+                    }
+                }
+                Asked::Said(state)
             }
             Ok(Err(_)) => Asked::Unusable("an answer that broke off or ran over".into()),
             Err(_) => Asked::Unusable("an answer that stalled".into()),
@@ -733,11 +805,89 @@ impl Fleet {
 
     // ---- Telling the other holders ----
 
-    fn on_taken(self: &Arc<Self>, key: &str, session: &str, holders: &[String]) {
+    fn on_taken(
+        self: &Arc<Self>,
+        key: &str,
+        session: &str,
+        holders: &[String],
+        gone: &std::collections::BTreeSet<String>,
+    ) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
         let stop = CancellationToken::new();
         if let Some(old) = lock(&self.refreshing).insert(key.to_string(), stop.clone()) {
             old.cancel();
+        }
+        // When the last `taken` that any other holder took was sent: what
+        // says this node can still tell them that its deploy runs. When it
+        // was sent, not when its reply came: the holder counts this node
+        // unreachable from when the request reached it, which is no earlier.
+        let heard = Arc::new(std::sync::Mutex::new(tokio::time::Instant::now()));
+        // The holders that could deploy the upload themselves. Not one that
+        // handed it back as it stopped. Nor one ranked above this node that
+        // it could not reach for the whole fence, which is how it came to
+        // deploy a copy at all: a copy deploying while its home is down
+        // would otherwise end every deploy it began. That one is counted
+        // again the moment it takes a `taken` (below): it is back, and may
+        // hold the upload still. A holder ranked below gets no such leave:
+        // nothing let this node past it, and a node that cannot reach it is,
+        // to it, a node that is gone.
+        let rank = holders.iter().position(|h| h == self.own()).unwrap_or(0);
+        let fenced_out = |at: usize, holder: &str| {
+            let failing = self.health.failing_for(holder);
+            at < rank && failing.is_some_and(|failing| failing >= self.timing.fence)
+        };
+        let others: std::collections::BTreeSet<String> = holders
+            .iter()
+            .enumerate()
+            .filter(|(at, h)| *h != self.own() && !gone.contains(*h) && !fenced_out(*at, h))
+            .map(|(_, h)| h.clone())
+            .collect();
+        // Kept where a hand-back that comes while the deploy runs takes its
+        // holder out ([`Self::unwatch`]): a holder restarting hands its copy
+        // back and is no longer one to lose, and a deploy whose last such
+        // holder went that way has nobody to be cut off from.
+        let watched = Arc::new(std::sync::Mutex::new(Watched { others, left: gone.clone() }));
+        lock(&self.watched).insert(key.to_string(), watched.clone());
+        // A node that can tell none of them is, to them, a node that is
+        // gone: once it has been unreachable for the fence, a copy deploys
+        // the upload. Its client leaving used to end the deploy here well
+        // before that; a deploy is no longer its client's, so the node ends
+        // it itself, in time for it to have ended (`STOP_GRACE`) before the
+        // fence runs out. A fence of zero protects nothing, and is left be.
+        let lost_after = self.timing.lost_after();
+        if !lost_after.is_zero() {
+            let (fleet, key, stop, heard, watched) =
+                (self.clone(), key.to_string(), stop.clone(), heard.clone(), watched.clone());
+            runtime.spawn(async move {
+                loop {
+                    // Nobody to lose, for now: the time runs from when
+                    // somebody is.
+                    let silent = match lock(&watched).others.is_empty() {
+                        true => {
+                            *lock(&heard) = tokio::time::Instant::now();
+                            Duration::ZERO
+                        }
+                        false => lock(&heard).elapsed(),
+                    };
+                    if silent >= lost_after {
+                        let interrupted =
+                            fleet.jobs.get().map_or(0, |jobs| jobs.interrupt(upload_key(&key)));
+                        tracing::warn!(
+                            upload = %key,
+                            silent_secs = silent.as_secs(),
+                            interrupted,
+                            "no other holder of the upload could be told its deploy runs here: \
+                             the deploy is interrupted, before one of them begins its own"
+                        );
+                        return;
+                    }
+                    let wait = (lost_after - silent).min(fleet.timing.taken_every());
+                    tokio::select! {
+                        _ = stop.cancelled() => return,
+                        _ = tokio::time::sleep(wait) => {}
+                    }
+                }
+            });
         }
         // Each holder is told on its own: one that missed it (unreachable as
         // the deploy began) is told again within seconds, not at the next
@@ -745,22 +895,40 @@ impl Fleet {
         for holder in holders.iter().filter(|h| *h != self.own()) {
             let (fleet, key, holder, stop, session) =
                 (self.clone(), key.to_string(), holder.clone(), stop.clone(), session.to_string());
+            let (heard, watched) = (heard.clone(), watched.clone());
             runtime.spawn(async move {
                 let mut retry = TAKEN_RETRY_FIRST;
                 loop {
-                    let said = Said { state: "taken".to_string(), session: Some(session.clone()) };
+                    let said = Said {
+                        state: "taken".to_string(),
+                        session: Some(session.clone()),
+                        results: Vec::new(),
+                        deploys: 0,
+                    };
                     let request = json_request(Method::POST, &replica_path(&key, "/state"), &said);
+                    let sent_at = tokio::time::Instant::now();
+                    let reply = fleet.timing.taken_reply();
                     let told = tokio::select! {
                         _ = stop.cancelled() => return,
-                        sent = fleet.send(&holder, request, Some(fleet.timing.head)) => {
-                            matches!(sent, Ok(response) if response.status().is_success())
+                        sent = tokio::time::timeout(reply, fleet.send(&holder, request, Some(reply))) => {
+                            matches!(sent, Ok(Ok(response)) if response.status().is_success())
                         }
                     };
                     let pause = if told {
+                        // A holder that takes it could deploy the upload,
+                        // unless it handed it back: it is counted from here
+                        // on, if it was not (it is back from beyond the
+                        // fence), and counts as hearing.
+                        let mut watched = lock(&watched);
+                        if !watched.left.contains(&holder) {
+                            watched.others.insert(holder.clone());
+                            drop(watched);
+                            *lock(&heard) = sent_at;
+                        }
                         retry = TAKEN_RETRY_FIRST;
-                        fleet.timing.refresh()
+                        fleet.timing.taken_every()
                     } else {
-                        let pause = retry.min(fleet.timing.refresh());
+                        let pause = retry.min(fleet.timing.taken_every());
                         retry = (retry * 2).min(TAKEN_RETRY_MAX);
                         pause
                     };
@@ -773,10 +941,34 @@ impl Fleet {
         }
     }
 
+    /// The deploy of `key` ended and left the upload waiting here again
+    /// ([`imcp2_core::deploy::TakenUpload::keep`]): the other holders are no
+    /// longer told it runs, and nothing else. Their copies stay pinned to
+    /// this node, which answers `held` when they ask, and lapse
+    /// [`UPLOAD_TTL`] after the last `taken`, about when the upload does
+    /// here.
+    fn on_kept(&self, key: &str) {
+        if let Some(refreshing) = lock(&self.refreshing).remove(key) {
+            refreshing.cancel();
+        }
+        lock(&self.watched).remove(key);
+    }
+
+    /// `holder` handed the upload `key` back: it deploys it no more, so a
+    /// deploy of it running here no longer has to be able to tell it so.
+    pub(crate) fn unwatch(&self, key: &str, holder: &str) {
+        if let Some(watched) = lock(&self.watched).get(upload_key(key)) {
+            let mut watched = lock(watched);
+            watched.others.remove(holder);
+            watched.left.insert(holder.to_string());
+        }
+    }
+
     fn on_ended(self: &Arc<Self>, key: &str, holders: &[String], by_stop: bool) {
         if let Some(refreshing) = lock(&self.refreshing).remove(key) {
             refreshing.cancel();
         }
+        lock(&self.watched).remove(key);
         let message = if by_stop { HolderMessage::HandedBack } else { HolderMessage::Done };
         self.tell(key, holders, message);
     }
@@ -797,7 +989,11 @@ impl Fleet {
 
     /// Tell every other holder of `key` the `message`: a `taken` once (it is
     /// repeated while the deploy runs), the others again with growing pauses
-    /// until each holder has taken it or [`UPLOAD_TTL`] has passed.
+    /// until each holder has taken it or [`UPLOAD_TTL`] has passed. A `done`
+    /// and a `handed back` carry the results of the deploys of `key` that
+    /// ran here, as they stand when the message is sent: a holder that has
+    /// them answers a call for one of those deploys, where this node cannot
+    /// be reached.
     fn tell(self: &Arc<Self>, key: &str, holders: &[String], message: HolderMessage) {
         let label = match message {
             HolderMessage::Taken => "taken",
@@ -806,8 +1002,17 @@ impl Fleet {
         };
         for holder in holders.iter().filter(|h| *h != self.own()) {
             let path = replica_path(key, "/state");
+            let (fleet, key) = (Arc::downgrade(self), upload_key(key).to_string());
             self.deliver(holder, label != "taken", move || {
-                json_request(Method::POST, &path, &Said::state(label))
+                let mut said = Said::state(label);
+                if let (true, Some(fleet)) = (label != "taken", fleet.upgrade()) {
+                    let jobs = fleet.jobs.get();
+                    said.results = jobs.map(|jobs| jobs.results_of(&key)).unwrap_or_default();
+                    if label == "handed_back" {
+                        said.deploys = fleet.store().map_or(0, |store| store.deploys_of(&key));
+                    }
+                }
+                json_request(Method::POST, &path, &said)
             });
         }
     }
@@ -997,7 +1202,7 @@ pub(crate) fn routes(fleet: Arc<Fleet>) -> Router {
         .route(&base, put(receive_copy).get(state_of).delete(withdrawn))
         .route(&format!("{base}/offer"), post(offer))
         .route(&format!("{base}/commit"), post(commit))
-        .route(&format!("{base}/state"), post(note))
+        .route(&format!("{base}/state"), post(note).layer(DefaultBodyLimit::max(STATE_BODY_BYTES)))
         .with_state(fleet)
 }
 
@@ -1087,9 +1292,20 @@ async fn commit(
     }
 }
 
+/// What this node says of the upload `key`. Of one it is done with (`done`,
+/// `handed back`) it says what it also pushes to the holders, the results of
+/// the upload's deploys here and how many there were: a holder that asks may
+/// act on the answer before the push has reached it, and would otherwise
+/// deploy a handed-back copy without the result it needs to know of.
 async fn state_of(State(fleet): State<Arc<Fleet>>, Path(key): Path<String>) -> Response {
     let state = fleet.store().map_or(HolderState::Unknown, |uploads| uploads.state_of(&key));
-    Json(Said::state(state.label())).into_response()
+    let mut said = Said::state(state.label());
+    if matches!(state, HolderState::Done | HolderState::HandedBack) {
+        let jobs = fleet.jobs.get();
+        said.results = jobs.map(|jobs| jobs.results_of(upload_key(&key))).unwrap_or_default();
+        said.deploys = fleet.store().map_or(0, |store| store.deploys_of(&key));
+    }
+    Json(said).into_response()
 }
 
 /// The home of the copy `key` left it out of the upload: it goes, if it is
@@ -1126,6 +1342,26 @@ async fn note(
         (HolderMessage::Done | HolderMessage::HandedBack, _) => {
             fleet.ran(&from.name, upload_key(&key));
         }
+    }
+    // What the deploys of the upload came to on the node that ran them,
+    // taken in before a handed-back copy here may be deployed: a call for one
+    // of those deploys is then answered with its result, and begins nothing.
+    let ended = matches!(message, HolderMessage::Done | HolderMessage::HandedBack);
+    if let (true, Some(jobs)) = (ended, fleet.jobs.get()) {
+        let adopted = jobs.adopt(said.results).await;
+        if adopted > 0 {
+            tracing::info!(
+                upload = %key,
+                from = %from.name,
+                adopted,
+                "took in the results of an upload's deploys on another node"
+            );
+        }
+    }
+    if matches!(message, HolderMessage::HandedBack) {
+        uploads.note_deploys(&key, said.deploys);
+        // A deploy of it running here has one holder fewer to lose.
+        fleet.unwatch(&key, &from.name);
     }
     uploads.note(&key, &from.name, message);
     StatusCode::NO_CONTENT.into_response()

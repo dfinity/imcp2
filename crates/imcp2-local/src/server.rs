@@ -565,9 +565,9 @@ mod tests {
         assert!(is_error, "a deploy without a session is a tool error");
         assert!(text.contains("authenticated session"), "{text}");
 
-        // While a deploy runs, a second is refused before anything else —
-        // before even the session check — so two cannot create two sets of
-        // canisters from one stale mapping.
+        // Who is asking comes first, even while a deploy holds the server's
+        // one slot: the session is part of what names a deploy, so a call
+        // without one is not told of anyone else's.
         let busy = deploy_tools.claim().expect("no deploy is running");
         let (is_error, text, _) = call(
             "icp_deploy",
@@ -577,18 +577,9 @@ mod tests {
             })),
         )
         .await;
-        assert!(is_error, "a second deploy is a tool error");
-        assert!(text.contains("already running"), "{text}");
+        assert!(is_error, "a deploy without a session is a tool error");
+        assert!(text.contains("authenticated session"), "{text}");
         drop(busy);
-        let (_, text, _) = call(
-            "icp_deploy",
-            Some(serde_json::json!({
-                "bundle_path": "/nonexistent/bundle.tar.gz",
-                "environment": "ic"
-            })),
-        )
-        .await;
-        assert!(text.contains("authenticated session"), "released: {text}");
 
         // A tool this server does not serve (here, one it used to define)
         // fails with the router's standard "tool not found" error (the

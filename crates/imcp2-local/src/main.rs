@@ -197,9 +197,36 @@ async fn serve() -> anyhow::Result<()> {
     // The deploy slot is kept here as well as in the tools, to wait on as
     // the process ends (below).
     let slots = DeploySlots::new(1);
+    let deploys = data.join("imcp2-local").join("deploys");
+    // What each deploy came to is kept beside its working directory, so a
+    // call repeated after this server was restarted is still answered for
+    // the deploy it began.
+    //
+    // The records are one process's at a time. Each MCP client starts a
+    // server of its own, so a second one finds them held by the first: it
+    // keeps its own in memory, and leaves the first one's deploys alone
+    // (read as its own, each running one would look cut off).
+    let jobs = match imcp2_core::deploy::Jobs::kept_in(&deploys.join("jobs")) {
+        Ok(jobs) => jobs,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            tracing::info!(
+                "another imcp2-local keeps the deploy records: this one remembers its deploys \
+                 until it ends"
+            );
+            imcp2_core::deploy::Jobs::new()
+        }
+        Err(e) => {
+            anyhow::bail!("cannot keep the deploy records under '{}': {e}", deploys.display())
+        }
+    };
+    // A deploy is the server's, not its call's, so ending the calls does not
+    // end it: this is what tells a running deploy that the server is going.
+    let stopping = tokio_util::sync::CancellationToken::new();
     let deploy = IcDeployTools::new(identities.clone(), slot.resolver())
         .with_slots(slots.clone())
-        .deploys_in(&data.join("imcp2-local").join("deploys"))
+        .with_jobs(jobs)
+        .stopped_by(stopping.clone())
+        .deploys_in(&deploys)
         .map_err(anyhow::Error::msg)?;
     let auto_open = !truthy("IMCP2_NO_OPEN");
     let login = login::LoginDriver::new(identities, slot, auto_open);
@@ -233,11 +260,12 @@ async fn serve() -> anyhow::Result<()> {
     // A deploy may still be running: rmcp waits only seconds for the calls
     // in flight as it ends, and returning here would end the runtime under a
     // deploy waiting on a canister call — one that may have created, and
-    // funded, a canister only its answer names. So every call still running
-    // is cancelled (a deploy stops at its next step and keeps its record of
-    // the canisters it created), and the deploy is waited for, for as long
-    // as a stopped deploy takes to end and no longer, however the service
-    // ended.
+    // funded, a canister only its answer names. So the deploy is told to
+    // stop (it stops at its next step, and writes down the canisters it
+    // created for the same call to be answered with), every call still
+    // running is cancelled, and the deploy is waited for, for as long as a
+    // stopped deploy takes to end and no longer, however the service ended.
+    stopping.cancel();
     cancel.cancel();
     if !deploys_ended(&slots).await {
         tracing::warn!("a deploy had not ended when the server stopped waiting for it");

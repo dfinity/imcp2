@@ -105,6 +105,9 @@ copies each upload to two more (§7) so that the upload outlives it.
   nothing new to provision: the deployment keyring is the root of trust.
 - No change to the session canister, the deploy pipeline (`crates/imcp2-core/src/deploy/run.rs`)
   or the tool contracts. A single node, or sharing off, behaves exactly as today.
+  (The tool contract has changed since, in its own right: a deploy now outlives its call, and
+  the same call made again follows it. §7.9 says what that changes here; where an earlier
+  section and §7.9 differ, §7.9 is what the code does.)
 
 **Non-goals:**
 - Surviving the loss of the home while an upload is still arriving, or after a ticket is minted
@@ -356,13 +359,13 @@ Keys follow the keyring's kids:
   keeps the fence's measure of how long it has been unreachable current. All of them are probed
   at once, so a pass takes one connect timeout however many there are, and ends well within the
   30 s down mark.
-- **Shutdown.** A forwarding node that is stopping stops the deploys it relays as it stops its
-  own: it asks each one's node to stop that call over the peer channel (`POST
+- **Shutdown.** A forwarding node that is stopping ends the deploy calls it relays: it asks
+  each one's node to stop that call over the peer channel (`POST
   /peer/v1/calls/stop`, authenticated by the channel, so the client's bearer need not still be
-  valid). That node interrupts the deploy as a stop does and hands its upload back to the copies
-  when it ends, rather than using it up, so a retry runs from a copy; a stop that comes before the
-  deploy has taken the upload holds too. The hand-back is that call's own: another call naming the
-  same upload, such as a retry refused while it runs, cannot take it back. A node keeps a
+  valid). That node ends the call, which answers with how far its deploy has got (`in_progress`),
+  and the deploy runs on there: the client makes the same call again through another node and
+  follows it (§7.9). Nothing is handed back for a relay's stop any more. The per-call hand-back
+  word (`HandBack`) is still set by this path and read by nothing; it can go once this lands. A node keeps a
   forwarded call only once it has checked its bearer, so the relay asks again every 250 ms until
   the stop is confirmed, as long as the call is forwarded. The answer, naming the canisters it
   created, still comes back through the stream within the existing grace. A stopping node starts
@@ -386,8 +389,9 @@ With routing alone, an upload lives on one node, its home. A restart of that nod
 update does to every node in turn, then loses:
 - every upload waiting there;
 - every deploy running there. Each one ends within `STOP_GRACE`, 20 s
-  (`crates/imcp2-core/src/deploy/run.rs`), and answers with the canister ids it created. Its
-  upload is used up (`Uploads::take_for`, `deploy/uploads.rs`).
+  (`crates/imcp2-core/src/deploy/run.rs`), with the canister ids it created, which the calls
+  following it answer with and which the node writes down (§7.9). On one node its upload would
+  be gone with the process (`Uploads::take_for`, `deploy/uploads.rs`).
 
 Either way the client uploads the bundle again, which takes minutes at 100–300 MB. So each upload
 is also kept on up to two more nodes, and its deploy can run from any of them.
@@ -465,8 +469,9 @@ The node that takes an upload for a deploy tells the other holders
 | Message | Sent when | The other holders |
 |---|---|---|
 | `taken`, with the session | the deploy starts, and every 20 s while it runs | keep the copy, pinned: it lapses `UPLOAD_TTL` (5 min) after the last `taken`, not after the upload. Whether they hold a copy or not, they start no other deploy of the session meanwhile (§7.4) |
-| `done` | the deploy ended other than by a stop: deployed, failed, cancelled, or its client went | remove the copy. The upload is used up, as on a single node |
-| `handed back` | the node is stopping: at once for each upload waiting there (one whose session still has a deploy running there once that deploy has ended, see *One deploy per session* in §7.4), and for each deploy its stop interrupted once that deploy has ended. Or the node relaying a deploy stopped it, asking for the hand-back (§6, *Shutdown*): once that deploy has ended, though the node running it goes on | may deploy the copy (§7.4), for `UPLOAD_TTL` |
+| `done`, with the results of the upload's deploys there (§7.9) | the upload is used up: its deploy succeeded, was refused before it ran, or was its fifth; or a newer upload of the session replaced it | take in the results, and remove the copy |
+| (nothing) | a deploy ran and ended failed or interrupted, other than by the node stopping: the upload waits at that node again, for another deploy (§7.9) | are no longer sent `taken`. Their copies stay pinned to that node, which answers `held`, and lapse `UPLOAD_TTL` after the last `taken`, about when the upload does there |
+| `handed back`, with the results of the upload's deploys there (§7.9) and how many deploys have taken it | the node is stopping: at once for each upload waiting there (one whose session still has a deploy running there once that deploy has ended, see *One deploy per session* in §7.4), and for each deploy its stop interrupted once that deploy has ended | take in the results, and may deploy the copy (§7.4), for `UPLOAD_TTL` |
 
 Every node of a fleet remembers each upload it took or a newer one replaced, running or done, for
 as long as a copy of it may live, an upload whose id names no copy included: a copy whose commit went unconfirmed still
@@ -531,12 +536,38 @@ while the first deploy was still ending.
 
 **Why 60 s.** The wait is the fence against a home that is cut off from the network while it runs
 the deploy:
-- 20 s for peer keepalive (§5.6). A home cut off from the forwarding node sees its deploy's client
-  go within that, and `ClientGone` stops the deploy.
+- 30 s, half the fence, for the home to notice. A deploy is not its client's (§7.9), so a client
+  that leaves no longer stops it; the node running it stops it itself once no other holder of the
+  upload could be told `taken` for that long (`on_taken`, `src/deploy_fleet/copies.rs`). A
+  holder counts the home unreachable from its last contact, which is no earlier than the last
+  `taken` it took. The node counts from when it *sent* the last `taken` that was taken, not
+  from when the reply came, since the holder counts from when the request reached it. So that
+  a slow reply is not taken for a lost holder, a `taken` waits 5 s for its reply
+  (`Timing::taken_reply`) and the next goes 7.5 s after one was taken (`Timing::taken_every`):
+  17.5 s of the 30 between two that are taken, 23.5 s with one lost between.
 - 20 s for `STOP_GRACE`, within which a stopped deploy ends.
-- 20 s of margin.
+- 10 s of margin.
+
+One holder that takes a `taken` is enough for the home to go on, so a holder that is down (a
+restart) does not end the deploys of the others. The price is the first case below. Only
+holders that could deploy the upload count: not one that handed it back, before the deploy
+began or while it runs (`Fleet::unwatch`), nor one the node could not reach for the whole fence
+when it took the upload, which is how a copy comes to deploy at all. A copy deploying while its
+home is down has nobody to lose, and runs on; so does a home whose only copy is on a node that
+restarts.
+
+A deploy the home ends this way hands its upload back, as a home that stops does: the upload
+is the other holders' alone from then on, so that a call reaching the cut-off home meanwhile
+does not deploy it there while one of them deploys its copy. If the home was wrong about being
+cut off (every other holder was merely down, and lost its copy on the way back up), the upload
+is gone, and the client uploads again.
 
 So by the time a copy is deployed, the home's run has ended. The fence does not cover:
+- a home that can tell one holder but not another: the one it cannot reach in either direction
+  waits out the fence and may deploy its copy while the home's deploy runs, if a call reaches it
+  (the node the call came to could not reach the home either). Ending the deploy when any one
+  holder cannot be told would close this, and would end every deploy whose upload has a copy on
+  a node that restarts;
 - a home process paused for longer than that (a frozen VM) that then resumes mid-deploy;
 - a home cut off from the peer channel both ways (it can neither be reached nor reach the other
   holders) while a client connected straight to it (not through another node) keeps its deploy's
@@ -553,10 +584,17 @@ The per-session lease (§8) would close both.
 - The node sends `taken`, then `done` or `handed back`, as the home would.
 
 **It starts over.** Canisters the interrupted run created are upgraded, not created again, when
-the client passes back the `canister_ids` that run returned. A run cut off by a crash returned
-none, so a retry may create some canisters again, as a retry after a crash does today.
+the client passes back the `canister_ids` that run returned. A client that never read that
+result makes the same call again, and is answered with it by the node holding the copy, which
+took the results in with the hand-back (§7.9); the copy runs only for a call that is a new
+deploy. A run cut off by a crash handed nothing on, so the same call made again at a copy,
+after the fence, runs the deploy again and may create some canisters again. On the node that
+crashed, the same call is answered from its record once it is back.
 
 ### 7.5 Cancellation
+
+A cancellation ends the call it names, which answers at once with how far its deploy has got.
+It does not end the deploy (§7.9). What follows is how it finds the call.
 
 `notifications/cancelled` names a request, not an upload, and the deploy may run on any holder.
 So a node whose own `InFlight` does not hold the request sends the notification to every peer,
@@ -579,11 +617,12 @@ home back from a cut hears of the run before it could start its own.
 | The home… | With routing alone | With copies |
 |---|---|---|
 | restarts while an upload waits there | upload again | the deploy runs from the first copy at once: the home handed the upload back while stopping, or answers `unknown` once restarted |
-| stops during a deploy (a rolling restart) | upload again | retry `icp_deploy` with the same id and the `canister_ids` returned: it runs from a copy |
-| crashes during a deploy | upload again | retry: it runs from a copy once the home restarts and answers `unknown`, or after 60 s if it stays down |
+| stops during a deploy (a rolling restart) | upload again | the same call is answered with the interrupted deploy's result, by the home while it stops and by a copy's node after; `icp_deploy` with the same id and the `canister_ids` returned then runs from a copy |
+| crashes during a deploy | upload again | the same call: answered from the home's record once it has restarted, or run again from a copy after 60 s if it stays down (which may create again what the first run created) |
 | is on a host that goes down | upload again | retry after 60 s |
 | dies while the archive is arriving | upload again | upload again (no resumable uploads, and tickets are not copied) |
-| ends the deploy, deployed or failed | the upload is used up | the same |
+| ends the deploy, deployed | the upload is used up | the same; the holders keep the result |
+| ends the deploy, failed or interrupted by its time limit | the upload waits there again, for five deploys in all | the same; the copies wait with it |
 
 ### 7.7 What they cost
 
@@ -611,6 +650,64 @@ home back from a cut hears of the run before it could start its own.
   center (§14).
 - An upload still arriving when its home goes down is lost, and its ticket with it.
 
+### 7.9 Deploys that outlive their calls
+
+The hosted AI clients give a tool call about a minute, and a deploy of any size lasts longer. So
+a deploy is no longer its call's (`crates/imcp2-core/src/deploy/jobs.rs`, and the module docs of
+`crates/imcp2-core/src/deploy/mod.rs`):
+
+- **A job.** The call that asks for a deploy begins a job on the node that runs it, named by a
+  digest of the `sid` and of every argument, and follows it for 25 s (`DeployConfig::answer_within`).
+  It answers with the result if the deploy has ended, and with `in_progress` if not. The same
+  call made again follows the same job, or reads its result, for a day. The `sid` is the same
+  on every node in shared mode (§1), so the digest is too. A job has a second name, the same
+  digest with the principal its deploy signs as in the `sid`'s place, by which the same user
+  finds it under a later session.
+- **What ends a deploy** is its node: it is stopping, the deploy passed 30 min
+  (`DeployConfig::max_duration`), or the node can tell no other holder that it runs (§7.4). A
+  cancelled call, or a client that left, ends only the call.
+- **An upload survives a deploy that did not succeed.** It waits at the node that ran it for
+  another `UPLOAD_TTL`, under the same id, for five deploys in all (`TakenUpload::keep`). A
+  deploy works on a copy of the upload's tree, its files linked. The five are the upload's, not
+  each node's: a `handed back` says how many it has had, and the fifth uses it up (`done`) even
+  on a node that is stopping.
+
+What that changes in this design:
+
+- **Routing a repeated call.** The node that began a deploy is the one that can answer for it.
+  Asked whether it runs an upload, it says `running` or `done`, which sends hop 3 on to the
+  next holder, who refuses. So before the fence is asked, a node serves any deploy call whose
+  job it knows (`follows`, `src/deploy.rs`): from a client and from a peer, stopping or not.
+  It knows a job by the session that asked, and also by what was asked alone: the same
+  arguments under another session may be the same user back after a new sign-in, which the
+  tool settles with the caller's identity. Such a call begins nothing either way, an upload
+  being its session's alone.
+- **A relay's stop** ends the calls it relays and leaves their deploys running (§6).
+- **Results travel with the upload.** A `done` and a `handed back` carry the results of the
+  upload's deploys on the node that sends them (`Jobs::results_of`: each with the end of its
+  log alone, the newest first, and 6 MiB of them at the most, a mapping going whole or not at
+  all), and a holder takes them in before it acts on the message (`Jobs::adopt`). A node asked for an upload's state answers with them too, since a
+  holder may ask, and deploy a handed-back copy, before the push has reached it. So a call for a deploy that ended is answered
+  by any holder when its node cannot be reached, and a copy handed an upload does not run
+  again a deploy whose result it has. A record carries the job's key, the upload's key, the
+  mapping and the log: nothing of the session but the digest.
+- **Records on disk.** Each node writes its jobs under `{state_dir}/deploys/jobs`, and reads
+  them as it starts: the start that removes leftover uploads keeps the results. A deploy the
+  process was stopped in is read back as `interrupted`, with the canisters it had recorded.
+- **The fence** counts on the node that runs a deploy ending it when it is cut off (§7.4).
+
+What it leaves:
+
+- A node that crashes hands nothing on. While it is down the same call reaches a copy after
+  the fence and runs the deploy again from the same mapping, as a retry after a crash always
+  did (§7.4). Sending the mapping so far with each `taken` would narrow this to the canisters
+  created in the last 20 s.
+- Results reach holders only. With `IMCP2_DEPLOY_UPLOAD_COPIES=1`, or for an upload that got
+  no copy, a call for a deploy whose node is down is told to call again in a minute, and not
+  to upload again.
+- The job's record is a wire format between nodes of different versions during a roll: fields
+  are added with defaults, never renamed.
+
 ## 8. Failures
 
 | Situation | Effect | Answer to the client |
@@ -623,11 +720,11 @@ home back from a cut hears of the run before it could start its own.
 | A copy's commit goes unanswered | It may hold the upload, so it stays a holder: named in the id and in every copy's list, and waited on until it answers (`unknown` once a commit that never landed lapses after 60 s) | none |
 | Fewer peers than copies are up, or have room | Fewer copies, counted in `imcp2_deploy_upload_copies` | none |
 | Every holder of an upload is gone | | "no such upload; upload again" |
-| A home that is cut off but alive runs a deploy, and the client retries | The next holder waits until the home has been unreachable for 60 s; the home's deploy has stopped by then (§7.4) | a tool error (HTTP 200): "retry in N seconds", until then |
+| A home that is cut off but alive runs a deploy, and the client calls again | The next holder waits until the home has been unreachable for 60 s; the home has ended its deploy by then, having told no holder for 30 s (§7.4) | a tool error (HTTP 200): "retry in N seconds", until then |
 | A holder can reach the home but the forwarding node cannot | The holder refuses to deploy its copy: the home is up | a tool error (HTTP 200): "retry in N seconds" |
 | Two nodes disagree on the peers list | No loop (§5.6). A hop may land on a node that has no such upload | 403 or "no such upload", then upload again |
 | Membership changes while a session is mid-chain | The chain's later hops follow their ids (§4.3) and still reach the nodes holding the state | none |
-| The client drops a forwarded deploy stream | Upstream dropped, `ClientGone` on the node running it | none (the client left) |
+| The client drops a forwarded deploy stream | Upstream dropped, `ClientGone` on the node running it: the call ends, the deploy runs on | none (the client left); the same call made again follows the deploy (§7.9) |
 
 **Residual risk.**
 - Around a membership change, one session can briefly have two chains on two nodes, so two
@@ -701,6 +798,7 @@ These are independent of routing, and needed for the sizes in question either wa
 | `src/deploy_fleet/copies.rs` | Placing copies, the tap that streams the archive to them, commit, the fence, the holders' messages, the copy endpoints |
 | `src/deploy_fleet/config.rs`, `health.rs`, `metrics.rs` | The settings, the peers' health, the series |
 | `src/shared/peer_tls.rs`, `src/shared/keys.rs` | The key derivation, the PKCS#8 and SPKI, the rustls configurations and verifiers |
+| `crates/imcp2-core/src/deploy/jobs.rs` | The deploys a node has begun, each by a digest of the session and the arguments; their results, on disk and as handed between nodes (§7.9) |
 | `crates/imcp2-core/src/deploy/uploads.rs` | Tickets that name their node; ids read by their random part; receiving a copy without a ticket, pending until commit; holder states, pins, and what each holder remembers of the uploads it took; the events |
 | `src/main.rs`, `src/shared_setup.rs`, `src/metrics.rs` | The settings, the config check, the peer listener and the shutdown, the series' registration |
 
@@ -724,8 +822,15 @@ These are independent of routing, and needed for the sizes in question either wa
   with a real peer listener on `127.0.0.1:0`; client requests reach a node in process, the
   forwards cross real TLS):
   - mint, upload and deploy, each sent to a node other than the home, all end on the home;
-  - a cancellation sent to another node reaches the node running the deploy;
-  - a client leaving a forwarded deploy stops it at the home;
+  - a cancellation sent to another node reaches the node running the deploy, and ends the call
+    there, not the deploy;
+  - a client leaving a forwarded deploy leaves it running at the home, and the same call
+    through any node follows it;
+  - a relay that stops ends the call it relays and leaves the deploy for the same call to
+    follow, with nothing handed back;
+  - an upload handed back brings the results of its deploys, and the same call is answered by
+    the copy's node with the home's result;
+  - a node that can tell no other holder that its deploy runs ends it;
   - with copies set to 1, a home cut off: a `PUT` on its ticket answers 503, a deploy of its
     upload says to upload again, and a new mint goes to the next node;
   - the peer listener serves the deploy hops alone;

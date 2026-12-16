@@ -158,8 +158,9 @@ impl DeployMetrics {
                  failed; canisters may exist), rejected (refused before anything was created, \
                  for the request, the bundle, or an identity that could not be derived for \
                  the session), setup_failed (the server could not prepare it; nothing was \
-                 wrong with the request), interrupted (cancelled, client gone, or the server \
-                 stopping).",
+                 wrong with the request), interrupted (the server stopping, or the deploy passing \
+                 the time one is given). A deploy is counted once, however many calls \
+                 followed it.",
                 "outcome",
             )?,
             refusals: counters(

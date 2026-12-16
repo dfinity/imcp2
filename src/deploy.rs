@@ -1,8 +1,8 @@
 //! The deploy tools on the hosted server, which every [`McpServer`] serves
 //! (configured at [`McpConfig::deploy`](crate::McpConfig::deploy)): the
 //! core surface served with [`imcp2_core::deploy`]'s tools beside it, a bundle
-//! upload route, and a transport that streams a deploy's progress and tells
-//! it when the client has gone.
+//! upload route, and a transport that streams a deploy's progress to the
+//! call following it and tells that call when its client has gone.
 //!
 //! Three things differ from the rest of the MCP endpoint:
 //!
@@ -17,12 +17,16 @@
 //!     dispatch reads the JSON-RPC method and tool name off the buffered body.
 //!   * **The client going away.** The SSE response body is wrapped so that
 //!     its drop — the client disconnecting, or the stream ending — cancels a
-//!     token the deploy tool watches ([`ClientGone`]): a deploy nobody will
-//!     read the answer of stops at its next step. The same token is how a
-//!     client's `notifications/cancelled` reaches the deploy it names, which
-//!     the stateless transport would otherwise drop unread: the dispatch
-//!     keeps each running deploy call's token by its session and JSON-RPC
-//!     id, and cancels the one a cancellation from that session names.
+//!     token the deploy tool watches ([`ClientGone`]): a call nobody will
+//!     read the answer of stops following its deploy. The deploy itself is
+//!     the server's, not the call's, and runs on (see
+//!     [`imcp2_core::deploy`]): the same call made again follows it, or
+//!     reads its result. The same token is how a client's
+//!     `notifications/cancelled` reaches the call it names, which the
+//!     stateless transport would otherwise drop unread: the dispatch keeps
+//!     each deploy call's token by its session and JSON-RPC id, and cancels
+//!     the one a cancellation from that session names, which then answers
+//!     at once with how far the deploy has got.
 //!   * **How the bundle arrives.** The agent's machine cannot hand this server
 //!     a file, and a tool call carries only what the model writes, so an
 //!     archive is `PUT` to `{mcp_path}/deploy/upload` on a one-time ticket that
@@ -35,7 +39,9 @@
 //!     `bundle_upload` and refuses a `bundle_path`, so the server opens no
 //!     file a caller names.
 //!
-//! The working directories and uploads live under the state directory
+//! The working directories, the uploads and the record of each deploy begun
+//! (`jobs`: what it was asked for, as a digest, and what it came to, for a
+//! restarted server to answer from) live under the state directory
 //! (`{state_dir}/deploys`), each readable by the server's user alone.
 //!
 //! What a process shares across the endpoints it serves the tools at — the
@@ -58,9 +64,9 @@
 //! them off with their answers unsent. [`McpServer::shutdown`] stops them
 //! too, which covers an embedder that does not drain and is the backstop
 //! for one that does. And before shutting down or exiting, it waits for the
-//! deploys to have ended ([`Deploys::stopped`], a bounded wait): one that is
-//! waiting on a canister call in flight, its client gone, holds no
-//! connection open for a drain to wait on.
+//! deploys to have ended ([`Deploys::stopped`], a bounded wait): a deploy is
+//! held by no connection, so a drain does not wait for one that is waiting
+//! on a canister call in flight.
 //!
 //! ```rust,no_run
 //! # async fn serve(
@@ -181,11 +187,22 @@ pub struct DeployConfig {
     /// The runtime's own allocations for a run (compiling the plugin, its
     /// tables, host buffers) come on top of it: leave headroom.
     pub plugin_limits: PluginLimits,
+    /// How long an `icp_deploy` call follows its deploy before it answers
+    /// with how far the deploy has got. The deploy is not the call's: it
+    /// runs on, and the same call made again follows it. Under the time the
+    /// clients in use give a tool call (a minute, for the hosted AI
+    /// products), with room for the answer to travel.
+    pub answer_within: Duration,
+    /// How long a deploy may last before the server interrupts it. No call
+    /// holds a deploy, so nothing else ends one that hangs, and it would
+    /// hold one of [`Self::concurrent`] for ever.
+    pub max_duration: Duration,
 }
 
 impl Default for DeployConfig {
     /// Two deploys at once, archives of 128 MiB, bundles of 512 MiB, three
-    /// of those in all, and sync plugins held to the icp CLI's own limits.
+    /// of those in all, sync plugins held to the icp CLI's own limits, a
+    /// call answered within 25 seconds and a deploy given half an hour.
     fn default() -> Self {
         Self {
             concurrent: 2,
@@ -194,6 +211,8 @@ impl Default for DeployConfig {
             max_stored_bytes: None,
             allowed_plugins: Vec::new(),
             plugin_limits: PluginLimits::default(),
+            answer_within: imcp2_core::deploy::DEFAULT_ANSWER_WITHIN,
+            max_duration: imcp2_core::deploy::DEFAULT_MAX_DURATION,
         }
     }
 }
@@ -218,9 +237,10 @@ impl DeployConfig {
     }
 }
 
-/// How long the record of a deploy (the ids it had created) is kept for
-/// someone to come for: one that was interrupted, or that created canisters
-/// and may not have got its answer to its client.
+/// How long a deploy's working directory, cut down to the ids it had
+/// created, is kept for an operator to read: one that was interrupted, or
+/// that created canisters. (What a client reads is the deploy's result,
+/// which the same call returns for [`imcp2_core::deploy::JOB_RECORD_TTL`].)
 pub const DEPLOY_RECORD_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// How often the sweeper looks for what has lapsed.
@@ -239,7 +259,15 @@ pub struct Deploys {
     uploads: Uploads,
     /// What each sync plugin run is held to.
     plugin_limits: PluginLimits,
-    /// `{state_dir}/deploys`: each deploy's working directory, and `uploads`.
+    /// The deploys begun, each by what was asked, and their results: what a
+    /// repeated call is answered from, kept in `jobs` under [`Self::dir`]
+    /// for the process that follows this one.
+    jobs: imcp2_core::deploy::Jobs,
+    /// How long a call follows its deploy, and how long a deploy may last.
+    answer_within: Duration,
+    max_duration: Duration,
+    /// `{state_dir}/deploys`: each deploy's working directory, `uploads`,
+    /// and `jobs`.
     dir: std::path::PathBuf,
     stopping: CancellationToken,
     /// When [`Self::stop`] was first called: the drain deadline of the calls
@@ -332,6 +360,10 @@ impl Deploys {
             Uploads::with_budget(dir.join("uploads"), config.limits(), config.stored_bytes())
                 .allowing(plugins)
                 .held_with(owned.clone());
+        // Read before anything runs: the deploys an earlier process had
+        // begun, each with its result, and each one it was stopped in ended
+        // now, with the canisters it had recorded.
+        let jobs = imcp2_core::deploy::Jobs::kept_in(&dir.join("jobs"))?;
         let cut_off = imcp2_core::deploy::prune_abandoned_deploys(&dir);
         if cut_off > 0 {
             tracing::info!(
@@ -344,6 +376,9 @@ impl Deploys {
             slots: DeploySlots::new(config.concurrent),
             uploads,
             plugin_limits: config.plugin_limits,
+            jobs,
+            answer_within: config.answer_within,
+            max_duration: config.max_duration,
             dir,
             stopping: CancellationToken::new(),
             stopped_at: Arc::default(),
@@ -370,13 +405,21 @@ impl Deploys {
         }
         self.uploads.name_node(fleet.own());
         fleet.attach(self.uploads.clone());
-        // A peer relaying a call that runs here stops it over the peer
-        // channel: for its client, or as it stops itself, when the upload is
-        // handed back rather than used up.
+        fleet.attach_jobs(self.jobs.clone());
+        // A peer relaying a call served here ends it over the peer channel:
+        // for its client, or as it stops itself. Either way the call answers
+        // with how far its deploy has got, and the deploy runs on.
         let in_flight = self.in_flight.clone();
         fleet.stop_calls_with(Arc::new(move |session: &str, request: &str, by_client: bool| {
             stop_named(&in_flight, session, request, !by_client)
         }));
+    }
+
+    /// The deploys this process has begun, each by what was asked, with
+    /// their results.
+    #[cfg(test)]
+    pub(crate) fn jobs(&self) -> &imcp2_core::deploy::Jobs {
+        &self.jobs
     }
 
     /// The fleet this process deploys in, if it is in one.
@@ -399,9 +442,8 @@ impl Deploys {
     /// A drain does not cover this. A stopped deploy with a canister call
     /// in flight waits for the answer (up to [`imcp2_core::deploy::STOP_GRACE`]),
     /// because the answer is what names a canister the call created; and
-    /// one whose client has already gone has no connection for a drain to
-    /// wait on. A process that exited then would lose that canister after
-    /// all. The wait is bounded — the grace and a margin — so a deploy that
+    /// a deploy is held by no connection for a drain to wait on. A process
+    /// that exited then would lose that canister after all. The wait is bounded — the grace and a margin — so a deploy that
     /// will not end cannot hold the process: `false` says one was left.
     pub async fn stopped(&self) -> bool {
         let within = imcp2_core::deploy::STOP_GRACE + STOP_MARGIN;
@@ -422,11 +464,11 @@ impl Deploys {
     }
 
     /// Say that the server is stopping: every running deploy is interrupted
-    /// at its next step and answers with the canisters it had created, and
-    /// no new one begins. Call it when the shutdown signal arrives, *before*
-    /// draining in-flight requests: a deploy lasts minutes, and a drain that
-    /// waited one out would be cut short by whatever stops the process, the
-    /// deploy with it and its answer unsent. Also ends the sweeper.
+    /// at its next step and ends with the canisters it had created (its
+    /// result written down, and given to the calls following it), and no new
+    /// one begins. Call it when the shutdown signal arrives, *before*
+    /// draining in-flight requests, so that those calls answer with the
+    /// result within the drain. Also ends the sweeper.
     ///
     /// Uploads are stopped with them: one asked for from now on is refused,
     /// and one still arriving is given up on, so that a slow body cannot
@@ -484,6 +526,7 @@ impl Deploys {
     /// One sweep; see [`Self::spawn_sweeper`].
     fn sweep(&self) {
         self.uploads.sweep();
+        self.jobs.sweep();
         let removed = imcp2_core::deploy::remove_old_deploy_records(&self.dir, DEPLOY_RECORD_TTL);
         if removed > 0 {
             tracing::info!(removed, "removed the records of old deploys");
@@ -523,6 +566,9 @@ pub(crate) struct DeployMcp {
     json: McpService,
     sse: McpService,
     uploads: Uploads,
+    /// The deploy tools the two transports serve, asked whether a deploy
+    /// call is for a deploy this process has begun ([`IcDeployTools::follows`]).
+    deploy: IcDeployTools,
     /// The lock on the deploy directory, held for as long as a router made
     /// from this is: a router outlives the [`Deploys`] it was made from if
     /// its embedder lets it, and goes on receiving uploads and running
@@ -572,7 +618,7 @@ impl McpServer {
     /// is its authentication). `transport` is the endpoint's configuration
     /// as the plain endpoint would use it.
     /// The deploy tools this endpoint serves, over `deploys`.
-    fn deploy_tools(&self, deploys: &Deploys) -> IcDeployTools {
+    pub(crate) fn deploy_tools(&self, deploys: &Deploys) -> IcDeployTools {
         let upload_url = format!("{}{}{UPLOAD_PATH}", self.public_url, self.mcp_path);
         // The slots, the store and the stop are this state directory's,
         // shared with every other endpoint and every router built from this
@@ -586,6 +632,9 @@ impl McpServer {
             .unwrap_or_else(|e| panic!("the deploy directory, checked as it was made: {e}"))
             .with_uploads(deploys.uploads.clone(), upload_url)
             .with_plugin_limits(deploys.plugin_limits)
+            .with_jobs(deploys.jobs.clone())
+            .answering_within(deploys.answer_within)
+            .lasting_at_most(deploys.max_duration)
             .observed_by(Arc::new(deploys.metrics.clone()))
     }
 
@@ -620,6 +669,7 @@ impl McpServer {
             json: service(transport.clone().with_json_response(true)),
             sse: service(transport.with_json_response(false)),
             uploads,
+            deploy: deploy.clone(),
             _owned: deploys._owned.clone(),
             metrics: deploys.metrics.clone(),
             in_flight: deploys.in_flight.clone(),
@@ -710,7 +760,7 @@ async fn dispatch(State(mcp): State<Arc<DeployMcp>>, request: Request) -> Respon
     let session = parts.extensions.get::<auth::AuthedSession>().map(|s| s.session_id.clone());
     if post {
         // The transport acknowledges a notification and drops it, so the
-        // deploy a cancellation names is stopped here, before it goes on.
+        // deploy call a cancellation names is ended here, before it goes on.
         if let Some(session) = &session {
             let found = cancel_named(&mcp.in_flight, session, &bytes);
             if let (false, false, Hop::Cancel, Some(fleet)) = (found, from_peer, &hop, &mcp.fleet) {
@@ -735,6 +785,11 @@ async fn dispatch(State(mcp): State<Arc<DeployMcp>>, request: Request) -> Respon
         // Kept among the calls while the fence is asked, so a cancellation
         // that comes meanwhile stops it before it begins.
         let call = Call::track(&mcp, Some(sid.clone()), &bytes);
+        // A call for a deploy this node has begun is this node's to answer,
+        // whatever the fence says of the upload by now.
+        if follows(&mcp, sid, &bytes) {
+            return serve_call(&mcp, parts, bytes, call).await;
+        }
         let verdict = tokio::select! {
             verdict = fleet.verdict(id, sid) => verdict,
             _ = call.stop.cancelled() => return cancelled_before_it_began(&bytes),
@@ -854,6 +909,12 @@ async fn deploy_at_holder(
     // Kept among the calls from now on, while the holders are asked and the
     // deploy is relayed: a cancellation that comes meanwhile finds it.
     let call = Call::track(mcp, Some(sid.to_string()), &bytes);
+    // A call for a deploy this node has begun is answered here, from what
+    // the node knows of it: stopping or not, and wherever the upload is by
+    // now (used up, handed back, or waiting here again).
+    if follows(mcp, sid, &bytes) {
+        return serve_call(mcp, parts, bytes, call).await;
+    }
     // Once this server is stopping, it starts no holder's attempt, and the
     // one under way has until a deploy stopped here would have ended to
     // answer and to stream its answer back: one deadline, for the routing
@@ -925,24 +986,47 @@ async fn deploy_at_holder(
             }
         }
     }
-    let why = refusal.or(unreachable).unwrap_or_else(|| {
-        "this upload is no longer held anywhere: it was deployed already, or it expired".into()
-    });
-    tool_error(
-        &bytes,
-        &format!(
-            "{why}. Call {UPLOAD_TOOL} and upload the bundle again (or, if this says to, retry \
-             later with the same bundle_upload)."
+    // What to do differs with what stood in the way, and the wrong advice
+    // costs a second set of canisters: a deploy this call began, or follows,
+    // may be running on a node that could not be reached just now.
+    let text = match (refusal, unreachable) {
+        (Some(why), _) => format!(
+            "{why}. Nothing was begun by this call: call icp_deploy again with the same \
+             arguments when it says to. Do not upload again meanwhile."
         ),
-    )
+        (None, Some(why)) => format!(
+            "{why}. If a deploy was begun with these arguments (this call follows one, or an \
+             earlier call of it timed out), it may be running there or have ended: call \
+             icp_deploy again with the same arguments in a minute, and do not upload again. \
+             Only if this upload was never deployed, call {UPLOAD_TOOL} and upload the bundle \
+             again."
+        ),
+        (None, None) => format!(
+            "this upload is no longer held anywhere: its deploys used it up, or it expired. \
+             Call {UPLOAD_TOOL} and upload the bundle again."
+        ),
+    };
+    tool_error(&bytes, &text)
+}
+
+/// Whether the `icp_deploy` call in `body`, made by the session `sid`, asks
+/// for a deploy this process has begun, running or ended
+/// ([`IcDeployTools::follows`]): the same call made again, which is how a
+/// client follows a deploy and reads its result. Such a call starts nothing,
+/// so no fence stands in its way; and only the node that ran the deploy can
+/// answer it.
+fn follows(mcp: &DeployMcp, sid: &str, body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .is_ok_and(|message| mcp.deploy.follows(sid, &message["params"]["arguments"]))
 }
 
 /// A deploy call kept among the process's calls from the moment it is routed
 /// (see [`InFlight`]): a cancellation that lands here finds it while its
 /// holders are asked, while it is relayed, and while it runs.
 struct Call {
-    /// Stops the call: as its client going away does when it runs here, and
-    /// passed on to the node it is relayed to.
+    /// Ends the call, which then answers with how far its deploy has got: as
+    /// its client going away does when it is served here, and passed on to
+    /// the node it is relayed to. The deploy is not the call's, and runs on.
     stop: CancellationToken,
     /// Whether its deploy, if it runs here, hands its upload back when it
     /// ends: a relaying node's stop of the call says so.
@@ -959,17 +1043,22 @@ impl Call {
     }
 }
 
-/// The answer to a deploy call stopped before it reached a node that runs it.
+/// The answer to a deploy call cancelled before it reached a node that
+/// serves it: nothing was begun for it.
 fn cancelled_before_it_began(body: &[u8]) -> Response {
-    tool_error(body, "the deploy was cancelled before it began: nothing was deployed")
+    tool_error(
+        body,
+        "the call was cancelled before a deploy began for it: nothing was deployed. Call \
+         icp_deploy again with the same arguments to deploy",
+    )
 }
 
 /// The answer to a deploy call this server will not route, as it stops.
 fn stopping_before_it_began(body: &[u8]) -> Response {
     tool_error(
         body,
-        "this server is stopping, and nothing was deployed: call icp_deploy again with the same \
-         bundle_upload, and another server will take it",
+        "this server is stopping, and began nothing for this call: call icp_deploy again with \
+         the same arguments, and another server will take it",
     )
 }
 
@@ -979,9 +1068,9 @@ fn stopping_before_it_answered(body: &[u8], name: &str) -> Response {
     tool_error(
         body,
         &format!(
-            "this server stopped before the node holding this upload ({name}) answered: if the \
-             deploy began there, it was stopped. Call icp_deploy again with the same \
-             bundle_upload shortly"
+            "this server stopped before the node holding this upload ({name}) answered. If the \
+             deploy began there it is running: call icp_deploy again with the same arguments \
+             shortly, to follow it or to begin it"
         ),
     )
 }
@@ -1011,8 +1100,8 @@ const STOP_CALL_RETRY: Duration = Duration::from_millis(250);
 /// guard drops: a stop of the call (its client's cancellation), or this
 /// server's stop, is passed on as a stop of that call over the peer channel
 /// ([`Fleet::stop_call`]), which needs no bearer (the client's may have been
-/// retired since). This server's stop also has `peer` hand the upload back
-/// to its copies when the deploy ends, for a retry, rather than use it up.
+/// retired since). Either ends the call at `peer`, which answers with how
+/// far its deploy has got; the deploy is `peer`'s, and runs on there.
 /// The stop is sent again until `peer` confirms it, as long as the call is
 /// forwarded: `peer` keeps the call only once it has checked the bearer, so
 /// a stop that comes before then finds nothing there.
@@ -1042,10 +1131,10 @@ fn watch_relayed(
         };
         tokio::select! {
             () = confirmed => {
-                tracing::info!(peer, by_client, "the node running a relayed deploy stopped it");
+                tracing::info!(peer, by_client, "the node serving a relayed deploy call ended it");
             }
             _ = done.cancelled() => {
-                tracing::info!(peer, by_client, "a relayed deploy ended before its stop was confirmed");
+                tracing::info!(peer, by_client, "a relayed deploy call ended before its stop was confirmed");
             }
         }
     });
@@ -1114,7 +1203,8 @@ fn tool_error(body: &[u8], text: &str) -> Response {
 }
 
 /// Hand a deploy call to the SSE transport, with its response body watched
-/// for the client going away, and everything else to the JSON transport.
+/// for the client going away (which ends the call, not its deploy), and
+/// everything else to the JSON transport.
 async fn serve_here(
     mcp: &DeployMcp,
     parts: axum::http::request::Parts,
@@ -1126,14 +1216,16 @@ async fn serve_here(
         let request = Request::from_parts(parts, Body::from(bytes));
         return mcp.json.handle(request).await.into_response();
     }
-    // Kept by session and request id while the call runs, for a
-    // cancellation to find; a call without either can be stopped only by
+    // Kept by session and request id while the call is served, for a
+    // cancellation to find; a call without either is ended early only by
     // its client going away.
     let call = Call::track(mcp, session, &bytes);
     serve_call(mcp, parts, bytes, call).await
 }
 
-/// Run the deploy call `call` here: its stop is its client going away.
+/// Serve the deploy call `call` here: it begins its deploy, or follows the
+/// one the same call began, until that ends, the call's own time is up, or
+/// its stop fires (its client going away, or a cancellation).
 async fn serve_call(
     mcp: &DeployMcp,
     parts: axum::http::request::Parts,
@@ -1167,21 +1259,21 @@ fn register(
     Some(Registered { in_flight: in_flight.clone(), key, call })
 }
 
-/// If `body` is a `notifications/cancelled` from `session`, stop the deploy
-/// call of that session's it names, if one is running, and say whether one
-/// was.
+/// If `body` is a `notifications/cancelled` from `session`, end the deploy
+/// call of that session's it names, if one is being served, and say whether
+/// one was. The call answers with how far its deploy has got; the deploy
+/// runs on.
 fn cancel_named(in_flight: &InFlight, session: &str, body: &[u8]) -> bool {
     let Some(request) = cancelled_request(body) else { return false };
     stop_named(in_flight, session, &request, false)
 }
 
-/// Stop the deploy call of `session` under the request id `request` (its
+/// End the deploy call of `session` under the request id `request` (its
 /// JSON text), if one is kept, and say whether one was. With `hand_back`,
-/// the stop is a relaying node's stop, not the client's: the call's upload
-/// is handed back to its other holders when its deploy ends here, rather
-/// than used up, even if the deploy has yet to take it. That is the call's
-/// own word ([`HandBack`]): another call naming the same upload, such as a
-/// retry refused while this one runs, leaves it be.
+/// the stop is a relaying node's stop, not the client's, and the call's
+/// [`HandBack`] is set. Nothing reads it any more: the deploy tool hands an
+/// upload back only as its own server stops, since ending a call no longer
+/// ends its deploy.
 fn stop_named(in_flight: &InFlight, session: &str, request: &str, hand_back: bool) -> bool {
     let key = (session.to_string(), request.to_string());
     let found = in_flight
@@ -1192,9 +1284,9 @@ fn stop_named(in_flight: &InFlight, session: &str, request: &str, hand_back: boo
     let Some((stop, call_hand_back)) = found else { return false };
     if hand_back {
         call_hand_back.ask();
-        tracing::info!(session, request, "deploy stopped: its relay is stopping");
+        tracing::info!(session, request, "deploy call ended: its relay is stopping");
     } else {
-        tracing::info!(session, request, "deploy cancelled by the client");
+        tracing::info!(session, request, "deploy call cancelled by the client");
     }
     stop.cancel();
     true
@@ -1577,6 +1669,7 @@ mod tests {
             max_stored_bytes: None,
             allowed_plugins: Vec::new(),
             plugin_limits: PluginLimits::default(),
+            ..Default::default()
         }
     }
 
@@ -1641,7 +1734,11 @@ mod tests {
     /// A server at `/mcp` over `state_dir` that calls the IC at `ic_url`, or
     /// why there is none: the directory is another server's.
     fn server_at(state_dir: &Path, ic_url: &str) -> std::io::Result<McpServer> {
-        McpServer::new(McpConfig {
+        McpServer::new(mcp_config(state_dir, ic_url))
+    }
+
+    fn mcp_config(state_dir: &Path, ic_url: &str) -> McpConfig {
+        McpConfig {
             agent: Agent::builder().with_url(ic_url).build().expect("agent"),
             instance: IiInstance::prod().expect("prod instance"),
             public_url: "https://mcp.example.com".into(),
@@ -1650,7 +1747,7 @@ mod tests {
             require_resource: true,
             cimd_enabled: false,
             deploy: config(),
-        })
+        }
     }
 
     /// The sync-plugin limits a server is configured with are what the
@@ -2131,20 +2228,39 @@ mod tests {
         app.clone().oneshot(request.body(Body::from(body)).unwrap()).await.unwrap()
     }
 
-    /// A deploy call in flight is cancelled by its client the way MCP has
-    /// it: a `notifications/cancelled` naming the call's id, sent on its own
-    /// request while the call's event stream stays open. Over the composed
+    /// The result of a deploy call answered as an event stream.
+    fn stream_result(stream: &str) -> serde_json::Value {
+        let data = stream
+            .lines()
+            .filter_map(|l| l.strip_prefix("data:"))
+            .map(str::trim)
+            .find(|d| d.contains("\"result\""))
+            .unwrap_or_else(|| panic!("the stream carries the result: {stream}"));
+        serde_json::from_str(data).unwrap()
+    }
+
+    /// A deploy is the server's, not its call's. A call in flight that its
+    /// client cancels the way MCP has it (a `notifications/cancelled` naming
+    /// the call's id, sent on its own request while the call's event stream
+    /// stays open) answers at once with how far the deploy has got, and the
+    /// deploy runs on; the same call made again follows it, and answers
+    /// within the time a call is given; and the server stopping is what ends
+    /// the deploy, after which the same call says so. Over the composed
     /// router — the bearer gate, the body cap, the dispatch and both
     /// transports — with nothing stubbed but the network: the server's IC
     /// endpoint is a listener that takes a connection and never answers, so
     /// the deploy is held at the first thing it asks of the network, the
     /// identity it would sign with.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_cancellation_notification_stops_the_deploy_call_in_flight() {
+    async fn a_deploy_outlives_its_call_and_the_same_call_follows_it() {
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let ic_url = format!("http://{}", silent.local_addr().unwrap());
         let dir = tempfile::tempdir().unwrap();
-        let server = server_at(dir.path(), &ic_url).unwrap();
+        let server = McpServer::new(McpConfig {
+            deploy: DeployConfig { answer_within: Duration::from_secs(2), ..config() },
+            ..mcp_config(dir.path(), &ic_url)
+        })
+        .unwrap();
         let deploys = server.deploys().clone();
         let bearer = format!("Bearer {}", server.store.test_bearer().await);
         let app = server.mcp_router();
@@ -2153,23 +2269,26 @@ mod tests {
         assert_eq!(uploaded.status(), StatusCode::CREATED);
         let uploaded: serde_json::Value = serde_json::from_str(&text(uploaded).await).unwrap();
 
-        // The deploy call, under an id of its own, left running.
-        let deploy = serde_json::json!({
-            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
-            "params": {
-                "name": "icp_deploy",
-                "arguments": { "bundle_upload": uploaded["upload_id"], "environment": "ic" }
-            }
-        })
-        .to_string();
-        let mut deploying = tokio::spawn({
-            let (app, bearer) = (app.clone(), bearer.clone());
-            async move { text(post(&app, &bearer, deploy).await).await }
-        });
+        // The deploy call, under an id of its own.
+        let deploy = |id: u32| {
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {
+                    "name": "icp_deploy",
+                    "arguments": { "bundle_upload": uploaded["upload_id"], "environment": "ic" }
+                }
+            })
+            .to_string()
+        };
+        let calling = |id: u32| {
+            let (app, bearer, deploy) = (app.clone(), bearer.clone(), deploy(id));
+            tokio::spawn(async move { text(post(&app, &bearer, deploy).await).await })
+        };
+        let mut first = calling(7);
         let began = std::time::Instant::now();
         while deploys.slots.running() == 0 {
             assert!(began.elapsed() < Duration::from_secs(30), "the deploy never began");
-            assert!(!deploying.is_finished(), "the deploy ended before it could be cancelled");
+            assert!(!first.is_finished(), "the call ended before its deploy began");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
 
@@ -2180,33 +2299,58 @@ mod tests {
             })
             .to_string()
         };
-        // A cancellation of some other call leaves this one running.
+        // A cancellation of some other call leaves this one following.
         let other = post(&app, &bearer, cancel(8)).await;
         assert_eq!(other.status(), StatusCode::ACCEPTED);
-        let still = tokio::time::timeout(Duration::from_millis(300), &mut deploying).await;
+        let still = tokio::time::timeout(Duration::from_millis(300), &mut first).await;
         assert!(still.is_err(), "only the call named is cancelled");
-        assert_eq!(deploys.slots.running(), 1);
 
-        // Its own stops it: the call answers, on the stream it was given,
-        // that it was interrupted, and its slot is free.
+        // Its own ends the call, on the stream it was given, and not the
+        // deploy: the answer is how far that has got, and is no error.
         let own = post(&app, &bearer, cancel(7)).await;
         assert_eq!(own.status(), StatusCode::ACCEPTED);
-        let stream = tokio::time::timeout(Duration::from_secs(30), deploying)
+        let cancelled = Duration::from_millis(1500);
+        let stream = tokio::time::timeout(cancelled, first)
             .await
-            .expect("the cancelled deploy answers")
+            .expect("the cancelled call answers at once")
             .unwrap();
-        let data = stream
-            .lines()
-            .filter_map(|l| l.strip_prefix("data:"))
-            .map(str::trim)
-            .find(|d| d.contains("\"result\""))
-            .unwrap_or_else(|| panic!("the stream carries the result: {stream}"));
-        let answer: serde_json::Value = serde_json::from_str(data).unwrap();
+        let answer = stream_result(&stream);
         assert_eq!(answer["id"], 7, "{answer}");
+        assert_eq!(answer["result"]["isError"], false, "{answer}");
+        assert_eq!(answer["result"]["structuredContent"]["status"], "in_progress", "{answer}");
+        assert_eq!(deploys.slots.running(), 1, "the deploy runs on");
+
+        // The same call again, under another id, begins nothing: it follows
+        // the deploy for the time a call is given, and answers the same.
+        let asked = std::time::Instant::now();
+        let stream = calling(9).await.unwrap();
+        let answer = stream_result(&stream);
+        assert!(asked.elapsed() >= Duration::from_secs(2), "it followed the deploy");
+        assert!(asked.elapsed() < Duration::from_secs(10), "and no longer than a call is given");
+        assert_eq!(answer["result"]["structuredContent"]["status"], "in_progress", "{answer}");
+        assert_eq!(deploys.slots.running(), 1, "one deploy, however often it is asked for");
+
+        // Another deploy of the session is refused while this one runs, and
+        // says how to follow the one that does.
+        let mut another: serde_json::Value = serde_json::from_str(&deploy(10)).unwrap();
+        another["params"]["arguments"]["attempt"] = 2.into();
+        let stream = text(post(&app, &bearer, another.to_string()).await).await;
+        let answer = stream_result(&stream);
         assert_eq!(answer["result"]["isError"], true, "{answer}");
         let said = answer["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(said.contains("interrupted before it began"), "{said}");
-        assert_eq!(deploys.slots.running(), 0, "the cancelled deploy gives its slot back");
+        assert!(said.contains("another deploy is already running for this session"), "{said}");
+
+        // The server stopping ends the deploy; the same call then says so,
+        // and that nothing was deployed.
+        let following = calling(11);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        deploys.stop();
+        assert!(deploys.stopped().await, "the stopped deploy ends");
+        let answer = stream_result(&following.await.unwrap());
+        assert_eq!(answer["result"]["isError"], true, "{answer}");
+        let said = answer["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(said.contains("interrupted the deploy before it began"), "{said}");
+        assert_eq!(deploys.slots.running(), 0, "its slot is given back");
         drop(silent);
     }
 

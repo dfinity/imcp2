@@ -33,9 +33,14 @@
 //! not run ([`AllowedPlugins`]): the project is loaded once it has arrived,
 //! and each plugin it names held to the list by the hash of its module.
 //!
-//! An upload is held for [`UPLOAD_TTL`] for its deploy to begin; the deploy
-//! that takes it takes the directory for its own (a rename, nothing copied),
-//! and one never taken is swept at expiry.
+//! An upload is held for [`UPLOAD_TTL`] for its deploy to begin, and one
+//! never taken is swept at expiry. The deploy that takes it works on a copy
+//! of the tree (its files linked, not copied) and leaves the store's as it
+//! is: a deploy that succeeds uses the upload up, and one that ran and did
+//! not leaves it ([`TakenUpload::keep`]) for the next deploy of it under the
+//! same id, held for another [`UPLOAD_TTL`] from then. So a bundle is
+//! uploaded once for all the deploys it takes to get it out, up to
+//! [`MAX_DEPLOYS_PER_UPLOAD`].
 //!
 //! What the store may hold is bounded, whatever a session does with its
 //! tickets. The bound is on extracted bytes, since those are what the
@@ -120,6 +125,12 @@ pub const TICKET_TTL: Duration = Duration::from_secs(5 * 60);
 /// How long an upload waits for its deploy to begin. Minutes: the deploy is
 /// the agent's next call, and a waiting bundle is held in full.
 pub const UPLOAD_TTL: Duration = Duration::from_secs(5 * 60);
+/// How many deploys one upload is taken for at the most: the first, and the
+/// ones that follow a deploy that left it unused-up ([`TakenUpload::keep`]),
+/// such as a failure the caller answers by deploying again. The last of them
+/// uses the upload up however it ends, so a bundle is not held for ever by
+/// deploys that keep failing.
+pub const MAX_DEPLOYS_PER_UPLOAD: u8 = 5;
 /// How long a body may go without a byte arriving before it is given up on.
 pub const UPLOAD_IDLE: Duration = Duration::from_secs(30);
 /// How long a body may take to arrive in all: an upload holds its
@@ -192,15 +203,22 @@ struct State {
     /// stopping store hands back a session's waiting upload only once these
     /// have ended ([`Uploads::hand_back_waiting`]).
     running: HashMap<String, usize>,
+    /// The holders that handed an upload back while a deploy here had it
+    /// taken, by key: counted gone when the upload is held again.
+    left_meanwhile: HashMap<String, BTreeSet<String>>,
 }
 
-/// A deploy call's word that its stop is not its client's (the node relaying
-/// it is stopping): set before that stop is given, it has the upload the
-/// call's deploy takes handed back to its other holders when the deploy ends,
-/// for a retry there, rather than used up ([`Uploads::take_for`]). Each call
-/// has its own: another call naming the same upload, such as a retry refused
-/// while this one runs, cannot change how this one ends. And the deploy holds
-/// it until it ends, so it outlasts the call's response.
+/// A word, given to the deploy that takes an upload ([`Uploads::take_for`]),
+/// that the upload is to be handed back to its other holders when the deploy
+/// ends, for a deploy there, rather than used up. Each taking has its own,
+/// and the deploy holds it until it ends.
+///
+/// The deploy tool asks it of no deploy: since a deploy is the server's and
+/// not its call's, a node relaying a call can stop that call without
+/// stopping the deploy, and the only hand-back left is the one a stopping
+/// store makes of everything it holds. The transport still makes one per
+/// call and sets it when the node relaying the call stops; nothing reads
+/// that one.
 #[derive(Clone, Debug, Default)]
 pub struct HandBack(Arc<AtomicBool>);
 
@@ -225,8 +243,8 @@ enum Taken {
     /// up. Remembered until `until`.
     Done { until: Instant },
     /// Its deploy was cut short by this node stopping: its copies may deploy
-    /// it. Remembered until `until`.
-    HandedBack { until: Instant },
+    /// it. Remembered until `until`, with how many deploys had taken it.
+    HandedBack { until: Instant, deploys: u8 },
 }
 
 struct Ticket {
@@ -254,6 +272,8 @@ struct Upload {
     /// [`Admitted::generation`]): of two uploads of a session, the later one
     /// has the greater.
     generation: u64,
+    /// How many deploys have taken it so far ([`MAX_DEPLOYS_PER_UPLOAD`]).
+    deploys: u8,
 }
 
 impl Upload {
@@ -269,6 +289,7 @@ impl Upload {
             pinned_by: None,
             gone: BTreeSet::new(),
             handed_back: false,
+            deploys: 0,
         }
     }
 }
@@ -379,11 +400,16 @@ pub struct CopyView {
 /// server tells the other holders. Called off the store's lock.
 pub trait UploadEvents: Send + Sync {
     /// The upload `key` of `session`, held by `holders`, was taken for a
-    /// deploy here.
-    fn taken(&self, key: &str, session: &str, holders: &[String]);
+    /// deploy here. `gone` are the holders that handed it back, as they
+    /// stopped: they deploy it no more.
+    fn taken(&self, key: &str, session: &str, holders: &[String], gone: &BTreeSet<String>);
     /// The deploy of `key` ended: cut short by this node stopping when
     /// `by_stop`, and otherwise in any way that uses the upload up.
     fn ended(&self, key: &str, holders: &[String], by_stop: bool);
+    /// The deploy of `key` ended and left the upload as it was, waiting here
+    /// again for the session's next deploy of it ([`TakenUpload::keep`]):
+    /// the other holders are told nothing, and are no longer told it runs.
+    fn kept(&self, key: &str, holders: &[String]);
     /// The upload `key`, held by `holders` and waiting here, is handed back:
     /// this store is stopping, and the last deploy of its session that ran
     /// from here has ended ([`Uploads::hand_back_waiting`]).
@@ -517,12 +543,42 @@ pub struct TakenUpload {
     running_for: Option<String>,
     /// The call's word to hand the upload back when the deploy ends.
     hand_back: HandBack,
+    /// The session that uploaded it, and what else the store knew of it: what
+    /// it is held as again if the deploy leaves it ([`Self::keep`]).
+    session: String,
+    generation: u64,
+    gone: BTreeSet<String>,
+    /// How many deploys have taken it, this one included.
+    deploys: u8,
+    /// The deploy's word that it did not use the upload up.
+    keep: bool,
 }
 
 impl TakenUpload {
-    /// The directory the bundle was extracted into.
+    /// The directory the bundle was extracted into. It stays the store's: a
+    /// deploy works on a copy of the tree, so that the upload can be deployed
+    /// again ([`Self::keep`]).
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Leave the upload in the store when this is dropped, for the session
+    /// to deploy again under the same id, within [`UPLOAD_TTL`] of then: the
+    /// deploy ended without using it up (it failed, was interrupted, or was
+    /// refused before it began). Without this word the upload is used up.
+    ///
+    /// It is not kept all the same once this was the last of its
+    /// [`MAX_DEPLOYS_PER_UPLOAD`] deploys ([`Self::is_last`]), once the
+    /// session has uploaded another bundle meanwhile, or when the store is
+    /// stopping, which hands it back to its other holders instead.
+    pub fn keep(&mut self) {
+        self.keep = true;
+    }
+
+    /// Whether this is the last deploy the upload is taken for: it is used
+    /// up when this drops, whatever [`Self::keep`] said.
+    pub fn is_last(&self) -> bool {
+        self.deploys >= MAX_DEPLOYS_PER_UPLOAD
     }
 
     /// What the bundle extracted to, in bytes.
@@ -542,52 +598,98 @@ impl Drop for TakenUpload {
         // The session's waiting uploads that a stop held back while this
         // deploy ran, once it was the session's last here: handed back below.
         let mut waited = Vec::new();
-        // What became of the upload is remembered for any holder that asks,
-        // in a fleet (one whose commit went unconfirmed asks too, though not
-        // named here), and the holders of one with copies are told.
-        if self.holders.len() > 1 || self.store.node.get().is_some() {
-            let by_stop = {
-                let mut state = self.store.state();
-                let by_stop = self.hand_back.asked() || self.store.stopping.is_cancelled();
+        let in_fleet = self.holders.len() > 1 || self.store.node.get().is_some();
+        let has_tree = self.dir.symlink_metadata().is_ok();
+        // Only a drop with something to record takes the lock: a bundle that
+        // simply goes is removed without it (below).
+        let (kept, by_stop) = if !(self.keep || in_fleet) {
+            (false, false)
+        } else {
+            let mut state = self.store.state();
+            // Handed back by a stop, unless this was the last deploy it gets:
+            // an upload that has had them all is used up wherever it ends.
+            let by_stop =
+                (self.hand_back.asked() || self.store.stopping.is_cancelled()) && !self.is_last();
+            // Left for another deploy: asked for, not the last one it gets,
+            // not a stop's to hand back, and still the session's bundle (a
+            // newer upload of the session, arrived or arriving, replaces it
+            // as it would have had it been waiting).
+            let kept = self.keep
+                && !by_stop
+                && !self.is_last()
+                && has_tree
+                && !state.receiving.contains(&self.session)
+                && !state.uploads.values().any(|u| u.session == self.session);
+            if kept {
+                let mut upload = Upload::new(
+                    self.session.clone(),
+                    self.dir.clone(),
+                    self.bytes,
+                    Instant::now() + UPLOAD_TTL,
+                    self.generation,
+                );
+                upload.holders = self.holders.clone();
+                upload.gone = std::mem::take(&mut self.gone);
+                // And the holders that handed it back while it was taken.
+                let left = state.left_meanwhile.remove(&self.key).unwrap_or_default();
+                upload.gone.extend(left.into_iter().filter(|h| self.holders.contains(h)));
+                upload.deploys = self.deploys;
+                state.uploads.insert(self.key.clone(), upload);
+                // Charged as a waiting bundle again: what it extracted to.
+                state.bytes = state.bytes.saturating_sub(self.charged - self.bytes);
+                state.taken.remove(&self.key);
+                tracing::info!(upload_id = %self.key, deploys = self.deploys, "upload kept for another deploy");
+            } else if in_fleet {
+                state.left_meanwhile.remove(&self.key);
+                // What became of the upload is remembered for any holder that
+                // asks, in a fleet (one whose commit went unconfirmed asks
+                // too, though not named here).
                 let until = Instant::now() + UPLOAD_TTL;
-                let taken =
-                    if by_stop { Taken::HandedBack { until } } else { Taken::Done { until } };
+                let taken = match by_stop {
+                    true => Taken::HandedBack { until, deploys: self.deploys },
+                    false => Taken::Done { until },
+                };
                 state.taken.insert(self.key.clone(), taken);
-                if let Some(session) = &self.running_for {
-                    if let Some(count) = state.running.get_mut(session) {
-                        *count -= 1;
-                        if *count == 0 {
-                            state.running.remove(session);
-                        }
-                    }
-                    if self.store.stopping.is_cancelled() {
-                        waited = hand_back_waiting_in(&mut state, Some(session));
+            }
+            if let Some(session) = &self.running_for {
+                if let Some(count) = state.running.get_mut(session) {
+                    *count -= 1;
+                    if *count == 0 {
+                        state.running.remove(session);
                     }
                 }
-                by_stop
-            };
+                if self.store.stopping.is_cancelled() {
+                    waited = hand_back_waiting_in(&mut state, Some(session));
+                }
+            }
+            (kept, by_stop)
+        };
+        // The holders of one with copies are told: that it is over, or
+        // nothing, and no longer that it runs.
+        if let Some(events) = self.store.events.get() {
             if self.holders.len() > 1 {
-                if let Some(events) = self.store.events.get() {
+                if kept {
+                    events.kept(&self.key, &self.holders);
+                } else {
                     events.ended(&self.key, &self.holders, by_stop);
                 }
             }
-        }
-        if let Some(events) = self.store.events.get() {
             for (key, holders) in &waited {
                 events.handed_back(key, holders);
             }
         }
-        // Gone already when the deploy moved it in, which is the usual case:
-        // there is only the room to give back.
-        if self.dir.symlink_metadata().is_err() {
+        if kept {
+            return;
+        }
+        // Gone already: there is only the room to give back.
+        if !has_tree {
             let mut state = self.store.state();
             state.bytes = state.bytes.saturating_sub(self.charged);
             return;
         }
-        // Still there: the deploy was refused or stopped before it took the
-        // bundle. That is a tree to remove, and this runs where a deploy
-        // call returns, on one of the runtime's workers: it goes the way a
-        // lapsed bundle does, its room held until it has gone.
+        // The bundle goes the way a lapsed one does, its room held until it
+        // has gone: this runs where a deploy ends, on one of the runtime's
+        // workers, and a tree is not removed there.
         clear(vec![Leaving {
             store: self.store.clone(),
             dir: std::mem::take(&mut self.dir),
@@ -1241,6 +1343,7 @@ impl Uploads {
                 .uploads
                 .get(upload_id)
                 .filter(|u| u.session == session && !u.pending)
+                .filter(|u| u.deploys < MAX_DEPLOYS_PER_UPLOAD)
                 .map(|u| u.bytes)
             else {
                 tracing::info!(session, upload_id, "no such upload for the session");
@@ -1258,6 +1361,7 @@ impl Uploads {
             state.bytes += charged - bytes;
             tracing::info!(session, upload_id, "upload taken by a deploy");
             let upload = state.uploads.remove(upload_id).expect("looked up above, under the lock");
+            let deploys = upload.deploys.saturating_add(1);
             // Remembered for every upload of a node in a fleet, copies or not:
             // a copy whose commit went unconfirmed still holds a list naming
             // this node, and asks it what became of the upload.
@@ -1278,12 +1382,17 @@ impl Uploads {
                 holders,
                 running_for: in_fleet.then(|| session.to_string()),
                 hand_back,
+                session: upload.session,
+                generation: upload.generation,
+                gone: upload.gone,
+                deploys,
+                keep: false,
             };
             Ok((taken, std::mem::take(lapsed)))
         })?;
         if taken.holders.len() > 1 {
             if let Some(events) = self.inner.events.get() {
-                events.taken(&taken.key, session, &taken.holders);
+                events.taken(&taken.key, session, &taken.holders, &taken.gone);
             }
         }
         if !making_way.is_empty() {
@@ -1362,6 +1471,31 @@ impl Uploads {
         })
     }
 
+    /// How many deploys have taken the upload `key`, as far as this store
+    /// knows: of one waiting here, or of one it handed back. What goes with
+    /// a hand-back, for the count to be the upload's and not each node's.
+    pub fn deploys_of(&self, key: &str) -> u8 {
+        let key = upload_key(key);
+        self.locked(|state, _| match (state.uploads.get(key), state.taken.get(key)) {
+            (Some(upload), _) => upload.deploys,
+            (None, Some(Taken::HandedBack { deploys, .. })) => *deploys,
+            (None, _) => 0,
+        })
+    }
+
+    /// Take in how many deploys the upload `key` has had on the node that
+    /// hands it back, if this store holds a copy: the most deploys one
+    /// upload gets ([`MAX_DEPLOYS_PER_UPLOAD`]) is counted across its
+    /// holders.
+    pub fn note_deploys(&self, key: &str, deploys: u8) {
+        let key = upload_key(key);
+        self.locked(|state, _| {
+            if let Some(upload) = state.uploads.get_mut(key) {
+                upload.deploys = upload.deploys.max(deploys);
+            }
+        });
+    }
+
     /// What this store says of the upload `key` to another of its holders.
     pub fn state_of(&self, key: &str) -> HolderState {
         let key = upload_key(key);
@@ -1402,7 +1536,15 @@ impl Uploads {
     pub fn note(&self, key: &str, from: &str, message: HolderMessage) {
         let key = upload_key(key);
         self.locked(|state, leaving| {
-            let Some(upload) = state.uploads.get_mut(key) else { return };
+            let Some(upload) = state.uploads.get_mut(key) else {
+                // Taken by a deploy here: a hand-back is kept for when the
+                // upload is held again, should that deploy leave it.
+                let running = matches!(state.taken.get(key), Some(Taken::Running));
+                if running && matches!(message, HolderMessage::HandedBack) {
+                    state.left_meanwhile.entry(key.to_string()).or_default().insert(from.into());
+                }
+                return;
+            };
             if !upload.holders.iter().any(|h| h == from) {
                 return;
             }
@@ -1570,7 +1712,7 @@ fn sweep(store: &Arc<Inner>, state: &mut State, leaving: &mut Vec<Leaving>) {
     state.tickets.retain(|_, t| t.expires > now);
     state.taken.retain(|_, taken| match taken {
         Taken::Running => true,
-        Taken::Done { until } | Taken::HandedBack { until } => *until > now,
+        Taken::Done { until } | Taken::HandedBack { until, .. } => *until > now,
     });
     let expired: Vec<String> =
         state.uploads.iter().filter(|(_, u)| u.expires <= now).map(|(id, _)| id.clone()).collect();
@@ -1730,12 +1872,15 @@ pub(crate) mod tests {
     struct Told(Mutex<Vec<String>>);
 
     impl UploadEvents for Told {
-        fn taken(&self, key: &str, _session: &str, holders: &[String]) {
+        fn taken(&self, key: &str, _: &str, holders: &[String], _gone: &BTreeSet<String>) {
             self.0.lock().unwrap().push(format!("taken {} {}", &key[..4], holders.join(",")));
         }
         fn ended(&self, key: &str, holders: &[String], by_stop: bool) {
             let how = if by_stop { "handed back" } else { "done" };
             self.0.lock().unwrap().push(format!("{how} {} {}", &key[..4], holders.join(",")));
+        }
+        fn kept(&self, key: &str, holders: &[String]) {
+            self.0.lock().unwrap().push(format!("kept {} {}", &key[..4], holders.join(",")));
         }
         fn handed_back(&self, key: &str, holders: &[String]) {
             self.0.lock().unwrap().push(format!(
@@ -2180,6 +2325,153 @@ pub(crate) mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(uploads.held().bytes, bytes, "the store never came to hold that");
+    }
+
+    // An upload its deploy leaves (the deploy ran and did not succeed) is
+    // held again as it was, under the same id, for another [`UPLOAD_TTL`]:
+    // the room a running deploy is charged goes back, the bundle stays, and
+    // the other holders are told nothing but that it no longer runs. It is
+    // taken for five deploys at the most, and the fifth uses it up whatever
+    // its deploy says.
+    #[tokio::test]
+    async fn an_upload_its_deploy_leaves_is_held_again_five_deploys_at_the_most() {
+        let (_dir, uploads) = store(limits(1 << 20, 1 << 20));
+        uploads.name_node("a");
+        let told = Arc::new(Told::default());
+        uploads.observed_by(told.clone());
+        let id = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
+        assert_eq!(uploads.set_holders(&id, holders()), NamedHolders::Waiting);
+        let waiting = uploads.held().bytes;
+        for deploy in 1..=MAX_DEPLOYS_PER_UPLOAD {
+            let mut taken = uploads.take(&id, "s").await.unwrap();
+            assert_eq!(uploads.held().bytes, 1 << 20, "a running deploy holds the limit");
+            assert_eq!(uploads.state_of(&id), HolderState::Running);
+            assert_eq!(taken.is_last(), deploy == MAX_DEPLOYS_PER_UPLOAD);
+            let dir = taken.dir().to_path_buf();
+            taken.keep();
+            drop(taken);
+            if deploy < MAX_DEPLOYS_PER_UPLOAD {
+                assert_eq!(uploads.state_of(&id), HolderState::Held, "deploy {deploy}");
+                assert_eq!(uploads.held().bytes, waiting, "charged as a waiting bundle again");
+                assert!(dir.join("icp.yaml").is_file(), "the bundle is left as it was");
+            } else {
+                assert_eq!(uploads.state_of(&id), HolderState::Done, "the last uses it up");
+                holds(&uploads, 0).await;
+                assert!(!dir.exists());
+            }
+        }
+        assert!(uploads.take(&id, "s").await.is_err());
+        let key = &upload_key(&id)[..4];
+        let mut said = Vec::new();
+        for deploy in 1..=MAX_DEPLOYS_PER_UPLOAD {
+            said.push(format!("taken {key} a,b,c"));
+            let ended = if deploy < MAX_DEPLOYS_PER_UPLOAD { "kept" } else { "done" };
+            said.push(format!("{ended} {key} a,b,c"));
+        }
+        assert_eq!(*told.0.lock().unwrap(), said);
+    }
+
+    // An upload is left only as the bundle the session would otherwise be
+    // holding: one its deploy did not ask to keep is used up, a newer upload
+    // of the session replaces it as it would have had it been waiting, and a
+    // store that is stopping hands it back to its other holders instead.
+    #[tokio::test]
+    async fn an_upload_is_left_only_while_it_is_the_sessions_bundle() {
+        let (_dir, uploads) = store(limits(1 << 20, 4 << 20));
+        uploads.name_node("a");
+        // Not asked for: used up.
+        let first = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
+        drop(uploads.take(&first, "s").await.unwrap());
+        assert_eq!(uploads.state_of(&first), HolderState::Done);
+        // Replaced meanwhile: the newer one is the session's bundle.
+        let second = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
+        let mut taken = uploads.take(&second, "s").await.unwrap();
+        let newer = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
+        taken.keep();
+        drop(taken);
+        assert_eq!(uploads.state_of(&second), HolderState::Done);
+        assert_eq!(uploads.state_of(&newer), HolderState::Held);
+        assert_eq!(uploads.held().uploads, 1);
+        // Another session's upload is no reason to give one up.
+        let theirs = put(&uploads, "t", bundle(10)).await.unwrap().upload_id;
+        let mut taken = uploads.take(&newer, "s").await.unwrap();
+        taken.keep();
+        drop(taken);
+        assert_eq!(uploads.state_of(&newer), HolderState::Held);
+        assert_eq!(uploads.state_of(&theirs), HolderState::Held);
+        // Stopping: handed back, not kept here.
+        let mut taken = uploads.take(&newer, "s").await.unwrap();
+        uploads.stop();
+        taken.keep();
+        drop(taken);
+        assert_eq!(uploads.state_of(&newer), HolderState::HandedBack);
+    }
+
+    // The five deploys an upload gets are the upload's, not each node's: a
+    // node handing it back says how many it has had, the node that deploys
+    // it next counts on from there, and the fifth uses it up even when the
+    // node is stopping as it ends.
+    #[tokio::test]
+    async fn the_deploys_of_an_upload_are_counted_across_its_holders() {
+        let (_dir, home) = store(limits(1 << 20, 1 << 20));
+        home.name_node("a");
+        let id = put(&home, "s", bundle(10)).await.unwrap().upload_id;
+        assert_eq!(home.set_holders(&id, holders()), NamedHolders::Waiting);
+        for _ in 0..3 {
+            let mut taken = home.take(&id, "s").await.unwrap();
+            taken.keep();
+        }
+        assert_eq!(home.deploys_of(&id), 3, "of one that waits");
+        let taken = home.take(&id, "s").await.unwrap();
+        home.stop();
+        drop(taken);
+        assert_eq!(home.state_of(&id), HolderState::HandedBack);
+        assert_eq!(home.deploys_of(&id), 4, "of one handed back");
+
+        // The node its copy is on: one deploy is left, and it uses the
+        // upload up though that node is stopping too.
+        let (_dir, copy) = store(limits(1 << 20, 1 << 20));
+        copy.name_node("b");
+        let theirs = put(&copy, "s", bundle(10)).await.unwrap().upload_id;
+        assert_eq!(copy.set_holders(&theirs, holders()), NamedHolders::Waiting);
+        copy.note_deploys(&theirs, 4);
+        copy.note_deploys(&theirs, 2);
+        assert_eq!(copy.deploys_of(&theirs), 4, "never counted down");
+        let mut last = copy.take(&theirs, "s").await.unwrap();
+        assert!(last.is_last());
+        copy.stop();
+        last.keep();
+        drop(last);
+        assert_eq!(copy.state_of(&theirs), HolderState::Done, "used up, not handed on");
+        // One that has had them all is not taken again, however it got there.
+        let (_dir, other) = store(limits(1 << 20, 1 << 20));
+        let spent = put(&other, "s", bundle(10)).await.unwrap().upload_id;
+        other.note_deploys(&spent, MAX_DEPLOYS_PER_UPLOAD);
+        assert!(other.take(&spent, "s").await.is_err());
+    }
+
+    // A holder that hands the upload back while a deploy here has it taken
+    // is counted gone when the upload is held again: the next deploy of it
+    // is told so, and does not wait on a node that deploys it no more.
+    #[tokio::test]
+    async fn a_hand_back_heard_while_an_upload_is_taken_is_kept() {
+        let (_dir, uploads) = store(limits(1 << 20, 1 << 20));
+        uploads.name_node("a");
+        let id = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
+        assert_eq!(uploads.set_holders(&id, holders()), NamedHolders::Waiting);
+        let mut taken = uploads.take(&id, "s").await.unwrap();
+        uploads.note(&id, "b", HolderMessage::HandedBack);
+        // Not one of its holders: not counted.
+        uploads.note(&id, "z", HolderMessage::HandedBack);
+        taken.keep();
+        drop(taken);
+        let view = uploads.copy_view(&id, "s").expect("held again");
+        assert_eq!(view.gone.into_iter().collect::<Vec<_>>(), ["b"]);
+        // One that was not kept leaves nothing behind for a later upload.
+        let taken = uploads.take(&id, "s").await.unwrap();
+        uploads.note(&id, "c", HolderMessage::HandedBack);
+        drop(taken);
+        assert!(uploads.inner.state().left_meanwhile.is_empty());
     }
 
     /// What is under the store's directory.

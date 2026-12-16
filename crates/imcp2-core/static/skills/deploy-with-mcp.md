@@ -1,6 +1,6 @@
 ---
 name: deploy-with-mcp
-description: "Deploy an icp project to the Internet Computer through this MCP server's icp_deploy tool instead of running icp deploy yourself. Covers the three steps an agent performs: bundle the project with icp project bundle, call icp_deploy with the bundle and the environment's canister ids file, and write the canister ids the tool returns back to that file. Covers deploying to the public Internet Computer and to a Cloud Engine, which is the same tool with the engine's subnet passed as subnet. Use when the user asks you to deploy, ship, publish, upgrade or redeploy an icp project, asks what icp_deploy needs, or asks how to deploy to their Cloud Engine. Do NOT use for projects targeting a local network (run icp deploy there) or for building the project (see the icp-cli skill)."
+description: "Deploy an icp project to the Internet Computer through this MCP server's icp_deploy tool instead of running icp deploy yourself. Covers the three steps an agent performs: bundle the project with icp project bundle, call icp_deploy with the bundle and the environment's canister ids file (calling it again with the same arguments while it answers in_progress, or after a call that timed out), and write the canister ids the tool returns back to that file. Covers deploying to the public Internet Computer and to a Cloud Engine, which is the same tool with the engine's subnet passed as subnet. Use when the user asks you to deploy, ship, publish, upgrade or redeploy an icp project, asks what icp_deploy needs, or asks how to deploy to their Cloud Engine. Do NOT use for projects targeting a local network (run icp deploy there) or for building the project (see the icp-cli skill)."
 license: Apache-2.0
 metadata:
   title: Deploy with this MCP server
@@ -18,14 +18,22 @@ wire ids, apply settings, install or upgrade, sync), and returns the status
 and the resulting mapping. The project itself stays on your side: you build
 it, bundle it, and keep its canister ids.
 
+The deploy runs on the server, not inside your call. A call answers within
+about half a minute: with the final result if the deploy has ended by then,
+and otherwise with status `in_progress`. **The same call made again never
+deploys twice**: it follows the deploy already running, or returns its
+result again. That is how a deploy longer than one call is followed to its
+end, and what to do after any call that timed out or was cut off.
+
 A deploy is three steps, in order:
 
 1. Bundle the project with the icp CLI.
 2. Call `icp_deploy` with the bundle, the environment, and the
-   environment's current canister-id mapping. On a server that runs
-   elsewhere than the project — one that lists `icp_deploy_upload` — the
-   bundle is uploaded first, on a ticket that tool returns.
-3. Write the mapping the tool returns back into the project.
+   environment's current canister-id mapping, and call it again with exactly
+   the same arguments for as long as it answers `in_progress`. On a server
+   that runs elsewhere than the project (one that lists `icp_deploy_upload`)
+   the bundle is uploaded first, once, on a ticket that tool returns.
+3. Write the mapping the final answer returns back into the project.
 
 Skipping step 3 is the mistake that costs the most: the next deploy would
 not know the canisters already exist and would create a second set.
@@ -147,8 +155,13 @@ carry the archive itself. Upload it first:
 3. Pass that id to `icp_deploy` as `bundle_upload`, in place of
    `bundle_path`.
 
-A ticket is spent by one upload, successful or not; an upload is spent by
-one deploy. If either lapses, ask for a new ticket and upload again. Each
+A ticket is spent by one upload, successful or not. An upload is used up by
+a deploy that succeeds, and by a call refused before its deploy ran (the
+refusal says so). A deploy that ran and ended `failed` or `interrupted`
+leaves the upload where it is, for five more minutes: deploy again with the
+same `bundle_upload`, without uploading again. One upload is deployed five
+times at the most, and the answer of the fifth says the bundle is gone. If a
+ticket or an upload lapses, ask for a new ticket and upload again. Each
 kind of server refuses the other's argument: one that lists
 `icp_deploy_upload` refuses `bundle_path`, one that does not refuses
 `bundle_upload`.
@@ -183,33 +196,89 @@ break. `mode` (default `auto`; `install`, `reinstall`, `upgrade`),
 Internet Computer, which the next section covers; on a project that targets
 one, it is not optional.
 
-### Watch it run
+`attempt` (1 to 5, default 1) tells a deploy asked for again from the one
+before it, when nothing else in the call changes. Leave it out on a first
+call. See "Deploy again after a failure" below.
 
-The call lasts as long as the deploy: creating canisters, installing code
-and syncing a frontend's assets take from seconds to minutes. The tool
-reports each phase and canister step the moment it completes, as a progress
-notification when your call carries a `progressToken` (most clients attach
-one; it is also what keeps your client's per-call timeout from expiring
-mid-deploy), else as a server log message. Keep the call open until it
-returns. Cancelling it interrupts the deploy at its next step, see pitfall 8.
+### Follow it to the end
+
+Creating canisters, installing code and syncing a frontend's assets take
+from seconds to many minutes, and the deploy runs on the server for as long
+as that takes, whatever happens to your call. Each call follows the deploy
+for about half a minute and then answers:
+
+- with a final status, if the deploy ended in that time: go on to "Read the
+  answer";
+- with status `in_progress`, which is not an error: **call `icp_deploy`
+  again with exactly the same arguments**, and keep doing so until the
+  status is final. The answer lists the canisters created so far and the log
+  so far, for telling the user how it is going.
+
+While a call follows the deploy, the tool reports each phase and canister
+step the moment it completes, as a progress notification when your call
+carries a `progressToken` (most clients attach one), else as a server log
+message.
+
+The arguments are what identify the deploy. While it runs:
+
+- do not change `canister_ids`, pass another `attempt`, or upload again:
+  each of those asks for a second deploy, which is refused while the first
+  runs;
+- do not write the `canister_ids` of an `in_progress` answer to the
+  project. They are not final.
+
+**A call that timed out, was cancelled, lost its connection, or errored
+without an answer did not stop the deploy, and tells you nothing about how
+it went.** Make the same call again, before anything else: it follows the
+deploy if it is still running, and returns the result if it has ended. Do
+not bundle again, upload again or start over, and do not tell the user the
+deploy failed. Results are kept for a day.
 
 ### Read the answer
 
 The tool returns:
 
-- `status`: `deployed`, `failed`, `interrupted`, or `nothing_to_deploy`.
+- `status`: `in_progress` (see above), or one of the final statuses
+  `deployed`, `failed`, `interrupted` and `nothing_to_deploy`.
 - `canister_ids`: the mapping after this run, the ids you passed in plus
-  every id created. Step 3 uses this.
+  every id created. Step 3 uses this, once the status is final.
 - `created`: the canisters created by this run, in order.
 - `error`: what failed, when the status is `failed` or `interrupted`.
 - `log`: one line per phase and per canister task, with the cause of each
   failure.
+- `attempt` and `elapsed_secs`: which attempt this deploy is, and how long
+  it has run or ran.
+- `next`: what to do next, when there is something to do: how to follow a
+  deploy in progress, or how to deploy again after one that did not finish
+  and whether the upload is still there.
 
-A deploy that fails, or is interrupted, still returns every canister it
+A final status stays the answer: the same call returns the same result
+again, and runs nothing.
+
+A deploy that fails, or is interrupted (the server restarted, or the deploy
+passed the time the server gives one), still returns every canister it
 created before that, in both `canister_ids` and `created`. Do step 3 on that
-answer too, then fix the cause the log names and run step 2 again with the
-updated mapping: the retry upgrades what exists and creates only what is
-still missing.
+answer too, then deploy again.
+
+### Deploy again after a failure
+
+1. Do step 3 with the failed deploy's `canister_ids`.
+2. Fix the cause the `error` and the log name.
+3. Call `icp_deploy` again with the updated mapping. A changed argument
+   makes it a new deploy, which upgrades what exists and creates only what
+   is still missing.
+4. If no argument would change (the failed deploy created nothing, and what
+   was wrong was outside the call, such as the cycles balance), pass
+   `attempt` one higher than before. Without it the call is the same call,
+   and returns the old failure again.
+
+On a server that takes uploads, deploy again with the same `bundle_upload`
+(see the upload section above for how long it lasts). If the project itself
+had to change, bundle and upload again: a new bundle starts from
+`attempt` 1.
+
+`attempt` stops at 5. A deploy that has failed five times with nothing
+changed will not succeed on a sixth: tell the user what keeps failing.
 
 ## Step 3: Update the project's mapping file
 
@@ -512,75 +581,89 @@ deploy itself does.
    `canister_ids` that the bundle's manifest does not declare for that
    environment is rejected before anything runs. Remove canisters from the
    file when they are removed from the project.
-6. **Expecting the server to keep state.** It keeps nothing between calls:
-   no bundle, no mapping. The project's mapping file is the record. The one
-   exception is the working directory of a call that never returned, see 8.
-7. **Deploying twice at once.** One deploy runs at a time per session; a
-   second is refused, not queued. Wait for the answer, do step 3, then deploy
-   again from the updated file. A server that answers that it is busy is
-   deploying for others: try again in a few minutes.
-8. **A call that never returned.** Cancelling the call, or losing the
-   connection, interrupts the deploy at its next step; a canister call
-   already in flight is waited for and what it did is recorded, so a
-   canister it created is in the result. A server that restarts
-   interrupts the deploy the same way and still answers: the result's
-   `canister_ids` holds what is known to have been created, so do step 3
-   with it and deploy again. One exception, which the result's error names:
-   if it says a call **went unanswered** or **was given up on**, a canister
-   that call was creating may exist without being listed. Do not deploy
-   again yet, and do not go looking for it yourself: nothing here can list
-   the canisters an identity controls (`icp canister list` shows the
-   project's canister names, not what exists), and a cycles balance that
-   dropped by one canister's funding more than the mapping accounts for
-   says that one was created, not which. Tell the user what happened and
-   that they must find out before retrying; a retry from the mapping as it
-   stands may create, and fund, a second canister. If they establish the
-   canister's id, add it to the mapping first. The same caution applies to
-   the record below. If the server stopped mid-deploy, or you cancelled and never read
-   the answer, the canisters it created are not lost: the deploy's working directory is kept — on the
-   local server under the user's local data directory
-   (`~/.local/share/imcp2-local/deploys/` on Linux,
-   `~/Library/Application Support/imcp2-local/deploys/` on macOS,
-   `%LOCALAPPDATA%\imcp2-local\deploys\` on Windows; on a hosted server
-   under its state directory, where its operators can read it for the
-   user), and its `.icp/data/mappings/<environment>.ids.json` records every
-   canister the deploy had created. Do step 3 with that file's contents,
-   delete the directory, and only then deploy again; otherwise the retry
-   creates a second set.
-9. **NOT ENOUGH CYCLES.** Whoever was to fund a new canister was short —
-   the user's deploy account on the public Internet Computer, the engine's
-   own operator on a Cloud Engine. Do not name one before you know which.
-   On a deploy that reached a Cloud Engine's operator this error
-   should not appear, because the engine funds the canisters rather than the
-   user: seeing it on a deploy meant for one almost always means `subnet`
-   was missing or wrong and the deploy was about to create billed canisters
-   on a public subnet. Check `subnet` before you relay anything to the user;
-   do not have them buy cycles to make a misrouted deploy succeed. It is not
-   a guarantee, though — an engine's operator answers the same request the
-   cycles ledger does, so an operator reporting its own shortfall surfaces
-   as the same error. If `subnet` is right, say so rather than relaying a
-   payment link that would not help.
+6. **Treating a timed-out call as a failed deploy.** The deploy is not
+   your call's: a call that timed out, was cancelled or lost its connection
+   left it running. Starting over (a new bundle, a new upload, an empty or
+   stale mapping) is how a second set of canisters gets created and paid
+   for. Make the same call again instead, with exactly the same arguments;
+   it follows the deploy or returns its result.
+7. **Changing the arguments while a deploy runs.** One deploy runs at a
+   time per session; a call with other arguments (another mapping, another
+   `attempt`, another upload) is refused, not queued, and says that another
+   deploy is running. Follow the running one to its end with its own
+   arguments, do step 3, then deploy again from the updated file. A server
+   that answers that it is busy is deploying for others: make the same call
+   again in a few minutes.
+8. **Reusing a result that is not final, or not yours to reuse.** The
+   `canister_ids` of an `in_progress` answer grow as the deploy goes: write
+   only a final answer's to the project. And the server remembers a deploy's
+   result for a day, by its arguments: a call you mean as a new deploy but
+   that changes nothing returns the old result. Pass the next `attempt`.
+9. **A deploy the server interrupted.** A server that restarts, or a deploy
+   that passes the time the server gives one, ends the deploy as
+   `interrupted` at its next step; a canister call already in flight is
+   waited for and what it did is recorded, so a canister it created is in
+   the result. The same call returns that result, also from the server that
+   comes back after the restart, and also after signing in again, as long
+   as it is the same Internet Identity account: do step 3 with its
+   `canister_ids` and deploy again. One exception, which the result's error names: if it says
+   a call **went unanswered** or **was given up on**, or that the server
+   **was stopped while the deploy ran**, a canister that was being created
+   at that moment may exist without being listed. Do not deploy again yet,
+   and do not go looking for it yourself: nothing here can list the
+   canisters an identity controls (`icp canister list` shows the project's
+   canister names, not what exists), and a cycles balance that dropped by
+   one canister's funding more than the mapping accounts for says that one
+   was created, not which. Tell the user what happened and that they must
+   find out before deploying again; a deploy from the mapping as it stands
+   may create, and fund, a second canister. If they establish the
+   canister's id, add it to the mapping first. If the same call does not
+   return a result at all after a restart (it answers that there is no such
+   upload, or begins again), the server no longer has its record of the
+   deploy: on the local server the deploy's working directory under the
+   user's local data directory (`~/.local/share/imcp2-local/deploys/` on
+   Linux, `~/Library/Application Support/imcp2-local/deploys/` on macOS,
+   `%LOCALAPPDATA%\imcp2-local\deploys\` on Windows) still holds
+   `.icp/data/mappings/<environment>.ids.json` with every canister the
+   deploy had created; do step 3 with it before deploying again. On a hosted
+   server, ask the user to get it from the server's operators.
+10. **NOT ENOUGH CYCLES.** Whoever was to fund a new canister was short —
+    the user's deploy account on the public Internet Computer, the engine's
+    own operator on a Cloud Engine. Do not name one before you know which.
+    On a deploy that reached a Cloud Engine's operator this error
+    should not appear, because the engine funds the canisters rather than the
+    user: seeing it on a deploy meant for one almost always means `subnet`
+    was missing or wrong and the deploy was about to create billed canisters
+    on a public subnet. Check `subnet` before you relay anything to the user;
+    do not have them buy cycles to make a misrouted deploy succeed. It is not
+    a guarantee, though — an engine's operator answers the same request the
+    cycles ledger does, so an operator reporting its own shortfall surfaces
+    as the same error. If `subnet` is right, say so rather than relaying a
+    payment link that would not help.
 
-   On a deploy that was meant for the public Internet Computer, the error is
-   what it says. It says what the funds needed are estimated at, $4 for
-   each canister still to be created and $5 at the least, and gives a
-   CyclePay link
-   (`https://www.cyclepay.org/?dest=ledger&to=<principal>&usd=<amount>&from=icp-cli`)
-   where the user can buy cycles by card, for the deploy principal and that
-   amount — but above $100 the link preselects $100, the most CyclePay takes
-   by card without a sign-in, and the error says so. That caps what the LINK
-   names, not what a payment can carry: signing in at CyclePay lifts the
-   ceiling, so do not tell the user one payment cannot settle it. Treat the
-   figure as an estimate in any case. It is a flat $4 a canister and follows
-   neither the `cycles` each canister is created with nor the balance already
-   there, so a deploy that raised `cycles` may still be short after paying
-   it, while one only a little short may be covered by less. First do step 3
-   with the returned `canister_ids`, right away and whether or not the user
-   pays: a canister created before the failure is in
-   the mapping and is not created again. Then relay the estimate and the
-   link to the user as given, and do not retry until they say they have
-   paid; then deploy again with the same bundle and that mapping.
-10. **A FIRST deploy to a Cloud Engine without `subnet`.** With an empty
+    On a deploy that was meant for the public Internet Computer, the error is
+    what it says. It says what the funds needed are estimated at, $4 for
+    each canister still to be created and $5 at the least, and gives a
+    CyclePay link
+    (`https://www.cyclepay.org/?dest=ledger&to=<principal>&usd=<amount>&from=icp-cli`)
+    where the user can buy cycles by card, for the deploy principal and that
+    amount — but above $100 the link preselects $100, the most CyclePay takes
+    by card without a sign-in, and the error says so. That caps what the LINK
+    names, not what a payment can carry: signing in at CyclePay lifts the
+    ceiling, so do not tell the user one payment cannot settle it. Treat the
+    figure as an estimate in any case. It is a flat $4 a canister and follows
+    neither the `cycles` each canister is created with nor the balance already
+    there, so a deploy that raised `cycles` may still be short after paying
+    it, while one only a little short may be covered by less. First do step 3
+    with the returned `canister_ids`, right away and whether or not the user
+    pays: a canister created before the failure is in
+    the mapping and is not created again. Then relay the estimate and the
+    link to the user as given, and do not deploy again until they say they
+    have paid; then deploy again with the same bundle and that mapping. If
+    the failed deploy created nothing, that mapping is the one you passed,
+    so pass the next `attempt` too: the same call would return the same
+    failure.
+11. **A FIRST deploy to a Cloud Engine without `subnet`.** With an empty
     mapping there is nothing to take a subnet from, so the app is created on
     a random public subnet and the user is billed for it — and the deploy
     reports `deployed`, because it did deploy, just not where it was meant
@@ -588,7 +671,7 @@ deploy itself does.
     deploy inherits the engine from the mapping, so omitting it then is not
     the same mistake; pass it anyway, so the intended destination is stated
     rather than inferred.
-11. **Expecting `subnet` to move an app that already exists.** It takes
+12. **Expecting `subnet` to move an app that already exists.** It takes
     effect only for the canisters a deploy creates. Adding it to a deploy whose
     canisters are all in `canister_ids` changes nothing, and reports
     `deployed`. See "Deploying to a Cloud Engine" for what to do instead.

@@ -98,8 +98,12 @@ impl<H: ServerHandler> WithDeploy<H> {
              and bill the user; with nothing mapped either, it creates on a subnet the protocol \
              picks at random and the user pays for each. \
              {bundle} It needs an \"Actions & \
-             questions\" session and lasts as long as the deploy; send a progressToken to see \
-             each phase. It returns `canister_ids`, the app's development metadata: write it \
+             questions\" session. The deploy runs on the server, and a call answers within \
+             about half a minute: while it answers `in_progress`, call it again with exactly \
+             the same arguments, which follows the same deploy and never starts a second \
+             one. Do the same after a call that timed out or was cut off: it did not stop \
+             the deploy. The final answer returns `canister_ids`, the app's development \
+             metadata: write it \
              unchanged to the project's `.icp/data/mappings/<environment>.ids.json` and pass \
              that file's content back on the next deploy, or the next deploy creates new \
              canisters. The resource \
