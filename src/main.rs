@@ -914,14 +914,17 @@ async fn serve(started_at: u64) -> anyhow::Result<()> {
     // The one request a drain cannot wait out is a deploy: it lasts minutes,
     // and the unit is given seconds to stop (`TimeoutStopSec`). So deploys
     // are told to stop when the signal arrives, before the drain: each ends
-    // at its next step and answers with the canisters it had created, and
-    // the drain then waits for that answer like any other response.
+    // at its next step with the canisters it had created, which the calls
+    // following it answer with, and the drain waits for those answers like
+    // any other response.
     //
     // The drain is not the whole of the wait, though. A stopped deploy with
     // a canister call in flight waits for its answer, which is what names a
-    // canister the call created — and if its client has gone, no connection
-    // holds the drain open for it. So once the drain is done the deploys are
-    // waited for too, for a bounded time, before anything is cancelled.
+    // canister the call created — and a deploy is held by no connection, so
+    // nothing holds the drain open for it. So once the drain is done the
+    // deploys are waited for too, for a bounded time, before anything is
+    // cancelled: each writes its result down as it ends, for the server that
+    // starts next to answer with.
     //
     // With sharing on, the pending activity reports go to the canister at the
     // same time, bounded so a canister that does not answer cannot hold the

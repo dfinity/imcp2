@@ -280,6 +280,14 @@ fn result_of(answer: &str) -> String {
     message["result"].to_string()
 }
 
+/// Whether the call `answer` answers is still following its deploy a second
+/// on: a call that began or follows a deploy stays open until the deploy
+/// ends or its own time is up, where one that was refused answers at once.
+async fn still_following(answer: Response) -> bool {
+    assert_eq!(answer.status(), StatusCode::OK);
+    tokio::time::timeout(Duration::from_secs(1), text(answer)).await.is_err()
+}
+
 /// The smallest bundle: a manifest with no canisters.
 fn bundle() -> Vec<u8> {
     let manifest = b"canisters: []\n";
@@ -352,7 +360,9 @@ async fn every_hop_of_a_deploy_lands_on_the_sessions_home() {
 }
 
 // A cancellation sent to a node that does not run the deploy goes to every
-// node, and stops it at the home, which runs it for a client of another.
+// node, and ends the call at the home, which runs the deploy for a client of
+// another: the call answers at once with how far the deploy has got, and the
+// deploy, which is not the call's, runs on.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancellation_reaches_the_node_running_the_deploy() {
     let (_silent, ic_url) = silent_ic();
@@ -371,19 +381,22 @@ async fn a_cancellation_reaches_the_node_running_the_deploy() {
     });
     let resp = f.rpc(others[1], &session, cancel).await;
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    // Well within the time a call follows its deploy for: the cancellation
+    // is what ended it.
     let answer = tokio::time::timeout(Duration::from_secs(20), running)
         .await
-        .expect("the deploy answered")
+        .expect("the call answered")
         .unwrap();
-    assert!(result_of(&answer).contains("interrupted"), "{answer}");
-    f.until_running(home, 0, "the deploy ended").await;
+    assert!(result_of(&answer).contains("in_progress"), "{answer}");
+    assert_eq!(f.running()[home], 1, "the deploy runs on");
 }
 
-// A client that leaves a forwarded deploy stops it: dropping the answer at
-// the node it reached drops the stream to the home, whose deploy sees its
-// client gone.
+// A client that leaves a forwarded deploy leaves the deploy running:
+// dropping the answer at the node it reached drops the stream to the home,
+// which ends that call and nothing else. The same call, through any node,
+// finds the deploy at the home and follows it, and begins no second one.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_client_leaving_a_forwarded_deploy_stops_it_at_the_home() {
+async fn a_client_leaving_a_forwarded_deploy_leaves_it_running_at_the_home() {
     let (_silent, ic_url) = silent_ic();
     let f = Fleets::calling("1", Some(ic_url)).await;
     let session = f.d.sign_in(0, 0, 0).await;
@@ -394,7 +407,14 @@ async fn a_client_leaving_a_forwarded_deploy_stops_it_at_the_home() {
     assert_eq!(answer.status(), StatusCode::OK);
     f.until_running(home, 1, "the deploy runs at the home").await;
     drop(answer);
-    f.until_running(home, 0, "the deploy stopped when its client left").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(f.running()[home], 1, "the deploy runs on without its client");
+    for via in [others[0], home] {
+        let again = f.d.send(via, f.deploy_request(&session, &upload_id)).await;
+        assert!(still_following(again).await, "the same call follows the deploy, via {via}");
+    }
+    let running = f.running();
+    assert_eq!((running[home], running.iter().sum::<usize>()), (1, 1), "one deploy: {running:?}");
 }
 
 // With the home cut off, a mint goes to the next node in the session's
@@ -621,6 +641,183 @@ async fn a_deploy_cut_short_by_its_home_stopping_is_retried_from_a_copy() {
     retry.abort();
 }
 
+// An upload handed back takes the results of its deploys with it. A deploy
+// that ran at the home and did not finish leaves the upload for another
+// deploy; when the home then stops, the copy that deploys the upload next is
+// asked for that first deploy again by a client that never read how it
+// ended. It answers with the home's result, and runs nothing: run again from
+// the same mapping, the deploy would create a second set of the canisters
+// the first one created.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handed_back_upload_brings_the_results_of_its_deploys() {
+    let f = Fleets::new("3").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let upload_id = f.uploaded(rank[3], &session).await;
+    let key = upload_key(&upload_id).to_string();
+    f.until_held(&held_by(&rank[..3]), "the home and two copies hold it").await;
+
+    // A deploy of it that ran at the home, was interrupted after it created
+    // a canister, and left the upload waiting there: as the home recorded it.
+    let arguments = json!({ "bundle_upload": upload_id, "environment": "ic" });
+    let home = &f.d.nodes[rank[0]].server;
+    let named = home.deploy_tools(home.deploys()).names(&session.sid, &arguments).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let output = json!({
+        "status": "interrupted", "environment": "ic", "network": "ic",
+        "canisters": ["backend"],
+        "created": [{ "name": "backend", "canister_id": "aaaaa-aa" }],
+        "canister_ids": { "backend": "aaaaa-aa" },
+        "error": "the deploy was interrupted", "log": ["  create backend: ok"],
+        "attempt": 1, "elapsed_secs": 3,
+    });
+    let record = json!({
+        "key": named, "bundle": key, "environment": "ic", "attempt": 1,
+        "began_at": now - 3, "ended_at": now,
+        "given": {}, "ids": { "backend": "aaaaa-aa" }, "log": ["  create backend: ok"],
+        "end": { "Ran": { "output": output, "is_error": true } },
+    });
+    assert_eq!(home.deploys().jobs().adopt(vec![record]).await, 1);
+
+    // The home stops, and is gone.
+    home.deploys().stop();
+    f.fleets[rank[0]].flush(Duration::from_secs(5)).await;
+    f.cut_off(rank[0]).await;
+    for copy in &rank[1..3] {
+        let results = f.d.nodes[*copy].server.deploys().jobs().results_of(&key);
+        assert_eq!(results.len(), 1, "the copy on node {copy} has the result");
+    }
+
+    // The same call, through a node that holds nothing: answered by the
+    // first copy with the home's result, and nothing runs anywhere.
+    let answer = f.deploy(rank[3], &session, &upload_id).await;
+    assert!(answer.contains("interrupted") && answer.contains("aaaaa-aa"), "{answer}");
+    assert_eq!(f.running(), [0; NODES], "nothing ran");
+    assert_eq!(f.state_on(rank[1], &key), HolderState::Held, "its copy is left to deploy");
+}
+
+// A node that runs a deploy and can tell none of the upload's other holders
+// so ends the deploy itself: to them it is a node that is gone, and once the
+// fence has run out one of them deploys its copy. The deploy has ended by
+// then. While it can tell them, the deploy runs for as long as it takes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_can_tell_no_holder_its_deploy_runs_ends_it() {
+    let (_silent, ic_url) = silent_ic();
+    let fence = Duration::from_secs(4);
+    let f = Fleets::with("3", Some(ic_url), Timing { fence, ..timing() }).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let upload_id = f.uploaded(rank[0], &session).await;
+    let key = upload_key(&upload_id).to_string();
+
+    let call = f.d.send(rank[0], f.deploy_request(&session, &upload_id)).await;
+    f.until_running(rank[0], 1, "the deploy runs at the home").await;
+    // Told every third of the fence, the holders hear of it: it runs on.
+    tokio::time::sleep(fence).await;
+    assert_eq!(f.running()[rank[0]], 1, "it runs while its holders can be told");
+
+    f.isolate(rank[0]).await;
+    f.until_running(rank[0], 0, "cut off from every holder, the home ends its deploy").await;
+    // The upload is the other holders' from here: one of them deploys it
+    // once the fence lets it, and kept here too it could be deployed on both
+    // sides, by a call that reaches this node meanwhile.
+    assert_eq!(f.state_on(rank[0], &key), HolderState::HandedBack);
+    let answer = result_of(&text(call).await);
+    assert!(answer.contains("interrupted the deploy before it began"), "{answer}");
+}
+
+// A holder that asks a node what became of an upload is told, with a `handed
+// back`, the results of the upload's deploys there: it may act on that answer
+// before the node's own word of the hand-back has reached it, and would
+// otherwise deploy its copy without the result it needs to know of. Here the
+// node's word never goes out at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_holder_that_asks_is_told_the_results_with_the_hand_back() {
+    let f = Fleets::new("3").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let upload_id = f.uploaded(rank[3], &session).await;
+    let key = upload_key(&upload_id).to_string();
+    f.until_held(&held_by(&rank[..3]), "the home and two copies hold it").await;
+    let home = &f.d.nodes[rank[0]].server;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let output = json!({
+        "status": "interrupted", "environment": "ic", "network": "ic", "canisters": [],
+        "created": [], "canister_ids": { "backend": "aaaaa-aa" }, "log": [],
+        "attempt": 1, "elapsed_secs": 3,
+    });
+    let record = json!({
+        "key": "0".repeat(64), "bundle": key, "environment": "ic", "attempt": 1,
+        "began_at": now - 3, "ended_at": now, "given": {}, "ids": {}, "log": [],
+        "end": { "Ran": { "output": output, "is_error": true } },
+    });
+    assert_eq!(home.deploys().jobs().adopt(vec![record]).await, 1);
+    // Nothing the home sends arrives; what it is asked, it answers.
+    f.fleets[rank[0]].isolate();
+    home.deploys().stop();
+    let copy = &f.d.nodes[rank[1]].server;
+    assert!(copy.deploys().jobs().results_of(&key).is_empty(), "the push did not arrive");
+    let verdict = f.fleets[rank[1]].verdict(&upload_id, &session.sid).await;
+    assert_eq!(verdict, copies::Verdict::Serve, "the home handed it back");
+    assert_eq!(copy.deploys().jobs().results_of(&key).len(), 1, "told with the answer");
+}
+
+// A copy that deploys an upload its home handed back does not end the deploy
+// for being unable to tell that home: the home deploys it no more, so there
+// is nobody to lose. With two holders, a deploy taken over while the home is
+// down would otherwise be ended again and again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_deploying_a_handed_back_upload_does_not_wait_on_its_home() {
+    let (_silent, ic_url) = silent_ic();
+    let fence = Duration::from_secs(4);
+    let f = Fleets::with("2", Some(ic_url), Timing { fence, ..timing() }).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let upload_id = f.uploaded(rank[3], &session).await;
+    f.d.nodes[rank[0]].server.deploys().stop();
+    f.fleets[rank[0]].flush(Duration::from_secs(5)).await;
+    f.isolate(rank[0]).await;
+
+    let call = f.d.send(rank[3], f.deploy_request(&session, &upload_id)).await;
+    f.until_running(rank[1], 1, "the copy deploys it").await;
+    // Past the time a node that had lost its holders would give itself.
+    tokio::time::sleep(fence).await;
+    assert_eq!(f.running()[rank[1]], 1, "it runs on, its home being gone for good");
+    drop(call);
+}
+
+// A holder that hands its copy back while the deploy runs elsewhere (it is
+// restarting) is no longer one the runner can lose: the runner does not end
+// a healthy deploy for being unable to tell a node that deploys the upload
+// no more. Here it is the only other holder, and it stays away.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_runner_does_not_wait_on_a_holder_that_handed_back_meanwhile() {
+    let (_silent, ic_url) = silent_ic();
+    let fence = Duration::from_secs(4);
+    let f = Fleets::with("2", Some(ic_url), Timing { fence, ..timing() }).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let upload_id = f.uploaded(rank[0], &session).await;
+    let call = f.d.send(rank[0], f.deploy_request(&session, &upload_id)).await;
+    f.until_running(rank[0], 1, "the deploy runs at the home").await;
+
+    f.d.nodes[rank[1]].server.deploys().stop();
+    f.fleets[rank[1]].flush(Duration::from_secs(5)).await;
+    f.isolate(rank[1]).await;
+    tokio::time::sleep(fence).await;
+    assert_eq!(f.running()[rank[0]], 1, "it runs on: nobody is left to deploy the upload");
+    drop(call);
+}
+
+/// What each node holds when the nodes `holders` hold one upload each.
+fn held_by(holders: &[usize]) -> [usize; NODES] {
+    let mut held = [0; NODES];
+    for holder in holders {
+        held[*holder] = 1;
+    }
+    held
+}
+
 // ---- Review follow-ups -----------------------------------------------------
 
 impl Fleets {
@@ -751,14 +948,17 @@ async fn an_upload_the_home_refuses_disturbs_no_copy() {
 }
 
 // A copy pinned to a deploy by its `taken` asks the node running it, rather
-// than waiting out the upload: a runner cut off both ways, which never says
-// it handed the upload back and sends no more `taken`, is waited out for the
-// fence, and then the copy deploys.
+// than waiting out the upload. A runner cut off both ways, which never says
+// what became of its deploy and sends no more `taken`, is waited out for the
+// fence, and the copy does not deploy then either: a deploy began, and what
+// it created is not known. Once the runner can be asked, it says (here: it
+// ended its own deploy when it was cut off, before anything was created, and
+// handed the upload back), and the copy deploys.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_copy_pinned_to_a_runner_cut_off_waits_out_the_fence_alone() {
     let (_silent, ic_url) = silent_ic();
     let fence = Duration::from_secs(2);
-    let f = Fleets::with("3", Some(ic_url), Timing { fence, ..timing() }).await;
+    let mut f = Fleets::with("3", Some(ic_url), Timing { fence, ..timing() }).await;
     let session = f.d.sign_in(0, 0, 0).await;
     let rank = f.ranking(&session);
     let upload_id = f.uploaded(rank[3], &session).await;
@@ -777,6 +977,13 @@ async fn a_copy_pinned_to_a_runner_cut_off_waits_out_the_fence_alone() {
     let refused = f.deploy(rank[3], &session, &upload_id).await;
     assert!(refused.contains("unreachable") && refused.contains("retry in"), "{refused}");
     tokio::time::sleep(fence + Duration::from_millis(500)).await;
+    let refused = f.deploy(rank[3], &session, &upload_id).await;
+    let began = format!("was begun on {}", name(rank[0]));
+    assert!(refused.contains(&began) && refused.contains("may have created"), "{refused}");
+    assert_eq!(f.running()[rank[1]], 0, "the copy deploys nothing it cannot account for");
+
+    f.until_running(rank[0], 0, "cut off from every holder, the home ended its deploy").await;
+    f.reconnect(rank[0]).await;
     let retry = f.d.send(rank[3], f.deploy_request(&session, &upload_id));
     let retry = tokio::spawn(async move { text(retry.await).await });
     f.until_running(rank[1], 1, "the retry runs at the first copy").await;
@@ -784,11 +991,12 @@ async fn a_copy_pinned_to_a_runner_cut_off_waits_out_the_fence_alone() {
     running.abort();
 }
 
-// A node relaying a deploy that runs elsewhere stops it as it stops its
-// own: the node running it is told, interrupts it, and its answer still
-// reaches the client through the relaying node.
+// A node relaying a deploy call ends that call as it stops: the node running
+// the deploy is told, answers with how far the deploy has got, and the answer
+// reaches the client through the relaying node. The deploy is the home's, and
+// runs on there.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stopping_node_stops_the_deploys_it_relays() {
+async fn a_stopping_node_ends_the_calls_it_relays_and_not_their_deploys() {
     let (_silent, ic_url) = silent_ic();
     let f = Fleets::calling("1", Some(ic_url)).await;
     let session = f.d.sign_in(0, 0, 0).await;
@@ -801,10 +1009,10 @@ async fn a_stopping_node_stops_the_deploys_it_relays() {
     f.d.nodes[others[1]].server.deploys().stop();
     let answer = tokio::time::timeout(Duration::from_secs(20), running)
         .await
-        .expect("the deploy answered")
+        .expect("the call answered")
         .unwrap();
-    assert!(result_of(&answer).contains("interrupted"), "{answer}");
-    f.until_running(home, 0, "the deploy ended at the home").await;
+    assert!(result_of(&answer).contains("in_progress"), "{answer}");
+    assert_eq!(f.running()[home], 1, "the deploy runs on at the home");
 }
 
 // A public URL is read as the servers read it: a bare host will do.
@@ -822,11 +1030,11 @@ fn the_fleet_reads_the_public_url_as_the_servers_do() {
     assert_eq!(fleet.public_host, "mcp.example.com:8443");
 }
 
-// A relaying node that stops passes the stop on as a stop, not as the
-// client's cancellation: the deploy is interrupted, and its upload handed
-// back to its copies, so a retry with the same id runs from one.
+// A relaying node that stops ends the call it relays and leaves the deploy
+// where it runs: nothing is handed back, no copy deploys, and the same call
+// through another node follows the deploy at the home.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_relay_stopping_hands_the_upload_back_for_a_retry() {
+async fn a_relay_stopping_leaves_the_deploy_for_the_same_call_to_follow() {
     let (_silent, ic_url) = silent_ic();
     let f = Fleets::calling("3", Some(ic_url)).await;
     let session = f.d.sign_in(0, 0, 0).await;
@@ -840,16 +1048,15 @@ async fn a_relay_stopping_hands_the_upload_back_for_a_retry() {
     f.d.nodes[rank[3]].server.deploys().stop();
     let answer = tokio::time::timeout(Duration::from_secs(20), running)
         .await
-        .expect("the deploy answered")
+        .expect("the call answered")
         .unwrap();
-    assert!(result_of(&answer).contains("interrupted"), "{answer}");
-    f.until_state(rank[0], &key, HolderState::HandedBack, "the home hands it back").await;
-    f.fleets[rank[0]].flush(Duration::from_secs(5)).await;
+    assert!(result_of(&answer).contains("in_progress"), "{answer}");
+    assert_eq!(f.state_on(rank[0], &key), HolderState::Running, "not handed back");
 
-    let retry = f.d.send(rank[2], f.deploy_request(&session, &upload_id));
-    let retry = tokio::spawn(async move { text(retry.await).await });
-    f.until_running(rank[1], 1, "the retry runs at the first copy").await;
-    retry.abort();
+    let again = f.d.send(rank[2], f.deploy_request(&session, &upload_id)).await;
+    assert!(still_following(again).await, "the same call follows the deploy at the home");
+    let running = f.running();
+    assert_eq!((running[rank[0]], running[rank[1]]), (1, 0), "no copy deploys: {running:?}");
 }
 
 // An upload whose client body fails on its way to the node holding the
@@ -900,7 +1107,7 @@ async fn a_cancellation_while_a_deploy_is_routed_stops_it_before_it_begins() {
     });
     assert_eq!(f.rpc(rank[3], &session, cancel).await.status(), StatusCode::ACCEPTED);
     let answer = tokio::time::timeout(Duration::from_secs(20), routed).await.unwrap().unwrap();
-    assert!(answer.contains("cancelled before it began"), "{answer}");
+    assert!(answer.contains("cancelled before a deploy began"), "{answer}");
     assert_eq!(f.held(), holding(&rank[..3]), "no holder took the upload");
 }
 
@@ -1049,7 +1256,8 @@ async fn a_holder_that_never_answers_cannot_hold_a_stopping_relay() {
 
 // A relay's stop that reaches the holder before the holder keeps the call
 // (it is still being admitted) is sent again until the holder confirms it:
-// the deploy stops, and its upload is not used up.
+// the call ends there, before its deploy began or as soon as it follows one,
+// and no upload is used up for it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_relays_stop_that_comes_before_the_holder_keeps_the_call_is_sent_again() {
     let (_silent, ic_url) = silent_ic();
@@ -1075,13 +1283,13 @@ async fn a_relays_stop_that_comes_before_the_holder_keeps_the_call_is_sent_again
         .expect("the deploy answered")
         .unwrap();
     let result = result_of(&answer);
-    assert!(
-        result.contains("cancelled before it began") || result.contains("interrupted"),
-        "{answer}"
-    );
-    f.until_running(rank[0], 0, "no deploy runs at the home").await;
-    let state = f.state_on(rank[0], &key);
-    assert!(matches!(state, HolderState::HandedBack | HolderState::Held), "{state:?}");
+    let (running, state) = (f.running()[rank[0]], f.state_on(rank[0], &key));
+    if result.contains("cancelled before a deploy began") {
+        assert_eq!((running, state), (0, HolderState::Held), "nothing began");
+    } else {
+        assert!(result.contains("in_progress"), "{answer}");
+        assert_eq!((running, state), (1, HolderState::Running), "the deploy it began runs on");
+    }
 }
 
 /// Counts the requests a node holds open: one more while each lives.
@@ -1254,8 +1462,8 @@ async fn a_stopping_node_gives_its_mint_attempts_one_deadline() {
 }
 
 // A cancellation goes to a node marked down as well: the mark says only that
-// a request to it failed lately, and that node may still run a deploy for a
-// client connected straight to it, which no other node relays.
+// a request to it failed lately, and that node may still hold a deploy call
+// of a client connected straight to it, which no other node relays.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancellation_reaches_a_node_marked_down() {
     let (_silent, ic_url) = silent_ic();
@@ -1279,9 +1487,9 @@ async fn a_cancellation_reaches_a_node_marked_down() {
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
     let answer = tokio::time::timeout(Duration::from_secs(20), running)
         .await
-        .expect("the deploy answered")
+        .expect("the call answered")
         .unwrap();
-    assert!(result_of(&answer).contains("interrupted"), "{answer}");
+    assert!(result_of(&answer).contains("in_progress"), "{answer}");
 }
 
 // A home that begins to stop while the copies of an upload are committed
@@ -1370,10 +1578,13 @@ async fn a_restarted_home_runs_no_second_deploy_of_a_session_a_copy_runs() {
     assert!(answer.contains("retry"), "{answer}");
     assert_eq!(f.running()[rank[0]], 0, "no second deploy at the home");
 
+    // The copy's deploy outlives its call, and ends with its node.
     running.abort();
-    f.until_running(rank[1], 0, "the copy's deploy stopped with its client").await;
+    f.d.nodes[rank[1]].server.deploys().stop();
+    f.until_running(rank[1], 0, "the copy's deploy stopped with its node").await;
     let first_key = upload_key(&first).to_string();
-    f.until_state(rank[1], &first_key, HolderState::Done, "the copy's run uses it up").await;
+    let handed_back = HolderState::HandedBack;
+    f.until_state(rank[1], &first_key, handed_back, "the copy's node hands it back").await;
     f.fleets[rank[1]].flush(Duration::from_secs(5)).await;
     let verdict = f.fleets[rank[0]].verdict(&second, &session.sid).await;
     assert_eq!(verdict, copies::Verdict::Serve, "free once the copy's deploy ended");
@@ -2174,6 +2385,29 @@ fn the_default_taken_refresh_stays_within_the_fence() {
     assert!(t.refresh() + t.head < t.fence, "{t:?}");
 }
 
+// With the default figures, a node that runs a deploy does not take one slow
+// reply for having lost its holders: the pause after a `taken`, and a reply
+// as slow as a response head may be, stay inside the time it gives itself.
+// And a deploy it does end has ended, within its stop grace, before the fence
+// lets a copy deploy.
+#[test]
+fn the_default_taken_stays_within_what_a_runner_waits_for_its_holders() {
+    let t = Timing::default();
+    // A node counts itself heard from when it sent the last `taken` that was
+    // taken. Between two of those: the reply to the first, the pause, and
+    // the reply to the second; and with one lost between, its wait and the
+    // first retry besides.
+    let between = t.taken_reply() + t.taken_every() + t.taken_reply();
+    assert!(between < t.lost_after(), "{t:?}");
+    let one_lost = between + t.taken_reply() + Duration::from_secs(1);
+    assert!(one_lost < t.lost_after(), "{t:?}");
+    assert!(t.taken_every() <= t.refresh(), "{t:?}");
+    // The whole fence: a holder counts from when the request reached it, no
+    // earlier than it was sent; the runner gives itself `lost_after` from
+    // that sending, and its deploy the stop grace.
+    assert!(t.lost_after() + imcp2_core::deploy::STOP_GRACE < t.fence, "{t:?}");
+}
+
 // An upload's life runs from when its home stored it, before its copies
 // commit: the time the answer gives is what is left of it by then, not the
 // whole of it. Here a copy takes two seconds to confirm its commit.
@@ -2226,4 +2460,352 @@ async fn the_peers_down_are_probed_at_once() {
         .map(|v| v as u64)
         .sum();
     assert!(failed >= (NODES - 1) as u64, "{failed} probes failed:\n{text}");
+}
+
+// ---- A person's review ------------------------------------------------------
+
+impl Fleets {
+    /// A deploy of `upload_id` that ran at `session`'s home, created a
+    /// canister, failed, and left the upload waiting there for another: its
+    /// result as the home recorded it, and the upload taken and kept, which
+    /// is what tells the other holders.
+    async fn failed_at_home(&self, session: &Session, upload_id: &str) {
+        let home = &self.d.nodes[self.ranking(session)[0]].server;
+        let arguments = json!({ "bundle_upload": upload_id, "environment": "ic" });
+        let named = home.deploy_tools(home.deploys()).names(&session.sid, &arguments).unwrap();
+        let now =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let output = json!({
+            "status": "failed", "environment": "ic", "network": "ic",
+            "canisters": ["backend", "frontend"],
+            "created": [{ "name": "backend", "canister_id": "aaaaa-aa" }],
+            "canister_ids": { "backend": "aaaaa-aa" },
+            "error": "installing the frontend failed", "log": ["  create backend: ok"],
+            "attempt": 1, "elapsed_secs": 3,
+        });
+        let record = json!({
+            "key": named, "bundle": upload_key(upload_id), "environment": "ic", "attempt": 1,
+            "began_at": now - 3, "ended_at": now,
+            "given": {}, "ids": { "backend": "aaaaa-aa" }, "log": ["  create backend: ok"],
+            "end": { "Ran": { "output": output, "is_error": true } },
+        });
+        assert_eq!(home.deploys().jobs().adopt(vec![record]).await, 1);
+        let store = home.deploys().fleet().unwrap().store().unwrap();
+        let hand_back = imcp2_core::deploy::HandBack::default();
+        let mut taken = store.take_for(upload_id, &session.sid, hand_back).await.unwrap();
+        taken.keep();
+        drop(taken);
+    }
+
+    /// The results of the deploys of the upload `key` that node `i` knows.
+    fn results_on(&self, i: usize, key: &str) -> usize {
+        self.d.nodes[i].server.deploys().jobs().results_of(key).len()
+    }
+
+    /// Wait until node `i` knows `count` results of the upload `key`.
+    async fn until_results(&self, i: usize, key: &str, count: usize, what: &str) {
+        let started = std::time::Instant::now();
+        while self.results_on(i, key) != count {
+            assert!(started.elapsed() < Duration::from_secs(20), "{what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+// A deploy that ended and left its upload waiting at the home says so to the
+// copies, with its result and how many deploys the upload has had: the home
+// may be unreachable by the time the same call is made again, and a copy
+// that knew nothing of the deploy would run it once the fence let it, from a
+// mapping that names nothing the first run created.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deploy_that_leaves_its_upload_tells_the_copies_what_it_came_to() {
+    let f = Fleets::new("3").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let upload_id = f.uploaded(rank[3], &session).await;
+    let key = upload_key(&upload_id).to_string();
+    f.until_held(&held_by(&rank[..3]), "the home and two copies hold it").await;
+
+    // As a copy that has heard the home's `taken` knows it: the home runs it.
+    for copy in &rank[1..3] {
+        f.fleets[*copy].runs(&session.sid, &name(rank[0]), &key);
+    }
+    f.failed_at_home(&session, &upload_id).await;
+    assert_eq!(f.state_on(rank[0], &key), HolderState::Held, "it waits at the home again");
+    for copy in &rank[1..3] {
+        f.until_results(*copy, &key, 1, "the copy has the result").await;
+        let store = f.d.nodes[*copy].server.deploys().fleet().unwrap().store().unwrap();
+        assert_eq!(store.deploys_of(&key), 1, "and how many deploys the upload has had");
+        // What the copy knows of who runs the upload is left as it was: a
+        // `kept` can come after the `taken` of the next deploy of it, and
+        // would otherwise hide a deploy that runs.
+        let runs = f.fleets[*copy].runners_of(&session.sid);
+        assert_eq!(runs.len(), 1, "the `taken` before it still stands");
+    }
+
+    // The home is gone, with nothing more said. The same call, through a
+    // node that holds nothing, is answered by the first copy with the home's
+    // result, fence or no fence, and nothing runs anywhere.
+    f.cut_off(rank[0]).await;
+    let answer = f.deploy(rank[3], &session, &upload_id).await;
+    assert!(answer.contains("FAILED") || answer.contains("failed"), "{answer}");
+    assert!(answer.contains("aaaaa-aa"), "{answer}");
+    assert_eq!(f.running(), [0; NODES], "nothing ran");
+}
+
+/// A node from before results were handed on, as its peers find it: it
+/// refuses what it is told of an upload in a word it does not know (400),
+/// and anything that comes with results, as it would one too large for the
+/// smaller body it takes (413).
+async fn as_an_older_node(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let told = request.method() == axum::http::Method::POST
+        && request.uri().path().starts_with("/peer/v1/replicas/")
+        && request.uri().path().ends_with("/state");
+    if !told {
+        return next.run(request).await;
+    }
+    let (parts, body) = request.into_parts();
+    let bytes = axum::body::to_bytes(body, 16 * 1024 * 1024).await.unwrap();
+    let said: Value = serde_json::from_slice(&bytes).unwrap();
+    if !["taken", "done", "handed_back"].contains(&said["state"].as_str().unwrap_or_default()) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if said["results"].as_array().is_some_and(|results| !results.is_empty()) {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    next.run(axum::extract::Request::from_parts(parts, Body::from(bytes))).await
+}
+
+// A node from before results were handed on would take a hand-back, drop the
+// results that came with it, and deploy its copy again. It is not asked to:
+// the hand-back goes under a word it does not know, and when it refuses that
+// it is told `done`, which has it drop its copy. A node of this version
+// takes the hand-back and the results.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_cannot_take_results_is_told_to_drop_its_copy() {
+    let mut f = Fleets::new("3").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let upload_id = f.uploaded(rank[3], &session).await;
+    let key = upload_key(&upload_id).to_string();
+    f.until_held(&held_by(&rank[..3]), "the home and two copies hold it").await;
+    f.serve_through(rank[1], as_an_older_node).await;
+
+    // A deploy that left the upload: the older node's copy goes, the other's
+    // stays, with the result.
+    f.failed_at_home(&session, &upload_id).await;
+    f.until_results(rank[2], &key, 1, "the copy of this version has the result").await;
+    f.until_held(&held_by(&[rank[0], rank[2]]), "the older node dropped its copy").await;
+
+    // And a hand-back: the same, for an upload that waited, of a session
+    // that has the older node as a copy.
+    let older = rank[1];
+    let mut found = None;
+    for _ in 0..64 {
+        let session = f.d.sign_in(1, 1, 1).await;
+        let ranked = f.ranking(&session);
+        if ranked[1..3].contains(&older) {
+            found = Some((session, ranked));
+            break;
+        }
+    }
+    let (second, ranked) = found.expect("a session with the older node as a copy");
+    let waiting = f.uploaded(ranked[3], &second).await;
+    let waiting_key = upload_key(&waiting).to_string();
+    let other = ranked[1..3].iter().copied().find(|i| *i != older).unwrap();
+    f.until_state(older, &waiting_key, HolderState::Held, "the older node holds a copy").await;
+    f.until_state(other, &waiting_key, HolderState::Held, "and so does the other").await;
+    f.d.nodes[ranked[0]].server.deploys().stop();
+    f.fleets[ranked[0]].flush(Duration::from_secs(5)).await;
+    f.until_state(older, &waiting_key, HolderState::Done, "the older node dropped its copy").await;
+    assert_eq!(f.state_on(other, &waiting_key), HolderState::Held, "this version keeps its copy");
+}
+
+// The word for a hand-back is not the one a node from before results were
+// handed on knows, and that node's word is still read.
+#[test]
+fn a_hand_back_is_said_in_a_word_older_nodes_do_not_know() {
+    use imcp2_core::deploy::{HANDED_BACK, HANDED_BACK_BARE};
+    assert_eq!(HolderState::HandedBack.label(), HANDED_BACK);
+    assert_ne!(HANDED_BACK, HANDED_BACK_BARE);
+    assert_eq!(HolderState::from_label(HANDED_BACK), Some(HolderState::HandedBack));
+    assert_eq!(HolderState::from_label(HANDED_BACK_BARE), Some(HolderState::HandedBack));
+    assert_eq!(HANDED_BACK_BARE, "handed_back", "what the version before this one says");
+}
+
+// ---- A person's second review -----------------------------------------------
+
+impl Fleets {
+    /// The result of a deploy of `upload_id` that created a canister and
+    /// failed, put on record at `session`'s home as that deploy would have.
+    async fn result_at_home(&self, session: &Session, upload_id: &str) {
+        let home = &self.d.nodes[self.ranking(session)[0]].server;
+        let arguments = json!({ "bundle_upload": upload_id, "environment": "ic" });
+        let named = home.deploy_tools(home.deploys()).names(&session.sid, &arguments).unwrap();
+        let now =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let output = json!({
+            "status": "failed", "environment": "ic", "network": "ic",
+            "canisters": ["backend", "frontend"],
+            "created": [{ "name": "backend", "canister_id": "aaaaa-aa" }],
+            "canister_ids": { "backend": "aaaaa-aa" },
+            "error": "installing the frontend failed", "log": ["  create backend: ok"],
+            "attempt": 1, "elapsed_secs": 3,
+        });
+        let record = json!({
+            "key": named, "bundle": upload_key(upload_id), "environment": "ic", "attempt": 1,
+            "began_at": now - 3, "ended_at": now,
+            "given": {}, "ids": { "backend": "aaaaa-aa" }, "log": ["  create backend: ok"],
+            "end": { "Ran": { "output": output, "is_error": true } },
+        });
+        assert_eq!(home.deploys().jobs().adopt(vec![record]).await, 1);
+    }
+
+    /// Node `i`'s upload store.
+    fn store_on(&self, i: usize) -> imcp2_core::deploy::Uploads {
+        self.d.nodes[i].server.deploys().fleet().unwrap().store().unwrap().clone()
+    }
+
+    /// Wait until node `i` has heard that a deploy of `key` began elsewhere
+    /// and has not heard how it ended.
+    async fn until_unsettled(&self, i: usize, key: &str, session: &Session, what: &str) {
+        let started = std::time::Instant::now();
+        while !self.store_on(i).copy_view(key, &session.sid).is_some_and(|view| view.unsettled) {
+            assert!(started.elapsed() < Duration::from_secs(10), "{what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+// A copy that heard a deploy begin and never heard how it ended does not
+// deploy the upload, fence or no fence: the deploy may have created
+// canisters the call's mapping does not name. No node has to crash for that:
+// the home here only loses its way to the others before it can say `kept`.
+// The same call is answered with the result once the home can be asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_that_heard_a_deploy_begin_does_not_run_it_again_unheard() {
+    let fence = Duration::from_secs(1);
+    let mut f = Fleets::with("3", None, Timing { fence, ..timing() }).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let upload_id = f.uploaded(rank[3], &session).await;
+    let key = upload_key(&upload_id).to_string();
+    f.until_held(&held_by(&rank[..3]), "the home and two copies hold it").await;
+
+    // The home takes the upload for a deploy, and the copies hear of it.
+    let hand_back = imcp2_core::deploy::HandBack::default();
+    let mut taken =
+        f.store_on(rank[0]).take_for(&upload_id, &session.sid, hand_back).await.unwrap();
+    for copy in &rank[1..3] {
+        f.until_unsettled(*copy, &key, &session, "the copy hears the deploy begin").await;
+    }
+    // It loses its way to them, creates a canister, fails, and keeps the
+    // upload: the `kept` that says so reaches nobody.
+    f.isolate(rank[0]).await;
+    f.result_at_home(&session, &upload_id).await;
+    taken.keep();
+    drop(taken);
+    assert_eq!(f.state_on(rank[0], &key), HolderState::Held);
+
+    // Before the fence and after it, the same call through another node
+    // begins nothing.
+    let refused = f.deploy(rank[3], &session, &upload_id).await;
+    assert!(refused.contains("retry in"), "{refused}");
+    tokio::time::sleep(fence + Duration::from_millis(500)).await;
+    let refused = f.deploy(rank[3], &session, &upload_id).await;
+    let began = format!("was begun on {}", name(rank[0]));
+    assert!(refused.contains(&began) && refused.contains("may have created"), "{refused}");
+    assert!(refused.contains("tell the user"), "{refused}");
+    assert_eq!(f.running(), [0; NODES], "nothing ran");
+    for copy in &rank[1..3] {
+        assert_eq!(f.results_on(*copy, &key), 0, "the copy never had the result");
+    }
+
+    // The home can be asked again: the same call is answered with what its
+    // deploy came to, and still nothing runs.
+    f.reconnect(rank[0]).await;
+    let answer = f.deploy(rank[3], &session, &upload_id).await;
+    assert!(answer.contains("aaaaa-aa"), "{answer}");
+    assert_eq!(f.running(), [0; NODES], "nothing ran");
+}
+
+// A copy that deployed the upload while its home was away, and holds it
+// again, does not keep the home from deploying it, nor the other way round
+// for good: the home yields to a holder below it only while that holder
+// runs, and ranks above it again once it says it holds the upload.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_home_ranks_above_a_copy_again_once_the_copys_deploy_has_ended() {
+    let mut f = Fleets::new("3").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let upload_id = f.uploaded(rank[3], &session).await;
+    let key = upload_key(&upload_id).to_string();
+    f.until_held(&held_by(&rank[..3]), "the home and two copies hold it").await;
+
+    // The home is away; the first copy takes the upload for a deploy, as it
+    // does once the fence lets it. The home comes back and hears of it.
+    f.cut_off(rank[0]).await;
+    let hand_back = imcp2_core::deploy::HandBack::default();
+    let mut taken =
+        f.store_on(rank[1]).take_for(&upload_id, &session.sid, hand_back).await.unwrap();
+    f.reconnect(rank[0]).await;
+    f.until_state(rank[0], &key, HolderState::RunningElsewhere, "the home hears the copy's run")
+        .await;
+
+    // While the copy runs, the home yields to it.
+    let verdict = f.fleets[rank[0]].verdict(&upload_id, &session.sid).await;
+    let copies::Verdict::Refuse(why) = verdict else { panic!("deployed: {verdict:?}") };
+    assert!(why.contains(&format!("running on {}", name(rank[1]))), "{why}");
+
+    // The copy's deploy fails and leaves the upload; the home hears that too.
+    taken.keep();
+    drop(taken);
+    assert_eq!(f.state_on(rank[1], &key), HolderState::Held);
+    let started = std::time::Instant::now();
+    while f.store_on(rank[0]).copy_view(&key, &session.sid).is_some_and(|view| view.unsettled) {
+        assert!(started.elapsed() < Duration::from_secs(10), "the home hears `kept`");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // The next deploy is the home's, not nobody's: the copy still waits on
+    // the home, which ranks above it, and the home no longer waits on the copy.
+    let at_home = f.fleets[rank[0]].verdict(&upload_id, &session.sid).await;
+    assert_eq!(at_home, copies::Verdict::Serve, "the home deploys it");
+    let at_copy = f.fleets[rank[1]].verdict(&upload_id, &session.sid).await;
+    let copies::Verdict::Refuse(why) = at_copy else { panic!("deployed twice: {at_copy:?}") };
+    assert!(why.contains(&format!("{} holds it", name(rank[0]))), "{why}");
+}
+
+// A call for another deploy of an upload whose deploy runs, relayed to the
+// one node that holds it, is told of the deploy that runs and to follow it,
+// not that the upload is held nowhere and to upload again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relayed_call_for_another_deploy_is_told_of_the_one_that_runs() {
+    let (_silent, ic_url) = silent_ic();
+    let f = Fleets::calling("1", Some(ic_url)).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let upload_id = f.uploaded(rank[3], &session).await;
+    assert_eq!(copies::holders_of(&upload_id), [name(rank[0])], "one holder");
+
+    let running = f.d.send(rank[0], f.deploy_request(&session, &upload_id));
+    let running = tokio::spawn(async move { text(running.await).await });
+    f.until_running(rank[0], 1, "the deploy runs at the home").await;
+
+    let call = json!({
+        "name": "icp_deploy",
+        "arguments": { "bundle_upload": upload_id, "environment": "ic", "attempt": 2 },
+    });
+    let message = json!({ "jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": call });
+    let answer = result_of(&text(f.rpc(rank[3], &session, message).await).await);
+    let runs = format!("a deploy of it is running on {}", name(rank[0]));
+    assert!(answer.contains(&runs), "{answer}");
+    assert!(answer.contains("exact arguments to follow it"), "{answer}");
+    assert!(!answer.contains("no longer held anywhere"), "{answer}");
+    assert!(!answer.contains("upload the bundle again"), "{answer}");
+    assert_eq!(f.running()[rank[0]], 1, "the first deploy runs on");
+    running.abort();
 }

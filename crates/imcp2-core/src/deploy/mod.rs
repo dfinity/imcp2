@@ -5,7 +5,8 @@
 //! The tool takes a bundle (the `.tar.gz` that `icp project bundle` writes),
 //! the name of an environment the bundle declares, and optionally the canister
 //! ids an earlier deploy produced; it answers with the deploy's status and the
-//! resulting canister-id mapping. Canisters the mapping does not name are
+//! resulting canister-id mapping, or, while the deploy still runs, with how
+//! far it has got. Canisters the mapping does not name are
 //! created (funded from the user's cycles-ledger balance), the rest are
 //! upgraded in place; every phase of `icp deploy` runs — including the sync
 //! steps that upload a frontend canister's assets.
@@ -33,15 +34,29 @@
 //! serving the tools at more than one endpoint gives them one set of slots
 //! ([`DeploySlots`]), so the cap is the process's. A deploy's
 //! working directory is kept under the directory the embedder names until the
-//! outcome is assembled, so a call cut off mid-deploy leaves the ids it
-//! created on disk.
+//! outcome is assembled, so a deploy cut off with its process leaves the ids
+//! it created on disk.
 //!
-//! A deploy lasts as long as it lasts: the call reports each phase to the
-//! client as it completes and is interrupted by the client cancelling the
-//! request, by the server saying it is stopping
-//! ([`IcDeployTools::stopped_by`]) or, on the hosted server, by the client
-//! going away ([`ClientGone`]). Interrupted, it still answers, with every
-//! canister it had created.
+//! **A deploy is not its call's.** The clients this is served to give a tool
+//! call a minute or so, and a deploy of any size lasts longer; a deploy that
+//! died with its call could not be finished, and one whose call timed out
+//! told its caller nothing of what it had created. So the call that asks for
+//! a deploy begins a job ([`jobs`]), which runs on the server's own time to
+//! the deploy's end, and *follows* it: for a bounded while
+//! ([`IcDeployTools::answering_within`]) it passes on each phase as it
+//! completes, then answers with the result if the deploy has ended and with
+//! `in_progress` and the canisters created so far if not. A job is named by
+//! the session and every argument of the call, so the same call made again
+//! follows the same deploy, or reads its result again once it has ended, and
+//! begins nothing: the call can be repeated as often as a client likes.
+//! Another deploy of the same bundle with nothing changed is told from the
+//! first by its `attempt`.
+//!
+//! What interrupts a deploy is the server: it is stopping
+//! ([`IcDeployTools::stopped_by`]), or the deploy has passed the time one is
+//! given ([`IcDeployTools::lasting_at_most`]). Interrupted, it ends with
+//! every canister it had created. A call being cancelled, or its client
+//! going away ([`ClientGone`]), ends that call's following and nothing else.
 //!
 //! A server takes the bundle one way. One on the project's machine — the
 //! local server — reads it at the path the agent names (`bundle_path`). One
@@ -89,6 +104,7 @@ mod calls;
 mod destination;
 mod host;
 mod identity;
+mod jobs;
 mod observe;
 mod run;
 mod server;
@@ -99,16 +115,21 @@ pub use host::{
     occupies, AllowedPlugins, BundleLimits, PluginLimits, BLOCK_BYTES, ENTRY_BYTES, KNOWN_PLUGINS,
 };
 use identity::RefreshingIdentity;
+use jobs::{Found, Job, JobEnd, JobKey, JobView, MAX_JOBS_PER_OWNER};
+pub use jobs::{
+    Jobs, CUT_OFF, DEFAULT_ANSWER_WITHIN, DEFAULT_MAX_DURATION, JOB_RECORD_TTL, MAX_ATTEMPTS,
+};
 pub use observe::{DeployObserver, Ended, Refused};
 pub use run::{
-    deploy_bundle, prune_abandoned_deploys, remove_old_deploy_records, BundleSource, DeployOutcome,
-    DeployRequest, RequestError, Status, Watch, STOP_GRACE,
+    deploy_bundle, may_have_created_unlisted, prune_abandoned_deploys, remove_old_deploy_records,
+    BundleSource, DeployOutcome, DeployRequest, RequestError, Status, Watch, STOP_GRACE,
 };
 pub use server::WithDeploy;
 pub use uploads::{
     upload_key, Admitted, CopyView, HandBack, Held, HolderMessage, HolderState, NamedHolders,
-    ReceiveError, Received, TakeError, UploadEvents, Uploads, DEFAULT_MAX_EXTRACTED_BYTES,
-    DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_STORED_BUNDLES, PENDING_COPY_TTL, TICKET_HEADER, TICKET_TTL,
+    ReceiveError, Received, TakeError, TakenUpload, UploadEvents, Uploads,
+    DEFAULT_MAX_EXTRACTED_BYTES, DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_STORED_BUNDLES, HANDED_BACK,
+    HANDED_BACK_BARE, MAX_DEPLOYS_PER_UPLOAD, PENDING_COPY_TTL, TICKET_HEADER, TICKET_TTL,
     UPLOAD_IDLE, UPLOAD_TIME, UPLOAD_TTL,
 };
 
@@ -129,8 +150,9 @@ const PATH_STEP: &str = "(2) pass that bundle's absolute path as `bundle_path`;"
 /// A transport's word that the client of a request has gone: a token it
 /// cancels when the connection carrying the request's response is dropped,
 /// left in the HTTP request's extensions (which rmcp hands the tool as the
-/// request parts). A deploy stops when it fires, since nobody would read
-/// the answer.
+/// request parts). A call stops following its deploy when it fires, since
+/// nobody would read the answer; the deploy, which is not the call's, runs
+/// on.
 #[derive(Clone, Debug)]
 pub struct ClientGone(pub CancellationToken);
 
@@ -265,6 +287,15 @@ pub struct DeployBundleArgs {
     /// runs, and fails on, when the new interface breaks the old one.
     #[serde(default)]
     pub skip_candid_check: bool,
+    /// Which attempt at this deploy the call is: 1 (the default) to 5. A call
+    /// repeated with the same arguments is the SAME deploy: it follows the
+    /// one already begun, or returns its result again, and starts nothing
+    /// new. To deploy again with nothing else changed (a failure that created
+    /// no canister, once its cause is fixed), pass the next number. A changed
+    /// argument, such as the `canister_ids` a failed deploy returned, already
+    /// makes a new deploy and needs no new number.
+    #[serde(default)]
+    pub attempt: Option<u32>,
 }
 
 fn default_mode() -> String {
@@ -272,19 +303,22 @@ fn default_mode() -> String {
 }
 
 /// A canister created by the deploy.
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CreatedCanister {
     pub name: String,
     pub canister_id: String,
 }
 
 /// Structured result of `icp_deploy`.
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DeployBundleOutput {
-    /// `deployed`, `failed` (see `error`; `created` and `canister_ids` hold
-    /// what landed before the failure), `interrupted` (the call was cancelled
-    /// or the client went away; likewise), or `nothing_to_deploy` (the
-    /// environment lists no canisters).
+    /// `in_progress` (the deploy is still running: `created`, `canister_ids`
+    /// and `log` hold what there is so far, and the same call made again
+    /// follows it), `deployed`, `failed` (see `error`; `created` and
+    /// `canister_ids` hold what landed before the failure), `interrupted`
+    /// (the server stopped the deploy; likewise), or `nothing_to_deploy` (the
+    /// environment lists no canisters). Every status but `in_progress` is
+    /// final: the same call made again returns the same result.
     pub status: String,
     /// The environment deployed.
     pub environment: String,
@@ -303,6 +337,21 @@ pub struct DeployBundleOutput {
     pub error: Option<String>,
     /// The deploy's phases and per-canister steps with their outcomes.
     pub log: Vec<String>,
+    /// Which attempt this deploy is (the `attempt` argument; 1 unless given).
+    #[serde(default = "first_attempt")]
+    pub attempt: u32,
+    /// How long the deploy has run, or ran, in seconds.
+    #[serde(default)]
+    pub elapsed_secs: u64,
+    /// What to do next, when there is something to do: how to follow a
+    /// deploy in progress, or how to deploy again after one that did not
+    /// finish.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+fn first_attempt() -> u32 {
+    1
 }
 
 impl DeployBundleOutput {
@@ -324,12 +373,40 @@ impl DeployBundleOutput {
                 .collect(),
             error: outcome.error.clone(),
             log: outcome.log.clone(),
+            attempt: 1,
+            elapsed_secs: 0,
+            next: None,
+        }
+    }
+
+    /// A deploy still running, as `view` has it.
+    fn in_progress(view: &JobView) -> Self {
+        Self {
+            status: IN_PROGRESS.into(),
+            environment: view.environment.clone(),
+            // Known once the deploy has ended: the bundle is still being read.
+            network: String::new(),
+            canisters: Vec::new(),
+            created: created_since(&view.given, &view.ids),
+            canister_ids: view.ids.clone(),
+            error: None,
+            log: view.log.clone(),
+            attempt: view.attempt,
+            elapsed_secs: view.elapsed.as_secs(),
+            next: Some(FOLLOW.into()),
         }
     }
 
     /// The human-readable rendering: one summary line, the mapping, the log.
     fn human(&self) -> String {
         let mut text = match self.status.as_str() {
+            IN_PROGRESS => format!(
+                "Deploying environment '{}' is IN PROGRESS ({} s so far, {} canister(s) created \
+                 so far). Nothing has failed.",
+                self.environment,
+                self.elapsed_secs,
+                self.created.len()
+            ),
             "deployed" => format!(
                 "Deployed environment '{}' to network '{}': {} canister(s), {} created.",
                 self.environment,
@@ -354,8 +431,16 @@ impl DeployBundleOutput {
                 self.error.as_deref().unwrap_or("unknown error")
             ),
         };
+        if let Some(next) = &self.next {
+            text.push_str("\n\nNext: ");
+            text.push_str(next);
+        }
         if !self.canister_ids.is_empty() {
-            text.push_str("\n\nCanister ids (pass these back as `canister_ids` to upgrade):");
+            text.push_str(if self.status == IN_PROGRESS {
+                "\n\nCanister ids so far (not final: more may be created):"
+            } else {
+                "\n\nCanister ids (pass these back as `canister_ids` to upgrade):"
+            });
             for (name, id) in &self.canister_ids {
                 text.push_str(&format!("\n- {name}: {id}"));
             }
@@ -371,6 +456,150 @@ impl DeployBundleOutput {
     }
 }
 
+/// The status of a deploy that is still running.
+pub const IN_PROGRESS: &str = "in_progress";
+
+/// What a caller does about a deploy in progress.
+const FOLLOW: &str = "call icp_deploy again with EXACTLY the same arguments to follow this \
+    deploy; it returns the final result once the deploy has ended. Do not upload the bundle \
+    again, change `canister_ids` or pass another `attempt` meanwhile: any of those asks for a \
+    second deploy, which is refused while this one runs. Do not write `canister_ids` to the \
+    project yet.";
+
+/// The canisters in `ids` that `given` did not name with that id: what a
+/// deploy has created so far.
+fn created_since(
+    given: &BTreeMap<String, String>,
+    ids: &BTreeMap<String, String>,
+) -> Vec<CreatedCanister> {
+    ids.iter()
+        .filter(|(name, id)| given.get(*name) != Some(*id))
+        .map(|(name, id)| CreatedCanister { name: name.clone(), canister_id: id.clone() })
+        .collect()
+}
+
+/// A principal as its text, however the caller spelled it; what is not one
+/// stays as given (and is refused when the deploy reads it).
+fn normal_principal(text: &str) -> String {
+    let text = text.trim();
+    Principal::from_text(text).map(|p| p.to_text()).unwrap_or_else(|_| text.to_string())
+}
+
+/// The `attempt` the call names: 1 unless given, and at most [`MAX_ATTEMPTS`].
+fn attempt_of(args: &DeployBundleArgs) -> Result<u32, String> {
+    match args.attempt {
+        None => Ok(1),
+        Some(n) if (1..=MAX_ATTEMPTS).contains(&n) => Ok(n),
+        Some(n) => Err(format!(
+            "attempt must be between 1 and {MAX_ATTEMPTS}, got {n}: the same deploy is tried \
+             {MAX_ATTEMPTS} times at the most. Find what keeps failing in the results so far \
+             before going on; a bundle built again (`icp project bundle`) starts from attempt 1"
+        )),
+    }
+}
+
+/// The ids the call passes in, each as its text.
+fn given_ids(args: &DeployBundleArgs) -> BTreeMap<String, String> {
+    args.canister_ids
+        .iter()
+        .flatten()
+        .map(|(name, id)| (name.clone(), normal_principal(id)))
+        .collect()
+}
+
+/// The bundle `args` name, as this server names it: an upload by its key
+/// (what its id comes to, whichever nodes the id says hold it), or a path.
+fn bundle_of(args: &DeployBundleArgs, uploads: bool) -> String {
+    if uploads {
+        upload_key(args.bundle_upload.as_deref().unwrap_or_default().trim()).to_string()
+    } else {
+        args.bundle_path.as_deref().unwrap_or_default().trim().to_string()
+    }
+}
+
+/// What `args` ask for, whoever asks ([`jobs::asked`]): every argument, as
+/// the deploy would read it, so that two spellings of one call are one
+/// deploy. A bundle named by path is also told by its file's size and time
+/// of writing: built again, it is another deploy.
+fn asked(args: &DeployBundleArgs, attempt: u32, uploads: bool) -> String {
+    let bundle = bundle_of(args, uploads);
+    let written = if uploads {
+        String::new()
+    } else {
+        std::fs::metadata(&bundle)
+            .map(|meta| {
+                let at = meta
+                    .modified()
+                    .ok()
+                    .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|at| at.as_nanos())
+                    .unwrap_or_default();
+                format!("{}:{at}", meta.len())
+            })
+            .unwrap_or_default()
+    };
+    let ids = serde_json::to_string(&given_ids(args)).unwrap_or_default();
+    jobs::asked(&[
+        ("bundle", &bundle),
+        ("written", &written),
+        ("environment", args.environment.trim()),
+        ("canister_ids", &ids),
+        ("mode", &args.mode.trim().to_ascii_lowercase()),
+        ("cycles", &args.cycles.unwrap_or(DEFAULT_CYCLES).to_string()),
+        ("subnet", &args.subnet.as_deref().map(normal_principal).unwrap_or_default()),
+        ("no_create", &args.no_create.to_string()),
+        ("skip_candid_check", &args.skip_candid_check.to_string()),
+        ("attempt", &attempt.to_string()),
+    ])
+}
+
+/// What names the deploy asked for with `asked` by whoever deploys as
+/// `principal`, under whatever session.
+fn alias_of(principal: &Principal, asked: &str) -> JobKey {
+    JobKey::new(&format!("principal:{}", principal.to_text()), asked)
+}
+
+/// What a call is told when who is asking could not be established in the
+/// time a call has, for a deploy that may be theirs.
+const WHO_IS_ASKING: &str = "a deploy asked for with these arguments is known to this server, \
+    and whether it is yours could not be established in time. Nothing was begun. Call \
+    icp_deploy again with the same arguments; do not upload again";
+
+/// Where a call's deploy lands, as far as its arguments say: what
+/// [`deploy_destination`] asks the Internet Computer about, and so what the
+/// identity the deploy signs with follows from.
+struct Lands {
+    no_create: bool,
+    subnet: Option<Principal>,
+    canister_ids: BTreeMap<String, Principal>,
+}
+
+impl Lands {
+    /// Read out of `args`, refusing a canister id or a subnet that is no
+    /// principal.
+    fn of(args: &DeployBundleArgs) -> Result<Self, String> {
+        let mut canister_ids = BTreeMap::new();
+        for (name, id) in args.canister_ids.iter().flatten() {
+            let principal = Principal::from_text(id.trim())
+                .map_err(|e| format!("canister_ids[\"{name}\"] is not a valid principal: {e}"))?;
+            canister_ids.insert(name.clone(), principal);
+        }
+        let subnet = match &args.subnet {
+            Some(s) => Some(
+                Principal::from_text(s.trim())
+                    .map_err(|e| format!("subnet is not a principal: {e}"))?,
+            ),
+            None => None,
+        };
+        Ok(Self { no_create: args.no_create, subnet, canister_ids })
+    }
+}
+
+/// What names the deploy `session` asks for with `asked`.
+fn job_key(session: &str, asked: &str) -> JobKey {
+    JobKey::new(&format!("session:{session}"), asked)
+}
+
 /// Turn the tool's arguments into a request, rejecting what cannot be deployed
 /// before anything is read or written. A server takes the bundle one way: as
 /// an upload id where it has an upload store (`uploads`), as a path where it
@@ -382,6 +611,8 @@ pub fn request_from_args(
     args: DeployBundleArgs,
     uploads: bool,
 ) -> Result<(String, impl FnOnce(BundleSource) -> DeployRequest), String> {
+    // Read before the arguments are taken apart, said in its turn below.
+    let lands = Lands::of(&args);
     let bundle = match (args.bundle_path, args.bundle_upload, uploads) {
         (Some(_), _, true) => {
             return Err(format!(
@@ -431,21 +662,9 @@ pub fn request_from_args(
             args.mode
         ));
     }
-    let mut canister_ids = BTreeMap::new();
-    for (name, id) in args.canister_ids.unwrap_or_default() {
-        let principal = Principal::from_text(id.trim())
-            .map_err(|e| format!("canister_ids[\"{name}\"] is not a valid principal: {e}"))?;
-        canister_ids.insert(name, principal);
-    }
-    let subnet = match args.subnet {
-        Some(s) => Some(
-            Principal::from_text(s.trim())
-                .map_err(|e| format!("subnet is not a principal: {e}"))?,
-        ),
-        None => None,
-    };
+    let Lands { no_create, subnet, canister_ids } = lands?;
     let cycles = u128::from(args.cycles.unwrap_or(DEFAULT_CYCLES));
-    let (no_create, skip_candid_check) = (args.no_create, args.skip_candid_check);
+    let skip_candid_check = args.skip_candid_check;
     Ok((bundle, move |bundle| DeployRequest {
         bundle,
         limits: BundleLimits::LOCAL,
@@ -487,6 +706,16 @@ pub struct IcDeployTools {
     observer: Option<Arc<dyn DeployObserver>>,
     /// What each sync plugin run is held to; see [`Self::with_plugin_limits`].
     plugin_limits: PluginLimits,
+    /// The deploys begun, each by what was asked; see [`Self::with_jobs`].
+    jobs: Jobs,
+    /// How long a call follows its deploy; see [`Self::answering_within`].
+    answer_within: std::time::Duration,
+    /// How long a deploy may last; see [`Self::lasting_at_most`].
+    max_duration: std::time::Duration,
+    /// The identity every deploy signs as, in place of the session's own:
+    /// for a test that runs a deploy with no Internet Identity to ask.
+    #[cfg(test)]
+    signing_as: Option<Arc<dyn ic_agent::Identity>>,
 }
 
 /// How many deploys a server runs at once, and for whom. A clone is the same
@@ -551,6 +780,11 @@ impl DeploySlots {
     pub fn running(&self) -> usize {
         self.running.count.load(std::sync::atomic::Ordering::SeqCst)
     }
+
+    /// Whether the session `sid` has a deploy running.
+    fn has_session(&self, sid: &str) -> bool {
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).contains(sid)
+    }
 }
 
 /// A running deploy's claim on the server: a slot, and the session's one
@@ -565,18 +799,31 @@ pub struct DeployClaim {
 impl DeployClaim {
     /// Make the claim the session's: refused if the session already has a
     /// deploy running.
+    #[cfg(test)]
     fn for_session(&mut self, sid: &str) -> Result<(), String> {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         if !sessions.insert(sid.to_string()) {
-            return Err("a deploy is already running for this session; wait for it to finish, \
-                        write the mapping it returns into the project, and deploy again from \
-                        that"
-                .into());
+            return Err(SESSION_BUSY.into());
         }
         self.session = Some(sid.to_string());
         Ok(())
     }
+
+    /// Give the session back its one deploy, keeping the slot: for a deploy
+    /// that has ended and has only its own tidying left.
+    fn release_session(&mut self) {
+        if let Some(sid) = self.session.take() {
+            self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&sid);
+        }
+    }
 }
+
+/// What a session is told when it asks for a deploy while another of its
+/// own runs.
+const SESSION_BUSY: &str = "another deploy is already running for this session, asked for with \
+    other arguments (another bundle, mapping or attempt); nothing new was begun. Call icp_deploy \
+    with that deploy's exact arguments to follow it to its end, write the mapping it returns \
+    into the project, and deploy again from that";
 
 impl Drop for DeployClaim {
     fn drop(&mut self) {
@@ -719,7 +966,77 @@ impl IcDeployTools {
             uploads: None,
             observer: None,
             plugin_limits: PluginLimits::default(),
+            jobs: Jobs::new(),
+            answer_within: DEFAULT_ANSWER_WITHIN,
+            max_duration: DEFAULT_MAX_DURATION,
+            #[cfg(test)]
+            signing_as: None,
         }
+    }
+
+    /// Keep the deploys this server begins in `jobs`, which other servers of
+    /// the process may hold too (a call is then answered for its deploy
+    /// whichever of them it comes to), and which may write them to disk
+    /// ([`Jobs::kept_in`]) for a restarted server to answer from. Without
+    /// this the server remembers its deploys for as long as it lives.
+    pub fn with_jobs(mut self, jobs: Jobs) -> Self {
+        self.jobs = jobs;
+        self
+    }
+
+    /// The deploys this server has begun.
+    pub fn jobs(&self) -> &Jobs {
+        &self.jobs
+    }
+
+    /// Answer each deploy call within `within` of its arrival, with the
+    /// deploy's result if it has ended by then and with how far it has got
+    /// if not ([`DEFAULT_ANSWER_WITHIN`] unless set). The deploy itself is
+    /// not held to this: it goes on, and the call made again follows it.
+    pub fn answering_within(mut self, within: std::time::Duration) -> Self {
+        self.answer_within = within;
+        self
+    }
+
+    /// Interrupt a deploy that has lasted `most` ([`DEFAULT_MAX_DURATION`]
+    /// unless set): it stops at its next step and ends as `interrupted`, with
+    /// every canister it had created. No call holds a deploy, so nothing else
+    /// ends one that hangs, and it would hold its slot for ever.
+    pub fn lasting_at_most(mut self, most: std::time::Duration) -> Self {
+        self.max_duration = most;
+        self
+    }
+
+    /// Whether `session` has begun the deploy `arguments` (an `icp_deploy`
+    /// call's) ask for, running or ended: the call is then answered here,
+    /// from what this server knows of that deploy, wherever the bundle is
+    /// now. For a server that routes deploy calls between nodes.
+    ///
+    /// Also when a deploy asked for with these very arguments is known under
+    /// another session: it may be the same user's, come back under a new
+    /// session, which only the tool can tell, once it has the caller's
+    /// identity ([`Jobs::claim_alias`]). Answered here, such a call is told
+    /// the result if it is theirs, and that there is no such upload if it is
+    /// not: it begins nothing either way, an upload being its session's
+    /// alone.
+    pub fn follows(&self, session: &str, arguments: &serde_json::Value) -> bool {
+        let Ok(args) = serde_json::from_value::<DeployBundleArgs>(arguments.clone()) else {
+            return false;
+        };
+        let Ok(attempt) = attempt_of(&args) else { return false };
+        let asked = asked(&args, attempt, self.has_uploads());
+        self.jobs.get(&job_key(session, &asked)).is_some() || self.jobs.knows_asked(&asked)
+    }
+
+    /// What names the deploy `arguments` (an `icp_deploy` call's) ask for
+    /// when `session` makes the call: a digest of both, the same on every
+    /// server that is asked, and from which neither can be read back. `None`
+    /// for arguments that are no deploy call's.
+    pub fn names(&self, session: &str, arguments: &serde_json::Value) -> Option<String> {
+        let args = serde_json::from_value::<DeployBundleArgs>(arguments.clone()).ok()?;
+        let attempt = attempt_of(&args).ok()?;
+        let asked = asked(&args, attempt, self.has_uploads());
+        Some(job_key(session, &asked).as_str().to_string())
     }
 
     /// Hold each sync plugin a deploy runs to `limits` — its memory, its CPU
@@ -848,6 +1165,23 @@ impl IcDeployTools {
         Ok(self)
     }
 
+    /// Claim a slot for a deploy that is the session `sid`'s one deploy: in
+    /// one step, so that of two calls of a session that come at once the
+    /// second is refused for the first ([`Refused::SessionBusy`]) and never
+    /// for the slot the first took ([`Refused::Busy`]). Told that the server
+    /// is busy, it would make its call again later, from a mapping the first
+    /// deploy has outdated by then.
+    fn claim_for(&self, sid: &str) -> Result<DeployClaim, Refused> {
+        let mut sessions = self.slots.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if sessions.contains(sid) {
+            return Err(Refused::SessionBusy);
+        }
+        let mut claim = self.claim().ok_or(Refused::Busy)?;
+        sessions.insert(sid.to_string());
+        claim.session = Some(sid.to_string());
+        Ok(claim)
+    }
+
     /// Claim a slot for a deploy, or `None` while every slot is held.
     pub fn claim(&self) -> Option<DeployClaim> {
         let permit = self.slots.free.clone().try_acquire_owned().ok()?;
@@ -861,7 +1195,7 @@ impl IcDeployTools {
     }
 
     #[tool(
-        description = "Deploy an ICP app to the Internet Computer. The steps: (1) bundle the project in the user's environment with `icp project bundle --output <file>.tar.gz`; (2) upload that bundle via icp_deploy_upload; (3) save the `canister_ids` this tool returns, unchanged, into `.icp/data/mappings/<environment>.ids.json` file of the project. Skipping step 3 makes the next deploy create a new set of canisters instead of upgrading these. The call lasts as long as the deploy and reports each phase as it completes, as a progress notification (send a progressToken) and a log message; cancelling the call interrupts the deploy at its next step. Returns the status, the resulting canister-id mapping, and a log of each phase; on failure or interruption the mapping still holds every canister that was created, so write it back then too. This tool deploys either to a Cloud Engine or to the Internet Computer mainnet. To deploy to a Cloud Engine, pass the engine's subnet id as `subnet`. To deploy to the mainnet, either omit `subnet` (with an empty mapping the protocol picks an application subnet; with a mapping, new canisters join the subnet of the mapped canister whose name sorts first, which is why omitting it does not move an app off an engine it is wholly on) or specify an ID of the subnet the user wants. If a mainnet deploy fails with NOT ENOUGH CYCLES, the error says what the funds needed are estimated at ($4 per canister still to be created, $5 at the least) and gives a CyclePay link, for the principal to fund and for that amount — above $100 the link preselects $100, the most CyclePay takes by card without a sign-in, and the error says so — where the user can buy cycles by card: relay both to the user as given and do not retry until they say they have paid. On a deploy that reached a Cloud Engine's operator that error should not appear, because the engine funds the canisters rather than the user: seeing it on a deploy meant for one almost always means `subnet` was missing or wrong and the deploy is about to create billed canisters on a public subnet, so check `subnet` before relaying the link. The resource `skill://deploy-with-mcp` has the full guide.",
+        description = "Deploy an ICP app to the Internet Computer. The steps: (1) bundle the project in the user's environment with `icp project bundle --output <file>.tar.gz`; (2) upload that bundle via icp_deploy_upload; (3) call this tool, and while it answers `in_progress` call it again with EXACTLY the same arguments; (4) save the `canister_ids` the final answer returns, unchanged, into `.icp/data/mappings/<environment>.ids.json` file of the project. Skipping step 4 makes the next deploy create a new set of canisters instead of upgrading these. The deploy runs on the server, not inside the call: each call answers within about half a minute, with the final result if the deploy has ended and otherwise with status `in_progress` and what has been created so far. A deploy is identified by its arguments: the same call made again follows the same deploy or returns its result again, for as long as the server knows of that deploy (a day), and begins no second one. A call that timed out, was cancelled, lost its connection or errored without an answer did not stop the deploy and says nothing of how it went: make the same call again before anything else, and do not upload again or start over. This is not a guarantee against every failure: a server that crashed while it deployed may no longer answer for that deploy, and the same call may then run it again. Keep the `canister_ids` of every answer, `in_progress` ones included: if a later answer to the same call lists fewer of them, or a smaller `elapsed_secs`, the first run created canisters this answer does not list, so tell the user before deploying again. The final statuses are `deployed`, `failed`, `interrupted` and `nothing_to_deploy`, each with the resulting canister-id mapping and a log of each phase; on failure or interruption the mapping still holds every canister that was created, so write it back then too. To deploy again after a failure, fix its cause and call again: the updated `canister_ids` make it a new deploy, and if no argument changes pass `attempt` one higher (5 at the most). An upload stays usable for five minutes after a deploy that did not succeed, for 5 deploys in all, so deploying again needs no new upload; a deploy that succeeds uses it up. This tool deploys either to a Cloud Engine or to the Internet Computer mainnet. To deploy to a Cloud Engine, pass the engine's subnet id as `subnet`. To deploy to the mainnet, either omit `subnet` (with an empty mapping the protocol picks an application subnet; with a mapping, new canisters join the subnet of the mapped canister whose name sorts first, which is why omitting it does not move an app off an engine it is wholly on) or specify an ID of the subnet the user wants. If a mainnet deploy fails with NOT ENOUGH CYCLES, the error says what the funds needed are estimated at ($4 per canister still to be created, $5 at the least) and gives a CyclePay link, for the principal to fund and for that amount — above $100 the link preselects $100, the most CyclePay takes by card without a sign-in, and the error says so — where the user can buy cycles by card: relay both to the user as given and do not deploy again until they say they have paid. On a deploy that reached a Cloud Engine's operator that error should not appear, because the engine funds the canisters rather than the user: seeing it on a deploy meant for one almost always means `subnet` was missing or wrong and the deploy is about to create billed canisters on a public subnet, so check `subnet` before relaying the link. The resource `skill://deploy-with-mcp` has the full guide.",
         annotations(title = "Deploy a project bundle", read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = true),
         output_schema = schema_for_output::<DeployBundleOutput>(),
     )]
@@ -870,108 +1204,426 @@ impl IcDeployTools {
         Parameters(args): Parameters<DeployBundleArgs>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        // A server on its way out begins nothing it would have to interrupt.
-        if self.stopping.as_ref().is_some_and(|s| s.is_cancelled()) {
-            self.told(Told::Refused(Refused::Stopping), Instant::now());
-            return Ok(err("this server is restarting; nothing was deployed. Try again in a \
-                           minute, with the same bundle and mapping"
-                .into()));
+        // Who is asking, and for what, names the deploy: it comes before
+        // everything else, since a call for a deploy already begun is
+        // answered whatever state the server is in.
+        let rejected = |why: String| {
+            self.told(Told::Ended(Ended::Rejected), Instant::now());
+            Ok(err(why))
+        };
+        // One time for the whole call, whatever it spends it on: finding
+        // whose deploy this is, and following it.
+        let deadline = tokio::time::Instant::now() + self.answer_within;
+        // What has lapsed is forgotten before anything is looked up: a
+        // result past its time answers no call, under whatever session.
+        self.jobs.sweep();
+        let Some(sid) = (self.session)(&ctx) else {
+            return rejected("deploying a bundle needs an authenticated session".into());
+        };
+        let attempt = match attempt_of(&args) {
+            Ok(attempt) => attempt,
+            Err(why) => return rejected(why),
+        };
+        let asked = asked(&args, attempt, self.has_uploads());
+        // A deploy asked for with these very arguments under another session
+        // may be this user's own, come back after a new sign-in or a restart
+        // of the server. It is looked for by the principal they deploy as
+        // before anything is begun for the call: found, the call follows it
+        // as any call of the first session would, and takes no slot, no
+        // place in the registry and no upload, so a server that is full or
+        // stopping still answers for it.
+        //
+        // Arguments that name no place a deploy could land (a canister id
+        // that is no principal) are no deploy anybody ran: the call goes on
+        // to be refused for them, as its first was.
+        //
+        // Established once for a session: its next calls for the deploy are
+        // served from what was found, and wait on no identity.
+        let own = job_key(&sid, &asked);
+        let theirs = match self.jobs.get(&own) {
+            Some(_) => None,
+            None => self.jobs.found_before(&own),
+        };
+        if let Some(job) = theirs {
+            return Ok(self.follow(&job, &ctx, deadline).await);
         }
-        // So many deploys at a time, and the refusal reads nothing: it comes
-        // even before who is asking.
-        let Some(claim) = self.claim() else {
-            self.told(Told::Refused(Refused::Busy), Instant::now());
-            return Ok(err(if self.concurrency() == 1 {
-                "a deploy is already running on this server; wait for it to finish, write \
-                 the mapping it returns into the project, and deploy again from that"
-                    .into()
-            } else {
-                "this server is running as many deploys as it can right now; try again in a \
-                 few minutes"
-                    .into()
-            }));
+        let lands = Lands::of(&args).ok();
+        if let Some(lands) =
+            lands.filter(|_| self.jobs.get(&own).is_none() && self.jobs.knows_asked(&asked))
+        {
+            // Ended with the call, however the transport says the call is
+            // over: the waits here are on the network.
+            let gone = client_gone(&ctx);
+            let client_gone = async {
+                match &gone {
+                    Some(gone) => gone.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let theirs = tokio::select! {
+                theirs = self.begun_by_the_user_of(&sid, &asked, &lands) => Some(theirs),
+                _ = ctx.ct.cancelled() => None,
+                () = client_gone => None,
+                () = tokio::time::sleep_until(deadline) => None,
+            };
+            match theirs {
+                Some(Ok(Some(job))) => {
+                    self.jobs.found_as(own, &job);
+                    return Ok(self.follow(&job, &ctx, deadline).await);
+                }
+                Some(Ok(None)) => {}
+                // Not told that there is no such deploy, which nobody has
+                // established: a caller told so would upload and deploy
+                // again, over what the first run created.
+                Some(Err(why)) => return rejected(why),
+                // The call's own end, or its time running out: said the same
+                // way, and counted as no deploy's end, since none was
+                // refused and the one asked after may well be running.
+                None => return Ok(err(WHO_IS_ASKING.into())),
+            }
+        }
+        let bundle = bundle_of(&args, self.has_uploads());
+        let (environment, given) = (args.environment.trim(), given_ids(&args));
+        let found = self.jobs.find_or_begin(
+            job_key(&sid, &asked),
+            &sid,
+            &asked,
+            &bundle,
+            environment,
+            attempt,
+            given,
+        );
+        let job = match found {
+            Found::Known(job) => job,
+            Found::Full | Found::OwnerFull => {
+                let (why, told) = self.no_room_for(&sid, matches!(found, Found::OwnerFull));
+                self.told(Told::Refused(told), Instant::now());
+                return Ok(err(why));
+            }
+            Found::Begun(job) => {
+                // The deploy is the server's from here, not this call's: it
+                // runs to its end whatever becomes of the call.
+                // Every line it logs carries the session it runs for.
+                let span = tracing::info_span!("deploy", session = %sid, attempt);
+                tokio::spawn(self.clone().run(job.clone(), args, sid).instrument(span));
+                job
+            }
         };
-        // From here the call holds a slot until it returns, and what became
-        // of it is told once, as it does — or as it is dropped, should the
-        // transport give the call up while it runs: the slot goes back
-        // either way, and a deploy that vanished from the count would make
-        // the others look like all there were.
-        let mut telling = Telling {
-            tools: self,
-            held_since: Instant::now(),
-            told: Told::Ended(Ended::Interrupted),
-        };
-        let (result, told) = self.deploy_in_slot(claim, args, ctx).await;
-        telling.told = told;
-        Ok(result)
+        Ok(self.follow(&job, &ctx, deadline).await)
     }
 
-    /// Tell the observer, if there is one, what became of a deploy call.
+    /// What a call is told that no deploy could be begun for, the registry
+    /// (or, with `owner`, its session's share of it) being full.
+    fn no_room_for(&self, sid: &str, owner: bool) -> (String, Refused) {
+        // A session whose own deploy runs is told of that deploy first, as
+        // it is where there is room: told only to call again later, a call
+        // with another mapping or attempt would deploy from what it carries
+        // once there is room, over what the running deploy created.
+        if self.slots.has_session(sid) {
+            return (SESSION_BUSY.into(), Refused::SessionBusy);
+        }
+        let hours = JOB_RECORD_TTL.as_secs() / 3600;
+        if owner {
+            let why = format!(
+                "this session has as many deploy results kept on this server as one session \
+                 gets ({MAX_JOBS_PER_OWNER}, each for {hours} hours); nothing was begun. That \
+                 many deploys that did not succeed call for finding out why, not for another: \
+                 tell the user what the results say"
+            );
+            return (why, Refused::SessionBusy);
+        }
+        let why = format!(
+            "this server is keeping as many deploy results as it keeps at once (each for \
+             {hours} hours, so that the call that asked for it can read it again); nothing was \
+             begun. Call icp_deploy again with the same arguments later"
+        );
+        (why, Refused::Busy)
+    }
+
+    /// Tell the observer, if there is one, what became of a deploy.
     fn told(&self, told: Told, held_since: Instant) {
         let Some(observer) = &self.observer else { return };
         match told {
             Told::Refused(why) => observer.refused(why),
             Told::Ended(how) => observer.ended(how, held_since.elapsed()),
+            Told::Nothing => {}
         }
     }
 
-    /// The deploy call once it holds a slot (`claim`, given back as this
-    /// returns): the answer, and what to tell the observer of it.
-    async fn deploy_in_slot(
+    /// Follow `job` for this call: pass on each line it logs meanwhile, and
+    /// answer with its result once it has ended, or with how far it has got
+    /// once the call's time is up (`deadline`: [`Self::answering_within`]
+    /// from when the call came). The call
+    /// being cancelled, or its client going away, ends the following a little
+    /// sooner and nothing else: the deploy is not this call's to stop.
+    async fn follow(
         &self,
-        mut claim: DeployClaim,
-        args: DeployBundleArgs,
-        ctx: RequestContext<RoleServer>,
-    ) -> (CallToolResult, Told) {
-        let rejected = |why: String| (err(why), Told::Ended(Ended::Rejected));
-        // Who is asking comes before what they sent: a bundle is read only
-        // for a session allowed to deploy, and one deploy per session.
-        let Some(sid) = (self.session)(&ctx) else {
-            return rejected("deploying a bundle needs an authenticated session".into());
+        job: &Arc<Job>,
+        ctx: &RequestContext<RoleServer>,
+        deadline: tokio::time::Instant,
+    ) -> CallToolResult {
+        let mut changes = job.changes();
+        // What was logged before this call came is in its answer, and is not
+        // sent to it again as news.
+        let mut sent = job.lines_from(0).len();
+        let token = ctx.meta.get_progress_token();
+        let log_messages = ctx.extensions.get::<LogMessages>().cloned();
+        let following = async {
+            loop {
+                for line in job.lines_from(sent) {
+                    sent += 1;
+                    send_line(&ctx.peer, token.as_ref(), log_messages.as_ref(), sent, line).await;
+                }
+                // Looked at after the lines: the end comes after the last.
+                if job.has_ended() || changes.changed().await.is_err() {
+                    return;
+                }
+            }
         };
+        let gone = client_gone(ctx);
+        let client_gone = async {
+            match &gone {
+                Some(gone) => gone.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
+        // Each notification waits on the transport's bounded queue, so a
+        // client that keeps the stream open without reading it holds the
+        // following, never past the call's time.
+        tokio::select! {
+            biased;
+            () = following => {}
+            _ = ctx.ct.cancelled() => {}
+            () = client_gone => {}
+            () = tokio::time::sleep_until(deadline) => {}
+        }
+        answer(&job.view())
+    }
+
+    /// Run the deploy of `job`, begun by a call with `args` from the session
+    /// `sid`, to its end, and end the job with what came of it. On a task of
+    /// the server's own: no call holds it.
+    async fn run(self, job: Arc<Job>, args: DeployBundleArgs, sid: String) {
+        let began = Instant::now();
+        // On a task of its own, so that a deploy that panics still ends its
+        // job: a job that never ended would be followed for ever.
+        let running = tokio::spawn(
+            self.clone().run_to_end(job.clone(), args, sid).instrument(tracing::Span::current()),
+        );
+        let (end, told) = match running.await {
+            Ok(ended) => ended,
+            Err(e) => {
+                tracing::error!(%e, "a deploy's task failed");
+                (Some(ran(&gave_way(&job), true)), Told::Ended(Ended::SetupFailed))
+            }
+        };
+        self.told(told, began);
+        if let Some(end) = end {
+            self.jobs.end(&job, end).await;
+        }
+    }
+
+    /// The identity a deploy of the session `sid` that lands where `lands`
+    /// says signs as. Which origin it is derived at turns on whether the
+    /// deploy lands on a Cloud Engine or on the public Internet Computer, so
+    /// the Internet Computer is asked where that is before the identity is
+    /// minted: two waits on the network, for the caller to put under its
+    /// stop. A per-app delegation lives five minutes and a deploy can
+    /// outlast it (an asset sync, several installs), so the identity is kept
+    /// fresh for as long as it is held.
+    async fn signing_as(
+        &self,
+        sid: String,
+        lands: &Lands,
+    ) -> Result<Arc<dyn ic_agent::Identity>, String> {
+        #[cfg(test)]
+        if let Some(identity) = self.signing_as.clone() {
+            return Ok(identity);
+        }
+        let destination =
+            deploy_destination(lands.no_create, lands.subnet, &lands.canister_ids).await?;
+        RefreshingIdentity::start(self.identities.clone(), sid, destination)
+            .await
+            .map(|identity| identity as Arc<dyn ic_agent::Identity>)
+    }
+
+    /// The deploy asked for with `asked` that the user of the session `sid`
+    /// began under another session, if they did: found by the principal
+    /// they deploy as, which is the one a deploy landing where `lands` says
+    /// signs with. An error is that principal not being had, which is not
+    /// the same as there being no such deploy.
+    async fn begun_by_the_user_of(
+        &self,
+        sid: &str,
+        asked: &str,
+        lands: &Lands,
+    ) -> Result<Option<Arc<Job>>, String> {
+        let identity = self.signing_as(sid.to_string(), lands).await?;
+        let principal = identity.sender()?;
+        Ok(self.jobs.by_alias(&alias_of(&principal, asked)))
+    }
+
+    /// The job that is the same deploy as `job` under an earlier session of
+    /// the user who signs as `identity`, if there is one
+    /// ([`Jobs::claim_alias`]); otherwise `job` is from now on found by that
+    /// user's later sessions.
+    fn begun_before(&self, job: &Arc<Job>, identity: &dyn ic_agent::Identity) -> Option<Arc<Job>> {
+        let principal = identity.sender().ok()?;
+        self.jobs.claim_alias(job, alias_of(&principal, job.asked()))
+    }
+
+    /// The deploy of `job`: what it came to, unless it has ended the job with
+    /// that itself (a deploy that ran does), and what to tell the observer of
+    /// it. The slot, the session's claim and the upload it holds are all
+    /// given back by the time this returns.
+    async fn run_to_end(
+        self,
+        job: Arc<Job>,
+        args: DeployBundleArgs,
+        sid: String,
+    ) -> (Option<JobEnd>, Told) {
+        let refused = |why: String, told: Told| (Some(JobEnd::Refused(why)), told);
+        let rejected = |why: String| (Some(JobEnd::Refused(why)), Told::Ended(Ended::Rejected));
+        // A server on its way out begins nothing it would have to interrupt.
+        if self.stopping.as_ref().is_some_and(|s| s.is_cancelled()) {
+            return refused(
+                "this server is restarting; nothing was deployed. Call icp_deploy again in a \
+                 minute, with the same arguments"
+                    .into(),
+                Told::Refused(Refused::Stopping),
+            );
+        }
+        // One deploy per session, said before how full the server is: a
+        // session whose own deploy holds the last slot is to follow that
+        // deploy, not to make this call again later, from a mapping that
+        // deploy will have outdated.
+        // And so many deploys at a time. The session's one deploy and the
+        // slot are taken together, before any wait: no second call of the
+        // session can come between the two.
+        let mut claim = match self.claim_for(&sid) {
+            Ok(claim) => claim,
+            Err(Refused::SessionBusy) => {
+                return refused(SESSION_BUSY.into(), Told::Refused(Refused::SessionBusy));
+            }
+            Err(told) => {
+                let why = if self.concurrency() == 1 {
+                    "another deploy is running on this server, and it runs one at a time; \
+                     nothing was begun. Call icp_deploy again with the same arguments in a \
+                     minute or two"
+                } else {
+                    "this server is running as many deploys as it can right now; nothing was \
+                     begun. Call icp_deploy again with the same arguments in a few minutes"
+                };
+                return refused(why.into(), Told::Refused(told));
+            }
+        };
+        // A bundle is read only for a session allowed to deploy.
         if let Err(e) = self.identities.require_write(&sid).await {
             return rejected(e);
         }
-        if let Err(e) = claim.for_session(&sid) {
-            return (err(e), Told::Refused(Refused::SessionBusy));
-        }
+        let lands = Lands::of(&args);
         let (bundle, into_request) = match request_from_args(args, self.has_uploads()) {
             Ok(r) => r,
             Err(e) => return rejected(e),
         };
+        // Read as the request reads it, so refused above where it is wrong.
+        let lands = match lands {
+            Ok(lands) => lands,
+            Err(e) => return rejected(e),
+        };
+        // The stop: the server itself stopping, or the deploy passing the
+        // time it is given. In place before the first wait on the network,
+        // which is the identity's: a deploy that held its slot and its
+        // upload through that wait, deaf to a stop, would hold a stopping
+        // server with it.
+        let stop = job.stop().clone();
+        let _link = link_stops(self.stopping.clone().into_iter(), &stop);
+        let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _deadline = {
+            let (stop, timed_out, most) = (stop.clone(), timed_out.clone(), self.max_duration);
+            let done = CancellationToken::new();
+            let guard = done.clone().drop_guard();
+            tokio::spawn(async move {
+                tokio::select! {
+                    () = tokio::time::sleep(most) => {
+                        timed_out.store(true, std::sync::atomic::Ordering::SeqCst);
+                        stop.cancel();
+                    }
+                    _ = done.cancelled() => {}
+                }
+            });
+            guard
+        };
+        let interrupted_before_it_began = || {
+            tracing::info!("deploy stopped before it began");
+            let RequestError(why) = RequestError::interrupted();
+            (Some(JobEnd::Refused(why)), Told::Ended(Ended::Interrupted))
+        };
         // An uploaded bundle is the session's own, extracted as it arrived:
-        // the deploy takes its directory, and holds the room the store keeps
-        // for a running deploy until it has returned. A bundle named by path
-        // is the user's own file on the user's own machine, and is held to
-        // what such a server takes — any sync plugin it brings among it,
+        // the deploy works on a copy of it, and holds the room the store
+        // keeps for a running deploy until it has ended. A bundle named by
+        // path is the user's own file on the user's own machine, and is held
+        // to what such a server takes — any sync plugin it brings among it,
         // where an upload's are the ones its server knows.
-        let (source, (limits, plugins), _upload) = match &self.uploads {
+        let hand_back = HandBack::default();
+        let (source, (limits, plugins), mut upload) = match &self.uploads {
             None => (
                 BundleSource::Path(Utf8PathBuf::from(bundle)),
                 (BundleLimits::LOCAL, AllowedPlugins::Any),
                 None,
             ),
             Some((uploads, _)) => {
-                let hand_back = hand_back(&ctx).unwrap_or_default();
-                let taken = match uploads.take_for(&bundle, &sid, hand_back).await {
+                // Handed back to its other holders by this server's own stop,
+                // or (below) by its losing contact with them: no call's stop
+                // is the deploy's.
+                let taken = match uploads.take_for(&bundle, &sid, hand_back.clone()).await {
                     Ok(taken) => taken,
                     Err(TakeError::NoSuchUpload) => {
+                        // The upload of a session that is over is no upload
+                        // of this one: a server restarted, or a user signed
+                        // in again, since this deploy was begun. The same
+                        // user's same call is answered with what it came to.
+                        //
+                        // Whether it is theirs has to be established before
+                        // they are told there is no such upload: told so on
+                        // an identity that could not be had, they would
+                        // upload and deploy again, over what the first run
+                        // created.
+                        // That is asked only where a deploy asked for with
+                        // these arguments is known at all: where none is,
+                        // there is nothing of theirs to find.
+                        if self.jobs.asked_besides(&job) {
+                            match until(&stop, self.signing_as(sid, &lands)).await {
+                                Some(Ok(identity)) => {
+                                    let first = self.begun_before(&job, identity.as_ref());
+                                    if let Some(first) = first {
+                                        drop(claim);
+                                        return same_as(&first, &stop).await;
+                                    }
+                                }
+                                Some(Err(e)) => return rejected(e),
+                                None => return interrupted_before_it_began(),
+                            }
+                        }
                         return rejected(format!(
                             "no upload '{bundle}' for this session: it may have expired ({} \
-                             minutes after the upload) or been deployed already; call \
-                             {UPLOAD_TOOL} and upload the archive again",
+                             minutes after the upload, or after the last deploy of it), been \
+                             used up (by a deploy that succeeded, or by its {MAX_DEPLOYS_PER_UPLOAD}th \
+                             deploy) or been replaced by a newer upload; call {UPLOAD_TOOL} and \
+                             upload the archive again",
                             UPLOAD_TTL.as_secs() / 60
-                        ))
+                        ));
                     }
                     Err(TakeError::NoRoom) => {
                         let why = format!(
                             "this server has no room to run another deploy right now; nothing \
-                             was deployed and the upload is kept. Try again in a few minutes \
-                             with the same `bundle_upload`; if it has expired by then ({} \
-                             minutes after the upload), call {UPLOAD_TOOL} and upload again",
+                             was deployed and the upload is kept. Call icp_deploy again in a \
+                             few minutes with the same arguments; if the upload has expired by \
+                             then ({} minutes after the upload), call {UPLOAD_TOOL} and upload \
+                             again",
                             UPLOAD_TTL.as_secs() / 60
                         );
-                        return (err(why), Told::Refused(Refused::NoRoom));
+                        return refused(why, Told::Refused(Refused::NoRoom));
                     }
                 };
                 match Utf8PathBuf::from_path_buf(taken.dir().to_path_buf()) {
@@ -985,77 +1637,219 @@ impl IcDeployTools {
                 }
             }
         };
+        // A deploy that runs and does not succeed leaves the upload for the
+        // next one, and says so; one refused before it ran has used it up,
+        // as it always did, and says that. What the server itself stood in
+        // the way of leaves it too.
+        let about_upload = upload.as_ref().map(about_upload);
+        let has_upload = upload.is_some();
+        let refused_with_upload = |why: String| match has_upload {
+            true => format!(
+                "{why}\n\nNothing was deployed, and this call used the upload up: call \
+                 {UPLOAD_TOOL} and upload the bundle again before deploying again."
+            ),
+            false => why,
+        };
+        // Unless the deploy was ended because this server could no longer
+        // tell the other holders of the upload that it ran: to them it is a
+        // server that is gone, and one of them deploys the upload once the
+        // fence lets it. Kept here too, the upload could be deployed on both
+        // sides, by a call that reaches this server meanwhile. So it is
+        // handed back, as by a server that stops: theirs alone.
+        let keep = |upload: &mut Option<TakenUpload>| {
+            if job.lost_contact() {
+                hand_back.ask();
+            }
+            if let Some(upload) = upload {
+                upload.keep();
+            }
+        };
         let mut request = into_request(source);
         request.limits = limits;
         request.plugins = plugins;
         self.apply_settings(&mut request);
-        // A per-app delegation lives five minutes and a deploy can outlast
-        // it (an asset sync, several installs), so the identity the agent
-        // signs with is kept fresh for as long as the deploy runs.
-        // Every line the deploy logs carries the session it runs for.
-        let span = tracing::info_span!("deploy", session = %sid);
-        // The stop: the client cancelling the request, or (on a server that
-        // says so) going away, or the server itself stopping. In place
-        // before the first wait on the network, which is the identity's:
-        // a request that held its slot and its upload through that wait,
-        // deaf to a stop, would hold a stopping server with it.
-        let stop = ctx.ct.child_token();
-        let _link = link_stops(client_gone(&ctx).into_iter().chain(self.stopping.clone()), &stop);
-        // Which origin the identity is derived at turns on whether the
-        // deploy is creating on a Cloud Engine's subnet, so the registry is
-        // asked before the identity is minted. Both waits are the network's
-        // and both sit under the stop above.
-        let subnet = request.subnet;
-        let no_create = request.no_create;
-        let canister_ids = request.canister_ids.clone();
-        let identities = self.identities.clone();
-        let starting = async move {
-            let destination = deploy_destination(no_create, subnet, &canister_ids).await?;
-            RefreshingIdentity::start(identities, sid, destination).await
-        };
-        let identity = match until(&stop, starting).await {
+        let identity = match until(&stop, self.signing_as(sid, &lands)).await {
             Some(Ok(id)) => id,
-            Some(Err(e)) => return rejected(e),
+            Some(Err(e)) => return rejected(refused_with_upload(e)),
             None => {
-                tracing::info!(parent: &span, "deploy stopped before it began");
-                let RequestError(why) = RequestError::interrupted();
-                return (err(why), Told::Ended(Ended::Interrupted));
+                keep(&mut upload);
+                return interrupted_before_it_began();
             }
         };
-        // Each phase reaches the client as it completes, and the client's
-        // cancellation of the request stops the deploy.
-        let (lines, receiver) = tokio::sync::mpsc::unbounded_channel();
-        let forwarder = tokio::spawn(forward_lines(
-            ctx.peer.clone(),
-            ctx.meta.get_progress_token(),
-            ctx.extensions.get::<LogMessages>().cloned(),
-            receiver,
-        ));
-        let stopped = stop.clone();
-        let watch = Watch { stop, lines: Some(lines) };
-        let result = deploy_bundle(identity, request, watch).instrument(span.clone()).await;
-        // The sender went with the run; the forwarder ends once it has
-        // delivered what is left, or is given up on (see [`delivered`]). The
-        // outcome's log has every line a notification would have carried.
-        if !delivered(forwarder, &stopped).await {
-            tracing::info!(parent: &span, "the deploy's last progress lines were not delivered");
+        // The same deploy, begun under an earlier session of this user and
+        // found by the principal it signs as: answered with that one's
+        // result, and nothing runs.
+        if let Some(first) = self.begun_before(&job, identity.as_ref()) {
+            keep(&mut upload);
+            drop((upload, claim));
+            return same_as(&first, &stop).await;
         }
-        match result {
-            Err(refused) => {
-                tracing::warn!(parent: &span, "deploy refused: {refused}");
-                let how = how_it_ended(Err(&refused));
-                (err(refused.0), Told::Ended(how))
+        // Written before the deploy creates anything: a server stopped from
+        // here on answers for this deploy when it is back. A server that
+        // cannot write it does not begin: what it created would be known to
+        // nobody after a restart, and the same call would create it again.
+        if let Err(e) = self.jobs.save(&job).await {
+            tracing::error!(%e, "deploy not begun");
+            keep(&mut upload);
+            let why = RequestError::server_fault(
+                "it could not record the deploy before beginning it, so nothing was deployed. \
+                 Call icp_deploy again with the same arguments in a few minutes",
+            );
+            return (Some(JobEnd::Refused(why.0)), Told::Ended(Ended::SetupFailed));
+        }
+        // Each line and each new id goes to the job as it comes, for the
+        // calls following it; the ids, and where the deploy works, to the
+        // record too.
+        let (lines, mut logged) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let logging = {
+            let job = job.clone();
+            tokio::spawn(async move {
+                while let Some(line) = logged.recv().await {
+                    job.line(line);
+                }
+            })
+        };
+        let checkpoint = |job: Arc<Job>, jobs: Jobs| async move {
+            // The deploy goes on: what is lost is how much of it a restart
+            // would know of, not anything it has done.
+            if let Err(e) = jobs.save(&job).await {
+                tracing::error!(%e, "a running deploy's record on disk is behind");
             }
-            Ok(outcome) => {
-                let output = DeployBundleOutput::from_outcome(&outcome);
-                let text = output.human();
-                let how = Told::Ended(how_it_ended(Ok(outcome.status)));
-                match outcome.status {
-                    Status::Failed | Status::Interrupted => (err_structured(text, &output), how),
-                    Status::Deployed | Status::NothingToDeploy => {
-                        (ok_structured(text, &output), how)
+        };
+        let (ids, mut mapped) = tokio::sync::watch::channel(BTreeMap::new());
+        let mapping = {
+            let (job, jobs) = (job.clone(), self.jobs.clone());
+            tokio::spawn(async move {
+                while mapped.changed().await.is_ok() {
+                    let ids: BTreeMap<String, String> = mapped
+                        .borrow_and_update()
+                        .iter()
+                        .map(|(name, id): (&String, &Principal)| (name.clone(), id.to_text()))
+                        .collect();
+                    if job.set_ids(ids) {
+                        checkpoint(job.clone(), jobs.clone()).await;
                     }
                 }
+            })
+        };
+        let (dir, mut placed) = tokio::sync::watch::channel(None::<Utf8PathBuf>);
+        let (noted, dir_noted) = tokio::sync::watch::channel(None);
+        let placing = {
+            let (job, jobs) = (job.clone(), self.jobs.clone());
+            tokio::spawn(async move {
+                while placed.changed().await.is_ok() {
+                    let dir = placed.borrow_and_update().clone();
+                    if let Some(dir) = dir {
+                        job.set_workdir(dir.as_str());
+                        // The run waits for this before its first step, and
+                        // takes none if the record was not written: a
+                        // canister created then would be recorded under a
+                        // directory a restart does not know of.
+                        noted.send_replace(Some(jobs.save(&job).await));
+                    }
+                }
+            })
+        };
+        let watch = Watch {
+            stop: stop.clone(),
+            lines: Some(lines),
+            ids: Some(ids),
+            dir: Some(dir),
+            dir_noted: Some(dir_noted),
+        };
+        // On a task of its own, so that a run that panics is ended here, by
+        // what still holds the upload and the slot: the result is written
+        // before either is let go, as at any other end. Let go by the panic
+        // itself, the upload would go to the other nodes that hold it, and
+        // the slot to a server waiting to stop, with no result yet to go
+        // with them.
+        let run = tokio::spawn(
+            deploy_bundle(identity, request, watch).instrument(tracing::Span::current()),
+        );
+        let result = match run.await {
+            Ok(result) => result.map(|outcome| {
+                let mut output = DeployBundleOutput::from_outcome(&outcome);
+                output.attempt = job.attempt();
+                (output, outcome.status)
+            }),
+            Err(e) => {
+                tracing::error!(%e, "a deploy's run failed");
+                Ok((gave_way(&job), Status::Interrupted))
+            }
+        };
+        // The senders went with the run: the tasks end once they have taken
+        // what is left.
+        let _ = tokio::join!(logging, mapping, placing);
+        match result {
+            Err(refused) => {
+                tracing::warn!("deploy refused: {refused}");
+                let how = how_it_ended(Err(&refused));
+                // A stop is the server's doing, not the call's, and so is a
+                // step of its own that failed: the refusal says to call
+                // again, and the upload is left for that call (or handed on,
+                // by a store that stops).
+                let why = match refused.was_interrupted() || refused.is_server_fault() {
+                    true => {
+                        keep(&mut upload);
+                        refused.0
+                    }
+                    false => refused_with_upload(refused.0),
+                };
+                (Some(JobEnd::Refused(why)), Told::Ended(how))
+            }
+            Ok((mut output, status)) => {
+                output.elapsed_secs = job.view().elapsed.as_secs();
+                let how = Told::Ended(how_it_ended(Ok(status)));
+                let unfinished = matches!(status, Status::Failed | Status::Interrupted);
+                // A run that failed under the deploy says so itself, and
+                // says to deploy nothing more before the user has checked.
+                let gave_way = output.error.as_deref() == Some(GAVE_WAY);
+                if unfinished {
+                    keep(&mut upload);
+                    let passed = timed_out.load(std::sync::atomic::Ordering::SeqCst)
+                        && status == Status::Interrupted
+                        && !gave_way;
+                    if passed {
+                        output.error = Some(format!(
+                            "the deploy passed the {} minutes a deploy is given on this server \
+                             and was stopped. {}",
+                            self.max_duration.as_secs() / 60,
+                            output.error.unwrap_or_default()
+                        ));
+                    }
+                    // A server that is stopping does not keep the upload: it
+                    // hands it to the nodes that hold copies, or, alone, it
+                    // goes with the server.
+                    let stopping = self.stopping.as_ref().is_some_and(|s| s.is_cancelled());
+                    let about = match (stopping || job.lost_contact(), &about_upload) {
+                        (true, Some(_)) => Some(UPLOAD_NOT_KEPT_HERE.to_string()),
+                        (_, about) => about.clone(),
+                    };
+                    // No word of deploying again where a canister may exist
+                    // that the mapping does not list: the next move is the
+                    // user's, not another deploy.
+                    let unlisted = output.error.as_deref().is_some_and(may_have_created_unlisted);
+                    output.next = Some(match unlisted {
+                        true => CHECK_FIRST.to_string(),
+                        false => deploy_again(job.attempt(), about.as_deref()),
+                    });
+                }
+                // In this order. The result is written, and can be read. Then
+                // the upload goes back to its store (or on to another node,
+                // from a store that is stopping, with the results of its
+                // deploys, this one's among them) and the session is free.
+                // Only then is the end told: whoever hears it can deploy
+                // again, and finds the upload. The slot goes last: a server
+                // that is stopping waits for its slots to be free, and then
+                // for its store's hand-backs to go out.
+                let end = ran(&output, unfinished);
+                let tidy = || {
+                    drop(upload);
+                    claim.release_session();
+                };
+                self.jobs.end_with(&job, end, tidy).await;
+                drop(claim);
+                (None, how)
             }
         }
     }
@@ -1116,21 +1910,33 @@ impl IcDeployTools {
     }
 }
 
+/// What a deploy whose run failed under it is said to have ended in. A call
+/// may have been in flight: what it did was recorded nowhere, so the result
+/// says what a cut-off deploy's says ([`jobs::CUT_OFF`]), in the words the
+/// skill tells an agent to stop at ("went unanswered").
+const GAVE_WAY: &str = "this server failed while it ran the deploy, which went no further; \
+    `canister_ids` holds every canister the deploy had recorded as created by then. A call that \
+    was in flight as it failed went unanswered, and may have created one more canister that \
+    nothing lists: tell the user so, and have them check before deploying again";
+
+/// The result of a deploy of `job` whose run failed under it (a panic):
+/// interrupted, with what it had recorded, its own id store read once more
+/// for what the last second added.
+fn gave_way(job: &Job) -> DeployBundleOutput {
+    job.read_stored_ids();
+    let mut output = DeployBundleOutput::in_progress(&job.view());
+    output.status = Status::Interrupted.as_str().into();
+    output.error = Some(GAVE_WAY.into());
+    output.next = None;
+    output
+}
+
 /// The transport's [`ClientGone`] token, when the request carries one.
 fn client_gone(ctx: &RequestContext<RoleServer>) -> Option<CancellationToken> {
     ctx.extensions
         .get::<http::request::Parts>()
         .and_then(|parts| parts.extensions.get::<ClientGone>())
         .map(|gone| gone.0.clone())
-}
-
-/// The call's [`HandBack`], when the transport left one in the request (a
-/// server that relays deploys between nodes), beside its [`ClientGone`].
-fn hand_back(ctx: &RequestContext<RoleServer>) -> Option<HandBack> {
-    ctx.extensions
-        .get::<http::request::Parts>()
-        .and_then(|parts| parts.extensions.get::<HandBack>())
-        .cloned()
 }
 
 /// How a deploy that ran, or was refused before it could, is counted:
@@ -1154,21 +1960,9 @@ fn how_it_ended(result: Result<Status, &RequestError>) -> Ended {
 enum Told {
     Refused(Refused),
     Ended(Ended),
-}
-
-/// Tells the observer what became of a deploy that holds a slot, when it is
-/// dropped: what the call set it to as it returned, or — never set, the
-/// call's future having been dropped mid-run — that it was interrupted.
-struct Telling<'a> {
-    tools: &'a IcDeployTools,
-    held_since: Instant,
-    told: Told,
-}
-
-impl Drop for Telling<'_> {
-    fn drop(&mut self) {
-        self.tools.told(self.told, self.held_since);
-    }
+    /// Nothing: no deploy was begun or refused, the call being answered with
+    /// one already counted.
+    Nothing,
 }
 
 /// `work`'s output, or `None` if `stop` is cancelled first — or already is:
@@ -1224,30 +2018,6 @@ pub struct UploadTicketOutput {
     pub curl: String,
 }
 
-/// How long a deploy that has ended waits for its last progress lines to be
-/// delivered before it answers without them.
-const FORWARD_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// Wait for `forwarder` to have delivered a finished deploy's last lines,
-/// and say whether it did. Not past a stop, nor for longer than
-/// [`FORWARD_GRACE`]: each notification waits on the transport's bounded
-/// queue, so a client that keeps the stream open without reading it would
-/// otherwise hold the call — and its slot — for ever. A forwarder given up
-/// on is aborted.
-async fn delivered(
-    mut forwarder: tokio::task::JoinHandle<()>,
-    stopped: &CancellationToken,
-) -> bool {
-    tokio::select! {
-        biased;
-        _ = &mut forwarder => return true,
-        _ = stopped.cancelled() => {}
-        _ = tokio::time::sleep(FORWARD_GRACE) => {}
-    }
-    forwarder.abort();
-    false
-}
-
 /// How one of a running deploy's lines reaches its client as it is made.
 #[derive(Debug, PartialEq)]
 enum Channel<'a> {
@@ -1277,39 +2047,151 @@ impl<'a> Channel<'a> {
     }
 }
 
-/// Deliver each log line of a running deploy to the client as it is made,
-/// over the channel that is the line's as it is made ([`Channel::of`]). A
-/// client that cannot be reached is not an error here; the outcome carries
-/// every line regardless.
+/// Deliver one log line of a running deploy to the client of a call that
+/// follows it, over the channel that is the line's as it is made
+/// ([`Channel::of`]): `count` is how many lines the deploy has logged, this
+/// one included. A client that cannot be reached is not an error here; the
+/// answer carries every line regardless.
 // MCP logging is deprecated (SEP-2577) but still delivered; it is the
 // fallback for a client that sends no progress token, nothing more.
 #[allow(deprecated)]
-async fn forward_lines(
-    peer: Peer<RoleServer>,
-    progress_token: Option<ProgressToken>,
-    log_messages: Option<LogMessages>,
-    mut lines: tokio::sync::mpsc::UnboundedReceiver<String>,
+async fn send_line(
+    peer: &Peer<RoleServer>,
+    progress_token: Option<&ProgressToken>,
+    log_messages: Option<&LogMessages>,
+    count: usize,
+    line: String,
 ) {
-    let mut progress = 0.0;
-    while let Some(line) = lines.recv().await {
-        progress += 1.0;
-        let _ = match Channel::of(progress_token.as_ref(), log_messages.as_ref()) {
-            Channel::Progress(token) => {
-                let param =
-                    ProgressNotificationParam::new(token.clone(), progress).with_message(line);
-                peer.notify_progress(param).await
+    let _ = match Channel::of(progress_token, log_messages) {
+        Channel::Progress(token) => {
+            let param =
+                ProgressNotificationParam::new(token.clone(), count as f64).with_message(line);
+            peer.notify_progress(param).await
+        }
+        Channel::Log => {
+            let param = LoggingMessageNotificationParam::new(
+                LoggingLevel::Info,
+                serde_json::Value::String(line),
+            )
+            .with_logger(DEPLOY_TOOL);
+            peer.notify_logging_message(param).await
+        }
+        Channel::Nowhere => Ok(()),
+    };
+}
+
+/// What a job comes to that is the same deploy as `first`, begun under an
+/// earlier session of the same user: what `first` came to, once it has (it
+/// may be running still, in this process), with nothing to tell the
+/// observer, which was told of `first`. Interrupted while it waits, it
+/// says so, and the same call asks again.
+async fn same_as(first: &Arc<Job>, stop: &CancellationToken) -> (Option<JobEnd>, Told) {
+    let mut changes = first.changes();
+    loop {
+        if let Some(end) = first.view().end {
+            return (Some(end), Told::Nothing);
+        }
+        tokio::select! {
+            changed = changes.changed() => {
+                if changed.is_err() {
+                    break;
+                }
             }
-            Channel::Log => {
-                let param = LoggingMessageNotificationParam::new(
-                    LoggingLevel::Info,
-                    serde_json::Value::String(line),
-                )
-                .with_logger(DEPLOY_TOOL);
-                peer.notify_logging_message(param).await
-            }
-            // Read and dropped, so the run's sender never fills.
-            Channel::Nowhere => continue,
-        };
+            _ = stop.cancelled() => break,
+        }
+    }
+    let RequestError(why) = RequestError::interrupted();
+    (Some(JobEnd::Refused(why)), Told::Nothing)
+}
+
+/// A deploy that ran, as its job ends with it.
+fn ran(output: &DeployBundleOutput, is_error: bool) -> JobEnd {
+    JobEnd::Ran { output: serde_json::to_value(output).unwrap_or_default(), is_error }
+}
+
+/// The answer to a call following a job seen as `view`: the deploy's result
+/// once it has ended, the refusal of one that never began, and otherwise how
+/// far it has got, which is no error.
+fn answer(view: &JobView) -> CallToolResult {
+    match &view.end {
+        Some(JobEnd::Refused(why)) => err(why.clone()),
+        Some(JobEnd::Ran { output, is_error }) => {
+            let text = serde_json::from_value::<DeployBundleOutput>(output.clone())
+                .map(|output| output.human())
+                .unwrap_or_else(|_| output.to_string());
+            let content = vec![ContentBlock::text(text)];
+            let mut result = if *is_error {
+                CallToolResult::error(content)
+            } else {
+                CallToolResult::success(content)
+            };
+            result.structured_content = output.is_object().then(|| output.clone());
+            result
+        }
+        None => {
+            let output = DeployBundleOutput::in_progress(view);
+            ok_structured(output.human(), &output)
+        }
+    }
+}
+
+/// What a deploy that did not finish says of its upload when its server
+/// does not keep it: it was stopping as the deploy ended, or had lost
+/// contact with the servers it shares the upload with.
+const UPLOAD_NOT_KEPT_HERE: &str = "This server did not keep the upload (it was stopping, or \
+    had lost contact with the servers it shares uploads with), so the upload may not have \
+    outlasted the deploy: deploy again with the same `bundle_upload`, and if that answers that \
+    there is no such upload, call icp_deploy_upload and upload the bundle again.";
+
+/// What a deploy that did not succeed says of its upload, taken as `upload`,
+/// to whoever deploys again: whether it is still there.
+fn about_upload(upload: &TakenUpload) -> String {
+    if upload.is_last() {
+        format!(
+            "This was the upload's {MAX_DEPLOYS_PER_UPLOAD}th deploy, the most one upload gets: \
+             the server has removed the bundle. To deploy again, call {UPLOAD_TOOL} and upload \
+             it again."
+        )
+    } else {
+        format!(
+            "The upload is kept for {} more minutes (unless a newer upload replaces it), so \
+             deploying again needs no new upload: use the same `bundle_upload`.",
+            UPLOAD_TTL.as_secs() / 60
+        )
+    }
+}
+
+/// What comes next after a deploy that may have created a canister its
+/// result does not list ([`may_have_created_unlisted`]).
+const CHECK_FIRST: &str = "This result is final, and the same call returns it again. Write \
+    `canister_ids` above to the project, and do not deploy again yet: a canister may exist that \
+    this result does not list, and a deploy from this mapping would create and fund it a second \
+    time. Tell the user what happened, and have them check which canisters exist before \
+    anything is deployed again.";
+
+/// How to deploy again after `attempt` of a deploy did not finish, on a
+/// server whose word on the upload is `upload` (one that takes a path has
+/// none).
+fn deploy_again(attempt: u32, upload: Option<&str>) -> String {
+    let again = if attempt < MAX_ATTEMPTS {
+        format!(
+            "This result is final, and the same call returns it again. To deploy again, first \
+             write `canister_ids` above to the project, fix what the error names, and call \
+             icp_deploy with that mapping: a changed mapping is a new deploy. If no argument \
+             would differ from this call's, pass `attempt: {}` as well.",
+            attempt + 1
+        )
+    } else {
+        format!(
+            "This result is final, and the same call returns it again. This was attempt \
+             {MAX_ATTEMPTS} of {MAX_ATTEMPTS}: write `canister_ids` above to the project, and do \
+             not deploy this bundle again as it is. Tell the user what keeps failing; a bundle \
+             built again (`icp project bundle`) starts from attempt 1."
+        )
+    };
+    match upload {
+        Some(upload) => format!("{again} {upload}"),
+        None => again,
     }
 }
 
@@ -1321,15 +2203,6 @@ pub struct NoArgs {}
 /// text plus `structuredContent` conforming to the declared `outputSchema`.
 fn ok_structured<T: Serialize>(text: String, value: &T) -> CallToolResult {
     let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
-    result.structured_content = structured(value);
-    result
-}
-
-/// An error result that still carries the structured output: a failed deploy
-/// has created canisters the caller must learn about, and `isError` alone
-/// would hide them from a client that reads structured content.
-fn err_structured<T: Serialize>(text: String, value: &T) -> CallToolResult {
-    let mut result = CallToolResult::error(vec![ContentBlock::text(text)]);
     result.structured_content = structured(value);
     result
 }
@@ -1689,7 +2562,8 @@ mod tests {
                 true => "(2) upload that bundle via icp_deploy_upload;",
                 false => "(2) pass that bundle's absolute path as `bundle_path`;",
             };
-            let whole = format!("`icp project bundle --output <file>.tar.gz`; {how} (3) save the");
+            let whole =
+                format!("`icp project bundle --output <file>.tar.gz`; {how} (3) call this tool");
             assert!(said.contains(&whole), "{said}");
             assert!(!said.contains(unlisted), "{said}");
             assert_eq!(said.contains(UPLOAD_TOOL), uploads, "{said}");
@@ -1759,29 +2633,6 @@ mod tests {
         }
     }
 
-    // A deploy call that is dropped while it holds a slot — the transport
-    // giving it up mid-run — is still counted, as interrupted: its slot goes
-    // back, and it must not go missing from what the server ran. One that
-    // returns is counted as what it returned, once.
-    #[test]
-    fn a_deploy_dropped_mid_run_is_counted_as_interrupted() {
-        let tally = Arc::new(Tally::default());
-        let tools = tools().observed_by(tally.clone());
-        let telling =
-            |told| Telling { tools: &tools, held_since: Instant::now(), told: Told::Ended(told) };
-        // Dropped as it was made: the call never set what became of it.
-        drop(telling(Ended::Interrupted));
-        // Returned: set, then dropped.
-        let mut returned = telling(Ended::Interrupted);
-        returned.told = Told::Ended(Ended::Succeeded);
-        drop(returned);
-        let mut refused = telling(Ended::Interrupted);
-        refused.told = Told::Refused(Refused::SessionBusy);
-        drop(refused);
-        let seen = tally.0.lock().unwrap().clone();
-        assert_eq!(seen, ["ended:interrupted", "ended:succeeded", "refused:session_busy"]);
-    }
-
     #[tokio::test]
     async fn a_server_can_wait_for_its_deploys_to_end() {
         let slots = DeploySlots::new(2);
@@ -1849,32 +2700,6 @@ mod tests {
         ] {
             assert_eq!(wants_info(level), wanted, "{level:?}");
         }
-    }
-
-    // A deploy that has ended answers, and gives its slot back, whether or
-    // not its client reads the progress it is sent: the lines left are
-    // waited for only until a stop, and only so long without one.
-    #[tokio::test(start_paused = true)]
-    async fn a_finished_deploy_does_not_wait_on_progress_nobody_reads() {
-        let unread = || tokio::spawn(std::future::pending::<()>());
-        let running = CancellationToken::new();
-        assert!(delivered(tokio::spawn(async {}), &running).await, "read, it is delivered");
-
-        // Never read, and the deploy stopped: not waited for at all.
-        let stopped = CancellationToken::new();
-        stopped.cancel();
-        let forwarder = unread();
-        let aborted = forwarder.abort_handle();
-        let started = tokio::time::Instant::now();
-        assert!(!delivered(forwarder, &stopped).await);
-        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
-        tokio::task::yield_now().await;
-        assert!(aborted.is_finished(), "a forwarder given up on is aborted");
-
-        // Never read, and nothing stopping the deploy: so long, and no more.
-        let started = tokio::time::Instant::now();
-        assert!(!delivered(unread(), &running).await);
-        assert_eq!(started.elapsed(), FORWARD_GRACE);
     }
 
     #[tokio::test]
@@ -1998,8 +2823,617 @@ mod tests {
         assert!(text.contains("FAILED: install failed"), "{text}");
         assert!(text.contains("- backend: aaaaa-aa"), "{text}");
         assert!(text.contains("Creating canisters: ok"), "{text}");
-        let result = err_structured(text, &output);
+        // Ended, its job answers with it: an error that still carries the
+        // structured output, since a failed deploy has created canisters the
+        // caller must learn about, and `isError` alone would hide them from
+        // a client that reads structured content.
+        let result = answer(&view(Some(ran(&output, true))));
         assert_eq!(result.is_error, Some(true));
         assert_eq!(result.structured_content.unwrap()["canister_ids"]["backend"], "aaaaa-aa");
+    }
+
+    /// A job as a call following it sees it: forty seconds in, a backend
+    /// created beside the frontend it was given, and ended in `end` if at all.
+    fn view(end: Option<JobEnd>) -> JobView {
+        let ids = |ids: &[(&str, &str)]| {
+            ids.iter().map(|(name, id)| (name.to_string(), id.to_string())).collect()
+        };
+        JobView {
+            environment: "ic".into(),
+            attempt: 1,
+            elapsed: std::time::Duration::from_secs(40),
+            log: vec!["  create backend: ok".into()],
+            given: ids(&[("frontend", "aaaaa-aa")]),
+            ids: ids(&[("frontend", "aaaaa-aa"), ("backend", "2vxsx-fae")]),
+            end,
+        }
+    }
+
+    // A call that comes back before its deploy has ended is no error: it
+    // says how far the deploy has got, which canisters exist already, and
+    // that the same call made again follows it.
+    #[test]
+    fn a_deploy_still_running_answers_with_how_far_it_has_got() {
+        let result = answer(&view(None));
+        assert_ne!(result.is_error, Some(true), "a deploy in progress has not failed");
+        let text = format!("{:?}", result.content);
+        assert!(text.contains("IN PROGRESS"), "{text}");
+        assert!(text.contains("EXACTLY the same arguments"), "{text}");
+        assert!(text.contains("Canister ids so far"), "{text}");
+        let output = result.structured_content.unwrap();
+        assert_eq!(output["status"], IN_PROGRESS);
+        assert_eq!(
+            output["created"],
+            serde_json::json!([{ "name": "backend", "canister_id": "2vxsx-fae" }]),
+            "what it was given is not what it created"
+        );
+        assert_eq!(output["canister_ids"]["frontend"], "aaaaa-aa");
+        assert_eq!(output["canister_ids"]["backend"], "2vxsx-fae");
+        assert_eq!(output["elapsed_secs"], 40);
+        assert_eq!(output["attempt"], 1);
+        assert_eq!(output["log"], serde_json::json!(["  create backend: ok"]));
+        assert!(output["next"].as_str().unwrap().contains("Do not upload the bundle again"));
+
+        // One refused before it began has only its reason.
+        let refused = answer(&view(Some(JobEnd::Refused("no such upload".into()))));
+        assert_eq!(refused.is_error, Some(true));
+        assert!(refused.structured_content.is_none());
+    }
+
+    fn key_of(session: &str, json: serde_json::Value) -> JobKey {
+        let args = args(json);
+        job_key(session, &asked(&args, attempt_of(&args).unwrap(), args.bundle_upload.is_some()))
+    }
+
+    // What makes a repeated call the same deploy: every argument as the
+    // deploy reads it, however it was spelled, and the session. Anything
+    // else is another deploy.
+    #[test]
+    fn the_same_call_names_the_same_deploy() {
+        let call = || {
+            serde_json::json!({
+                "bundle_upload": "abc",
+                "environment": "ic",
+                "canister_ids": { "backend": "aaaaa-aa" },
+            })
+        };
+        let with = |name: &str, value: serde_json::Value| {
+            let mut call = call();
+            call[name] = value;
+            call
+        };
+        let key = key_of("s", call());
+        assert_eq!(key, key_of("s", call()));
+        // The same call, spelled another way.
+        for (name, value) in [
+            ("bundle_upload", serde_json::json!("  abc ")),
+            // As a fleet's node names it: the nodes that hold it, then the id.
+            ("bundle_upload", serde_json::json!("a.b.abc")),
+            ("environment", serde_json::json!(" ic ")),
+            ("mode", serde_json::json!("AUTO")),
+            ("attempt", serde_json::json!(1)),
+            ("cycles", serde_json::json!(DEFAULT_CYCLES)),
+            ("canister_ids", serde_json::json!({ "backend": " aaaaa-aa " })),
+            ("no_create", serde_json::json!(false)),
+        ] {
+            assert_eq!(key, key_of("s", with(name, value.clone())), "{name}: {value}");
+        }
+        // Another deploy.
+        for (name, value) in [
+            ("bundle_upload", serde_json::json!("abd")),
+            ("environment", serde_json::json!("staging")),
+            ("mode", serde_json::json!("reinstall")),
+            ("attempt", serde_json::json!(2)),
+            ("cycles", serde_json::json!(1)),
+            ("canister_ids", serde_json::json!({})),
+            ("canister_ids", serde_json::json!({ "backend": "aaaaa-aa", "frontend": "2vxsx-fae" })),
+            ("subnet", serde_json::json!("2vxsx-fae")),
+            ("no_create", serde_json::json!(true)),
+            ("skip_candid_check", serde_json::json!(true)),
+        ] {
+            assert_ne!(key, key_of("s", with(name, value.clone())), "{name}: {value}");
+        }
+        assert_ne!(key, key_of("another-session", call()));
+    }
+
+    // A bundle named by path is the file as it was written: built again, it
+    // is another deploy, whose attempts start over.
+    #[test]
+    fn a_bundle_built_again_is_another_deploy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.tar.gz");
+        let call = serde_json::json!({ "bundle_path": path, "environment": "ic" });
+        // Not there yet: named all the same (the deploy is what refuses it).
+        let missing = key_of("s", call.clone());
+        std::fs::write(&path, b"one").unwrap();
+        let first = key_of("s", call.clone());
+        assert_eq!(first, key_of("s", call.clone()));
+        assert_ne!(first, missing);
+        std::fs::write(&path, b"another").unwrap();
+        assert_ne!(first, key_of("s", call));
+    }
+
+    #[test]
+    fn an_attempt_is_one_to_five() {
+        let attempt = |json| attempt_of(&args(json));
+        let call = |n: i64| serde_json::json!({ "bundle_upload": "abc", "environment": "ic", "attempt": n });
+        assert_eq!(
+            attempt(serde_json::json!({ "bundle_upload": "abc", "environment": "ic" })),
+            Ok(1)
+        );
+        assert_eq!(attempt(call(1)), Ok(1));
+        assert_eq!(attempt(call(i64::from(MAX_ATTEMPTS))), Ok(MAX_ATTEMPTS));
+        for n in [0, i64::from(MAX_ATTEMPTS) + 1] {
+            let e = attempt(call(n)).unwrap_err();
+            assert!(e.contains("between 1 and 5"), "{e}");
+        }
+    }
+
+    /// A bundle as `icp project bundle` writes one: a manifest naming one
+    /// canister, `backend`, as a pre-built module by its checksum, and the
+    /// module.
+    fn app_bundle() -> Vec<u8> {
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+        let wasm = wat::parse_str("(module)").unwrap();
+        let manifest = format!(
+            "canisters:\n  - name: backend\n    build:\n      steps:\n        - type: pre-built\n          \
+             path: canisters/backend.wasm\n          sha256: {}\n",
+            hex::encode(Sha256::digest(&wasm))
+        );
+        let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        for (path, data) in [("icp.yaml", manifest.as_bytes()), ("canisters/backend.wasm", &wasm)] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            archive.append_data(&mut header, path, data).unwrap();
+        }
+        let mut encoder = archive.into_inner().unwrap();
+        encoder.flush().unwrap();
+        encoder.finish().unwrap()
+    }
+
+    /// Deploy tools that work under `dir` and sign as nobody, so that a
+    /// deploy runs with no Internet Identity to ask, and what they tell
+    /// their observer. With `no_create` such a deploy stays off the network:
+    /// it verifies the bundle's module and fails where it would create.
+    fn deploying(dir: &std::path::Path) -> (IcDeployTools, Arc<Tally>) {
+        let tally = Arc::new(Tally::default());
+        let mut tools =
+            tools().deploys_in(&dir.join("deploys")).unwrap().observed_by(tally.clone());
+        tools.signing_as = Some(Arc::new(ic_agent::identity::AnonymousIdentity));
+        (tools, tally)
+    }
+
+    /// What a call with the arguments `json` from `session` comes to once
+    /// its deploy has ended: begun here, as the call would begin it, if
+    /// there is no such deploy yet, and the user's own deploy under another
+    /// session if there is one, as the call would find it.
+    async fn deployed(tools: &IcDeployTools, session: &str, json: serde_json::Value) -> JobView {
+        let (asked, lands) = {
+            let args = args(json.clone());
+            let asked = asked(&args, attempt_of(&args).unwrap(), tools.has_uploads());
+            (asked, Lands::of(&args).unwrap())
+        };
+        let own = job_key(session, &asked);
+        if tools.jobs.get(&own).is_none() {
+            if let Some(theirs) = tools.jobs.found_before(&own) {
+                return theirs.view();
+            }
+            if tools.jobs.knows_asked(&asked) {
+                let theirs = tools.begun_by_the_user_of(session, &asked, &lands).await.unwrap();
+                if let Some(theirs) = theirs {
+                    tools.jobs.found_as(own, &theirs);
+                    return theirs.view();
+                }
+            }
+        }
+        begun_and_run(tools, session, json).await
+    }
+
+    /// [`deployed`], without the look a call takes first for the user's own
+    /// deploy under another session: what the deploy's own run makes of it.
+    async fn begun_and_run(
+        tools: &IcDeployTools,
+        session: &str,
+        json: serde_json::Value,
+    ) -> JobView {
+        let args = args(json);
+        let attempt = attempt_of(&args).unwrap();
+        let asked = asked(&args, attempt, tools.has_uploads());
+        let key = job_key(session, &asked);
+        let (bundle, given) = (bundle_of(&args, tools.has_uploads()), given_ids(&args));
+        let environment = args.environment.trim();
+        let found =
+            tools.jobs.find_or_begin(key, session, &asked, &bundle, environment, attempt, given);
+        match found {
+            Found::Full | Found::OwnerFull => panic!("the registry is full"),
+            Found::Known(job) => job.view(),
+            Found::Begun(job) => {
+                tools.clone().run(job.clone(), args, session.into()).await;
+                job.view()
+            }
+        }
+    }
+
+    fn ended(view: &JobView) -> (&serde_json::Value, bool) {
+        match &view.end {
+            Some(JobEnd::Ran { output, is_error }) => (output, *is_error),
+            other => panic!("the deploy did not run: {other:?}"),
+        }
+    }
+
+    // The deploy is the server's, not a call's: begun, it runs to its end
+    // with nobody following it, and the same call made again reads the same
+    // result without anything running. Another attempt is another deploy.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deploy_runs_to_its_end_and_the_same_call_reads_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tools, tally) = deploying(dir.path());
+        let path = dir.path().join("app.tar.gz");
+        std::fs::write(&path, app_bundle()).unwrap();
+        let call = |attempt: u32| {
+            serde_json::json!({
+                "bundle_path": path, "environment": "ic", "no_create": true, "attempt": attempt,
+            })
+        };
+        let first = deployed(&tools, "s", call(1)).await;
+        let (output, is_error) = ended(&first);
+        assert!(is_error);
+        assert_eq!(output["status"], "failed");
+        assert_eq!(output["attempt"], 1);
+        assert_eq!(output["canisters"], serde_json::json!(["backend"]));
+        assert!(output["error"].as_str().unwrap().contains("--no-create"), "{output}");
+        let next = output["next"].as_str().unwrap();
+        assert!(next.contains("the same call returns it again"), "{next}");
+        assert!(next.contains("`attempt: 2`"), "{next}");
+        assert!(!next.contains("upload"), "a server that takes a path has no upload: {next}");
+        assert_eq!(*tally.0.lock().unwrap(), ["ended:failed"]);
+        assert!(tools.claim().is_some(), "its slot is given back");
+        // A server that routes calls is told this one is to be answered
+        // here: for the session that asked, and for any other, which may be
+        // the same user's (the tool tells, once it has their identity).
+        assert!(tools.follows("s", &call(1)) && tools.follows("a-later-session", &call(1)));
+        assert!(!tools.follows("s", &call(3)), "a deploy nobody asked for is not");
+
+        // The same call: the same result, and nothing ran.
+        let again = deployed(&tools, "s", call(1)).await;
+        assert_eq!(ended(&again).0, output);
+        assert_eq!(tally.0.lock().unwrap().len(), 1, "nothing ran");
+        let answered = answer(&again);
+        assert_eq!(answered.is_error, Some(true));
+        assert_eq!(answered.structured_content.as_ref(), Some(output));
+
+        // Another attempt runs, and the last one says it is the last.
+        let second = deployed(&tools, "s", call(2)).await;
+        assert_eq!(ended(&second).0["attempt"], 2);
+        assert_eq!(tally.0.lock().unwrap().len(), 2);
+        let last = deployed(&tools, "s", call(MAX_ATTEMPTS)).await;
+        let next = ended(&last).0["next"].as_str().unwrap().to_string();
+        assert!(next.contains("attempt 5 of 5") && next.contains("built again"), "{next}");
+        // The same user under another session is answered with the deploy
+        // they began: the principal they deploy as names it too.
+        let theirs = deployed(&tools, "a-later-session", call(1)).await;
+        assert_eq!(ended(&theirs).0, output);
+        assert_eq!(tally.0.lock().unwrap().len(), 3, "nothing ran");
+        // Established once for that session: its next call waits on no
+        // identity, shown here by one that would no longer name the deploy.
+        let mut unasked = tools.clone();
+        unasked.signing_as =
+            Some(Arc::new(ic_agent::identity::BasicIdentity::from_raw_key(&[9; 32])));
+        let theirs = deployed(&unasked, "a-later-session", call(1)).await;
+        assert_eq!(ended(&theirs).0, output);
+        assert_eq!(tally.0.lock().unwrap().len(), 3, "nothing ran");
+        // Found before anything is begun for the call: a server with no
+        // slot free still answers, and nothing more is kept for it.
+        let (kept, busy) = (tools.jobs.len(), tools.claim().expect("the one slot"));
+        let theirs = deployed(&tools, "another-session-of-theirs", call(1)).await;
+        assert_eq!(ended(&theirs).0, output);
+        assert_eq!(tools.jobs.len(), kept, "no second copy of the result");
+        drop(busy);
+        // And by the deploy's own run, should a call get that far (two
+        // calls of a new session at once): the first one's result.
+        let run = begun_and_run(&tools, "yet-another-session", call(1)).await;
+        assert_eq!(ended(&run).0, output);
+        assert_eq!(tally.0.lock().unwrap().len(), 3, "nothing ran");
+        // Another user's same call is their own deploy.
+        let mut others = tools.clone();
+        others.signing_as =
+            Some(Arc::new(ic_agent::identity::BasicIdentity::from_raw_key(&[7; 32])));
+        deployed(&others, "another-users-session", call(1)).await;
+        assert_eq!(tally.0.lock().unwrap().len(), 4);
+    }
+
+    // What a deploy came to outlasts the server that ran it and the session
+    // that asked for it: a restarted server keeps neither its sessions nor
+    // its uploads, and the same user's same call, under the session they
+    // sign in to next, is answered with the result, where it would
+    // otherwise find no upload, upload again, and deploy from a mapping that
+    // does not name what the first run created.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restarted_server_answers_the_same_user_under_a_new_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let serving = |uploads: &Uploads| {
+            let (tools, tally) = deploying(dir.path());
+            let jobs = Jobs::kept_in(&dir.path().join("deploys/jobs")).unwrap();
+            let url = "https://mcp.example/deploy/upload".to_string();
+            (tools.with_jobs(jobs).with_uploads(uploads.clone(), url), tally)
+        };
+        let store =
+            || Uploads::new(dir.path().join("uploads"), BundleLimits::new(1 << 20, 1 << 20));
+        let uploads = store();
+        let bundle = app_bundle();
+        let ticket = uploads.mint("s").await.ticket;
+        let id = uploads
+            .receive(&ticket, Some(bundle.len() as u64), std::io::Cursor::new(bundle))
+            .await
+            .unwrap()
+            .upload_id;
+        let call =
+            serde_json::json!({ "bundle_upload": id, "environment": "ic", "no_create": true });
+        let first = {
+            let (tools, _tally) = serving(&uploads);
+            let view = deployed(&tools, "s", call.clone()).await;
+            ended(&view).0.clone()
+        };
+        assert_eq!(first["status"], "failed");
+        // The server that comes back: a store with no uploads, and no
+        // session it knew.
+        drop(uploads);
+        let (tools, tally) = serving(&store());
+        let again = deployed(&tools, "the-session-after", call.clone()).await;
+        assert_eq!(ended(&again).0, &first, "the first run's result");
+        // Nor does a call that got as far as its own run find "no upload".
+        let run = begun_and_run(&tools, "one-more-session", call.clone()).await;
+        assert_eq!(ended(&run).0, &first);
+        assert!(tally.0.lock().unwrap().is_empty(), "nothing ran, and nothing was refused");
+        // Another user is told there is no such upload, as before.
+        let mut others = tools.clone();
+        others.signing_as =
+            Some(Arc::new(ic_agent::identity::BasicIdentity::from_raw_key(&[7; 32])));
+        let theirs = deployed(&others, "another-users-session", call).await;
+        assert!(
+            matches!(&theirs.end, Some(JobEnd::Refused(why)) if why.contains("no upload")),
+            "{:?}",
+            theirs.end
+        );
+    }
+
+    // A session whose own deploy holds the server's last slot is told to
+    // follow that deploy, not that the server is busy: told to make its new
+    // call again later, it would deploy from a mapping the first deploy has
+    // outdated by then.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sessions_second_deploy_is_told_of_its_first_on_a_full_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tools, tally) = deploying(dir.path());
+        let mut running = tools.claim().expect("the one slot");
+        running.for_session("s").unwrap();
+        let path = dir.path().join("app.tar.gz");
+        std::fs::write(&path, app_bundle()).unwrap();
+        let call =
+            serde_json::json!({ "bundle_path": path, "environment": "ic", "no_create": true });
+        let own = deployed(&tools, "s", call.clone()).await;
+        assert!(
+            matches!(&own.end, Some(JobEnd::Refused(why)) if why.contains("for this session")),
+            "{:?}",
+            own.end
+        );
+        let others = deployed(&tools, "t", call).await;
+        assert!(
+            matches!(&others.end, Some(JobEnd::Refused(why)) if why.contains("one at a time")),
+            "{:?}",
+            others.end
+        );
+        assert_eq!(*tally.0.lock().unwrap(), ["refused:session_busy", "refused:busy"]);
+    }
+
+    // A deploy refused before it began came to nothing, and is forgotten:
+    // the same call asks afresh rather than being told the same refusal for
+    // a day.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deploy_refused_before_it_began_is_asked_afresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tools, tally) = deploying(dir.path());
+        let path = dir.path().join("app.tar.gz");
+        let call =
+            serde_json::json!({ "bundle_path": path, "environment": "ic", "no_create": true });
+        // No such file yet.
+        let refused = deployed(&tools, "s", call.clone()).await;
+        assert!(matches!(&refused.end, Some(JobEnd::Refused(_))), "{:?}", refused.end);
+        assert!(tools.jobs.is_empty(), "a refused deploy is not remembered");
+        assert_eq!(answer(&refused).is_error, Some(true));
+        // An environment the bundle does not declare.
+        std::fs::write(&path, app_bundle()).unwrap();
+        let mut wrong = call.clone();
+        wrong["environment"] = "nope".into();
+        let refused = deployed(&tools, "s", wrong).await;
+        assert!(
+            matches!(&refused.end, Some(JobEnd::Refused(why)) if why.contains("nope")),
+            "{:?}",
+            refused.end
+        );
+        assert!(tools.jobs.is_empty());
+        assert!(tools.claim().is_some(), "its slot is given back");
+        // A server running all the deploys it runs at once begins no other:
+        // two could create two sets of canisters from one stale mapping.
+        let busy = tools.claim().expect("no deploy is running");
+        let full = deployed(&tools, "s", call.clone()).await;
+        assert!(
+            matches!(&full.end, Some(JobEnd::Refused(why)) if why.contains("one at a time")),
+            "{:?}",
+            full.end
+        );
+        drop(busy);
+        // A server that is stopping begins nothing, and says to ask again.
+        let stopping = CancellationToken::new();
+        stopping.cancel();
+        let stopped = deployed(&tools.clone().stopped_by(stopping), "s", call).await;
+        assert!(
+            matches!(&stopped.end, Some(JobEnd::Refused(why)) if why.contains("restarting")),
+            "{:?}",
+            stopped.end
+        );
+        let told = tally.0.lock().unwrap().clone();
+        assert_eq!(told, ["ended:rejected", "ended:rejected", "refused:busy", "refused:stopping"]);
+    }
+
+    // A call that finds no room for a new deploy while its session's own
+    // deploy runs is told of that deploy, not to call again later: its
+    // arguments are another deploy's, and would be deployed from once there
+    // is room.
+    #[test]
+    fn a_full_server_tells_a_session_of_its_running_deploy_first() {
+        let tools = tools();
+        let mut claim = tools.claim().expect("a slot");
+        claim.for_session("s").unwrap();
+        for owner in [false, true] {
+            let (why, told) = tools.no_room_for("s", owner);
+            assert_eq!(why, SESSION_BUSY);
+            assert!(matches!(told, Refused::SessionBusy));
+        }
+        let (why, told) = tools.no_room_for("t", false);
+        assert!(why.contains("with the same arguments later"), "{why}");
+        assert!(matches!(told, Refused::Busy));
+        let (why, _) = tools.no_room_for("t", true);
+        assert!(why.contains("tell the user what the results say"), "{why}");
+        drop(claim);
+        let (why, _) = tools.no_room_for("s", false);
+        assert!(why.contains("with the same arguments later"), "{why}");
+    }
+
+    // The session's one deploy and the slot are taken in one step: a second
+    // call of the session is refused for the first deploy even when that
+    // deploy took the last slot, and another session for the slot.
+    #[test]
+    fn a_session_and_a_slot_are_claimed_together() {
+        let tools = tools();
+        assert_eq!(tools.concurrency(), 1);
+        let claim = tools.claim_for("s").ok().expect("the one slot");
+        assert!(tools.slots.has_session("s"));
+        assert!(matches!(tools.claim_for("s"), Err(Refused::SessionBusy)));
+        assert!(matches!(tools.claim_for("t"), Err(Refused::Busy)));
+        assert!(!tools.slots.has_session("t"), "a refused session holds nothing");
+        drop(claim);
+        assert!(!tools.slots.has_session("s"));
+        assert!(tools.claim_for("t").is_ok());
+    }
+
+    // A deploy whose run failed under it ends as interrupted, with what its
+    // own id store had written as well as what the server had read of it.
+    #[tokio::test]
+    async fn a_run_that_failed_ends_with_what_its_id_store_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mappings = dir.path().join(".icp/data/mappings");
+        std::fs::create_dir_all(&mappings).unwrap();
+        std::fs::write(mappings.join("ic.ids.json"), r#"{"backend":"aaaaa-aa"}"#).unwrap();
+        let jobs = Jobs::new();
+        let Found::Begun(job) = jobs.find_or_begin(
+            job_key("s", "asked"),
+            "s",
+            "asked",
+            "bundle",
+            "ic",
+            1,
+            BTreeMap::new(),
+        ) else {
+            panic!("begun")
+        };
+        job.set_workdir(dir.path().to_str().unwrap());
+        let output = gave_way(&job);
+        assert_eq!(output.status, "interrupted");
+        assert_eq!(output.canister_ids.get("backend").map(String::as_str), Some("aaaaa-aa"));
+        assert_eq!(output.error.as_deref(), Some(GAVE_WAY));
+        // In the words the skill tells an agent to stop at, and with no word
+        // of deploying again: a call in flight may have created a canister.
+        assert!(GAVE_WAY.contains("went unanswered") && GAVE_WAY.contains("before deploying"));
+        assert!(output.next.is_none());
+        // Every result that warns of a canister it may not list is told
+        // apart from one that does not, by what it says.
+        assert!(may_have_created_unlisted(GAVE_WAY));
+        assert!(!may_have_created_unlisted("installing the frontend failed"));
+        assert!(CHECK_FIRST.contains("do not deploy again yet"));
+    }
+
+    // An upload is not used up by a deploy that did not succeed: the next
+    // deploy of it, under the same id, needs no new upload. Five deploys at
+    // the most, and the fifth uses it up however it ends.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_upload_is_deployed_again_without_being_uploaded_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tools, _tally) = deploying(dir.path());
+        let uploads = Uploads::new(dir.path().join("uploads"), BundleLimits::new(1 << 20, 1 << 20));
+        let tools = tools.with_uploads(uploads.clone(), "https://mcp.example/deploy/upload".into());
+        let bundle = app_bundle();
+        let ticket = uploads.mint("s").await.ticket;
+        let id = uploads
+            .receive(&ticket, Some(bundle.len() as u64), std::io::Cursor::new(bundle))
+            .await
+            .unwrap()
+            .upload_id;
+        let call = |attempt: u8| {
+            serde_json::json!({
+                "bundle_upload": id, "environment": "ic", "no_create": true, "attempt": attempt,
+            })
+        };
+        for attempt in 1..=MAX_DEPLOYS_PER_UPLOAD {
+            let view = deployed(&tools, "s", call(attempt)).await;
+            let (output, _) = ended(&view);
+            assert_eq!(output["status"], "failed", "attempt {attempt}: {output}");
+            let next = output["next"].as_str().unwrap();
+            if attempt < MAX_DEPLOYS_PER_UPLOAD {
+                assert!(next.contains("needs no new upload"), "attempt {attempt}: {next}");
+                assert_eq!(uploads.held().uploads, 1, "attempt {attempt}: kept");
+            } else {
+                assert!(next.contains("has removed the bundle"), "{next}");
+            }
+        }
+        assert_eq!(uploads.held().uploads, 0, "its fifth deploy uses an upload up");
+        // Nothing is left to deploy, whatever is asked of it.
+        let mut another = call(1);
+        another["mode"] = "install".into();
+        let refused = deployed(&tools, "s", another).await;
+        assert!(
+            matches!(&refused.end, Some(JobEnd::Refused(why)) if why.contains("no upload")),
+            "{:?}",
+            refused.end
+        );
+        // While each attempt's result is still read by the call that asked.
+        assert_eq!(ended(&deployed(&tools, "s", call(1)).await).0["attempt"], 1);
+    }
+
+    // A deploy refused before it ran uses its upload up, as it always did,
+    // and says so; and another session's deploy of an upload is a refusal
+    // that leaves it where it is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_deploy_uses_its_upload_up_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tools, _tally) = deploying(dir.path());
+        let uploads = Uploads::new(dir.path().join("uploads"), BundleLimits::new(1 << 20, 1 << 20));
+        let tools = tools.with_uploads(uploads.clone(), "https://mcp.example/deploy/upload".into());
+        let bundle = app_bundle();
+        let ticket = uploads.mint("s").await.ticket;
+        let id = uploads
+            .receive(&ticket, Some(bundle.len() as u64), std::io::Cursor::new(bundle))
+            .await
+            .unwrap()
+            .upload_id;
+        let theirs = serde_json::json!({ "bundle_upload": id, "environment": "ic" });
+        let refused = deployed(&tools, "another-session", theirs).await;
+        assert!(
+            matches!(&refused.end, Some(JobEnd::Refused(why)) if why.contains("no upload")),
+            "{:?}",
+            refused.end
+        );
+        assert_eq!(uploads.held().uploads, 1, "left for the session it is of");
+        let wrong = serde_json::json!({ "bundle_upload": id, "environment": "nope" });
+        let refused = deployed(&tools, "s", wrong).await;
+        let Some(JobEnd::Refused(why)) = &refused.end else { panic!("{:?}", refused.end) };
+        assert!(why.contains("nope") && why.contains("used the upload up"), "{why}");
+        assert_eq!(uploads.held().uploads, 0);
     }
 }

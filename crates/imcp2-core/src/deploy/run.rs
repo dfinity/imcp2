@@ -54,8 +54,10 @@ pub enum BundleSource {
     /// named.
     Path(Utf8PathBuf),
     /// A bundle already extracted, by an upload store as the archive
-    /// arrived (see [`crate::deploy::Uploads`]): its directory, which the deploy
-    /// takes for its own, and what it extracted to, in bytes.
+    /// arrived (see [`crate::deploy::Uploads`]): its directory, and what it
+    /// extracted to, in bytes. The directory stays the store's, as it is: the
+    /// deploy works on a copy of the tree ([`copy_tree`]), so that an upload
+    /// a deploy did not use up can be deployed again.
     Extracted { dir: Utf8PathBuf, bytes: u64 },
 }
 
@@ -137,7 +139,28 @@ pub struct Watch {
     /// collects them all; `None` keeps them for the outcome alone. A
     /// receiver that has gone away is not an error.
     pub lines: Option<mpsc::UnboundedSender<String>>,
+    /// Receives the environment's canister-id mapping as the run goes: the
+    /// ids it was given, then each one it creates, within [`IDS_EVERY`] of
+    /// the id store recording it, and the outcome's own mapping last. For a
+    /// caller that reports on a deploy while it runs; `None` leaves the
+    /// mapping to the outcome alone.
+    pub ids: Option<tokio::sync::watch::Sender<BTreeMap<String, Principal>>>,
+    /// Receives the deploy's working directory once it is the deploy's to
+    /// keep: where the id store records each canister as it is created,
+    /// which is what a process that finds the deploy cut off reads
+    /// ([`record_file`]).
+    pub dir: Option<tokio::sync::watch::Sender<Option<Utf8PathBuf>>>,
+    /// Says, once, whether whoever takes [`Self::dir`] has it where it will
+    /// be found again. The run waits for that before its first step, and
+    /// takes none if it was not: a canister created with the directory not
+    /// on record would be recorded where nobody who finds the deploy cut off
+    /// knows to look. A sender that goes without saying is taken for one
+    /// that could not. `None` is nobody to wait for.
+    pub dir_noted: Option<tokio::sync::watch::Receiver<Option<Result<(), String>>>>,
 }
+
+/// How often a running deploy's id store is read for [`Watch::ids`].
+pub const IDS_EVERY: Duration = Duration::from_secs(1);
 
 /// How a deploy ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,8 +221,9 @@ pub struct RequestError(pub String);
 /// is not the request's fault, and [`RequestError::was_interrupted`] tells
 /// it from one that is.
 const INTERRUPTED_BEFORE_IT_BEGAN: &str =
-    "the deploy was interrupted before it began (the call was cancelled, the client went away, \
-     or the server is stopping); nothing was created";
+    "the server interrupted the deploy before it began (the server is stopping or lost contact \
+     with the servers it works with, or the time a deploy is given ran out); nothing was \
+     created. Call icp_deploy again in a minute";
 
 /// What a refusal that is the server's own fault begins with: see
 /// [`RequestError::server_fault`].
@@ -320,8 +344,8 @@ pub async fn deploy_bundle(
     // The extraction owns the directory while it runs: a blocking task is
     // not stopped when this future is dropped, and one that outlived the
     // directory would write its files back under a path nothing removes.
-    // A bundle that arrived extracted is moved in instead, whole: its
-    // directory becomes this one.
+    // A bundle that arrived extracted is copied in instead, its own
+    // directory left as it is for the store that holds it.
     let (scratch, fs, bundle_bytes) = {
         let dir = dir.clone();
         let (scratch, bundle) = tokio::task::spawn_blocking(move || {
@@ -334,11 +358,13 @@ pub async fn deploy_bundle(
                         host::ExtractError::Storage(_) => RequestError::server_fault(e),
                         refused => RequestError(refused.to_string()),
                     }),
-                Bundle::Extracted { dir: from, bytes } => std::fs::rename(&from, &dir)
-                    .map_err(|e| format!("the uploaded bundle could not be moved in: {e}"))
-                    .and_then(|()| host::open_bundle(&dir))
-                    .map(|fs| (fs, bytes))
-                    .map_err(RequestError::server_fault),
+                Bundle::Extracted { dir: from, bytes } => {
+                    copy_tree(from.as_std_path(), dir.as_std_path())
+                        .map_err(|e| format!("the uploaded bundle could not be copied in: {e}"))
+                        .and_then(|()| host::open_bundle(&dir))
+                        .map(|fs| (fs, bytes))
+                        .map_err(RequestError::server_fault)
+                }
             };
             (scratch, bundle)
         })
@@ -490,24 +516,73 @@ pub async fn deploy_bundle(
         "deploy started"
     );
 
+    if let Some(told) = &watch.dir {
+        told.send_replace(Some(dir.clone()));
+    }
+    if let Some(mut noted) = watch.dir_noted.clone() {
+        let noted = async {
+            match noted.wait_for(Option::is_some).await {
+                Ok(noted) => noted.clone().unwrap_or(Ok(())),
+                Err(_) => Err("nobody was left to record it".to_string()),
+            }
+        };
+        // A stop goes on at once: it is acted on before the first step.
+        let noted = tokio::select! {
+            noted = noted => noted,
+            _ = watch.stop.cancelled() => Ok(()),
+        };
+        // Refused while the directory is still this future's to remove:
+        // nothing has been created, and nothing is left behind.
+        if let Err(e) = noted {
+            return Err(RequestError::server_fault(format_args!(
+                "where the deploy works could not be recorded: {e}"
+            )));
+        }
+    }
     // From here the directory outlives this future (see above).
     let workdir = scratch.keep();
     let mut report = DeployReport::default();
-    let result = run_until_stopped(
-        deploy(&host, &calls, &params, &reporter, &mut report),
-        &watch.stop,
-        &begun,
-        STOP_GRACE,
-    )
-    .await;
+    if let Some(ids) = &watch.ids {
+        ids.send_replace(outcome.canister_ids.clone());
+    }
+    // The id store is read beside the run for whoever watches the mapping
+    // grow: the store records a canister as it is created, long before the
+    // run returns the list of them.
+    let watching_ids = async {
+        let Some(ids) = &watch.ids else { return std::future::pending().await };
+        loop {
+            tokio::time::sleep(IDS_EVERY).await;
+            // A read that fails (the file mid-write) is tried again.
+            if let Ok(stored) = host.ids_by_environment(&selection).await {
+                let stored: BTreeMap<String, Principal> = stored.into_iter().collect();
+                ids.send_if_modified(|known| {
+                    let grew = stored.iter().any(|(name, id)| known.get(name) != Some(id));
+                    if grew {
+                        known.extend(stored);
+                    }
+                    grew
+                });
+            }
+        }
+    };
+    let result = tokio::select! {
+        result = run_until_stopped(
+            deploy(&host, &calls, &params, &reporter, &mut report),
+            &watch.stop,
+            &begun,
+            STOP_GRACE,
+        ) => result,
+        () = watching_ids => unreachable!("the watch on the ids never ends"),
+    };
     // The receiver ends only once every reporter handle is gone.
     drop(reporter);
     outcome.log = collector.await.unwrap_or_default();
     outcome.created = report.created;
 
-    let interrupted = "the deploy was interrupted before it finished (the call was cancelled, the \
-                       client went away or the server is stopping); `canister_ids` holds every \
-                       canister it is known to have created";
+    let interrupted = "the server interrupted the deploy before it finished (the server is \
+                       stopping or lost contact with the servers it works with, or the time a \
+                       deploy is given ran out); `canister_ids` holds every canister it is \
+                       known to have created";
     // The principal to fund, when the run failed for want of cycles.
     let mut short_of_cycles = None;
     match result {
@@ -580,6 +655,9 @@ pub async fn deploy_bundle(
     // cycles error has to account for both.
     let seeded_count = seeded.len();
     outcome.canister_ids = ids_for_a_retry(seeded, stored.clone(), &outcome.created);
+    if let Some(ids) = &watch.ids {
+        ids.send_replace(outcome.canister_ids.clone());
+    }
     if let Some(deploy_principal) = short_of_cycles {
         let to_create = still_to_create(&outcome.canisters, &outcome.canister_ids);
         outcome.error = Some(insufficient_cycles(
@@ -702,6 +780,14 @@ fn interrupted_with(interrupted: &str, ended: &str) -> String {
 /// have taken effect all the same.
 const UNANSWERED: &str = ". A call went unanswered: if it was creating a canister, that canister \
                           may exist without being listed, so check before deploying again";
+
+/// Whether `error`, what a deploy that did not finish says of itself, warns
+/// that a canister may exist that its mapping does not list: a call went
+/// unanswered, or was given up on as the deploy was stopped. Deployed again
+/// from that mapping, the canister would be created, and funded, twice.
+pub fn may_have_created_unlisted(error: &str) -> bool {
+    error.contains("went unanswered") || error.contains("was given up on")
+}
 
 /// What a deploy that failed says of itself when its run ended in `ended`
 /// (an error chain): the chain, and the warning it calls for when a call
@@ -1125,6 +1211,27 @@ const DEPLOY_DIR_PREFIX: &str = "imcp2-deploy-";
 /// leaves: the id mappings, one file per environment.
 const RECORD_PATH: [&str; 3] = [".icp", "data", "mappings"];
 
+/// The file under the deploy directory `workdir` that the id store writes
+/// the mapping of `environment` to, each canister as it is created; `None`
+/// if anything on the way to it is not a directory of the deploy's own (a
+/// link is never followed).
+pub(crate) fn record_file(
+    workdir: &std::path::Path,
+    environment: &str,
+) -> Option<std::path::PathBuf> {
+    let mut path = workdir.to_path_buf();
+    for part in RECORD_PATH {
+        path.push(part);
+        if !std::fs::symlink_metadata(&path).ok()?.is_dir() {
+            return None;
+        }
+    }
+    // A name, not a path: an environment's is one.
+    let named =
+        !environment.is_empty() && !environment.contains(['/', '\\']) && environment != "..";
+    named.then(|| path.join(format!("{environment}.ids.json")))
+}
+
 /// Whether a deploy's directory stays, cut down to its record, as the
 /// deploy returns: after an interruption, and after any run that created a
 /// canister, whose ids the caller may never receive (see
@@ -1244,6 +1351,44 @@ pub fn remove_old_deploy_records(
         .filter(old)
         .filter(|dir| std::fs::remove_dir_all(dir).is_ok())
         .count()
+}
+
+/// Copy the tree of an extracted bundle at `from` into the empty directory
+/// `to`: every directory made anew, every file linked, or copied where the
+/// two are not on one filesystem. An extracted bundle holds directories and
+/// regular files alone ([`host`] refuses anything else on the way in), and
+/// anything else found here is refused rather than followed.
+///
+/// A link is enough because a deploy reads the bundle's files and writes its
+/// own beside them (the id store, the build artifacts), and a file it
+/// removes is this tree's name for it alone. Each deploy checks the modules
+/// against their checksums again either way.
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let (source, target) = (entry.path(), to.join(entry.file_name()));
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(&target)?;
+            copy_tree(&source, &target)?;
+        } else if kind.is_file() {
+            if std::fs::hard_link(&source, &target).is_err() {
+                std::fs::copy(&source, &target)?;
+            }
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("'{}' is neither a file nor a directory", source.display()),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// A fresh directory for one deploy under `parent`, randomly named, and on
@@ -1568,6 +1713,70 @@ mod tests {
         assert!(left.is_empty(), "the run's own directory is removed: {left:?}");
     }
 
+    // The run takes no step before its directory is on record with whoever
+    // watches it, and none at all if it could not be put on record: a
+    // canister created then would be recorded where a process that finds
+    // the deploy cut off does not know to look.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_waits_for_its_directory_to_be_noted() {
+        let (module, sha) = wasm();
+        let parent = tempfile::tempdir().unwrap();
+        let under = |dir: &std::path::Path| {
+            let mut request = request(bundle(&sha, &module), "ic");
+            request.workdir = Some(Utf8PathBuf::from_path_buf(dir.to_path_buf()).unwrap());
+            request
+        };
+        let (dir, mut told) = tokio::sync::watch::channel(None);
+        let (noted, dir_noted) = tokio::sync::watch::channel(None);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let watch = Watch {
+            lines: Some(tx),
+            dir: Some(dir),
+            dir_noted: Some(dir_noted),
+            ..Default::default()
+        };
+        let first = under(parent.path());
+        let run = tokio::spawn(deploy_bundle(Arc::new(AnonymousIdentity), first, watch));
+        told.wait_for(|dir: &Option<Utf8PathBuf>| dir.is_some()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!run.is_finished(), "the run went on before its directory was noted");
+        let mut before = Vec::new();
+        while let Ok(line) = rx.try_recv() {
+            before.push(line);
+        }
+        assert!(!before.iter().any(|l| l.starts_with("Building")), "{before:?}");
+        noted.send_replace(Some(Ok(())));
+        let outcome = run.await.unwrap().unwrap();
+        assert_eq!(outcome.status, Status::Failed, "{:?}", outcome.log);
+
+        // Not put on record: refused as the server's own failure, before any
+        // step, with nothing left behind. The same when whoever was to
+        // record it went without saying.
+        let disk_full = {
+            let (noted, dir_noted) = tokio::sync::watch::channel(None);
+            noted.send_replace(Some(Err("disk full".to_string())));
+            (Some(noted), dir_noted)
+        };
+        let nobody = (None, tokio::sync::watch::channel(None).1);
+        for (_noted, dir_noted) in [disk_full, nobody] {
+            let parent = tempfile::tempdir().unwrap();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let watch = Watch { lines: Some(tx), dir_noted: Some(dir_noted), ..Default::default() };
+            let refused = deploy_bundle(Arc::new(AnonymousIdentity), under(parent.path()), watch)
+                .await
+                .unwrap_err();
+            assert!(refused.is_server_fault(), "{}", refused.0);
+            assert!(refused.0.contains("could not be recorded"), "{}", refused.0);
+            let mut lines = Vec::new();
+            while let Ok(line) = rx.try_recv() {
+                lines.push(line);
+            }
+            assert!(!lines.iter().any(|l| l.starts_with("Building")), "{lines:?}");
+            let left: Vec<_> = std::fs::read_dir(parent.path()).unwrap().collect();
+            assert!(left.is_empty(), "the run's directory is removed: {left:?}");
+        }
+    }
+
     // The library resolves the mode at install, after creation, and panics on
     // a spelling it does not know: refused at entry instead, before anything
     // is read.
@@ -1735,10 +1944,11 @@ mod tests {
     }
 
     // An uploaded bundle reaches its deploy already extracted: the store
-    // extracted it as it arrived, and the deploy takes that directory for
-    // its own — moved, not copied or extracted again — and runs from it as
-    // from one it extracted itself. The room the store holds for the deploy
-    // is given back when the deploy has returned.
+    // extracted it as it arrived, and the deploy runs from a copy of that
+    // tree (its files linked, not extracted again) as from one it extracted
+    // itself. The store's own tree is left as it was, for a deploy that did
+    // not use the upload up to be followed by another. The room the store
+    // holds for the deploy is given back when the deploy has returned.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_uploaded_bundle_is_deployed_from_where_it_was_extracted() {
         let (wasm, sha) = wasm();
@@ -1768,7 +1978,12 @@ mod tests {
         // stopped where `no_create` stops it.
         assert_eq!(outcome.status, Status::Failed);
         assert!(outcome.log.iter().any(|l| l == "Building canisters: ok"), "{:?}", outcome.log);
-        assert!(!uploaded.exists(), "the bundle was moved into the deploy's directory");
+        assert!(
+            uploaded.join("canisters/backend.wasm").is_file()
+                && uploaded.join("icp.yaml").is_file(),
+            "the store's bundle is left as it was"
+        );
+        assert!(!uploaded.join(".icp").exists(), "what the deploy wrote is in its own directory");
         // The deploy's directory went with the deploy; the store's stays.
         let left: Vec<_> = std::fs::read_dir(&workdirs)
             .unwrap()
@@ -1776,8 +1991,15 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(left, ["uploads"]);
+        // Not kept, the bundle goes with its handle (off this thread), and
+        // its room once it has.
         drop(taken);
-        assert_eq!(uploads.held().bytes, 0);
+        let started = std::time::Instant::now();
+        while uploads.held().bytes != 0 {
+            assert!(started.elapsed() < Duration::from_secs(10), "the room was not given back");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!uploaded.exists());
     }
 
     // A watcher reads each line as the run makes it — the same lines, in the
@@ -1786,7 +2008,7 @@ mod tests {
     async fn the_log_is_streamed_as_it_is_made() {
         let (wasm, sha) = wasm();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let watch = Watch { stop: CancellationToken::new(), lines: Some(tx) };
+        let watch = Watch { stop: CancellationToken::new(), lines: Some(tx), ..Default::default() };
         let outcome =
             deploy_bundle(Arc::new(AnonymousIdentity), request(bundle(&sha, &wasm), "ic"), watch)
                 .await
@@ -1840,9 +2062,9 @@ mod tests {
         request.workdir = Some(Utf8PathBuf::from_path_buf(parent.path().to_path_buf()).unwrap());
         let stop = CancellationToken::new();
         stop.cancel();
-        let watch = Watch { stop, lines: None };
+        let watch = Watch { stop, ..Default::default() };
         let refused = deploy_bundle(Arc::new(AnonymousIdentity), request, watch).await.unwrap_err();
-        assert!(refused.0.contains("interrupted before it began"), "{refused}");
+        assert!(refused.0.contains("interrupted the deploy before it began"), "{refused}");
         assert!(refused.0.contains("nothing was created"), "{refused}");
         // A stop, which a server counts apart from a bundle it refused.
         assert!(refused.was_interrupted());
@@ -1873,7 +2095,7 @@ mod tests {
         let stop = CancellationToken::new();
         server_log().stop_when_started("to-interrupt", stop.clone());
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let watch = Watch { stop: stop.clone(), lines: Some(tx) };
+        let watch = Watch { stop: stop.clone(), lines: Some(tx), ..Default::default() };
         let outcome = deploy_bundle(Arc::new(AnonymousIdentity), request, watch)
             .instrument(tracing::info_span!("deploy", session = "to-interrupt"))
             .await
@@ -1952,7 +2174,18 @@ mod tests {
             let said = interrupted_with(base, &ended);
             assert!(said.contains("went unanswered"), "{said}");
             assert!(said.contains("may exist without being listed"), "{said}");
+            // Told apart from a result that lists everything, by whoever
+            // says what comes next.
+            assert!(may_have_created_unlisted(&said), "{said}");
+            assert!(may_have_created_unlisted(&failed_with(&ended)));
         }
+        assert!(!may_have_created_unlisted(&rejected), "{rejected}");
+        assert!(!may_have_created_unlisted(base));
+        // And the call given up on after the grace: the words that says it in.
+        assert!(may_have_created_unlisted(
+            "interrupted — except that a call was still unanswered 20 seconds after the stop and \
+             was given up on"
+        ));
     }
 
     // A deploy that failed with a call unanswered was not stopped, and its

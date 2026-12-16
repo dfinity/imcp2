@@ -150,8 +150,10 @@ impl Default for Timing {
 }
 
 impl Timing {
-    /// How often a running deploy says `taken` to the other holders, counted
-    /// from the last reply: a third of the fence (20 s by default). Each
+    /// The longest a running deploy lets pass, counted from the last reply,
+    /// before it says `taken` to the other holders again: a third of the
+    /// fence (20 s by default). It says so sooner ([`Self::taken_every`]);
+    /// this is the bound the fence's own count rests on. Each
     /// `taken` that reaches a holder restarts its count for this node
     /// (`Health::heard_from`), so a holder that this node can reach, but that
     /// cannot reach it, never sees it unreachable for the fence while the
@@ -159,6 +161,38 @@ impl Timing {
     /// refresh and a reply as slow as `head`.
     pub(crate) fn refresh(&self) -> Duration {
         self.fence / 3
+    }
+
+    /// How long a node that runs a deploy may go without any other holder of
+    /// the upload taking its `taken` before it ends the deploy itself: half
+    /// the fence, which leaves the deploy's stop grace, and a margin, before
+    /// a copy may deploy (`docs/scoping-shared-deploys.md` §7.4).
+    pub(crate) fn lost_after(&self) -> Duration {
+        self.fence / 2
+    }
+
+    /// How long a `taken` waits for its reply: a sixth of
+    /// [`Self::lost_after`] (5 s by default), far less than other requests
+    /// get (`head`). A node counts itself heard from when it *sent* the last
+    /// `taken` that was taken, not from when the reply came, since the
+    /// holder counts from when the request reached it; so a reply as slow as
+    /// `head` would by itself use up half of what the node has. A `taken`
+    /// that is not answered in this time is sent again.
+    pub(crate) fn taken_reply(&self) -> Duration {
+        if self.fence.is_zero() {
+            return self.head;
+        }
+        (self.lost_after() / 6).max(Duration::from_millis(250))
+    }
+
+    /// How long after a `taken` was taken the next one is sent: a quarter of
+    /// [`Self::lost_after`] (7.5 s by default). With a reply as slow as
+    /// [`Self::taken_reply`] allows before and after it, and even with one
+    /// `taken` lost between, the next that is taken was sent well inside
+    /// [`Self::lost_after`] of the one before: 17.5 s of the 30, or 23.5 s.
+    /// Never more than [`Self::refresh`], which the fence itself counts on.
+    pub(crate) fn taken_every(&self) -> Duration {
+        (self.lost_after() / 4).min(self.refresh()).max(Duration::from_millis(250))
     }
 }
 
@@ -219,8 +253,16 @@ pub struct Fleet {
     /// The process's upload store, once the fleet is joined: its copies are
     /// received there, and what its uploads' holders say is noted there.
     uploads: OnceLock<imcp2_core::deploy::Uploads>,
+    /// The process's deploys and their results, once the fleet is joined:
+    /// the results of an upload's deploys go with it when it is handed back,
+    /// and the ones another node hands over are taken in there.
+    jobs: OnceLock<imcp2_core::deploy::Jobs>,
     /// The `taken` repeated for each deploy with copies running here, by key.
     refreshing: std::sync::Mutex<HashMap<String, CancellationToken>>,
+    /// For each of those deploys, the holders that could still deploy the
+    /// upload themselves: the ones this node must be able to tell that its
+    /// deploy runs, or end it ([`Self::unwatch`] takes one out).
+    watched: std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<copies::Watched>>>>,
     /// The deploys other nodes run, by session, as their `taken` said: each
     /// node's run of each upload on its own, so that a late `taken` from one
     /// cannot hide another's.
@@ -304,7 +346,9 @@ impl Fleet {
             timing,
             metrics: OnceLock::new(),
             uploads: OnceLock::new(),
+            jobs: OnceLock::new(),
             refreshing: std::sync::Mutex::default(),
+            watched: std::sync::Mutex::default(),
             runners: std::sync::Mutex::default(),
             sending: copies::Sending::default(),
             handed_back: std::sync::atomic::AtomicBool::new(false),

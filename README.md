@@ -572,7 +572,25 @@ deploys an [icp CLI](https://github.com/dfinity/icp-cli) project bundle to the
 Internet Computer as the user — every phase of `icp deploy`, creating the
 canisters that do not exist yet from the user's cycles balance and upgrading
 those named in `canister_ids` — and the `skill://deploy-with-mcp` resource
-walks an agent through the loop. It signs as the Internet Identity account
+walks an agent through the loop. The deploy runs as a job of the server's, not
+inside the call: a call answers within `DeployConfig::answer_within` (25
+seconds by default, under the minute the hosted AI clients give a tool call),
+with the result if the deploy has ended and with status `in_progress` and the
+canisters created so far if not, and the same call made again follows the same
+deploy or reads its result again. So a call that timed out is repeated, not
+started over: while a server that knows of the deploy answers, the same call
+begins no second one. That is weaker than idempotent, and the tool says so
+(`idempotent_hint` is false): a node that crashes mid-deploy hands nothing
+on. A node that heard that deploy begin refuses to run it again and says
+so, until the first can be asked what it came to; one that never heard of
+it can still run the same call again
+(`docs/scoping-shared-deploys.md`, §7.9, lists what is and is not covered).
+In a fleet, upgrade every node to this version before agents rely on
+repeating a call: a node of the version before it runs a deploy the old way,
+for as long as its call, and knows nothing of the deploys of the others
+(§7.9, *Versions*).
+
+It signs as the Internet Identity account
 the user has made their default at the origin the deploy lands on —
 `https://opencloud.org` for a [Cloud Engine](https://opencloud.org),
 `https://cli.id.ai` for the public Internet Computer. `icp identity link web`
@@ -597,6 +615,10 @@ What the hosted composition adds to the local one:
   is deployable by that session alone), and sent in a request header so it
   stays out of proxy logs. The route is outside the bearer gate — the ticket is
   its authentication. An upload is held five minutes for its deploy. A
+  deploy that succeeds uses it up; one that ran and ended failed or
+  interrupted leaves it, held five minutes more, for the next deploy of it
+  under the same id, five deploys in all (so a large bundle is uploaded once
+  for all the deploys it takes). A
   session has one upload at a time — a `PUT` while another of its own is
   arriving is refused (409), and one that is let in replaces the bundle the
   session was holding. The upload is the only way in: `icp_deploy`
@@ -605,8 +627,8 @@ What the hosted composition adds to the local one:
 - **The archive is extracted as it arrives, and never kept.** The body is fed
   to the bundle extractor a chunk at a time, so the archive is nowhere whole,
   in memory or on disk; what the server holds for the deploy is the extracted
-  bundle, which the deploy then takes as its directory (a rename, nothing
-  copied or extracted again). Both of its sizes are held while it is still
+  bundle, which each deploy of it works on a copy of (its files linked, nothing
+  extracted again). Both of its sizes are held while it is still
   arriving, and the upload is stopped at the byte that passes either:
   `$MCP_DEPLOY_MAX_UPLOAD_BYTES` of archive (a declared length over it is
   refused unread), and `$MCP_DEPLOY_MAX_EXTRACTED_BYTES` extracted — each
@@ -646,42 +668,71 @@ What the hosted composition adds to the local one:
   under the state directory is that budget — 1536 MiB by default — beside
   what a running deploy holds on the heap (a module at a time, read to check
   it).
+- **A deploy is the server's job, and a call follows it.** The call that asks
+  for a deploy begins a job, named by a digest of the session and of every
+  argument, and follows it until the deploy ends or the call's time
+  (`DeployConfig::answer_within`) is up, whichever comes first. The same call
+  made again finds the same job: it follows the deploy while it runs, and
+  reads its result once it has ended, for a day. A job is also named by the
+  principal its deploy signs as, in the session's place, so the same user's
+  same call finds it under a later session too: after a new sign-in, or
+  after a restart of a server that keeps its sessions in memory. Any other call (another
+  mapping, another upload, another `attempt`) is another deploy, refused while
+  the session's first one runs. `attempt` (1 to 5) is how a deploy is asked
+  for again with nothing else changed. A call refused before its deploy began
+  leaves no job, and asks afresh when repeated.
 - **The deploy call is answered as an event stream.** The endpoint answers a
-  POST with plain JSON, the one message a handler returns; a deploy reports
-  each phase as a progress notification before its result, so a `tools/call`
-  of `icp_deploy` is dispatched to a second rmcp service configured for
-  Server-Sent-Events responses, still stateless. Every other request keeps the
-  JSON service. The stream carries each phase as it completes, which is also
-  what keeps a client's per-call timeout from expiring on a minutes-long
-  deploy (send a progress token).
-- **A client that goes away stops its deploy.** The event stream's body is
-  wrapped so that its drop — the client disconnecting — cancels a token the
-  deploy watches; the deploy stops at its next step, and its working directory
-  stays under `{state_dir}/deploys`, cut down to the ids it recorded
-  (`.icp/data/mappings/<environment>.ids.json`), for an operator to hand the
-  user. A client that goes away while the bundle is still being extracted and
-  checked stops the deploy there, before anything is created.
-- **So does a client that cancels the call.** The stateless transport drops
-  notifications unread, so the dispatch keeps each running deploy call's token
-  by its session and JSON-RPC id, and a `notifications/cancelled` from the same
-  session naming that id cancels it: the deploy stops as above, though the
-  client keeps the response open.
+  POST with plain JSON, the one message a handler returns; a call following a
+  deploy passes on each phase as a progress notification before its result, so
+  a `tools/call` of `icp_deploy` is dispatched to a second rmcp service
+  configured for Server-Sent-Events responses, still stateless. Every other
+  request keeps the JSON service.
+- **A client that goes away, or cancels, ends its call and not the deploy.**
+  The event stream's body is wrapped so that its drop — the client
+  disconnecting — cancels a token the call watches, and the dispatch keeps
+  each deploy call's token by its session and JSON-RPC id, so that a
+  `notifications/cancelled` from the same session naming that id cancels it
+  too (the stateless transport drops notifications unread). Either ends the
+  call, which answers at once with how far the deploy has got. The deploy runs
+  on: a client's timeout is exactly the case it has to survive.
+- **What ends a deploy is the server.** It stops (below), or the deploy
+  passes `DeployConfig::max_duration` (30 minutes by default) and is
+  interrupted as a stop interrupts it: nothing else would end a deploy that
+  hangs, and it holds one of `$MCP_DEPLOY_MAX_CONCURRENT`.
+- **Results are written down.** Each job is written under
+  `{state_dir}/deploys/jobs` as it goes (its keys, which name neither session
+  nor principal, and its mapping at each canister created), and its result as
+  it ends, before any call is answered with it. A deploy whose first record
+  cannot be written does not begin. A server that starts over that directory
+  answers for the deploys the one before it had begun: with their results,
+  and for one it was stopped in, with `interrupted` and every canister that
+  deploy had recorded (the record's own mapping, and what the deploy's id
+  store had written under its working directory, which is up to a second
+  ahead of it). At most 4096 jobs are remembered, 128 of one session's, and
+  256 MiB of results in all; past any of these no deploy begins until a
+  result lapses, since one given up
+  early would let the same call deploy again. These bound the deploys a
+  node begins. The results it takes in from other nodes of a fleet are kept
+  beside them and are not refused for the count: a result turned away is a
+  deploy that could run twice. They are counted in the 256 MiB all the
+  same, so a node that has taken many in begins fewer deploys of its own. A deploy's
+  working directory also stays under `{state_dir}/deploys`, cut down to the
+  ids it recorded (`.icp/data/mappings/<environment>.ids.json`), for an
+  operator to read.
 - **A server that is stopping interrupts its deploys.** A deploy lasts
   minutes and a restart gives the process seconds, so on the shutdown signal
   every running deploy is told to stop before the drain begins: it ends at
-  its next step and answers with the canisters it had created, the drain
-  waits for that answer, and a deploy asked for meanwhile is refused. A
+  its next step with the canisters it had created, the calls following it
+  answer with that result and the drain waits for them, and a deploy asked
+  for meanwhile is refused. A
   stop never drops a canister call in flight — the call may already have
   created, and funded, a canister that only its answer names — so the
   deploy waits for that answer and makes no further call; it waits twenty
   seconds at most, and says so in its answer if a call was given up on. The
   process in turn waits for its deploys to have ended before it exits, drain
-  or no drain: a deploy whose client has gone holds no connection open. A
-  deploy that finishes after it was asked to stop keeps its record too, as
-  an interrupted one does, and so does any deploy that created a canister:
-  its answer is sent after the deploy returns, and a client that goes away
-  while it is sent would otherwise have no record of the canisters it paid
-  for.
+  or no drain: a deploy holds no connection open. A deploy that finishes
+  after it was asked to stop keeps its working directory too, as an
+  interrupted one does, and so does any deploy that created a canister.
 - **Bounds.** One deploy per session and `$MCP_DEPLOY_MAX_CONCURRENT` across
   sessions and endpoints (the slots are the server's, shared by `/mcp` and
   `/mcp-beta`), refused past the cap rather than queued. Each deploy's
