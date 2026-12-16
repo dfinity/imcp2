@@ -1026,10 +1026,13 @@ impl Fleet {
     /// were handed on does not know, and refuses. Such a node is then told
     /// `done`, the word it does know that has it drop its copy: it could
     /// take neither the results nor the count, and a copy it kept it would
-    /// deploy without them.
+    /// deploy without them. The same for any word with results too large
+    /// for the node (413: a node from before takes a smaller body), a `done`
+    /// included. That `done` goes bare, so that it is taken.
     fn tell_as(self: &Arc<Self>, key: &str, holders: &[String], label: &'static str) {
         for holder in holders.iter().filter(|h| *h != self.own()) {
             let path = replica_path(key, "/state");
+            let bare = path.clone();
             let (fleet, key) = (Arc::downgrade(self), upload_key(key).to_string());
             let say = move |label: &'static str| {
                 let mut said = Said::state(label);
@@ -1042,10 +1045,9 @@ impl Fleet {
                 }
                 json_request(Method::POST, &path, &said)
             };
-            let unknown: Option<Requests> = match label == HANDED_BACK || label == KEPT {
+            let unknown: Option<Requests> = match label != "taken" {
                 true => {
-                    let say = say.clone();
-                    Some(Box::new(move || say("done")))
+                    Some(Box::new(move || json_request(Method::POST, &bare, &Said::state("done"))))
                 }
                 false => None,
             };
@@ -1071,9 +1073,9 @@ impl Fleet {
     /// once, or with `retry` again with growing pauses until it is taken or
     /// [`UPLOAD_TTL`] has passed. Counted for [`Self::flush`].
     ///
-    /// A holder that answers that it cannot read the request (400: it is
-    /// from before the word the request says) is sent what `unknown` makes
-    /// from then on, if anything.
+    /// A holder that answers that it cannot take the request (400: it is
+    /// from before the word the request says; 413: the request is larger
+    /// than it takes) is sent what `unknown` makes from then on, if anything.
     fn deliver(
         self: &Arc<Self>,
         holder: &str,
@@ -1094,11 +1096,13 @@ impl Fleet {
                     .await
                     .ok()
                     .map(|response| response.status());
-                if status == Some(StatusCode::BAD_REQUEST) {
+                let refused = [StatusCode::BAD_REQUEST, StatusCode::PAYLOAD_TOO_LARGE];
+                if status.is_some_and(|status| refused.contains(&status)) {
                     if let Some(known) = unknown.take() {
                         tracing::warn!(
                             %holder,
-                            "a holder does not know what it was told of an upload (it runs an \
+                            ?status,
+                            "a holder cannot take what it was told of an upload (it runs an \
                              older version): it is told to drop its copy instead"
                         );
                         request = known;
@@ -1401,9 +1405,15 @@ async fn note(
             fleet.runs(session, &from.name, upload_key(&key))
         }
         (Some(HolderMessage::Taken), None) => {}
-        (Some(HolderMessage::Done | HolderMessage::HandedBack) | None, _) => {
+        (Some(HolderMessage::Done | HolderMessage::HandedBack), _) => {
             fleet.ran(&from.name, upload_key(&key));
         }
+        // A `kept` leaves what is known of who runs the upload as it is.
+        // Each message is sent, and sent again, on its own, so one deploy's
+        // `kept` can come after the `taken` of the next deploy of the same
+        // upload, and would then hide a deploy that runs. A node that no
+        // longer runs it says so when it is asked.
+        (None, _) => {}
     }
     // What the deploys of the upload came to on the node that ran them,
     // taken in before a handed-back copy here may be deployed, and as soon

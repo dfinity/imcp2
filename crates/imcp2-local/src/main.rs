@@ -67,6 +67,14 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 /// moment more. The hosted server waits as long.
 const STOP_MARGIN: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How often, and how many times, the deploy records are asked for again
+/// when another `imcp2-local` holds them as this one starts: two seconds in
+/// all. Long enough for a server its client has just restarted to end where
+/// it has no deploy to wind down, and short enough not to hold up a server
+/// started beside another client's, which goes on holding them.
+const RECORDS_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
+const RECORDS_TRIES: u32 = 20;
+
 const HELP: &str = "\
 imcp2-local — Internet Computer MCP server for local use (stdio)
 
@@ -206,7 +214,25 @@ async fn serve() -> anyhow::Result<()> {
     // server of its own, so a second one finds them held by the first: it
     // keeps its own in memory, and leaves the first one's deploys alone
     // (read as its own, each running one would look cut off).
-    let jobs = match imcp2_core::deploy::Jobs::kept_in(&deploys.join("jobs")) {
+    //
+    // A client that restarts its server starts the new one while the old one
+    // may still be ending: held for a moment longer, the records are asked
+    // for again before this server settles for its own memory, so that it
+    // answers for what the one before it deployed.
+    let kept = {
+        let jobs = deploys.join("jobs");
+        let mut tries = 0;
+        loop {
+            match imcp2_core::deploy::Jobs::kept_in(&jobs) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && tries < RECORDS_TRIES => {
+                    tries += 1;
+                    tokio::time::sleep(RECORDS_RETRY).await;
+                }
+                kept => break kept,
+            }
+        }
+    };
+    let jobs = match kept {
         Ok(jobs) => jobs,
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
             tracing::info!(

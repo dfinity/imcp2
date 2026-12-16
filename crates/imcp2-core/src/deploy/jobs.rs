@@ -1005,6 +1005,7 @@ fn stored_ids(workdir: &str, environment: &str) -> Option<BTreeMap<String, Strin
 fn cut_off(record: &mut Record) {
     let stored = record.workdir.as_deref().and_then(|dir| stored_ids(dir, &record.environment));
     record.ids.extend(stored.unwrap_or_default());
+    let found_at = now();
     let created: Vec<serde_json::Value> = record
         .ids
         .iter()
@@ -1021,10 +1022,13 @@ fn cut_off(record: &mut Record) {
         "error": CUT_OFF,
         "log": record.log,
         "attempt": record.attempt,
-        "elapsed_secs": 0,
+        // From when it began to when it was found cut off: never less than
+        // an answer given while it ran said, which a caller would read as
+        // another run of the deploy having begun.
+        "elapsed_secs": found_at.saturating_sub(record.began_at),
     });
     record.end = Some(JobEnd::Ran { output, is_error: true });
-    record.ended_at = Some(now());
+    record.ended_at = Some(found_at);
 }
 
 /// What `record` comes to, written.
@@ -1530,6 +1534,32 @@ mod tests {
         assert!(!running.lost_contact());
         ours.interrupt("abc");
         assert!(running.lost_contact() && running.stop().is_cancelled());
+    }
+
+    // A deploy found cut off says how long it had run by then, never less
+    // than an answer given while it ran: a caller told to take a smaller
+    // elapsed time for a second run of the deploy is not shown one by the
+    // recovery of the first.
+    #[tokio::test]
+    async fn a_deploy_found_cut_off_says_how_long_it_had_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = key("s", "1");
+        {
+            let jobs = Jobs::kept_in(dir.path()).unwrap();
+            let job = begun(&jobs, key.clone());
+            jobs.save(&job).await.unwrap();
+        }
+        // As if it had begun forty seconds before the process went.
+        let file = record_path(dir.path(), key.as_str());
+        let mut record: Record = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        record.began_at -= 40;
+        std::fs::write(&file, serde_json::to_vec(&record).unwrap()).unwrap();
+        let jobs = Jobs::kept_in(dir.path()).unwrap();
+        let Some(JobEnd::Ran { output, .. }) = jobs.get(&key).unwrap().view().end else {
+            panic!("the deploy was not read back as ended")
+        };
+        assert_eq!(output["status"], "interrupted");
+        assert!(output["elapsed_secs"].as_u64().unwrap() >= 40, "{output}");
     }
 
     // A taking-in is the server's own: the call it was asked for in may be

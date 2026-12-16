@@ -2516,12 +2516,21 @@ async fn a_deploy_that_leaves_its_upload_tells_the_copies_what_it_came_to() {
     let key = upload_key(&upload_id).to_string();
     f.until_held(&held_by(&rank[..3]), "the home and two copies hold it").await;
 
+    // As a copy that has heard the home's `taken` knows it: the home runs it.
+    for copy in &rank[1..3] {
+        f.fleets[*copy].runs(&session.sid, &name(rank[0]), &key);
+    }
     f.failed_at_home(&session, &upload_id).await;
     assert_eq!(f.state_on(rank[0], &key), HolderState::Held, "it waits at the home again");
     for copy in &rank[1..3] {
         f.until_results(*copy, &key, 1, "the copy has the result").await;
         let store = f.d.nodes[*copy].server.deploys().fleet().unwrap().store().unwrap();
         assert_eq!(store.deploys_of(&key), 1, "and how many deploys the upload has had");
+        // What the copy knows of who runs the upload is left as it was: a
+        // `kept` can come after the `taken` of the next deploy of it, and
+        // would otherwise hide a deploy that runs.
+        let runs = f.fleets[*copy].runners_of(&session.sid);
+        assert_eq!(runs.len(), 1, "the `taken` before it still stands");
     }
 
     // The home is gone, with nothing more said. The same call, through a
@@ -2535,7 +2544,9 @@ async fn a_deploy_that_leaves_its_upload_tells_the_copies_what_it_came_to() {
 }
 
 /// A node from before results were handed on, as its peers find it: it
-/// refuses what it is told of an upload in a word it does not know.
+/// refuses what it is told of an upload in a word it does not know (400),
+/// and anything that comes with results, as it would one too large for the
+/// smaller body it takes (413).
 async fn as_an_older_node(
     request: axum::extract::Request,
     next: axum::middleware::Next,
@@ -2551,6 +2562,9 @@ async fn as_an_older_node(
     let said: Value = serde_json::from_slice(&bytes).unwrap();
     if !["taken", "done", "handed_back"].contains(&said["state"].as_str().unwrap_or_default()) {
         return StatusCode::BAD_REQUEST.into_response();
+    }
+    if said["results"].as_array().is_some_and(|results| !results.is_empty()) {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
     next.run(axum::extract::Request::from_parts(parts, Body::from(bytes))).await
 }
