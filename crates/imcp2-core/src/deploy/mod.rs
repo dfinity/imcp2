@@ -799,6 +799,7 @@ pub struct DeployClaim {
 impl DeployClaim {
     /// Make the claim the session's: refused if the session already has a
     /// deploy running.
+    #[cfg(test)]
     fn for_session(&mut self, sid: &str) -> Result<(), String> {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         if !sessions.insert(sid.to_string()) {
@@ -1164,6 +1165,23 @@ impl IcDeployTools {
         Ok(self)
     }
 
+    /// Claim a slot for a deploy that is the session `sid`'s one deploy: in
+    /// one step, so that of two calls of a session that come at once the
+    /// second is refused for the first ([`Refused::SessionBusy`]) and never
+    /// for the slot the first took ([`Refused::Busy`]). Told that the server
+    /// is busy, it would make its call again later, from a mapping the first
+    /// deploy has outdated by then.
+    fn claim_for(&self, sid: &str) -> Result<DeployClaim, Refused> {
+        let mut sessions = self.slots.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if sessions.contains(sid) {
+            return Err(Refused::SessionBusy);
+        }
+        let mut claim = self.claim().ok_or(Refused::Busy)?;
+        sessions.insert(sid.to_string());
+        claim.session = Some(sid.to_string());
+        Ok(claim)
+    }
+
     /// Claim a slot for a deploy, or `None` while every slot is held.
     pub fn claim(&self) -> Option<DeployClaim> {
         let permit = self.slots.free.clone().try_acquire_owned().ok()?;
@@ -1396,17 +1414,7 @@ impl IcDeployTools {
             Ok(ended) => ended,
             Err(e) => {
                 tracing::error!(%e, "a deploy's task failed");
-                let view = job.view();
-                let mut output = DeployBundleOutput::in_progress(&view);
-                output.status = Status::Interrupted.as_str().into();
-                output.error = Some(
-                    "this server failed while it ran the deploy, which went no further; \
-                     `canister_ids` holds every canister the deploy had recorded as created \
-                     by then"
-                        .into(),
-                );
-                output.next = None;
-                (Some(ran(&output, true)), Told::Ended(Ended::SetupFailed))
+                (Some(ran(&gave_way(&job), true)), Told::Ended(Ended::SetupFailed))
             }
         };
         self.told(told, began);
@@ -1489,26 +1497,29 @@ impl IcDeployTools {
         // session whose own deploy holds the last slot is to follow that
         // deploy, not to make this call again later, from a mapping that
         // deploy will have outdated.
-        if self.slots.has_session(&sid) {
-            return refused(SESSION_BUSY.into(), Told::Refused(Refused::SessionBusy));
-        }
-        // So many deploys at a time.
-        let Some(mut claim) = self.claim() else {
-            let why = if self.concurrency() == 1 {
-                "another deploy is running on this server, and it runs one at a time; nothing \
-                 was begun. Call icp_deploy again with the same arguments in a minute or two"
-            } else {
-                "this server is running as many deploys as it can right now; nothing was \
-                 begun. Call icp_deploy again with the same arguments in a few minutes"
-            };
-            return refused(why.into(), Told::Refused(Refused::Busy));
+        // And so many deploys at a time. The session's one deploy and the
+        // slot are taken together, before any wait: no second call of the
+        // session can come between the two.
+        let mut claim = match self.claim_for(&sid) {
+            Ok(claim) => claim,
+            Err(Refused::SessionBusy) => {
+                return refused(SESSION_BUSY.into(), Told::Refused(Refused::SessionBusy));
+            }
+            Err(told) => {
+                let why = if self.concurrency() == 1 {
+                    "another deploy is running on this server, and it runs one at a time; \
+                     nothing was begun. Call icp_deploy again with the same arguments in a \
+                     minute or two"
+                } else {
+                    "this server is running as many deploys as it can right now; nothing was \
+                     begun. Call icp_deploy again with the same arguments in a few minutes"
+                };
+                return refused(why.into(), Told::Refused(told));
+            }
         };
         // A bundle is read only for a session allowed to deploy.
         if let Err(e) = self.identities.require_write(&sid).await {
             return rejected(e);
-        }
-        if let Err(e) = claim.for_session(&sid) {
-            return refused(e, Told::Refused(Refused::SessionBusy));
         }
         let lands = Lands::of(&args);
         let (bundle, into_request) = match request_from_args(args, self.has_uploads()) {
@@ -1722,6 +1733,7 @@ impl IcDeployTools {
             })
         };
         let (dir, mut placed) = tokio::sync::watch::channel(None::<Utf8PathBuf>);
+        let (noted, dir_noted) = tokio::sync::watch::channel(false);
         let placing = {
             let (job, jobs) = (job.clone(), self.jobs.clone());
             tokio::spawn(async move {
@@ -1730,13 +1742,41 @@ impl IcDeployTools {
                     if let Some(dir) = dir {
                         job.set_workdir(dir.as_str());
                         checkpoint(job.clone(), jobs.clone()).await;
+                        // The run waits for this before its first step: a
+                        // canister created sooner would be recorded under a
+                        // directory a restart does not know of.
+                        noted.send_replace(true);
                     }
                 }
             })
         };
-        let watch =
-            Watch { stop: stop.clone(), lines: Some(lines), ids: Some(ids), dir: Some(dir) };
-        let result = deploy_bundle(identity, request, watch).await;
+        let watch = Watch {
+            stop: stop.clone(),
+            lines: Some(lines),
+            ids: Some(ids),
+            dir: Some(dir),
+            dir_noted: Some(dir_noted),
+        };
+        // On a task of its own, so that a run that panics is ended here, by
+        // what still holds the upload and the slot: the result is written
+        // before either is let go, as at any other end. Let go by the panic
+        // itself, the upload would go to the other nodes that hold it, and
+        // the slot to a server waiting to stop, with no result yet to go
+        // with them.
+        let run = tokio::spawn(
+            deploy_bundle(identity, request, watch).instrument(tracing::Span::current()),
+        );
+        let result = match run.await {
+            Ok(result) => result.map(|outcome| {
+                let mut output = DeployBundleOutput::from_outcome(&outcome);
+                output.attempt = job.attempt();
+                (output, outcome.status)
+            }),
+            Err(e) => {
+                tracing::error!(%e, "a deploy's run failed");
+                Ok((gave_way(&job), Status::Interrupted))
+            }
+        };
         // The senders went with the run: the tasks end once they have taken
         // what is left.
         let _ = tokio::join!(logging, mapping, placing);
@@ -1756,16 +1796,15 @@ impl IcDeployTools {
                 };
                 (Some(JobEnd::Refused(why)), Told::Ended(how))
             }
-            Ok(outcome) => {
-                let mut output = DeployBundleOutput::from_outcome(&outcome);
-                output.attempt = job.attempt();
+            Ok((mut output, status)) => {
                 output.elapsed_secs = job.view().elapsed.as_secs();
-                let how = Told::Ended(how_it_ended(Ok(outcome.status)));
-                let unfinished = matches!(outcome.status, Status::Failed | Status::Interrupted);
+                let how = Told::Ended(how_it_ended(Ok(status)));
+                let unfinished = matches!(status, Status::Failed | Status::Interrupted);
                 if unfinished {
                     keep(&mut upload);
                     let passed = timed_out.load(std::sync::atomic::Ordering::SeqCst)
-                        && outcome.status == Status::Interrupted;
+                        && status == Status::Interrupted
+                        && output.error.as_deref() != Some(GAVE_WAY);
                     if passed {
                         output.error = Some(format!(
                             "the deploy passed the {} minutes a deploy is given on this server \
@@ -1858,6 +1897,22 @@ impl IcDeployTools {
         );
         Ok(ok_structured(text, &output))
     }
+}
+
+/// What a deploy whose run failed under it is said to have ended in.
+const GAVE_WAY: &str = "this server failed while it ran the deploy, which went no further; \
+    `canister_ids` holds every canister the deploy had recorded as created by then";
+
+/// The result of a deploy of `job` whose run failed under it (a panic):
+/// interrupted, with what it had recorded, its own id store read once more
+/// for what the last second added.
+fn gave_way(job: &Job) -> DeployBundleOutput {
+    job.read_stored_ids();
+    let mut output = DeployBundleOutput::in_progress(&job.view());
+    output.status = Status::Interrupted.as_str().into();
+    output.error = Some(GAVE_WAY.into());
+    output.next = None;
+    output
 }
 
 /// The transport's [`ClientGone`] token, when the request carries one.
@@ -3225,6 +3280,51 @@ mod tests {
         drop(claim);
         let (why, _) = tools.no_room_for("s", false);
         assert!(why.contains("with the same arguments later"), "{why}");
+    }
+
+    // The session's one deploy and the slot are taken in one step: a second
+    // call of the session is refused for the first deploy even when that
+    // deploy took the last slot, and another session for the slot.
+    #[test]
+    fn a_session_and_a_slot_are_claimed_together() {
+        let tools = tools();
+        assert_eq!(tools.concurrency(), 1);
+        let claim = tools.claim_for("s").ok().expect("the one slot");
+        assert!(tools.slots.has_session("s"));
+        assert!(matches!(tools.claim_for("s"), Err(Refused::SessionBusy)));
+        assert!(matches!(tools.claim_for("t"), Err(Refused::Busy)));
+        assert!(!tools.slots.has_session("t"), "a refused session holds nothing");
+        drop(claim);
+        assert!(!tools.slots.has_session("s"));
+        assert!(tools.claim_for("t").is_ok());
+    }
+
+    // A deploy whose run failed under it ends as interrupted, with what its
+    // own id store had written as well as what the server had read of it.
+    #[tokio::test]
+    async fn a_run_that_failed_ends_with_what_its_id_store_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mappings = dir.path().join(".icp/data/mappings");
+        std::fs::create_dir_all(&mappings).unwrap();
+        std::fs::write(mappings.join("ic.ids.json"), r#"{"backend":"aaaaa-aa"}"#).unwrap();
+        let jobs = Jobs::new();
+        let Found::Begun(job) = jobs.find_or_begin(
+            job_key("s", "asked"),
+            "s",
+            "asked",
+            "bundle",
+            "ic",
+            1,
+            BTreeMap::new(),
+        ) else {
+            panic!("begun")
+        };
+        job.set_workdir(dir.path().to_str().unwrap());
+        let output = gave_way(&job);
+        assert_eq!(output.status, "interrupted");
+        assert_eq!(output.canister_ids.get("backend").map(String::as_str), Some("aaaaa-aa"));
+        assert_eq!(output.error.as_deref(), Some(GAVE_WAY));
+        assert!(output.next.is_none());
     }
 
     // An upload is not used up by a deploy that did not succeed: the next

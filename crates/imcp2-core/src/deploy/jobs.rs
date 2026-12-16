@@ -249,6 +249,18 @@ impl Job {
         self.state().workdir = Some(dir.to_string());
     }
 
+    /// Add what the deploy's own id store has written under its working
+    /// directory to the mapping so far: the mapping here follows the store
+    /// by up to a second, and a canister created in that second is funded
+    /// like any other. For a deploy whose run is over without an outcome.
+    pub fn read_stored_ids(&self) {
+        let (workdir, environment) = (self.state().workdir.clone(), self.environment.clone());
+        let stored = workdir.and_then(|dir| stored_ids(&dir, &environment));
+        if let Some(stored) = stored {
+            self.state().ids.extend(stored);
+        }
+    }
+
     /// The token that interrupts this job's deploy.
     pub fn stop(&self) -> &CancellationToken {
         &self.stop

@@ -150,6 +150,12 @@ pub struct Watch {
     /// which is what a process that finds the deploy cut off reads
     /// ([`record_file`]).
     pub dir: Option<tokio::sync::watch::Sender<Option<Utf8PathBuf>>>,
+    /// Turns true once whoever takes [`Self::dir`] has it where it will be
+    /// found again. The run waits for that before its first step: a canister
+    /// created before the directory is on record would be recorded where
+    /// nobody who finds the deploy cut off knows to look. `None`, or a
+    /// sender that is gone, is nobody to wait for.
+    pub dir_noted: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 /// How often a running deploy's id store is read for [`Watch::ids`].
@@ -513,6 +519,16 @@ pub async fn deploy_bundle(
     let workdir = scratch.keep();
     if let Some(told) = &watch.dir {
         told.send_replace(Some(dir.clone()));
+    }
+    if let Some(mut noted) = watch.dir_noted.clone() {
+        let noted = async {
+            let _ = noted.wait_for(|noted| *noted).await;
+        };
+        // A stop goes on at once: it is acted on before the first step.
+        tokio::select! {
+            () = noted => {}
+            _ = watch.stop.cancelled() => {}
+        }
     }
     let mut report = DeployReport::default();
     if let Some(ids) = &watch.ids {
@@ -1676,6 +1692,45 @@ mod tests {
         assert!(workdir.is_dir(), "the parent is made");
         let left: Vec<_> = std::fs::read_dir(&workdir).unwrap().collect();
         assert!(left.is_empty(), "the run's own directory is removed: {left:?}");
+    }
+
+    // The run takes no step before its directory is on record with whoever
+    // watches it: a canister created sooner would be recorded where a
+    // process that finds the deploy cut off does not know to look.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_waits_for_its_directory_to_be_noted() {
+        let (module, sha) = wasm();
+        let parent = tempfile::tempdir().unwrap();
+        let again = request(bundle(&sha, &module), "ic");
+        let mut first = request(bundle(&sha, &module), "ic");
+        first.workdir = Some(Utf8PathBuf::from_path_buf(parent.path().to_path_buf()).unwrap());
+        let (dir, mut told) = tokio::sync::watch::channel(None);
+        let (noted, dir_noted) = tokio::sync::watch::channel(false);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let watch = Watch {
+            lines: Some(tx),
+            dir: Some(dir),
+            dir_noted: Some(dir_noted),
+            ..Default::default()
+        };
+        let run = tokio::spawn(deploy_bundle(Arc::new(AnonymousIdentity), first, watch));
+        told.wait_for(|dir: &Option<Utf8PathBuf>| dir.is_some()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!run.is_finished(), "the run went on before its directory was noted");
+        let mut before = Vec::new();
+        while let Ok(line) = rx.try_recv() {
+            before.push(line);
+        }
+        assert!(!before.iter().any(|l| l.starts_with("Building")), "{before:?}");
+        noted.send_replace(true);
+        let outcome = run.await.unwrap().unwrap();
+        assert_eq!(outcome.status, Status::Failed, "{:?}", outcome.log);
+        // Nobody left to note it is nobody to wait for.
+        let (noted, dir_noted) = tokio::sync::watch::channel(false);
+        drop(noted);
+        let watch = Watch { dir_noted: Some(dir_noted), ..Default::default() };
+        let outcome = deploy_bundle(Arc::new(AnonymousIdentity), again, watch).await.unwrap();
+        assert_eq!(outcome.status, Status::Failed, "{:?}", outcome.log);
     }
 
     // The library resolves the mode at install, after creation, and panics on
