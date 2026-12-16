@@ -1243,21 +1243,25 @@ impl IcDeployTools {
                 }
             };
             let theirs = tokio::select! {
-                theirs = self.begun_by_the_user_of(&sid, &asked, &lands) => theirs,
-                _ = ctx.ct.cancelled() => Err(WHO_IS_ASKING.into()),
-                () = client_gone => Err(WHO_IS_ASKING.into()),
-                () = tokio::time::sleep_until(deadline) => Err(WHO_IS_ASKING.into()),
+                theirs = self.begun_by_the_user_of(&sid, &asked, &lands) => Some(theirs),
+                _ = ctx.ct.cancelled() => None,
+                () = client_gone => None,
+                () = tokio::time::sleep_until(deadline) => None,
             };
             match theirs {
-                Ok(Some(job)) => {
+                Some(Ok(Some(job))) => {
                     self.jobs.found_as(own, &job);
                     return Ok(self.follow(&job, &ctx, deadline).await);
                 }
-                Ok(None) => {}
+                Some(Ok(None)) => {}
                 // Not told that there is no such deploy, which nobody has
                 // established: a caller told so would upload and deploy
                 // again, over what the first run created.
-                Err(why) => return rejected(why),
+                Some(Err(why)) => return rejected(why),
+                // The call's own end, or its time running out: said the same
+                // way, and counted as no deploy's end, since none was
+                // refused and the one asked after may well be running.
+                None => return Ok(err(WHO_IS_ASKING.into())),
             }
         }
         let bundle = bundle_of(&args, self.has_uploads());
@@ -1273,24 +1277,10 @@ impl IcDeployTools {
         );
         let job = match found {
             Found::Known(job) => job,
-            Found::Full => {
-                self.told(Told::Refused(Refused::Busy), Instant::now());
-                return Ok(err(format!(
-                    "this server is keeping as many deploy results as it keeps at once (each \
-                     for {} hours, so that the call that asked for it can read it again); \
-                     nothing was begun. Call icp_deploy again with the same arguments later",
-                    JOB_RECORD_TTL.as_secs() / 3600
-                )));
-            }
-            Found::OwnerFull => {
-                self.told(Told::Refused(Refused::SessionBusy), Instant::now());
-                return Ok(err(format!(
-                    "this session has as many deploy results kept on this server as one \
-                     session gets ({MAX_JOBS_PER_OWNER}, each for {} hours); nothing was begun. \
-                     That many deploys that did not succeed call for finding out why, not for \
-                     another: tell the user what the results say",
-                    JOB_RECORD_TTL.as_secs() / 3600
-                )));
+            Found::Full | Found::OwnerFull => {
+                let (why, told) = self.no_room_for(&sid, matches!(found, Found::OwnerFull));
+                self.told(Told::Refused(told), Instant::now());
+                return Ok(err(why));
             }
             Found::Begun(job) => {
                 // The deploy is the server's from here, not this call's: it
@@ -1302,6 +1292,34 @@ impl IcDeployTools {
             }
         };
         Ok(self.follow(&job, &ctx, deadline).await)
+    }
+
+    /// What a call is told that no deploy could be begun for, the registry
+    /// (or, with `owner`, its session's share of it) being full.
+    fn no_room_for(&self, sid: &str, owner: bool) -> (String, Refused) {
+        // A session whose own deploy runs is told of that deploy first, as
+        // it is where there is room: told only to call again later, a call
+        // with another mapping or attempt would deploy from what it carries
+        // once there is room, over what the running deploy created.
+        if self.slots.has_session(sid) {
+            return (SESSION_BUSY.into(), Refused::SessionBusy);
+        }
+        let hours = JOB_RECORD_TTL.as_secs() / 3600;
+        if owner {
+            let why = format!(
+                "this session has as many deploy results kept on this server as one session \
+                 gets ({MAX_JOBS_PER_OWNER}, each for {hours} hours); nothing was begun. That \
+                 many deploys that did not succeed call for finding out why, not for another: \
+                 tell the user what the results say"
+            );
+            return (why, Refused::SessionBusy);
+        }
+        let why = format!(
+            "this server is keeping as many deploy results as it keeps at once (each for \
+             {hours} hours, so that the call that asked for it can read it again); nothing was \
+             begun. Call icp_deploy again with the same arguments later"
+        );
+        (why, Refused::Busy)
     }
 
     /// Tell the observer, if there is one, what became of a deploy.
@@ -3183,6 +3201,30 @@ mod tests {
         );
         let told = tally.0.lock().unwrap().clone();
         assert_eq!(told, ["ended:rejected", "ended:rejected", "refused:busy", "refused:stopping"]);
+    }
+
+    // A call that finds no room for a new deploy while its session's own
+    // deploy runs is told of that deploy, not to call again later: its
+    // arguments are another deploy's, and would be deployed from once there
+    // is room.
+    #[test]
+    fn a_full_server_tells_a_session_of_its_running_deploy_first() {
+        let tools = tools();
+        let mut claim = tools.claim().expect("a slot");
+        claim.for_session("s").unwrap();
+        for owner in [false, true] {
+            let (why, told) = tools.no_room_for("s", owner);
+            assert_eq!(why, SESSION_BUSY);
+            assert!(matches!(told, Refused::SessionBusy));
+        }
+        let (why, told) = tools.no_room_for("t", false);
+        assert!(why.contains("with the same arguments later"), "{why}");
+        assert!(matches!(told, Refused::Busy));
+        let (why, _) = tools.no_room_for("t", true);
+        assert!(why.contains("tell the user what the results say"), "{why}");
+        drop(claim);
+        let (why, _) = tools.no_room_for("s", false);
+        assert!(why.contains("with the same arguments later"), "{why}");
     }
 
     // An upload is not used up by a deploy that did not succeed: the next

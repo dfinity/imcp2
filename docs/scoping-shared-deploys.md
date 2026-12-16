@@ -702,6 +702,14 @@ What it leaves:
   the fence and runs the deploy again from the same mapping, as a retry after a crash always
   did (§7.4). Sending the mapping so far with each `taken` would narrow this to the canisters
   created in the last 20 s.
+- After such a crash and re-run, the two nodes disagree about the deploy once the first is
+  back. It reads its record back as `interrupted`, with the canisters it had recorded, and
+  answers the same call with that; the copy answers it with its own run. Which one a call
+  gets depends on the node it reaches (a node that knows the deploy answers before the fence
+  is asked), and neither answer names the other run's canisters. Not reconciled yet. What
+  would: the node that is back gives way while the copy's `taken` names the upload, takes the
+  copy's result over its own when it is handed on, and the result that stands lists the
+  canisters of the run it replaced.
 - Results reach holders only. With `IMCP2_DEPLOY_UPLOAD_COPIES=1`, or for an upload that got
   no copy, a call for a deploy whose node is down is told to call again in a minute, and not
   to upload again.
