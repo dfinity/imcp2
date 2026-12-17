@@ -166,7 +166,7 @@ crate, with Python's standard library and the `cryptography` package (`test_vect
 | record key | `ns ‖ SHA-256("imcp2/rk/v1\0" ‖ ns ‖ sid_uuid)[..16]` (`record_key`) | 32-byte canister key. **Unkeyed,** so a key rotation does not move records. The sid is random, so the key reveals nothing about it. |
 | `x_seed` | `HKDF(connect_secret, info = "imcp2/connect/x/v1")` | The registration identity X shown to II. |
 | `s_seed` | `HKDF(connect_secret, info = "imcp2/connect/s/v1")` | The session key S. **Deterministic per connect:** a redeem retried on another node binds the same S at II, which is idempotent. |
-| `put_op` | `SHA-256("imcp2/put/v1" ‖ connect_secret)[..16]` | `op_id` of `put_session`. A replayed redeem gets the first record back. |
+| `put_op_for` | `SHA-256("imcp2/put/v2" ‖ connect_secret ‖ SHA-256(delegation))[..16]` | `op_id` of `put_session`. A redeem replaying the same delegation gets the first record back; any other delegation goes to II and then to a put the canister refuses. |
 | `code_proof` | `HKDF(S, info = "imcp2/code-proof/v1")[..16]` | Carried in the code and presented to `consume_code`. Derived from S, so the key alone cannot forge it. |
 | `code_lock` | `SHA-256(code_proof)[..16]` | Stored at `put_session`, so the canister checks a proof it never saw. |
 | `at_bind` | `HKDF(S, info = "imcp2/at-bind/v1")[..16]` | Carried in every access token. A token is honoured only if it matches the record's S. |
@@ -1582,10 +1582,12 @@ label (`no_sealing_kid`, `identity_refused`, `kid_drift`, `capacity_exceeded`, `
    `Invalid` → "different browser"; `Unavailable` → 503 "Sign-in is briefly unavailable. Wait a
    moment, then restart from your client." Then its age: `CONNECT_TTL` (600 s) ± `CLOCK_SKEW`,
    else "expired".
-2. A redeem this node already completed for the connect returns the same redirect. The delegation
-   is parsed before the claim, so a malformed one never holds it.
+2. A redeem this node already completed for the connect returns the same redirect, to the
+   delegation that minted it only (compared by digest); any other gets 400 "no longer available".
+   The delegation is parsed before the claim, so a malformed one never holds it.
 3. The claim on this node (`SharedHandle::claim`, at most `MAX_PENDING_CONNECTS` entries of 10
-   min): `Minted` → the same redirect; `InProgress` → "already being processed". A drop guard
+   min): `Minted` → the same redirect, for the minting delegation only (step 2);
+   `InProgress` → "already being processed". A drop guard
    releases it on every exit that does not mint, a cancelled request included.
 4. `Registrar::verify(x_seed, reg_user_key, chain)` checks the chain locally. **No canister or II
    call is spent on a chain whose root Internet Identity did not sign.** That check is a filter,
@@ -1616,9 +1618,11 @@ label (`no_sealing_kid`, `identity_refused`, `kid_drift`, `capacity_exceeded`, `
      trusting another II canister refuses that chain with 400 "not issued by Internet Identity".
 5. Nothing to seal under (`SharedSessions::sealable_kid`) → 503 "briefly unavailable", before II
    or the put is spent on a code that could not be sealed.
-6. If the mirror or one query `get_sessions_non_replicated(key)` shows a `Live` record with
-   `op_id == put_op` (`find_own_record`), take it and go to step 9. A replay thus skips II and the
-   put. A replay whose query misses the record (its replica lags) registers S with II again
+6. If the mirror or one query `get_sessions_non_replicated(key)` shows a `Live` record whose
+   envelope opens under the key, a replicated `get_sessions(key)` decides it (`find_own_record`; the `op_id` is not sealed, so a
+   hint's word on it is not taken, D4), within the key's replicated-read budget (else 503 "briefly
+   unavailable"): `op_id == put_op_for`, take it and go to step 9; another `op_id`, 400 "no longer
+   available", before II. A replay thus skips II and the put. A replay whose query misses the record (its replica lags) registers S with II again
    (`a_redeem_replayed_past_a_lagging_replica_opens_the_canisters_record`). For the same S that
    only re-binds it, but II keeps one grant per identity: had the same identity completed another
    connect in between, the replay would replace that newer grant, and its client would have to
