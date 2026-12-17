@@ -1616,8 +1616,8 @@ label (`no_sealing_kid`, `identity_refused`, `kid_drift`, `capacity_exceeded`, `
      trusting another II canister refuses that chain with 400 "not issued by Internet Identity".
 5. Nothing to seal under (`SharedSessions::sealable_kid`) → 503 "briefly unavailable", before II
    or the put is spent on a code that could not be sealed.
-6. If the mirror or one query `get_sessions_non_replicated(key)` shows a `Live` record, a
-   replicated `get_sessions(key)` decides it (`find_own_record`; the `op_id` is not sealed, so a
+6. If the mirror or one query `get_sessions_non_replicated(key)` shows a `Live` record whose
+   envelope opens under the key, a replicated `get_sessions(key)` decides it (`find_own_record`; the `op_id` is not sealed, so a
    hint's word on it is not taken, D4), within the key's replicated-read budget (else 503 "briefly
    unavailable"): `op_id == put_op_for`, take it and go to step 9; another `op_id`, 400 "no longer
    available", before II. A replay thus skips II and the put. A replay whose query misses the record (its replica lags) registers S with II again

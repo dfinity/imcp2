@@ -685,14 +685,18 @@ impl SharedSessions {
     /// delegation's redeem of the connect stored it), which the redeem
     /// refuses before asking II. The `op_id` is not sealed, and the mirror or
     /// one replica's query ([`Self::find_record`]) is only a hint (D4), so a
-    /// record it shows is decided by a replicated read, within the key's
-    /// replicated-read budget: [`OwnRecord::NoBudget`] when that is spent.
+    /// record it shows, once its envelope opens under `key`, is decided by a
+    /// replicated read, within the key's replicated-read budget:
+    /// [`OwnRecord::NoBudget`] when that is spent.
     /// [`OwnRecord::Missing`] for anything else, including a record that does
     /// not open here now: the redeem then takes the full path (II, then the
     /// put, whose answer is the canister's) rather than deciding on a hint.
     pub(crate) async fn find_own_record(&self, key: &[u8; 32], op_id: &[u8; ID_LEN]) -> OwnRecord {
-        if self.find_record(key).await.is_none() {
-            return OwnRecord::Missing;
+        // A hint whose envelope does not open under `key` spends nothing: a
+        // replica cannot forge one, only invent an `op_id`.
+        match self.find_record(key).await {
+            Some(hint) if self.open_record(key, &hint.sealed).is_ok() => {}
+            _ => return OwnRecord::Missing,
         }
         if !self.0.mirror.replicated_allowed(key, self.0.clock.now_s()) {
             return OwnRecord::NoBudget;
@@ -1717,7 +1721,8 @@ mod tests {
         assert!(matches!(b.shared.find_own_record(&pending.key, &[0; 16]).await, OwnRecord::Other));
         cluster.canister.clear_query_hook();
 
-        // Nor is a replica's envelope used: the replicated read's opens.
+        // A replica serving an envelope that does not open under the key
+        // (here, another session's) is no shortcut, and costs no paid read.
         let other = put(a, Duration::from_secs(3_600)).await;
         let (liar, swapped) = (b.principal, other.record.sealed.clone());
         cluster.canister.set_query_hook(move |caller, reply| {
@@ -1732,10 +1737,9 @@ mod tests {
             }
         });
         next_interval();
-        let OwnRecord::Own(_, opened) = b.shared.find_own_record(&pending.key, &op_id).await else {
-            panic!("the replicated read decides");
-        };
-        assert_eq!(opened.sid_uuid, pending.sid_uuid);
+        let paid = cluster.canister.paid_calls();
+        assert!(matches!(b.shared.find_own_record(&pending.key, &op_id).await, OwnRecord::Missing));
+        assert_eq!(cluster.canister.paid_calls(), paid);
     }
 
     // Before a node has learned the canister's epoch (its first replicated
