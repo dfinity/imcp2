@@ -1093,8 +1093,8 @@ async fn simultaneous_redeems_on_two_nodes_bind_one_session_key() {
 
 // A replayed redeem (the same consent and cookie): the node that ran it
 // returns its redirect again with no call; another node finds the record the
-// connect stored (one free query) and issues a second code without II or a
-// put. Only one of the codes is ever exchanged. A forged chain is refused
+// connect stored (one query, confirmed by one replicated read) and issues a
+// second code without II or a put. Only one of the codes is ever exchanged. A forged chain is refused
 // locally on every node, before any canister or II call, and leaves the
 // genuine consent redeemable.
 #[tokio::test]
@@ -1119,7 +1119,8 @@ async fn a_replayed_redeem_skips_ii_and_the_put_and_a_forged_chain_costs_nothing
     assert_eq!(d.ii.register_calls(), 1, "II is not asked again");
     assert_eq!(d.canister.calls(method::PUT_SESSION, CallMode::Update), 0, "nor is the put");
     assert_eq!(d.canister.calls(method::GET_SESSIONS_NON_REPLICATED, CallMode::Query), 1);
-    assert_eq!(d.canister.paid_calls(), 0);
+    assert_eq!(d.canister.calls(method::GET_SESSIONS, CallMode::Replicated), 1);
+    assert_eq!(d.canister.paid_calls(), 1);
 
     let token = access_token(d.token(D, &client, &other).await).await;
     let (status, error, _) = oauth_error(d.token(A, &client, &code).await).await;

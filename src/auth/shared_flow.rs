@@ -569,6 +569,9 @@ pub(super) async fn redeem(
         // Another delegation's redeem of this connect stored the record: no
         // code for this one, and no II call that could re-grant S under it.
         OwnRecord::Other => return redeem_err(REDEEM_GONE),
+        OwnRecord::NoBudget => {
+            return redeem_unavailable(handle, "read_budget", REDEEM_BRIEFLY_UNAVAILABLE);
+        }
         OwnRecord::Missing => {
             let record = match register_and_put(
                 store,
@@ -953,6 +956,7 @@ mod tests {
     use crate::shared::clock::Clock;
     use crate::shared::codec::TokenPayload;
     use crate::shared::metrics::CallMode;
+    use crate::shared::mirror::REPLICATED_READ_INTERVAL_S;
     use crate::shared::registrar::StubRegistrar;
     use crate::shared::test_support::{
         gather, grant, metric_value, test_agent, test_identities, test_ns, ClusterSpec, Pacing,
@@ -1520,13 +1524,27 @@ mod tests {
         assert_ne!(other, redirect, "a new code for the same session");
         assert_eq!(flow.stub.register_calls(), 1, "II is not asked again");
         assert_eq!(flow.calls(method::PUT_SESSION, CallMode::Update), 0, "nor is the record put");
+        assert_eq!(flow.calls(method::GET_SESSIONS, CallMode::Replicated), 1, "one paid read");
         // On a node with no memory of either redeem, another delegation finds
-        // the record stored for the first: refused, before II hears of it.
+        // the record stored for the first: refused, before II hears of it,
+        // once a replicated read confirms it; within the key's spent read
+        // budget, a 503 with nothing paid.
         let fresh = store_on(flow.node(), &flow.stub);
         let forged = CHAIN.replace("\"03\"", "\"04\"");
+        let resp = redeem(&fresh, Some(&started.cookie), &started.state, &forged).await;
+        assert!(resp.headers().get(header::RETRY_AFTER).is_some());
+        assert_eq!(
+            redeem_error(resp).await,
+            (StatusCode::SERVICE_UNAVAILABLE, REDEEM_BRIEFLY_UNAVAILABLE.to_string())
+        );
+        assert_eq!(flow.calls(method::GET_SESSIONS, CallMode::Replicated), 1, "nothing paid");
+        flow.cluster.clock.advance(Duration::from_secs(REPLICATED_READ_INTERVAL_S + 1));
         let replay = redeem(&fresh, Some(&started.cookie), &started.state, &forged).await;
-        assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
-        assert!(body_json(replay).await.get("redirect").is_none());
+        assert_eq!(
+            redeem_error(replay).await,
+            (StatusCode::BAD_REQUEST, auth::REDEEM_GONE.to_string())
+        );
+        assert_eq!(flow.calls(method::GET_SESSIONS, CallMode::Replicated), 2);
         assert_eq!(flow.stub.register_calls(), 1, "II is not asked for it");
         assert_eq!(flow.calls(method::PUT_SESSION, CallMode::Update), 0, "nor is anything put");
 
