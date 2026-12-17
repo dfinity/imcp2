@@ -681,20 +681,23 @@ impl SharedSessions {
     /// Redeem's shortcut, checked: the record under `key` ([`Self::find_record`])
     /// if it was put under `op_id` (the connect's `put_op_for`, so a replayed
     /// redeem recognises its own put), with its opened payload, whose session
-    /// is the key's. `None` for anything else, including a record that does
-    /// not open here now: the redeem then takes the full path (II, then the
-    /// put) rather than refusing on a shortcut's word.
-    pub(crate) async fn find_own_record(
-        &self,
-        key: &[u8; 32],
-        op_id: &[u8; ID_LEN],
-    ) -> Option<(LiveRecord, RecordPayload)> {
-        let record = self.find_record(key).await?;
+    /// is the key's. [`OwnRecord::Other`] for a record put under another
+    /// `op_id` (another delegation's redeem of the connect stored it), which
+    /// the redeem refuses before asking II. [`OwnRecord::Missing`] for
+    /// anything else, including a record that does not open here now: the
+    /// redeem then takes the full path (II, then the put) rather than
+    /// refusing on a shortcut's word.
+    pub(crate) async fn find_own_record(&self, key: &[u8; 32], op_id: &[u8; ID_LEN]) -> OwnRecord {
+        let Some(record) = self.find_record(key).await else {
+            return OwnRecord::Missing;
+        };
         if record.op_id != *op_id {
-            return None;
+            return OwnRecord::Other;
         }
-        let opened = self.open_record(key, &record.sealed).ok()?;
-        Some((record, opened))
+        match self.open_record(key, &record.sealed) {
+            Ok(opened) => OwnRecord::Own(record, opened),
+            Err(_) => OwnRecord::Missing,
+        }
     }
 
     /// `put_session`, retried with the same `op_id` (the put is idempotent)
@@ -923,6 +926,16 @@ impl SealFailure {
             Self::Seal(_) => "seal_failed",
         }
     }
+}
+
+/// What [`SharedSessions::find_own_record`] found under a key.
+pub(crate) enum OwnRecord {
+    /// No record seen, or one that does not open here now.
+    Missing,
+    /// A record put under another `op_id`.
+    Other,
+    /// The record put under this `op_id`, opened.
+    Own(LiveRecord, RecordPayload),
 }
 
 /// Why [`SharedSessions::put_session`] stored nothing.
@@ -1644,10 +1657,13 @@ mod tests {
         let (a, b) = (cluster.node(0), cluster.node(1));
         let pending = put(a, Duration::from_secs(3_600)).await;
         let op_id = put_op(&pending.connect_secret);
-        let (found, opened) = b.shared.find_own_record(&pending.key, &op_id).await.unwrap();
+        let OwnRecord::Own(found, opened) = b.shared.find_own_record(&pending.key, &op_id).await
+        else {
+            panic!("the connect's own put is found");
+        };
         assert_eq!((found.consumed_at, opened.sid_uuid), (None, pending.sid_uuid));
         assert_eq!(opened.grant_exp_ns, pending.token.grant_exp_ns);
-        assert!(b.shared.find_own_record(&pending.key, &[0; 16]).await.is_none());
+        assert!(matches!(b.shared.find_own_record(&pending.key, &[0; 16]).await, OwnRecord::Other));
 
         // A replica serving the record with an envelope that does not open
         // (here, another session's) is no shortcut.
@@ -1664,7 +1680,7 @@ mod tests {
                 }
             }
         });
-        assert!(b.shared.find_own_record(&pending.key, &op_id).await.is_none());
+        assert!(matches!(b.shared.find_own_record(&pending.key, &op_id).await, OwnRecord::Missing));
     }
 
     // Before a node has learned the canister's epoch (its first replicated

@@ -526,6 +526,10 @@ mod tests {
         let s = s_seed(&tv::CONNECT_SECRET);
         assert_eq!(hex::encode(&s[..]), tv::S_SEED_HEX);
         assert_eq!(hex::encode(put_op(&tv::CONNECT_SECRET)), "eb1f3f9be26e1133bc54eb29873c9602");
+        assert_eq!(
+            hex::encode(put_op_for(&tv::CONNECT_SECRET, &[0x24; 32])),
+            "55581cedc421b93fa2e6ed8169eaff02"
+        );
         let proof = code_proof(&s);
         assert_eq!(hex::encode(proof), tv::CODE_PROOF_HEX);
         assert_eq!(hex::encode(code_lock(&proof)), "c1572f47c8b791ed22e838505cf092e2");

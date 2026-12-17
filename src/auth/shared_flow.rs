@@ -73,7 +73,9 @@ use crate::shared::mirror::UpsertRefused;
 use crate::shared::registrar::{Registrar, Verified};
 use crate::shared::resolve::Resolution;
 use crate::shared::seal::{self, Nonce, OpenError, Purpose};
-use crate::shared::sessions::{connect_ctx, AdoptFailure, Attachment, SharedSessions};
+use crate::shared::sessions::{
+    connect_ctx, AdoptFailure, Attachment, OwnRecord, PutFailure, SharedSessions,
+};
 
 const NANOS_PER_SEC: u64 = 1_000_000_000;
 
@@ -560,11 +562,14 @@ pub(super) async fn redeem(
         .find_own_record(&key, &keys::put_op_for(&connect.connect_secret, &delegation))
         .await
     {
-        Some((record, opened)) => {
+        OwnRecord::Own(record, opened) => {
             tracing::info!(state = %body.state, "replayed redeem: the session record is stored already");
             (record.created_at, opened)
         }
-        None => {
+        // Another delegation's redeem of this connect stored the record: no
+        // code for this one, and no II call that could re-grant S under it.
+        OwnRecord::Other => return redeem_err(REDEEM_GONE),
+        OwnRecord::Missing => {
             let record = match register_and_put(
                 store,
                 handle,
@@ -677,6 +682,11 @@ async fn register_and_put(
         code_lock: keys::code_lock(&keys::code_proof(&s_seed)).to_vec(),
     };
     shared.put_session(arg).await.map_err(|failure| {
+        // Another delegation's redeem of this connect stored the record first
+        // (a race the lookup above could not see): a refusal, not an outage.
+        if failure == PutFailure::AlreadyExists {
+            return Box::new(redeem_err(REDEEM_GONE));
+        }
         tracing::warn!(state = %state, reason = failure.label(), "storing the session record failed");
         Box::new(redeem_unavailable(handle, failure.label(), REDEEM_NOT_SAVED))
     })
@@ -1486,11 +1496,15 @@ mod tests {
         assert_ne!(other, redirect, "a new code for the same session");
         assert_eq!(flow.stub.register_calls(), 1, "II is not asked again");
         assert_eq!(flow.calls(method::PUT_SESSION, CallMode::Update), 0, "nor is the record put");
-        // There, another delegation finds no record of its own: II hears it,
-        // the canister refuses its put, and no code is issued.
+        // On a node with no memory of either redeem, another delegation finds
+        // the record stored for the first: refused, before II hears of it.
+        let fresh = store_on(flow.node(), &flow.stub);
         let forged = CHAIN.replace("\"03\"", "\"04\"");
-        let replay = redeem(&elsewhere, Some(&started.cookie), &started.state, &forged).await;
+        let replay = redeem(&fresh, Some(&started.cookie), &started.state, &forged).await;
+        assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
         assert!(body_json(replay).await.get("redirect").is_none());
+        assert_eq!(flow.stub.register_calls(), 1, "II is not asked for it");
+        assert_eq!(flow.calls(method::PUT_SESSION, CallMode::Update), 0, "nor is anything put");
 
         let second = param(&other, "code").unwrap();
         let resp = exchange(&elsewhere, &second, &client_id(), Some(VERIFIER)).await;
