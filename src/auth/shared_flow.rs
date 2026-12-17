@@ -1467,6 +1467,30 @@ mod tests {
         assert_eq!(flow.cluster.canister.total_calls(), 0, "no call on the hot path");
     }
 
+    // Another delegation's redeem that the record lookup cannot see (here its
+    // read is lost) reaches the put, which the canister refuses for the record
+    // the first redeem stored: a 400 refusal with no code, not an outage.
+    #[tokio::test]
+    async fn a_put_refused_for_another_delegation_is_a_refusal_not_an_outage() {
+        let flow = Flow::start(Pacing::Manual).await;
+        let registry = prometheus::Registry::new();
+        flow.node().shared.register_metrics(&registry).unwrap();
+        let (started, _) = sign_in(&flow.store).await;
+
+        let fresh = store_on(flow.node(), &flow.stub);
+        flow.cluster.canister.drop_next_response(method::GET_SESSIONS, 1);
+        flow.cluster.canister.drop_next_response(method::GET_SESSIONS_NON_REPLICATED, 1);
+        let forged = CHAIN.replace("\"03\"", "\"04\"");
+        let resp = redeem(&fresh, Some(&started.cookie), &started.state, &forged).await;
+        assert!(resp.headers().get(header::RETRY_AFTER).is_none());
+        assert_eq!(
+            redeem_error(resp).await,
+            (StatusCode::BAD_REQUEST, auth::REDEEM_GONE.to_string())
+        );
+        assert_eq!(flow.calls(method::PUT_SESSION, CallMode::Update), 2, "the put was refused");
+        assert_eq!(unavailable_count(&registry, "redeem", "already_exists"), 0.0);
+    }
+
     // A redeem replayed on the node that ran it returns its redirect again; a
     // replay this node does not remember (another node, a restart) finds the
     // record its connect stored and skips II and the put, minting a second

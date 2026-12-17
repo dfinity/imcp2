@@ -683,16 +683,26 @@ impl SharedSessions {
     /// redeem recognises its own put), with its opened payload, whose session
     /// is the key's. [`OwnRecord::Other`] for a record put under another
     /// `op_id` (another delegation's redeem of the connect stored it), which
-    /// the redeem refuses before asking II. [`OwnRecord::Missing`] for
+    /// the redeem refuses before asking II: confirmed by a replicated read
+    /// first, since the mirror or one replica's query is only a hint, and a
+    /// refusal on a hint would let one replica block a genuine redeem.
+    /// [`OwnRecord::Missing`] for
     /// anything else, including a record that does not open here now: the
     /// redeem then takes the full path (II, then the put) rather than
     /// refusing on a shortcut's word.
     pub(crate) async fn find_own_record(&self, key: &[u8; 32], op_id: &[u8; ID_LEN]) -> OwnRecord {
-        let Some(record) = self.find_record(key).await else {
+        let Some(mut record) = self.find_record(key).await else {
             return OwnRecord::Missing;
         };
         if record.op_id != *op_id {
-            return OwnRecord::Other;
+            record = match self.0.get_one(key, ReadMode::Replicated).await {
+                Ok((Lookup::Live(found), _)) => match LiveRecord::from_record(key, found) {
+                    Some(found) if found.op_id != *op_id => return OwnRecord::Other,
+                    Some(found) => found,
+                    None => return OwnRecord::Missing,
+                },
+                _ => return OwnRecord::Missing,
+            };
         }
         match self.open_record(key, &record.sealed) {
             Ok(opened) => OwnRecord::Own(record, opened),
@@ -1664,6 +1674,23 @@ mod tests {
         assert_eq!((found.consumed_at, opened.sid_uuid), (None, pending.sid_uuid));
         assert_eq!(opened.grant_exp_ns, pending.token.grant_exp_ns);
         assert!(matches!(b.shared.find_own_record(&pending.key, &[0; 16]).await, OwnRecord::Other));
+
+        // A replica claiming the record was put under another op_id is not
+        // believed: the replicated read confirms it is the connect's own.
+        let liar = b.principal;
+        cluster.canister.set_query_hook(move |caller, reply| {
+            if let (true, QueryReply::GetSessions { reply: Ok(found), .. }) =
+                (*caller == liar, reply)
+            {
+                for item in &mut found.items {
+                    if let Lookup::Live(record) = item {
+                        record.op_id = vec![9; 16];
+                    }
+                }
+            }
+        });
+        assert!(matches!(b.shared.find_own_record(&pending.key, &op_id).await, OwnRecord::Own(..)));
+        cluster.canister.clear_query_hook();
 
         // A replica serving the record with an envelope that does not open
         // (here, another session's) is no shortcut.
