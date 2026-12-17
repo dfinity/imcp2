@@ -58,10 +58,10 @@ use imcp2_session_api::{
 };
 
 use super::{
-    build_redirect, connect_cookie, connect_set_cookie, ii_mcp_url, malformed_challenge, oauth_err,
-    redeem_err, redirect_302, signin_error, AuthStore, AuthorizeQuery, TokenForm, CONNECT_TTL,
-    MALFORMED_DIAGNOSTIC, REDEEM_EXPIRED, REDEEM_GONE, REDEEM_IN_PROGRESS, REDEEM_OTHER_BROWSER,
-    REDEEM_UNKNOWN, REDEEM_UNREADABLE, SIGNIN_HEADLINE,
+    build_redirect, connect_cookie, connect_set_cookie, delegation_digest, ii_mcp_url,
+    malformed_challenge, oauth_err, redeem_err, redirect_302, signin_error, AuthStore,
+    AuthorizeQuery, TokenForm, CONNECT_TTL, MALFORMED_DIAGNOSTIC, REDEEM_EXPIRED, REDEEM_GONE,
+    REDEEM_IN_PROGRESS, REDEEM_OTHER_BROWSER, REDEEM_UNKNOWN, REDEEM_UNREADABLE, SIGNIN_HEADLINE,
 };
 use crate::shared::codec::{
     self, CodePayload, ConnectPayload, RecordPayload, MAX_CONNECT_STRINGS_LEN,
@@ -141,19 +141,6 @@ impl SharedHandle {
         lock(&self.redemptions).expire(self.shared.clock().now_s());
     }
 
-    /// The redirect a redeem of the connect `sid_uuid` already completed on
-    /// this node returned, if any.
-    fn minted(&self, sid_uuid: &[u8; 16], now_s: u64) -> Option<String> {
-        let mut redemptions = lock(&self.redemptions);
-        redemptions.expire(now_s);
-        match redemptions.by_sid.get(sid_uuid) {
-            Some(Redemption { state: RedemptionState::Minted(redirect), .. }) => {
-                Some(redirect.clone())
-            }
-            _ => None,
-        }
-    }
-
     /// Claim the right to run the redeem of the connect `sid_uuid` on this
     /// node, as the per-process flow's `claim_redemption` does for its pending
     /// connect: a double-submit cannot fire a second II registration and put,
@@ -170,8 +157,8 @@ impl SharedHandle {
         let mut redemptions = lock(&self.redemptions);
         redemptions.expire(now_s);
         match redemptions.by_sid.get(&sid_uuid) {
-            Some(Redemption { state: RedemptionState::Minted(redirect), .. }) => {
-                return Claim::Minted(redirect.clone())
+            Some(Redemption { state: RedemptionState::Minted(redirect, minted_for), .. }) => {
+                return Claim::Minted(redirect.clone(), *minted_for)
             }
             Some(Redemption { state: RedemptionState::InProgress, .. }) => {
                 return Claim::InProgress
@@ -209,8 +196,9 @@ struct Redemption {
 enum RedemptionState {
     /// A redeem is running.
     InProgress,
-    /// The redeem succeeded with this redirect (the code in it).
-    Minted(String),
+    /// The redeem succeeded with this redirect (the code in it), for the
+    /// delegation of this [`delegation_digest`].
+    Minted(String, [u8; 32]),
 }
 
 impl Redemptions {
@@ -243,8 +231,9 @@ impl Redemptions {
 enum Claim<'a> {
     /// This request runs the redeem.
     Claimed(ClaimGuard<'a>),
-    /// A redeem of this connect finished on this node: its redirect.
-    Minted(String),
+    /// A redeem of this connect finished on this node: its redirect, and the
+    /// [`delegation_digest`] it was minted for.
+    Minted(String, [u8; 32]),
     /// A redeem of this connect is running on this node.
     InProgress,
 }
@@ -259,12 +248,13 @@ struct ClaimGuard<'a> {
 }
 
 impl ClaimGuard<'_> {
-    /// Record the redeem's redirect, for a replay on this node to return.
-    fn mint(mut self, redirect: &str) {
+    /// Record the redeem's redirect, minted for the delegation of digest
+    /// `delegation`, for a replay of that delegation on this node to return.
+    fn mint(mut self, redirect: &str, delegation: [u8; 32]) {
         let mut redemptions = lock(&self.handle.redemptions);
         match redemptions.by_sid.get_mut(&self.sid_uuid) {
             Some(entry) if entry.id == self.id => {
-                entry.state = RedemptionState::Minted(redirect.to_string());
+                entry.state = RedemptionState::Minted(redirect.to_string(), delegation);
             }
             // Evicted at the cap meanwhile: nothing to record against; a replay
             // takes the full path, which is idempotent.
@@ -521,7 +511,7 @@ pub(super) async fn redeem(
     // No cookie, or one that does not open for this connect, is the
     // per-process flow's cookie mismatch: the browser redeeming did not start
     // this connect (or has started another since).
-    let Some(cookie) = connect_cookie(headers) else {
+    let Some(cookie) = connect_cookie(store, headers) else {
         return redeem_err(REDEEM_OTHER_BROWSER);
     };
     let connect = match shared.open_connect(&handle.ns, &sid_uuid, &cookie) {
@@ -535,17 +525,21 @@ pub(super) async fn redeem(
     if !fresh(connect.created_at_s, now_s, CONNECT_TTL.as_secs()) {
         return redeem_err(REDEEM_EXPIRED);
     }
-    if let Some(redirect) = handle.minted(&sid_uuid, now_s) {
-        return redeemed(store, &redirect);
-    }
     // Parsed before claiming, so a malformed delivery never occupies the claim.
     let (user_key, chain) = match iiconnect::parse_registration_delegation(&body.delegation) {
         Ok(parsed) => parsed,
         Err(e) => return redeem_err(&format!("{REDEEM_UNREADABLE} ({e})")),
     };
+    let delegation = delegation_digest(&body.delegation);
     let claim = match handle.claim(sid_uuid, now_s) {
         Claim::Claimed(claim) => claim,
-        Claim::Minted(redirect) => return redeemed(store, &redirect),
+        // A replay gets the redirect again only with the delegation that minted
+        // it: the `state` and cookie alone are known to whoever started the
+        // connect.
+        Claim::Minted(redirect, minted_for) if minted_for == delegation => {
+            return redeemed(store, &redirect)
+        }
+        Claim::Minted(..) => return redeem_err(REDEEM_GONE),
         Claim::InProgress => return redeem_err(REDEEM_IN_PROGRESS),
     };
     // From here on, every return without a code drops `claim`, releasing it.
@@ -563,7 +557,7 @@ pub(super) async fn redeem(
     let key = keys::record_key(&handle.ns, &sid_uuid);
     let s_seed = keys::s_seed(&connect.connect_secret);
     let (created_at, opened) = match shared
-        .find_own_record(&key, &keys::put_op(&connect.connect_secret))
+        .find_own_record(&key, &keys::put_op_for(&connect.connect_secret, &delegation))
         .await
     {
         Some((record, opened)) => {
@@ -571,13 +565,20 @@ pub(super) async fn redeem(
             (record.created_at, opened)
         }
         None => {
-            let record =
-                match register_and_put(store, handle, &body.state, sid_uuid, &connect, verified)
-                    .await
-                {
-                    Ok(record) => record,
-                    Err(refused) => return *refused,
-                };
+            let record = match register_and_put(
+                store,
+                handle,
+                &body.state,
+                sid_uuid,
+                &connect,
+                verified,
+                &delegation,
+            )
+            .await
+            {
+                Ok(record) => record,
+                Err(refused) => return *refused,
+            };
             match shared.open_record(&key, &record.sealed) {
                 Ok(opened) => (record.created_at, opened),
                 Err(OpenError::Invalid(reason) | OpenError::Unavailable(reason)) => {
@@ -626,7 +627,7 @@ pub(super) async fn redeem(
     };
     let redirect =
         build_redirect(&connect.redirect_uri, &code, &connect.client_state, &store.issuer());
-    claim.mint(&redirect);
+    claim.mint(&redirect, delegation);
     tracing::info!(session_id = %body.state, "grant confirmed via registration delegation; issued authorization code");
     redeemed(store, &redirect)
 }
@@ -642,6 +643,7 @@ async fn register_and_put(
     sid_uuid: [u8; 16],
     connect: &ConnectPayload,
     verified: Verified,
+    delegation: &[u8; 32],
 ) -> Result<SessionRecord, Box<Response>> {
     let shared = &handle.shared;
     let key = keys::record_key(&handle.ns, &sid_uuid);
@@ -669,7 +671,7 @@ async fn register_and_put(
     )?;
     let arg = PutSessionArg {
         key: key.to_vec(),
-        op_id: keys::put_op(&connect.connect_secret).to_vec(),
+        op_id: keys::put_op_for(&connect.connect_secret, delegation).to_vec(),
         grant_expires_at: outcome.expiration_ns / NANOS_PER_SEC,
         sealed,
         code_lock: keys::code_lock(&keys::code_proof(&s_seed)).to_vec(),
@@ -1091,7 +1093,10 @@ mod tests {
         let set_cookie = header_str(&resp, header::SET_COOKIE).unwrap();
         let cookie = set_cookie.split(';').next().unwrap();
         Started {
-            cookie: cookie.strip_prefix("mcp_connect=").unwrap().to_string(),
+            cookie: cookie
+                .strip_prefix(&format!("{}=", auth::connect_cookie_name(store)))
+                .unwrap()
+                .to_string(),
             state: param(&location, "state").unwrap(),
             registration_key: param(&location, "registration_key").unwrap(),
             set_cookie,
@@ -1101,7 +1106,7 @@ mod tests {
     async fn redeem(store: &AuthStore, cookie: Option<&str>, state: &str, chain: &str) -> Response {
         let mut headers = HeaderMap::new();
         if let Some(cookie) = cookie {
-            let value = format!("other=1; mcp_connect={cookie}");
+            let value = format!("other=1; {}={cookie}", auth::connect_cookie_name(store));
             headers.insert(header::COOKIE, HeaderValue::from_str(&value).unwrap());
         }
         let body = RedeemBody { state: state.into(), delegation: chain.into() };
@@ -1390,7 +1395,7 @@ mod tests {
         assert_eq!(
             started.set_cookie,
             format!(
-                "mcp_connect={}; Path=/mcp/oauth; Max-Age=600; HttpOnly; Secure; SameSite=Lax",
+                "__Host-mcp_connect.mcp={}; Path=/; Max-Age=600; HttpOnly; Secure; SameSite=Lax",
                 started.cookie
             )
         );
@@ -1416,7 +1421,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
             header_str(&resp, header::SET_COOKIE).as_deref(),
-            Some("mcp_connect=; Path=/mcp/oauth; Max-Age=0; HttpOnly; Secure; SameSite=Lax"),
+            Some("__Host-mcp_connect.mcp=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax"),
             "the cookie, which holds the connect secret, is cleared"
         );
         let redirect = body_json(resp).await["redirect"].as_str().unwrap().to_string();
@@ -1462,6 +1467,13 @@ mod tests {
         let (started, redirect) = sign_in(&flow.store).await;
         flow.cluster.canister.reset_counters();
 
+        // The `state` and cookie without the delegation that minted the code
+        // collect nothing; the same delegation gets the same redirect.
+        for chain in ["", &CHAIN.replace("\"03\"", "\"04\"")] {
+            let replay = redeem(&flow.store, Some(&started.cookie), &started.state, chain).await;
+            assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
+            assert!(body_json(replay).await.get("redirect").is_none());
+        }
         let again = redeem(&flow.store, Some(&started.cookie), &started.state, CHAIN).await;
         assert_eq!(body_json(again).await["redirect"], redirect.as_str());
         assert_eq!(flow.cluster.canister.total_calls(), 0);
@@ -1474,6 +1486,11 @@ mod tests {
         assert_ne!(other, redirect, "a new code for the same session");
         assert_eq!(flow.stub.register_calls(), 1, "II is not asked again");
         assert_eq!(flow.calls(method::PUT_SESSION, CallMode::Update), 0, "nor is the record put");
+        // There, another delegation finds no record of its own: II hears it,
+        // the canister refuses its put, and no code is issued.
+        let forged = CHAIN.replace("\"03\"", "\"04\"");
+        let replay = redeem(&elsewhere, Some(&started.cookie), &started.state, &forged).await;
+        assert!(body_json(replay).await.get("redirect").is_none());
 
         let second = param(&other, "code").unwrap();
         let resp = exchange(&elsewhere, &second, &client_id(), Some(VERIFIER)).await;

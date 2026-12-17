@@ -679,7 +679,7 @@ impl SharedSessions {
     }
 
     /// Redeem's shortcut, checked: the record under `key` ([`Self::find_record`])
-    /// if it was put under `op_id` (the connect's `put_op`, so a replayed
+    /// if it was put under `op_id` (the connect's `put_op_for`, so a replayed
     /// redeem recognises its own put), with its opened payload, whose session
     /// is the key's. `None` for anything else, including a record that does
     /// not open here now: the redeem then takes the full path (II, then the

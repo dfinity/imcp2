@@ -1127,10 +1127,14 @@ holds the cookie.)
 presents **both** proofs, which can co-reside in one browser only in the legitimate
 same-browser flow:
 
-1. **initiator** — an unguessable `HttpOnly; SameSite=Lax` connect cookie
-   (`mcp_connect`, scoped to the instance's `…/oauth` path; `Secure` whenever
-   `PUBLIC_URL` is https, i.e. everywhere but plain-HTTP local development) set
-   at `…/oauth/authorize`;
+1. **initiator** — an unguessable `HttpOnly; SameSite=Lax` connect cookie set
+   at `…/oauth/authorize`. Whenever `PUBLIC_URL` is https (everywhere but
+   plain-HTTP local development) it is a `__Host-` cookie named per instance
+   (`__Host-mcp_connect.mcp`, `__Host-mcp_connect.mcp-beta`; `Secure; Path=/`, no
+   `Domain`), so a same-named cookie planted by a sibling subdomain or over plain
+   HTTP cannot exist in the browser; locally it is `mcp_connect`, scoped to the
+   instance's `…/oauth` path. A code already minted is handed out again only to a
+   replay of the delegation that minted it, never for the `state` and cookie alone;
 2. **consenter** — the canister-signed delegation chain, delivered by II *only* to
    the consenting browser as a URL fragment and *required* to redeem, so only the
    browser that drove the II consent holds it;

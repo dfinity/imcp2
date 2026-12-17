@@ -231,6 +231,7 @@ const MAX_TOKENS: usize = 20_000;
 
 /// Name of the browser-session cookie that binds `/oauth/authorize` to
 /// `/oauth/connect/redeem`: only the browser that started the flow can complete it.
+/// Over HTTPS the cookie is named by [`connect_cookie_name`] instead.
 pub(crate) const CONNECT_COOKIE: &str = "mcp_connect";
 
 /// A registered OAuth client (RFC 7591): the redirect URIs it declared. The
@@ -1606,8 +1607,9 @@ struct AuthzPending {
     /// is the system's monotonic clock except in a test that pauses it, so tests
     /// can walk a connect past its TTL and retention without waiting them out.
     created: tokio::time::Instant,
-    /// The authorization code minted once the grant is confirmed (idempotent redeem).
-    code: Option<String>,
+    /// The authorization code minted once the grant is confirmed (idempotent
+    /// redeem), with the [`delegation_digest`] of the delegation that minted it.
+    code: Option<(String, [u8; 32])>,
     /// Phase 2 single-flight marker: `true` while a redemption attempt (the
     /// `mcp_register_v2` network call) is mid-flight for this connect, so a
     /// concurrent double-submit can't fire a second one. Set atomically by
@@ -2490,38 +2492,84 @@ fn malformed_challenge(headers: &axum::http::HeaderMap) -> Response {
 /// The `Set-Cookie` value that sets our binding cookie to `value` for
 /// `max_age` (zero clears it). II navigates back to our pinned callback page
 /// once it certifies the delegation; SameSite=Lax lets the cookie ride that
-/// top-level cross-site GET back to us. Scoped to this instance's OAuth subtree
-/// (`{mcp_path}/oauth`). `Secure` only when served over HTTPS (production always
+/// top-level cross-site GET back to us. Scoped to this instance: by name over
+/// HTTPS, by its OAuth subtree (`{mcp_path}/oauth`) over plain HTTP. `Secure`
+/// only when served over HTTPS (production always
 /// is): a `Secure` cookie is dropped by browsers over plain HTTP, which would
 /// break the initiator check for local `http://localhost` development.
 /// `McpServer::new` normalizes `public_url` to a lowercase-scheme origin, but
 /// compare case-insensitively so this stays correct for a directly-built store
 /// too. `None` only if the configured mount path holds bytes no header may.
+///
+/// Over HTTPS the cookie is a `__Host-` cookie ([`connect_cookie_name`]): the
+/// browser accepts that name only host-only (no `Domain`), `Secure`, `Path=/`
+/// and set by this HTTPS origin, so a same-named cookie planted by a sibling
+/// subdomain or a plaintext response cannot exist, and nothing else is read.
 fn connect_set_cookie(
     store: &AuthStore,
     value: &str,
     max_age: Duration,
 ) -> Option<axum::http::HeaderValue> {
-    let is_https = store
-        .public_url
-        .split_once("://")
-        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"));
-    let secure = if is_https { "; Secure" } else { "" };
+    let name = connect_cookie_name(store);
+    let (path, secure) = if is_https(store) {
+        ("/".to_string(), "; Secure")
+    } else {
+        (format!("{}/oauth", store.mcp_path), "")
+    };
     let set_cookie = format!(
-        "{CONNECT_COOKIE}={value}; Path={}/oauth; Max-Age={}; HttpOnly{secure}; SameSite=Lax",
-        store.mcp_path,
+        "{name}={value}; Path={path}; Max-Age={}; HttpOnly{secure}; SameSite=Lax",
         max_age.as_secs(),
     );
     axum::http::HeaderValue::from_str(&set_cookie).ok()
 }
 
-/// Extract our binding cookie's value from a request's `Cookie` header.
-fn connect_cookie(headers: &axum::http::HeaderMap) -> Option<String> {
+/// Whether this instance is served over HTTPS (its `public_url` scheme).
+fn is_https(store: &AuthStore) -> bool {
+    store
+        .public_url
+        .split_once("://")
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
+}
+
+/// This instance's binding cookie name. Over plain HTTP (local development),
+/// [`CONNECT_COOKIE`], kept apart from a sibling instance by its `Path`. Over
+/// HTTPS, `__Host-` + [`CONNECT_COOKIE`] + the mount path, `/` as `.` and any
+/// other byte outside `[A-Za-z0-9_-]` as `%XX` (an injective, token-safe
+/// spelling): a `__Host-` cookie must have `Path=/`, so the instances sharing
+/// an origin (`/mcp`, `/mcp-beta`) are kept apart by name instead.
+pub(crate) fn connect_cookie_name(store: &AuthStore) -> String {
+    if !is_https(store) {
+        return CONNECT_COOKIE.to_string();
+    }
+    let mut name = format!("__Host-{CONNECT_COOKIE}");
+    for b in store.mcp_path.bytes() {
+        match b {
+            b'/' => name.push('.'),
+            b if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' => name.push(b as char),
+            b => name.push_str(&format!("%{b:02X}")),
+        }
+    }
+    name
+}
+
+/// Extract this instance's binding cookie value from a request's `Cookie`
+/// header (only the exact name [`connect_cookie_name`] gives).
+fn connect_cookie(store: &AuthStore, headers: &axum::http::HeaderMap) -> Option<String> {
+    let name = connect_cookie_name(store);
     let raw = headers.get(axum::http::header::COOKIE)?.to_str().ok()?;
     raw.split(';')
         .filter_map(|kv| kv.trim().split_once('='))
-        .find(|(k, _)| *k == CONNECT_COOKIE)
+        .find(|(k, _)| *k == name)
         .map(|(_, v)| v.to_string())
+}
+
+/// The digest a minted code is bound to: of the delegation whose redemption
+/// minted it. A replay of the redeem gets that code again only by presenting
+/// the same delegation, so the `state` and cookie (both known to whoever
+/// started the connect) are not enough to collect a code someone else's
+/// consent produced.
+fn delegation_digest(delegation: &str) -> [u8; 32] {
+    Sha256::digest(delegation.as_bytes()).into()
 }
 
 /// A 302 to the II connect link — the outbound top-level hop from `authorize`. A
@@ -2826,12 +2874,13 @@ async fn reserve_code(
     store: &AuthStore,
     state: &str,
     fresh: String,
+    delegation: [u8; 32],
 ) -> Result<(String, bool), &'static str> {
     if let Some(a) = store.authz.write().await.get_mut(state) {
         return Ok(match &a.code {
-            Some(existing) => (existing.clone(), false),
+            Some((existing, _)) => (existing.clone(), false),
             None => {
-                a.code = Some(fresh.clone());
+                a.code = Some((fresh.clone(), delegation));
                 (fresh, true)
             }
         });
@@ -2851,8 +2900,9 @@ enum RedeemClaim {
     /// Won the claim: this request runs the (only) in-flight redemption attempt.
     /// The claim is held for as long as the returned [`RedemptionClaim`] lives.
     Claimed(RedemptionClaim),
-    /// A previous attempt already finished — return its code again (idempotent).
-    Existing(String),
+    /// A previous attempt already finished — its code (returned again, idempotent)
+    /// and the [`delegation_digest`] it was minted for.
+    Existing(String, [u8; 32]),
     /// Another attempt is mid-flight right now (a double-submit lost the race).
     InProgress,
     /// The connect is past [`CONNECT_TTL`]: no new attempt may start on it.
@@ -2874,8 +2924,8 @@ async fn claim_redemption(store: &AuthStore, state: &str) -> RedeemClaim {
     let Some(a) = authz.get_mut(state) else {
         return RedeemClaim::Vanished;
     };
-    if let Some(code) = &a.code {
-        return RedeemClaim::Existing(code.clone());
+    if let Some((code, minted_for)) = &a.code {
+        return RedeemClaim::Existing(code.clone(), *minted_for);
     }
     if a.redeeming {
         return RedeemClaim::InProgress;
@@ -2973,19 +3023,10 @@ pub async fn connect_redeem(
                 a.redirect_uri.clone(),
                 a.client_state.clone(),
                 a.code_challenge.clone(),
-                a.code.clone(),
             )
         })
     };
-    let Some((
-        expired,
-        cookie,
-        client_id,
-        redirect_uri,
-        client_state,
-        code_challenge,
-        existing_code,
-    )) = snap
+    let Some((expired, cookie, client_id, redirect_uri, client_state, code_challenge)) = snap
     else {
         return redeem_err(REDEEM_UNKNOWN);
     };
@@ -2996,19 +3037,13 @@ pub async fn connect_redeem(
     // `sid` cookie) may redeem. In the confused-deputy path the delegation lands
     // in the honest page in the VICTIM's browser, whose cookie does not match the
     // one `X` was bound to, so this aborts (see the design's security argument).
-    if connect_cookie(&headers).as_deref() != Some(cookie.as_str()) {
+    if connect_cookie(&store, &headers).as_deref() != Some(cookie.as_str()) {
         return redeem_err(REDEEM_OTHER_BROWSER);
     }
     // Issuer for the RFC 9207 `iss` on every redirect below (byte-identical to the
     // AS metadata `issuer`).
     let iss = store.issuer();
-    // Idempotent: if a code was already minted for this connect, return it again.
-    if let Some(code) = existing_code {
-        return Json(
-            json!({ "redirect": build_redirect(&redirect_uri, &code, &client_state, &iss) }),
-        )
-        .into_response();
-    }
+    let delegation = delegation_digest(&body.delegation);
     // Decode the fragment delegation (agent-js DelegationChain JSON, II #4093)
     // before claiming, so a malformed delivery never occupies the single-flight
     // slot. No consent values are parsed: they're not in the fragment (II
@@ -3024,7 +3059,12 @@ pub async fn connect_redeem(
     // dropping it gives the claim back too.
     let claim = match claim_redemption(&store, &body.state).await {
         RedeemClaim::Claimed(claim) => claim,
-        RedeemClaim::Existing(code) => {
+        // Idempotent, but only for the delegation that minted the code: the
+        // `state` and cookie alone are known to whoever started the connect.
+        RedeemClaim::Existing(code, minted_for) => {
+            if minted_for != delegation {
+                return redeem_err(REDEEM_GONE);
+            }
             let redirect = build_redirect(&redirect_uri, &code, &client_state, &iss);
             return Json(json!({ "redirect": redirect })).into_response();
         }
@@ -3054,7 +3094,7 @@ pub async fn connect_redeem(
     // insert into `codes` only after releasing it (consistent lock order with
     // `token_authorization_code`).
     let fresh = format!("mcp-code-{}", Uuid::new_v4());
-    let (code, newly_minted) = match reserve_code(&store, &body.state, fresh).await {
+    let (code, newly_minted) = match reserve_code(&store, &body.state, fresh, delegation).await {
         Ok(reserved) => reserved,
         Err(msg) => return redeem_err(msg),
     };
@@ -4720,14 +4760,59 @@ mod tests {
     #[test]
     fn connect_cookie_extracts_named_value() {
         use axum::http::{header::COOKIE, HeaderMap, HeaderValue};
+        let mut store = test_store();
+        store.public_url = "http://localhost:8000".into();
         let mut h = HeaderMap::new();
-        assert_eq!(super::connect_cookie(&h), None);
+        assert_eq!(super::connect_cookie(&store, &h), None);
         h.insert(COOKIE, HeaderValue::from_static("other=1; mcp_connect=bind-xyz; last=2"));
-        assert_eq!(super::connect_cookie(&h).as_deref(), Some("bind-xyz"));
+        assert_eq!(super::connect_cookie(&store, &h).as_deref(), Some("bind-xyz"));
         // A different cookie name present but not ours -> None.
         let mut h2 = HeaderMap::new();
         h2.insert(COOKIE, HeaderValue::from_static("session=abc"));
-        assert_eq!(super::connect_cookie(&h2), None);
+        assert_eq!(super::connect_cookie(&store, &h2), None);
+    }
+
+    /// Over HTTPS the binding cookie is a `__Host-` cookie, one name per
+    /// instance (a `__Host-` cookie must have `Path=/`), set `Secure` with no
+    /// `Domain`; only that exact name is read, so a plain `mcp_connect` (one a
+    /// sibling subdomain or a plaintext response could plant, listed first by
+    /// a longer `Path`) is ignored. Plain HTTP keeps the plain, path-scoped
+    /// cookie for local development.
+    #[test]
+    fn connect_cookie_is_host_only_over_https() {
+        use axum::http::{header::COOKIE, HeaderMap, HeaderValue};
+        let store = test_store();
+        assert_eq!(super::connect_cookie_name(&store), "__Host-mcp_connect.mcp");
+        let set = super::connect_set_cookie(&store, "bind-1", super::CONNECT_TTL).unwrap();
+        assert_eq!(
+            set.to_str().unwrap(),
+            "__Host-mcp_connect.mcp=bind-1; Path=/; Max-Age=600; HttpOnly; Secure; SameSite=Lax"
+        );
+        let mut beta = store.clone();
+        beta.mcp_path = "/mcp-beta".into();
+        assert_eq!(super::connect_cookie_name(&beta), "__Host-mcp_connect.mcp-beta");
+        beta.mcp_path = "/a.b".into();
+        assert_eq!(super::connect_cookie_name(&beta), "__Host-mcp_connect.a%2Eb");
+
+        let mut h = HeaderMap::new();
+        h.insert(COOKIE, HeaderValue::from_static("mcp_connect=bind-planted"));
+        assert_eq!(super::connect_cookie(&store, &h), None, "an unprefixed cookie is ignored");
+        h.insert(
+            COOKIE,
+            HeaderValue::from_static(
+                "mcp_connect=bind-planted; __Host-mcp_connect.mcp-beta=bind-beta; \
+                 __Host-mcp_connect.mcp=bind-1",
+            ),
+        );
+        assert_eq!(super::connect_cookie(&store, &h).as_deref(), Some("bind-1"));
+
+        let mut http = store.clone();
+        http.public_url = "http://localhost:8000".into();
+        let set = super::connect_set_cookie(&http, "bind-2", super::CONNECT_TTL).unwrap();
+        assert_eq!(
+            set.to_str().unwrap(),
+            "mcp_connect=bind-2; Path=/mcp/oauth; Max-Age=600; HttpOnly; SameSite=Lax"
+        );
     }
 
     /// Guide: "never issue a token that outlives the grant." The token TTL is
@@ -5436,9 +5521,9 @@ mod tests {
         seed_pending(&store, "sess-in-time", "bind").await;
         seed_pending(&store, "sess-slow", "bind").await;
 
-        let minted = super::reserve_code(&store, "sess-in-time", "code-1".into()).await;
+        let minted = super::reserve_code(&store, "sess-in-time", "code-1".into(), [0; 32]).await;
         assert_eq!(minted, Ok(("code-1".to_owned(), true)));
-        let again = super::reserve_code(&store, "sess-in-time", "code-2".into()).await;
+        let again = super::reserve_code(&store, "sess-in-time", "code-2".into(), [0; 32]).await;
         assert_eq!(again, Ok(("code-1".to_owned(), false)), "the first code, idempotently");
 
         // A slow attempt: claimed in time, its registration granted, done past the TTL.
@@ -5447,7 +5532,7 @@ mod tests {
         store.identities.set_grant_expiration("sess-slow", u64::MAX).await;
         tokio::time::advance(super::CONNECT_TTL).await;
 
-        let slow = super::reserve_code(&store, "sess-slow", "code-3".into()).await;
+        let slow = super::reserve_code(&store, "sess-slow", "code-3".into(), [0; 32]).await;
         assert_eq!(slow, Ok(("code-3".to_owned(), true)));
         assert_eq!(
             store.identities.grant_expiration_ns("sess-slow").await,
@@ -5470,7 +5555,7 @@ mod tests {
         store.identities.set_grant_expiration("sess-gone", u64::MAX).await;
         store.authz.write().await.remove("sess-gone");
 
-        let refused = super::reserve_code(&store, "sess-gone", "code-1".into()).await;
+        let refused = super::reserve_code(&store, "sess-gone", "code-1".into(), [0; 32]).await;
 
         assert_eq!(
             refused,
@@ -5745,7 +5830,7 @@ mod tests {
         );
         let cookie = h.get(axum::http::header::SET_COOKIE).unwrap().to_str().unwrap();
         assert!(
-            cookie.contains(&format!("{}=", super::CONNECT_COOKIE)),
+            cookie.starts_with(&format!("{}=", super::connect_cookie_name(&store))),
             "the binding cookie must be set: {cookie}"
         );
     }
@@ -6470,9 +6555,13 @@ mod tests {
         assert!(matches!(retry, super::RedeemClaim::Claimed(_)));
 
         // Once the code is minted, later claims return it rather than redeeming.
-        store.authz.write().await.get_mut("sess-r").unwrap().code = Some("mcp-code-x".into());
+        store.authz.write().await.get_mut("sess-r").unwrap().code =
+            Some(("mcp-code-x".into(), [7; 32]));
         match super::claim_redemption(&store, "sess-r").await {
-            super::RedeemClaim::Existing(code) => assert_eq!(code, "mcp-code-x"),
+            super::RedeemClaim::Existing(code, minted_for) => {
+                assert_eq!(code, "mcp-code-x");
+                assert_eq!(minted_for, [7; 32]);
+            }
             _ => panic!("an existing code must be returned idempotently"),
         }
 
@@ -6481,6 +6570,55 @@ mod tests {
             super::claim_redemption(&store, "nope").await,
             super::RedeemClaim::Vanished
         ));
+    }
+
+    // A minted code goes again only to a replay of the delegation that minted
+    // it, from the browser holding the `__Host-` cookie: the `state` and cookie
+    // value alone (both known to whoever started the connect) collect nothing,
+    // and a planted unprefixed cookie is not the initiator's.
+    #[tokio::test]
+    async fn a_replayed_redeem_needs_the_minting_delegation() {
+        use axum::http::{header::COOKIE, HeaderMap, HeaderValue};
+        const CHAIN: &str = r#"{"delegations":[{"delegation":{"pubkey":"0102","expiration":"ffff"},"signature":"03"}],"publicKey":"010203"}"#;
+        const OTHER: &str = r#"{"delegations":[{"delegation":{"pubkey":"0102","expiration":"ffff"},"signature":"04"}],"publicKey":"010203"}"#;
+        async fn redeem(
+            store: &super::AuthStore,
+            cookie: &'static str,
+            delegation: &str,
+        ) -> (axum::http::StatusCode, serde_json::Value) {
+            let mut headers = HeaderMap::new();
+            headers.insert(COOKIE, HeaderValue::from_static(cookie));
+            let resp = super::connect_redeem(
+                axum::extract::State(store.clone()),
+                headers,
+                axum::Json(super::RedeemBody {
+                    state: "sess-m".into(),
+                    delegation: delegation.into(),
+                }),
+            )
+            .await;
+            let status = resp.status();
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            (status, serde_json::from_slice(&body).unwrap())
+        }
+        let store = test_store();
+        seed_pending(&store, "sess-m", "bind-m").await;
+        store.authz.write().await.get_mut("sess-m").unwrap().code =
+            Some(("mcp-code-m".into(), super::delegation_digest(CHAIN)));
+
+        let genuine = "__Host-mcp_connect.mcp=bind-m";
+        let (status, json) = redeem(&store, genuine, CHAIN).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert!(json["redirect"].as_str().unwrap().contains("code=mcp-code-m"), "{json}");
+
+        for delegation in ["", OTHER] {
+            let (status, json) = redeem(&store, genuine, delegation).await;
+            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{json}");
+            assert!(json.get("redirect").is_none(), "{json}");
+        }
+        let (status, json) = redeem(&store, "mcp_connect=bind-m", CHAIN).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(json["error"], super::REDEEM_OTHER_BROWSER);
     }
 
     // A redemption cut off mid-flight gives its claim back. hyper drops a

@@ -166,7 +166,7 @@ crate, with Python's standard library and the `cryptography` package (`test_vect
 | record key | `ns ‖ SHA-256("imcp2/rk/v1\0" ‖ ns ‖ sid_uuid)[..16]` (`record_key`) | 32-byte canister key. **Unkeyed,** so a key rotation does not move records. The sid is random, so the key reveals nothing about it. |
 | `x_seed` | `HKDF(connect_secret, info = "imcp2/connect/x/v1")` | The registration identity X shown to II. |
 | `s_seed` | `HKDF(connect_secret, info = "imcp2/connect/s/v1")` | The session key S. **Deterministic per connect:** a redeem retried on another node binds the same S at II, which is idempotent. |
-| `put_op` | `SHA-256("imcp2/put/v1" ‖ connect_secret)[..16]` | `op_id` of `put_session`. A replayed redeem gets the first record back. |
+| `put_op_for` | `SHA-256("imcp2/put/v2" ‖ connect_secret ‖ SHA-256(delegation))[..16]` | `op_id` of `put_session`. A redeem replaying the same delegation gets the first record back; any other delegation goes to II and then to a put the canister refuses. |
 | `code_proof` | `HKDF(S, info = "imcp2/code-proof/v1")[..16]` | Carried in the code and presented to `consume_code`. Derived from S, so the key alone cannot forge it. |
 | `code_lock` | `SHA-256(code_proof)[..16]` | Stored at `put_session`, so the canister checks a proof it never saw. |
 | `at_bind` | `HKDF(S, info = "imcp2/at-bind/v1")[..16]` | Carried in every access token. A token is honoured only if it matches the record's S. |
