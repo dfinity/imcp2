@@ -1582,10 +1582,12 @@ label (`no_sealing_kid`, `identity_refused`, `kid_drift`, `capacity_exceeded`, `
    `Invalid` → "different browser"; `Unavailable` → 503 "Sign-in is briefly unavailable. Wait a
    moment, then restart from your client." Then its age: `CONNECT_TTL` (600 s) ± `CLOCK_SKEW`,
    else "expired".
-2. A redeem this node already completed for the connect returns the same redirect. The delegation
-   is parsed before the claim, so a malformed one never holds it.
+2. A redeem this node already completed for the connect returns the same redirect, to the
+   delegation that minted it only (compared by digest); any other gets 400 "no longer available".
+   The delegation is parsed before the claim, so a malformed one never holds it.
 3. The claim on this node (`SharedHandle::claim`, at most `MAX_PENDING_CONNECTS` entries of 10
-   min): `Minted` → the same redirect; `InProgress` → "already being processed". A drop guard
+   min): `Minted` → the same redirect, for the minting delegation only (step 2);
+   `InProgress` → "already being processed". A drop guard
    releases it on every exit that does not mint, a cancelled request included.
 4. `Registrar::verify(x_seed, reg_user_key, chain)` checks the chain locally. **No canister or II
    call is spent on a chain whose root Internet Identity did not sign.** That check is a filter,
