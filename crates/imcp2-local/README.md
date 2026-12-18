@@ -219,6 +219,17 @@ key (`icp identity new`), a link to another account, or a link at the other
 origin is a different principal, which shares neither. The session must have
 been granted "Actions & questions" at sign-in.
 
+Deploying a canister does not make it reachable by this server's other
+tools. `get_canister_candid`, `canister_query`, `canister_update_call` and the
+rest reach only canisters an app declares in a `/.well-known/ic-architecture`
+manifest, so you cannot read or call a canister this way unless the project,
+or another site of yours, publishes one. That holds even though you deployed it and control it. The
+`skill://deploy-with-mcp` guide covers this before the bundle is built. The
+manifest is generated in a frontend's `build` commands, because a bundle
+cannot carry the static-site `presync` hook. A first deploy takes two passes.
+A backend-only project gets a small static-site canister to serve the
+manifest.
+
 One deploy runs at a time: a call for another deploy while one is running is
 refused rather than queued, since the mapping it carries would be stale by
 the time it ran. The bundle is extracted into a working directory under your local
