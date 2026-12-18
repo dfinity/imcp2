@@ -608,9 +608,9 @@ A deploy does not make the canisters reachable by the canister tools on the
 same server: those reach only canisters an app declares at
 `/.well-known/ic-architecture` ([Reaching a canister is gated on the
 discoverability manifest](#reaching-a-canister-is-gated-on-the-discoverability-manifest)),
-so a bundle that publishes no manifest deploys, and its canisters cannot be
-read or called here afterwards, even by the principal that deployed and
-controls them. The tool's description says so, and `skill://deploy-with-mcp`
+so a bundle that publishes no manifest deploys, and unless another app's
+manifest lists them its canisters cannot be read or called here afterwards,
+even by the principal that deployed and controls them. The tool's description says so, and `skill://deploy-with-mcp`
 has the agent add the manifest before bundling when the app should be
 reachable: generated in the frontend's `build` commands from the ids file (a
 static-site `presync` hook is a script sync step, which a bundle cannot

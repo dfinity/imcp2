@@ -222,8 +222,8 @@ been granted "Actions & questions" at sign-in.
 Deploying a canister does not make it reachable by this server's other
 tools. `get_canister_candid`, `canister_query`, `canister_update_call` and the
 rest reach only canisters an app declares in a `/.well-known/ic-architecture`
-manifest, so you cannot read or call a canister this way unless the project
-publishes one. That holds even though you deployed it and control it. The
+manifest, so you cannot read or call a canister this way unless the project,
+or another site of yours, publishes one. That holds even though you deployed it and control it. The
 `skill://deploy-with-mcp` guide covers this before the bundle is built. The
 manifest is generated in a frontend's `build` commands, because a bundle
 cannot carry the static-site `presync` hook. A first deploy takes two passes.
