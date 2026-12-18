@@ -1,6 +1,6 @@
 ---
 name: deploy-with-mcp
-description: "Deploy an icp project to the Internet Computer through this MCP server's icp_deploy tool instead of running icp deploy yourself. Covers the three steps an agent performs: bundle the project with icp project bundle, call icp_deploy with the bundle and the environment's canister ids file (calling it again with the same arguments while it answers in_progress, or after a call that timed out), and write the canister ids the tool returns back to that file. Covers deploying to the public Internet Computer and to a Cloud Engine, which is the same tool with the engine's subnet passed as subnet. Use when the user asks you to deploy, ship, publish, upgrade or redeploy an icp project, asks what icp_deploy needs, or asks how to deploy to their Cloud Engine. Do NOT use for projects targeting a local network (run icp deploy there) or for building the project (see the icp-cli skill)."
+description: "Deploy an icp project to the Internet Computer through this MCP server's icp_deploy tool instead of running icp deploy yourself. Covers the three steps an agent performs: bundle the project with icp project bundle, call icp_deploy with the bundle and the environment's canister ids file (calling it again with the same arguments while it answers in_progress, or after a call that timed out), and write the canister ids the tool returns back to that file. Covers what a project needs before bundling so that its deployed canisters can be read and called through this server afterwards: a /.well-known/ic-architecture manifest generated at build time, and a small site canister to serve it for a backend-only project. Covers deploying to the public Internet Computer and to a Cloud Engine, which is the same tool with the engine's subnet passed as subnet. Use when the user asks you to deploy, ship, publish, upgrade or redeploy an icp project, asks what icp_deploy needs, or asks how to deploy to their Cloud Engine. Do NOT use for projects targeting a local network (run icp deploy there) or for building the project (see the icp-cli skill)."
 license: Apache-2.0
 metadata:
   title: Deploy with this MCP server
@@ -42,6 +42,12 @@ A deploy is three steps, in order:
 Skipping step 3 is the mistake that costs the most: the next deploy would
 not know the canisters already exist and would create a second set.
 
+Deploying does not by itself make the canisters reachable through this
+server. Its canister tools reach only canisters an app declares in a
+`/.well-known/ic-architecture` manifest, so a project that should be read or
+called through this server afterwards publishes one. See "Before you bundle:
+make the app reachable here" below.
+
 ## Prerequisites
 
 - The icp CLI (0.3.0 or later) on the machine that builds the project.
@@ -70,6 +76,139 @@ not know the canisters already exist and would create a second set.
   network — the default `local`, a testnet — is refused. Deploy those with
   `icp deploy` in the project directory instead.
 
+## Before you bundle: make the app reachable here
+
+`icp_deploy` deploys any project. But this server's tools that reach a
+canister (`get_canister_candid`, `get_canister_api_doc`,
+`get_canister_oql_schema`, `canister_query`, `canister_update_call`) work
+only on canisters that an app declares in its
+`/.well-known/ic-architecture` manifest. That manifest is how an app's
+operators agree to have agents read and call its canisters. **A project
+deployed without that manifest deploys fine, but neither you nor the user
+can read or call its canisters through this server afterwards.** Every call
+is refused because no app declares the canister. Holding the canister ids,
+or controlling the canisters, does not change that.
+
+So before bundling, find out whether the user, or you on their behalf, will
+want to read or call the deployed canisters through this server. That
+covers checking it works, reading its state, or operating it. If so, the
+project should follow `skill://service-discoverability`:
+
+- **Composition (required):** serve `/.well-known/ic-architecture` from the
+  app's frontend, listing every canister with its **real** id on the network
+  you deploy to. Never commit hard-coded ids.
+- **Interface:** keep `candid:service` metadata in each backend wasm. The
+  Motoko and Rust recipes embed it by default. Without it no update call
+  is made, because this server reads the interface before encoding one.
+- **Behavior (recommended):** a `getApiDoc` (or `get_api_doc`) query that
+  returns a markdown guide to the canister, which `get_canister_api_doc`
+  reads.
+
+If the project already publishes a manifest, check that it is generated in
+a way that survives bundling (next section). If the user only wants the app
+deployed and will never use it through this server, skip all of this. In
+that case, tell them after the deploy that the canisters are not reachable
+here (see "Read the answer").
+
+Adding the manifest changes the user's project, and for a backend-only
+project it adds a canister. Say what you will add before you add it.
+
+### Generate the manifest at build time, not in `presync`
+
+`skill://service-discoverability` writes the manifest in the
+`@dfinity/static-site` recipe's `presync` hook. **That project cannot be
+bundled.** The recipe turns `presync` into a `script` sync step, and
+`icp project bundle` refuses any canister with a script sync step (see Step
+1). Use the recipe's `build` commands instead. They run on your machine when
+`icp project bundle` builds, with `ICP_CLI_ENVIRONMENT` set and the
+canister's directory as the working directory. They read the ids from the
+environment's ids file, the one Step 3 writes:
+
+```yaml
+# frontend/canister.yaml
+name: frontend
+recipe:
+  type: "@dfinity/static-site@<version>"   # a release whose sync plugin the server runs
+  configuration:
+    build:
+      - npm ci
+      - npm run build
+      - sh ic-architecture/generate.sh
+    dir: dist
+```
+
+```sh
+# frontend/ic-architecture/generate.sh: run from frontend/, the canister's directory
+set -eu
+ids="../.icp/data/mappings/${ICP_CLI_ENVIRONMENT}.ids.json"
+mkdir -p dist/.well-known
+if [ ! -f "$ids" ]; then
+  echo "no $ids yet (first deploy): no ic-architecture manifest in this bundle" >&2
+  exit 0
+fi
+jq '{version: "1.0.0", canisters: ([
+  {id: .frontend, name: "frontend", role: "the frontend"},
+  {id: .backend, name: "backend", role: "the backend",
+   description: "call getApiDoc() first"}
+] | map(select(.id != null)))}' "$ids" > dist/.well-known/ic-architecture
+```
+
+Adjust the canister names to the project's, and the `../` to where the
+canister's directory sits relative to the project root. Any script that
+writes the same JSON works; `jq` is not required. Add the `_headers` rule
+from `skill://service-discoverability` so the manifest is served as
+`application/json`. The `.well-known/` directory in `dir` is uploaded by the
+static-site sync plugin like any other asset.
+
+The ids exist only after the canisters do, so **a first deploy takes two
+passes**:
+
+1. Bundle and deploy as usual. The bundle carries no manifest yet, because
+   the ids file does not exist. Do Step 3.
+2. Bundle again (the build now reads the ids file Step 3 wrote) and deploy
+   again with the updated mapping. Nothing is created this time: the
+   canisters are upgraded and the frontend's assets, manifest included, are
+   synced.
+
+Every later deploy has the ids file from the start and needs one pass. A
+deploy that adds a canister needs the second pass again, to list it.
+
+### A backend-only project
+
+The manifest is served by a frontend, and a project with only backend
+canisters has none. Add one: a small `@dfinity/static-site` canister (for
+example `www`) whose `dir` holds just `.well-known/ic-architecture`, a
+`_headers` file and, optionally, an `index.html` that says what the app is.
+Generate the manifest in its `build` commands as above. List the backend
+canisters in it, and the site canister too if you like. This is one more
+canister to create, at the usual cost on the public Internet Computer and
+free on a Cloud Engine, so include it when you tell the user what the
+deploy will create. There is no other route: this server reads the
+manifest only from a website origin, never from a canister's metadata or
+from the deploy.
+
+### Reaching the canisters after the deploy
+
+The app is the site canister's URL, for example `https://<frontend-id>.icp0.io`.
+Call `open_app` with it. Its answer gives the `app_url` and
+`derivation_origin` to pass to the canister tools, and marks the canisters
+the manifest declares as `[declared]`. If none are marked, the manifest is
+missing or wrong. Fetch `/.well-known/ic-architecture` from that URL and
+check that it is JSON listing the ids in the mapping, not the SPA's HTML.
+
+Calls through this server act as one of two principals. One is the
+anonymous principal. The other is the user's principal at **the app's**
+derivation origin, which is not the principal that deployed the app.
+`icp_deploy` signs as the user at `https://cli.id.ai`, or at the Open Cloud
+console for a Cloud Engine, and that principal is the canisters' controller.
+The canister tools cannot sign as it. A `derivation_origin` of
+`https://cli.id.ai` names an origin that declares no canisters, and paired
+with the app's `app_url` it is refused as another app's identity. So a
+method that only a controller may call cannot be called through this
+server. If the user should operate the app here, the canister must
+authorize their app principal, for example on an admin list. Get that
+principal with `get_app_principal` at the app's derivation origin.
+
 ## Step 1: Bundle the project
 
 From the project root (the directory holding `icp.yaml`):
@@ -88,7 +227,9 @@ Rules that matter here:
 - Use an absolute output path outside any directory a canister syncs (a
   frontend's `dist/`, for example), or the archive would include itself.
 - Only `plugin` sync steps can be replayed from a bundle. A canister with a
-  `script` sync step cannot be bundled; the CLI says so.
+  `script` sync step cannot be bundled; the CLI says so. The static-site
+  recipe's `presync` is one, so generate a discoverability manifest in
+  `build` instead (see "Before you bundle" above).
 - A server that deploys for others runs only the sync plugins it knows: the
   released plugins that upload a frontend's assets, each known by the hash
   of its module. A bundle whose canister is synced by any other plugin — a
@@ -263,6 +404,20 @@ A deploy that fails, or is interrupted (the server restarted, or the deploy
 passed the time the server gives one), still returns every canister it
 created before that, in both `canister_ids` and `created`. Do step 3 on that
 answer too, then deploy again.
+
+When you report a `deployed` result, also say whether the user can reach
+the canisters through this server:
+
+- If the bundle published **no** `/.well-known/ic-architecture` manifest,
+  tell the user plainly. The canisters are deployed, but this connector
+  cannot read or call them, not even as their controller, until an app
+  declares them. Name the fix: the manifest from "Before you bundle", then
+  another deploy.
+- If this was the first pass of a two-pass first deploy, say that the
+  second pass is still to come and why. Then do it.
+- If the manifest was published, call `open_app` on the app's URL and check
+  that the canisters are marked `[declared]` before you say they are
+  reachable.
 
 ### Deploy again after a failure
 
@@ -703,3 +858,11 @@ deploy itself does.
     not come within a few minutes, tell the user. Do not upload again and
     deploy from the mapping you have to get past it: that is the second set
     of canisters the refusal is there to prevent.
+14. **Deploying an app nothing declares, then trying to call it.** The
+    deploy succeeds, and every canister tool then refuses the canisters
+    because no app declares them at `/.well-known/ic-architecture`. Retrying
+    with another `derivation_origin` (`https://cli.id.ai`, the deploy's own)
+    does not help. Before bundling, decide whether the app should be reachable
+    here and add the manifest if so. For a backend-only project, that means
+    a small site canister to serve it. See "Before you bundle: make the app
+    reachable here".

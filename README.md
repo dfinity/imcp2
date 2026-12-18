@@ -604,6 +604,19 @@ or the other or it is refused, so one app's canisters never straddle the two;
 `crates/imcp2-local/README.md` says what that means for sharing canisters and
 cycles with the CLI.
 
+A deploy does not make the canisters reachable by the canister tools on the
+same server: those reach only canisters an app declares at
+`/.well-known/ic-architecture` ([Reaching a canister is gated on the
+discoverability manifest](#reaching-a-canister-is-gated-on-the-discoverability-manifest)),
+so a bundle that publishes no manifest deploys, and its canisters cannot be
+read or called here afterwards, even by the principal that deployed and
+controls them. The tool's description says so, and `skill://deploy-with-mcp`
+has the agent add the manifest before bundling when the app should be
+reachable: generated in the frontend's `build` commands from the ids file (a
+static-site `presync` hook is a script sync step, which a bundle cannot
+carry), over two deploys the first time, and served by a small static-site
+canister in a backend-only project.
+
 What the hosted composition adds to the local one:
 
 - **The bundle arrives by upload.** The agent's machine cannot hand this server

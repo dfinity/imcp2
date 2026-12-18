@@ -1195,7 +1195,7 @@ impl IcDeployTools {
     }
 
     #[tool(
-        description = "Deploy an ICP app to the Internet Computer. The steps: (1) bundle the project in the user's environment with `icp project bundle --output <file>.tar.gz`; (2) upload that bundle via icp_deploy_upload; (3) call this tool, and while it answers `in_progress` call it again with EXACTLY the same arguments; (4) save the `canister_ids` the final answer returns, unchanged, into `.icp/data/mappings/<environment>.ids.json` file of the project. Skipping step 4 makes the next deploy create a new set of canisters instead of upgrading these. The deploy runs on the server, not inside the call: each call answers within about half a minute, with the final result if the deploy has ended and otherwise with status `in_progress` and what has been created so far. A deploy is identified by its arguments: the same call made again follows the same deploy or returns its result again, for as long as the server knows of that deploy (a day), and begins no second one. A call that timed out, was cancelled, lost its connection or errored without an answer did not stop the deploy and says nothing of how it went: make the same call again before anything else, and do not upload again or start over. This is not a guarantee against every failure: a server that crashed while it deployed may no longer answer for that deploy, and the same call may then run it again. Keep the `canister_ids` of every answer, `in_progress` ones included: if a later answer to the same call lists fewer of them, or a smaller `elapsed_secs`, the first run created canisters this answer does not list, so tell the user before deploying again. The final statuses are `deployed`, `failed`, `interrupted` and `nothing_to_deploy`, each with the resulting canister-id mapping and a log of each phase; on failure or interruption the mapping still holds every canister that was created, so write it back then too. To deploy again after a failure, fix its cause and call again: the updated `canister_ids` make it a new deploy, and if no argument changes pass `attempt` one higher (5 at the most). An upload stays usable for five minutes after a deploy that did not succeed, for 5 deploys in all, so deploying again needs no new upload; a deploy that succeeds uses it up. This tool deploys either to a Cloud Engine or to the Internet Computer mainnet. To deploy to a Cloud Engine, pass the engine's subnet id as `subnet`. To deploy to the mainnet, either omit `subnet` (with an empty mapping the protocol picks an application subnet; with a mapping, new canisters join the subnet of the mapped canister whose name sorts first, which is why omitting it does not move an app off an engine it is wholly on) or specify an ID of the subnet the user wants. If a mainnet deploy fails with NOT ENOUGH CYCLES, the error says what the funds needed are estimated at ($4 per canister still to be created, $5 at the least) and gives a CyclePay link, for the principal to fund and for that amount — above $100 the link preselects $100, the most CyclePay takes by card without a sign-in, and the error says so — where the user can buy cycles by card: relay both to the user as given and do not deploy again until they say they have paid. On a deploy that reached a Cloud Engine's operator that error should not appear, because the engine funds the canisters rather than the user: seeing it on a deploy meant for one almost always means `subnet` was missing or wrong and the deploy is about to create billed canisters on a public subnet, so check `subnet` before relaying the link. The resource `skill://deploy-with-mcp` has the full guide.",
+        description = "Deploy an ICP app to the Internet Computer. The steps: (1) bundle the project in the user's environment with `icp project bundle --output <file>.tar.gz`; (2) upload that bundle via icp_deploy_upload; (3) call this tool, and while it answers `in_progress` call it again with EXACTLY the same arguments; (4) save the `canister_ids` the final answer returns, unchanged, into `.icp/data/mappings/<environment>.ids.json` file of the project. Skipping step 4 makes the next deploy create a new set of canisters instead of upgrading these. The deploy runs on the server, not inside the call: each call answers within about half a minute, with the final result if the deploy has ended and otherwise with status `in_progress` and what has been created so far. A deploy is identified by its arguments: the same call made again follows the same deploy or returns its result again, for as long as the server knows of that deploy (a day), and begins no second one. A call that timed out, was cancelled, lost its connection or errored without an answer did not stop the deploy and says nothing of how it went: make the same call again before anything else, and do not upload again or start over. This is not a guarantee against every failure: a server that crashed while it deployed may no longer answer for that deploy, and the same call may then run it again. Keep the `canister_ids` of every answer, `in_progress` ones included: if a later answer to the same call lists fewer of them, or a smaller `elapsed_secs`, the first run created canisters this answer does not list, so tell the user before deploying again. The final statuses are `deployed`, `failed`, `interrupted` and `nothing_to_deploy`, each with the resulting canister-id mapping and a log of each phase; on failure or interruption the mapping still holds every canister that was created, so write it back then too. To deploy again after a failure, fix its cause and call again: the updated `canister_ids` make it a new deploy, and if no argument changes pass `attempt` one higher (5 at the most). An upload stays usable for five minutes after a deploy that did not succeed, for 5 deploys in all, so deploying again needs no new upload; a deploy that succeeds uses it up. This tool deploys either to a Cloud Engine or to the Internet Computer mainnet. To deploy to a Cloud Engine, pass the engine's subnet id as `subnet`. To deploy to the mainnet, either omit `subnet` (with an empty mapping the protocol picks an application subnet; with a mapping, new canisters join the subnet of the mapped canister whose name sorts first, which is why omitting it does not move an app off an engine it is wholly on) or specify an ID of the subnet the user wants. If a mainnet deploy fails with NOT ENOUGH CYCLES, the error says what the funds needed are estimated at ($4 per canister still to be created, $5 at the least) and gives a CyclePay link, for the principal to fund and for that amount — above $100 the link preselects $100, the most CyclePay takes by card without a sign-in, and the error says so — where the user can buy cycles by card: relay both to the user as given and do not deploy again until they say they have paid. On a deploy that reached a Cloud Engine's operator that error should not appear, because the engine funds the canisters rather than the user: seeing it on a deploy meant for one almost always means `subnet` was missing or wrong and the deploy is about to create billed canisters on a public subnet, so check `subnet` before relaying the link. This server's canister tools reach only canisters an app declares at `/.well-known/ic-architecture`: a bundle that publishes no such manifest deploys, but its canisters cannot be read or called here afterwards, so if they should be, follow `skill://service-discoverability` before bundling. The resource `skill://deploy-with-mcp` has the full guide, including how to generate that manifest in a bundle and for a backend-only project.",
         annotations(title = "Deploy a project bundle", read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = true),
         output_schema = schema_for_output::<DeployBundleOutput>(),
     )]
@@ -2377,6 +2377,40 @@ mod tests {
                 && step("## Step 2: Request") < step("## Step 3: Update"),
             "steps out of order"
         );
+        // A deploy does not make its canisters reachable by this server's
+        // canister tools: only an app's /.well-known/ic-architecture does.
+        // The guide says so BEFORE the bundle is built, where an agent can
+        // still act on it, and covers the two cases the service-
+        // discoverability skill does not: a bundle cannot carry the
+        // `presync` hook that skill writes the manifest in (it is a script
+        // sync step), and a backend-only project has no frontend to serve it.
+        assert!(
+            step("## Before you bundle: make the app reachable here") < step("## Step 1: Bundle"),
+            "the discoverability step comes before bundling"
+        );
+        // Matched with the line breaks folded, so rewrapping is no change.
+        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let folded = flat(body);
+        for needle in [
+            "/.well-known/ic-architecture",
+            "skill://service-discoverability",
+            "candid:service",
+            "getApiDoc",
+            "neither you nor the user can read or call its canisters",
+            "### Generate the manifest at build time, not in `presync`",
+            "**a first deploy takes two passes**",
+            "### A backend-only project",
+            "`[declared]`",
+            // The deploy principal is the controller, and no canister tool
+            // signs as it: the thing an agent that just deployed expects.
+            "The canister tools cannot sign as it.",
+        ] {
+            assert!(folded.contains(needle), "the skill must say `{needle}`");
+        }
+        // And the answer step has the agent tell the user when the bundle
+        // published no manifest, rather than leave them to find out.
+        let read = &body[step("### Read the answer")..step("### Deploy again after a failure")];
+        assert!(flat(read).contains("this connector cannot read or call them"), "{read}");
 
         assert_eq!(skill_document("deploy-with-mcp"), Some(md));
         assert_eq!(skill_document(" Deploy-With-MCP "), Some(md));
@@ -2409,6 +2443,25 @@ mod tests {
         for field in ["status", "canister_ids", "created", "log"] {
             assert!(output["properties"][field].is_object(), "missing {field}: {output}");
         }
+    }
+
+    // An agent that deploys through this tool expects to call what it
+    // deployed, and the canister tools refuse every canister no app declares
+    // at /.well-known/ic-architecture. The description says so in one
+    // sentence and sends the agent to the two skills, both of which this
+    // server serves; the how belongs in the skill, not here.
+    #[test]
+    fn the_deploy_tool_says_deployed_canisters_need_a_declaring_manifest() {
+        let tools = IcDeployTools::tool_router().list_all();
+        let tool = tools.iter().find(|t| &*t.name == DEPLOY_TOOL).expect("deploy");
+        let said = tool.description.as_deref().expect("described");
+        assert!(said.contains("only canisters an app declares at `/.well-known/ic-architecture`"));
+        assert!(said.contains("cannot be read or called here afterwards"), "{said}");
+        for skill in ["service-discoverability", DEPLOY_SKILL_NAME] {
+            assert!(said.contains(&format!("`skill://{skill}`")), "{said}");
+        }
+        assert!(crate::skills::bundled_skill("service-discoverability").is_some());
+        assert!(skill_document(DEPLOY_SKILL_NAME).is_some());
     }
 
     // Deploying to a Cloud Engine differs from deploying to the public IC in
