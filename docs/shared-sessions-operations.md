@@ -265,6 +265,12 @@ records it, and a snapshot load can be followed by a replay ([8.10](#810-disaste
   refused ones included, and adds one comment per attempt to its target's issue. The first entry
   for a target creates the issue and its labels: pin it by hand. Keep the issues open, and do not
   edit or delete their comments (GitHub marks an edited comment, and the replay below flags it).
+  - **Only the workflows' bot writes entries.** A comment counts as an entry only if
+    `github-actions[bot]` posted it (the journal job, or the backfill below) and its JSON matches
+    its first-line marker. Anyone else's comment, marker or not, is ignored and named, so that a
+    commenter can neither hide an attempt nor forge one. (Anyone who can write to the repository
+    could still post as the bot from a workflow of their own: the journal is as trustworthy as
+    write access, like the run history.)
   - **An admin entry holds** when the apply job started (UTC), the method, the whole argument,
     every *Outcome* row and the last one, the canister's reply, whether the attempt reached its
     *Admin call* step, the requester and approvers, the canister and the release.
@@ -279,17 +285,20 @@ records it, and a snapshot load can be followed by a replay ([8.10](#810-disaste
     short**; take the whole one from the hand notes, or the run's log if it still has one.
   - **Gaps.** An attempt whose journal job never ran (its runner lost, say) has no entry.
     `session-canister-journal-check.yml` lists such attempts every week and fails if one of them
-    reached its apply job. Backfill them while their logs last:
+    reached its apply job. Backfill them while their logs last, through that workflow, so that the
+    bot posts them:
 
     ```sh
     python3 scripts/session-canister-journal.py report              # attempts with no entry
     python3 scripts/session-canister-journal.py --dry-run backfill  # what backfill would post
-    python3 scripts/session-canister-journal.py backfill
+    gh workflow run session-canister-journal-check.yml --ref main -f backfill=true
     ```
 
     A run that GitHub cancelled before any job ran (a newer dispatch evicted it, below) has no
     entry either; `report` lists it apart, as one that changed nothing.
 - If you ever call an `admin_*` method by hand, record it in the incident notes as a journal entry.
+- **An argument is at most 16384 characters,** JSON-escaped: the journal holds it whole, twice,
+  in one comment, which GitHub caps. The release job refuses a longer one before anything runs.
 - **The argument is checked before the call** against the method's parameter types in the
   installed module's own interface (its `candid:service` metadata, which the release's `.did` must
   equal; `scripts/check-admin-argument.py`). A field or tag they do not declare, at any depth and
@@ -1508,12 +1517,17 @@ Steps:
    - `<T_SNAP>` is ISO 8601 with a zone (`2026-12-01T12:00:00Z`), or Unix seconds or
      nanoseconds.
    - It also lists this target's attempts since `T_snap` that have **no entry**, and then exits
-     with 1: backfill them first (2.3). It names the revocation purges before `T_snap` that may
-     still have been running then (below), and flags an argument that may be cut short, a comment
-     edited after it was posted, and one not posted by the journal job.
+     with 1: backfill them first (2.3). So it does for the purges before `T_snap` with no entry
+     since the last one that answered `Ok`, and for runs of this target still in progress. It
+     names the purges before `T_snap` that may still have been running then (below), and flags an
+     argument that may be cut short and a comment edited after it was posted. It ignores, and
+     names, comments not posted by the workflows' bot (2.3).
    - Check its marks against the rules below before you act on them: it reads the *Outcome* rows
-     and the steps reached, and tells a revocation purge or an allow-list change by its argument's
-     text.
+     and the steps reached, and tells a revocation purge or an allow-list change by the fields of
+     its argument, parsed as `check-admin-argument.py` parses it (quoted and hashed labels
+     included; `authorized = null` sets no list). An argument it cannot read whole or parse is
+     marked **uncertain**, listed under every step it might belong to, and kept among the purges
+     that may have been running at `T_snap`: read it by hand.
    - Where an entry is missing and its run's logs remain, the run itself is the record: every
      such run's `updated_at` is after `T_snap`, so check the attempts of those runs (2.3).
    - **Replay** every run whose last *Outcome* row is `Ok`.

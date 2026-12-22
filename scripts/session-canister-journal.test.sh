@@ -227,8 +227,54 @@ run(111, "staging", "deploy", created="2026-11-30T09:00:00Z",
 run(112, "prod", "admin", method="admin_update_config", title_arg="(record {})", created="2026-12-03T09:00:00Z",
     status="in_progress", attempts=[dict(started="2026-12-03T09:01:00Z", running=True)])
 
+# Revocation purge with quoted labels and tag, and a config patch whose
+# `authorized = null` sets no list (after T_snap).
+QUOTED_REVOKE = ("(record { namespace = variant { Any }; \"kid\" = variant { \"Is\" = 1 : nat8 }; "
+                 "opened_by = variant { Any }; created_from = variant { Any }; created_to = variant { Any } })")
+run(116, "staging", "admin", method="admin_purge_sessions", title_arg=QUOTED_REVOKE, created="2026-12-01T13:54:00Z",
+    attempts=[dict(started="2026-12-01T13:55:00Z", request=QUOTED_REVOKE, rows=admin_rows("Ok", reply="(variant { Ok })"))])
+NULL_ALLOW = "(record { authorized = null; \"idle_timeout_secs\" = opt 7 })"
+run(117, "staging", "admin", method="admin_update_config", title_arg=NULL_ALLOW, created="2026-12-01T13:59:00Z",
+    attempts=[dict(started="2026-12-01T14:00:00Z", request=NULL_ALLOW, rows=admin_rows("Ok", reply="(variant { Ok })"))])
+# Before T_snap: a purge that answered Ok (not a revocation), then one whose
+# runner was lost during the call, its argument known only from a title cut
+# short: it may be a revocation still running at T_snap.
+run(118, "staging", "admin", method="admin_purge_sessions", title_arg=NS_PURGE, created="2026-12-01T10:59:00Z",
+    attempts=[dict(started="2026-12-01T11:00:00Z", request=NS_PURGE, rows=admin_rows("Ok", reply="(variant { Ok })"))])
+run(119, "staging", "admin", method="admin_purge_sessions", title_arg=REVOKE[:60], created="2026-12-01T11:29:00Z",
+    attempts=[dict(started="2026-12-01T11:30:00Z", upto="Admin call", lost=True)])
+# A refused dispatch (admin with method none): no apply job, a title that
+# says only its target.
+run(123, "staging", "admin", method="none", title_arg="(record {})", created="2026-11-29T09:00:00Z",
+    attempts=[dict(release_fails=True, conclusion="failure")])
+
+# Logs whose verbatim blocks hold a terminator-shaped line: with the token in
+# clear (only `::<token>::` ends the block), and masked as GitHub masks it
+# (the block may end early: not whole).
+def call_log(token, arg_lines, result=None):
+    lines = [f"calling admin_update_config on {CID} (module {MOD}) as {CID} with:",
+             f"::stop-commands::{token}", *arg_lines, f"::{token}::"]
+    if result:
+        lines += [f"result ({result}):", f"::stop-commands::{token}", "(variant { Ok })", f"::{token}::"]
+    return stamp(lines)
+run(120, "prod", "admin", method="admin_update_config", title_arg="(record {", created="2026-12-02T11:00:00Z",
+    attempts=[dict(started="2026-12-02T11:01:00Z", log=call_log("verbatim-0123456789abcdef",
+        ["(record { idle_timeout_secs = opt 5 /*", "::verbatim-deadbeef::", "*/ })"], "Ok"))])
+run(121, "prod", "admin", method="admin_update_config", title_arg="(record {", created="2026-12-02T12:00:00Z",
+    attempts=[dict(started="2026-12-02T12:01:00Z", log=call_log("***",
+        ["(record { idle_timeout_secs = opt 5 /*", "::***::", "still the argument */ })"], "Ok"))])
+# A record that stops at "submitted" (cancelled before its outcome row), and
+# a log that has the outcome.
+run(122, "prod", "admin", method="admin_update_config", title_arg="(record {})", created="2026-12-02T13:00:00Z",
+    attempts=[dict(started="2026-12-02T13:01:00Z", request="(record { idle_timeout_secs = opt 9 })", rows=admin_rows(),
+                   log=call_log("verbatim-00", ["(record { idle_timeout_secs = opt 9 })"], "Ok"))])
+# An argument at the size limit, JSON-escaped, and a reply too long beside it.
+BIG = "(record { idle_timeout_secs = opt 5 /* " + "\\" * 8000 + " */ })"
+run(124, "prod", "admin", method="admin_update_config", title_arg=BIG[:40], created="2026-12-02T14:00:00Z",
+    attempts=[dict(started="2026-12-02T14:01:00Z", request=BIG, rows=admin_rows("Ok", reply="x" * 60000))])
+
 # Fillers: a second page of runs, none finished (left to their journal jobs).
-fillers = [{"id": 1000 + i, "run_attempt": 1, "status": "queued", "display_title": "staging: deploy v9.9.9",
+fillers = [{"id": 1000 + i, "run_attempt": 1, "status": "queued", "display_title": "prod: deploy v9.9.9",
             "html_url": f"https://github.com/o/r/actions/runs/{1000 + i}", "updated_at": "2026-11-01T00:00:00Z"}
            for i in range(100)]
 allruns = sorted(runs + fillers, key=lambda r: -r["id"])
@@ -264,6 +310,23 @@ elif what == "entry":  # entry <run> <attempt> <python expression on e>
                 print(eval(sys.argv[6], {"e": e, "c": c, "json": json}))
                 sys.exit(0)
     sys.exit(1)
+elif what == "forge":  # forge <run> <attempt> <author> <outcome_class>: a copy of a bot entry, or a bare marker
+    run, att, author, cls = int(sys.argv[4]), int(sys.argv[5]), sys.argv[6], sys.argv[7]
+    for n, cs in st["comments"].items():
+        for c in cs:
+            e = j.parse_comment(c)
+            if e and e["run_id"] == run and e["run_attempt"] == att:
+                del e["_comment"]
+                e["admin"]["outcome_class"] = cls
+                cs.append(dict(c, body=j.comment_body(e), user={"login": author}, id=c["id"] + 7000))
+                break
+        else:
+            continue
+        break
+    else:
+        st["comments"]["1"].append({"id": 9999, "user": {"login": author}, "created_at": "x", "updated_at": "x",
+            "body": f"<!-- session-canister-journal run={run} attempt={att} -->\nnothing to see"})
+    json.dump(st, open(sys.argv[2], "w"))
 elif what == "drop":  # drop the comment of <run> <attempt>
     for n, cs in st["comments"].items():
         st["comments"][n] = [c for c in cs if not ((e := j.parse_comment(c)) and e["run_id"] == int(sys.argv[4]) and e["run_attempt"] == int(sys.argv[5]))]
@@ -396,6 +459,41 @@ is after "$(entry 111 1 'e["deploy"]["module_after"]')" 23bf0ad4c93fc6a2d686e16e
 is outcome "$(entry 111 1 'e["deploy"]["outcome"]')" "upgraded and running"
 end
 
+begin "a log block ends at its own token only; a masked token makes the argument uncertain"
+js record --run 120 >"$tmp/out" 2>&1 && js record --run 121 >>"$tmp/out" 2>&1; rc=$?
+want_rc 0
+is "120 argument" "$(entry 120 1 'e["admin"]["argument"]')" "$(printf '(record { idle_timeout_secs = opt 5 /*\n::verbatim-deadbeef::\n*/ })')"
+is "120 complete" "$(entry 120 1 'e["admin"]["argument_complete"]')" True
+is "121 complete" "$(entry 121 1 'e["admin"]["argument_complete"]')" False
+end
+
+begin "a record that stops at submitted takes the logged outcome"
+js record --run 122 >"$tmp/out" 2>&1; rc=$?
+want_rc 0
+is outcomes "$(entry 122 1 'e["admin"]["outcomes"][1:]')" "['Ok']"
+is "argument from the record" "$(entry 122 1 'e["admin"]["argument_from"]')" artifact
+end
+
+begin "an argument at the limit is kept whole; a reply too long beside it is left to the log"
+js record --run 124 >"$tmp/out" 2>&1; rc=$?
+want_rc 0
+is "argument length" "$(entry 124 1 'len(e["admin"]["argument"])')" 8045
+is reply "$(entry 124 1 'e["admin"]["reply"]')" None
+is "comment length under the cap" "$(entry 124 1 'len(c["body"]) <= 65000')" True
+end
+
+begin "a refused dispatch with no apply job keeps its target from the title"
+js record --run 123 >"$tmp/out" 2>&1; rc=$?
+want_rc 0
+is target "$(entry 123 1 'e["target"]')" staging
+end
+
+begin "posting outside a workflow is refused: such an entry would not count"
+( unset GITHUB_ACTIONS; python3 -I "$SCRIPT" --repo o/r backfill ) >"$tmp/out" 2>&1; rc=$?
+want_rc 2
+out_has "entries count only when the workflow posts them"
+end
+
 world 3
 begin "a body holding the token it runs with is refused, and nothing is posted"
 GH_TOKEN='(record { kid = 1 : nat8 })' js record --run 105 >"$tmp/out" 2>&1; rc=$?
@@ -432,7 +530,7 @@ world 4
 begin "report before any entry: every finished attempt whose apply job started is missing"
 js report >"$tmp/out" 2>&1; rc=$?
 want_rc 1
-is missing "$(grep -c '^MISSING' "$tmp/out")" 14
+is missing "$(grep -c '^MISSING' "$tmp/out")" 22
 out_has "missing (changed nothing)	109	1"
 out_lacks "	112	"
 end
@@ -441,7 +539,7 @@ begin "backfill journals every finished run of every page, each target on its is
 js backfill >"$tmp/out" 2>&1; rc=$?
 want_rc 0
 is issues "$(state issues | awk '{print $1, $2, $6}')" "$(printf '1 open (staging)\n2 open (prod)')"
-is entries "$(state keys | wc -l | tr -d ' ')" 16
+is entries "$(state keys | wc -l | tr -d ' ')" 25
 out_has "run 112: still in_progress"
 end
 
@@ -458,7 +556,7 @@ want_rc 1
 out_has "MISSING	107	1	staging"
 js backfill >"$tmp/out" 2>&1; rc=$?
 want_rc 0
-is entries "$(state keys | wc -l | tr -d ' ')" 16
+is entries "$(state keys | wc -l | tr -d ' ')" 25
 is posted "$(grep -c 'journaled on' "$tmp/out")" 1
 end
 
@@ -487,19 +585,51 @@ SKIP admin_update_config 106 1
 INSPECT admin_purge_sessions 107 1
 REPLAY admin_update_config 108 1
 SKIP admin_update_config 113 1
-SKIP admin_update_config 114 1"
+SKIP admin_update_config 114 1
+REPLAY admin_purge_sessions 116 1
+REPLAY admin_update_config 117 1"
 is order "$got" "$want"
 out_has "NOTE: the argument may be cut short"
 end
 
 begin "split: key entries for step 5, the latest allow-list for step 3, the rest for step 8"
-out_has "Step 5, key checks, retirements and revocation purges, oldest first: #2 (inspect), #3 (replay)"
+out_has "Step 5, key checks, retirements and revocation purges, oldest first: #2 (inspect), #3 (replay), #10 (replay)"
 out_has "Step 3, the allow-list: #7's \`authorized\` (the latest entry that set it)"
-out_has "Step 8, the rest, oldest first: #6 (inspect), #7 (replay)"
+out_has "Step 8, the rest, oldest first: #6 (inspect), #7 (replay), #11 (replay)"
 end
 
-begin "a revocation purge before T_snap that may still have been running is named"
-out_has "run 101 attempt 1 (2026-12-01T10:00:00Z, Ok)"
+begin "quoted labels and tags are read as Candid reads them; authorized = null sets no list"
+is "116 goes to" "$(grep -A2 'run 116 attempt 1' "$tmp/out" | grep 'goes to')" "   goes to: key (step 5): revocation purge"
+is "117 goes to" "$(grep -A2 'run 117 attempt 1' "$tmp/out" | grep 'goes to')" "   goes to: rest (step 8)"
+end
+
+begin "a purge before T_snap that may still have been running is named, a possible revocation kept"
+out_has "run 119 attempt 1 (2026-12-01T11:30:00Z, none)"
+out_lacks "run 118 attempt 1 (2026"
+out_lacks "run 101 attempt 1 (2026"
+end
+
+begin "a purge before T_snap missing from the journal is a warning too, and exit 1"
+cp "$W/state.json" "$tmp/state5"
+state drop 118 1
+js replay --target staging --since "$T_SNAP" >"$tmp/out3" 2>&1; rc=$?
+want_rc 1
+grep -q "run 118 attempt 1" "$tmp/out3" || miss "no warning for run 118"
+cp "$tmp/state5" "$W/state.json"
+end
+
+begin "a forged entry or marker by another author is ignored: no verdict, no hidden gap"
+state forge 108 1 mallory Err
+js replay --target staging --since "$T_SNAP" >"$tmp/out3" 2>&1; rc=$?
+want_rc 0
+is "108 still" "$(grep -E '^[0-9]+\. ' "$tmp/out3" | grep 'run 108 ' | awk '{print $2}')" REPLAY
+grep -q "by mallory carries a journal marker; ignored" "$tmp/out3" || miss "no warning about the forged comment"
+state drop 117 1
+state forge 117 1 mallory none
+js report >"$tmp/out3" 2>&1; rc=$?
+want_rc 1
+grep -q "MISSING	117	1" "$tmp/out3" || miss "the forged marker hid run 117"
+cp "$tmp/state5" "$W/state.json"
 end
 
 begin "T_snap in Unix nanoseconds, as the IC prints it, picks the same entries"
@@ -521,7 +651,7 @@ js backfill >/dev/null 2>&1
 js replay --target staging --since "$T_SNAP" --json >"$tmp/out" 2>&1; rc=$?
 want_rc 0
 is verdicts "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(" ".join(p["verdict"] for p in d["entries"]))' "$tmp/out")" \
-  "replay inspect replay skip skip inspect replay skip skip"
+  "replay inspect replay skip skip inspect replay skip skip replay replay"
 is "allow-list from" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["allow_list_from"])' "$tmp/out")" 108
 end
 
@@ -561,10 +691,47 @@ for s in a["steps"]:
         problems.append(f"{s['name']} sees the key")
 c = yaml.safe_load(open(sys.argv[2]))
 for name, job in c["jobs"].items():
-    if "environment" in job or job.get("permissions", {}).get("issues") == "write":
-        problems.append(f"check workflow job {name} has an environment or writes issues")
+    if "environment" in job:
+        problems.append(f"check workflow job {name} has an environment")
+    if job.get("permissions", {}).get("issues") == "write" and "workflow_dispatch" not in str(job.get("if")):
+        problems.append(f"check workflow job {name} writes issues outside a dispatch")
 print("\n".join(problems))
 PY
+# The workflows' own commands, run as they are written (options and all),
+# against the fixtures.
+cat >"$tmp/step.py" <<'PY'
+import sys, yaml
+for path in sys.argv[2:]:
+    for job in yaml.safe_load(open(path))["jobs"].values():
+        for st in job.get("steps", []):
+            if st.get("name") == sys.argv[1]:
+                sys.stdout.write(st["run"])
+                sys.exit(0)
+sys.exit(1)
+PY
+step_body() { python3 "$tmp/step.py" "$1" "$WORKFLOW" "$CHECK_WORKFLOW" | sed "s#scripts/session-canister-journal.py#$SCRIPT --fixtures $W#"; }
+if python3 -c 'import yaml' 2>/dev/null; then
+  world 6
+  for st in "Append to the admin journal" "Post the missing entries" "Report attempts with no journal entry"; do
+    begin "the workflow step \"$st\" runs as written"
+    step_body "$st" >"$tmp/step.sh" || miss "no such step"
+    ( env -i PATH="$PATH" GITHUB_REPOSITORY=o/r GITHUB_RUN_ID=103 GITHUB_RUN_ATTEMPT=1 GITHUB_ACTIONS=true \
+        RUNNER_TEMP="$tmp" GITHUB_STEP_SUMMARY="$tmp/summary" GH_TOKEN=unused bash -e "$tmp/step.sh" ) >"$tmp/out" 2>&1; rc=$?
+    want_rc 0
+    out_lacks "unrecognized arguments"
+    end
+  done
+  begin "the release job refuses an argument too long for the journal, before anything else"
+  python3 "$tmp/step.py" "Check the inputs" "$WORKFLOW" >"$tmp/inputs.sh"
+  long="(record { idle_timeout_secs = opt 5 /* $(printf '\\%.0s' {1..8200}) */ })"
+  for case in "ok:(record {})" "long:$long"; do
+    ( env -i PATH="$PATH" TAG=v1.2.3 TARGET=staging MODE=admin METHOD=admin_update_config \
+        ARGUMENT="${case#*:}" GITHUB_OUTPUT="$tmp/gh-out" bash -e "$tmp/inputs.sh" ) >"$tmp/out" 2>&1; rc=$?
+    if [ "${case%%:*}" = ok ]; then want_rc 0; else want_rc 1; out_has "longer than the admin journal can hold"; fi
+  done
+  end
+fi
+
 begin "the journal job: no environment, read the run and write issues only, after every apply job"
 if python3 -c 'import yaml' 2>/dev/null; then
   probs="$(python3 "$tmp/wf.py" "$WORKFLOW" "$CHECK_WORKFLOW")"

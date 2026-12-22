@@ -37,6 +37,11 @@ the run itself (its jobs and steps, its title). The entry says which
 (`sources`), and whether the argument is known whole (`argument_complete`):
 a run title cuts a long argument short.
 
+Only comments by the workflows' bot (TRUSTED_AUTHORS) whose JSON matches
+their first-line marker are entries; record and backfill therefore post only
+from a workflow (the journal job; session-canister-journal-check.yml,
+dispatched with backfill).
+
 Nothing secret reaches an entry: it holds named fields only, read from the
 places above (the log masks secrets), and a body that holds the token this
 script runs with, or anything shaped like a private key, is refused.
@@ -280,8 +285,10 @@ def outcome_class(outcome: str | None) -> str:
 
 TS_RE = re.compile(r"^\ufeff?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?")
 ENV_RE = re.compile(r"^  ([A-Z][A-Z0-9_]*): ?(.*)$")
-VERBATIM_START = re.compile(r"^::stop-commands::\S+$")
-VERBATIM_END = re.compile(r"^::(?:\*\*\*|verbatim-[0-9a-f]+)::$")
+VERBATIM_START = re.compile(r"^::stop-commands::(\S+)$")
+# What the script prints right after a verbatim block: another block, its
+# result line, its error lines, a new step, or nothing.
+AFTER_VERBATIM = re.compile(r"^(?:::stop-commands::|result \(|deploy-session-canister: |##\[|$)")
 
 
 def parse_log(text: str) -> dict:
@@ -294,16 +301,25 @@ def parse_log(text: str) -> dict:
     i = 0
     n = len(lines)
 
-    def verbatim(start: int) -> tuple[str | None, int]:
-        if start < n and VERBATIM_START.match(lines[start]):
+    def verbatim(start: int) -> tuple[str | None, int, bool]:
+        """The text of the block that starts at `start`, the line after it,
+        and whether the text is surely whole. The block ends at the line
+        `::<token>::` of its own token. GitHub masks the token in the log
+        (`***`), and a line of the text reading `::***::` would then end it
+        early: such a block is whole only if what follows it is what the
+        script prints next."""
+        m = VERBATIM_START.match(lines[start]) if start < n else None
+        if m:
+            end = f"::{m.group(1)}::"
             j = start + 1
             body = []
-            while j < n and not VERBATIM_END.match(lines[j]):
+            while j < n and lines[j] != end:
                 body.append(lines[j])
                 j += 1
             if j < n:
-                return "\n".join(body), j + 1
-        return None, start
+                whole = m.group(1) != "***" or j + 1 >= n or bool(AFTER_VERBATIM.match(lines[j + 1]))
+                return "\n".join(body), j + 1, whole
+        return None, start, False
 
     while i < n:
         line = lines[i]
@@ -334,14 +350,15 @@ def parse_log(text: str) -> dict:
             out["method"] = m.group(1)
             out["canister_id"] = m.group(2)
             out["installed_module"] = m.group(3)
-            arg, i = verbatim(i + 1)
+            arg, i, whole = verbatim(i + 1)
             if arg is not None:
                 out["argument"] = arg
+                out["argument_whole"] = whole
             continue
         m = re.match(r"^result \((.*)\):$", line)
         if m:
             out["outcome"] = m.group(1)
-            reply, i = verbatim(i + 1)
+            reply, i, _ = verbatim(i + 1)
             if reply is not None:
                 out["reply"] = reply
             continue
@@ -452,9 +469,18 @@ def build_entry(api, repo: str, run: dict, attempt: int, now: str) -> dict:
 
     outcomes = [r["outcome"] for r in rows if "outcome" in r]
 
-    # The log, when the record lacks what it would hold.
+    # The log, when the record lacks what it would hold: no record at all,
+    # or one that stops short (a cancellation after a line was logged but
+    # before its row was recorded). The record's values win; the log fills
+    # in what it lacks.
     log: dict = {"env": {}}
-    if job and (not req or (job.get("status") == "completed" and not rows and reached_any(job))):
+    last_cls = outcome_class(outcomes[-1] if outcomes else None)
+    incomplete = reached_any(job or {}) and (
+        not rows
+        or (reached(job, "Admin call") and last_cls in ("submitted", "none"))
+        or (reached(job, "Deploy") and (not outcomes or not any("snapshot_id" in r or "module_before" in r for r in rows)))
+    )
+    if job and (not req or (job.get("status") == "completed" and incomplete)):
         try:
             log = parse_log(api.get_bytes(f"repos/{repo}/actions/jobs/{job['id']}/logs").decode("utf-8", "replace"))
             sources.append("log")
@@ -469,6 +495,10 @@ def build_entry(api, repo: str, run: dict, attempt: int, now: str) -> dict:
         target = job["name"].split(" on ", 1)[1]
     if not target and tm:
         target = tm.group(1)
+    if not target:
+        # A refused dispatch (method none, a malformed tag) matches no more
+        # of the title than its target.
+        target = run_target(run)
     if target not in TARGETS:
         target = None
     mode = req.get("mode") or env.get("MODE")
@@ -545,7 +575,7 @@ def build_entry(api, repo: str, run: dict, attempt: int, now: str) -> dict:
         if "argument" in req:
             argument, arg_src, complete = req["argument"], "artifact", True
         elif "argument" in log:
-            argument, arg_src, complete = log["argument"], "log (Admin call)", True
+            argument, arg_src, complete = log["argument"], "log (Admin call)", log.get("argument_whole", False)
         elif "ARGUMENT" in env:
             argument, arg_src, complete = env["ARGUMENT"], "log (env)", "\n" not in env["ARGUMENT"]
         elif tm and tm.group(4) is not None:
@@ -557,6 +587,10 @@ def build_entry(api, repo: str, run: dict, attempt: int, now: str) -> dict:
         submitted = "submitted; if no later outcome row follows, inspect"
         if not outcomes and log.get("called"):
             outcomes = [submitted] + ([log["outcome"]] if log.get("outcome") else [])
+        elif outcomes and outcome_class(outcomes[-1]) == "submitted" and log.get("outcome"):
+            # Recorded as submitted, and the log has the outcome that followed.
+            outcomes = outcomes + [log["outcome"]]
+            sources.append("log (outcome)")
         elif not outcomes and log.get("refused"):
             outcomes = ["refused before the call: " + log["refused"]]
         last = outcomes[-1] if outcomes else None
@@ -577,6 +611,8 @@ def build_entry(api, repo: str, run: dict, attempt: int, now: str) -> dict:
         entry["reached_call"] = reached(job, "Deploy")
         if not outcomes and log.get("deploy_outcome"):
             outcomes = [log["deploy_outcome"]]
+        elif outcomes and log.get("deploy_outcome") and outcomes[-1] != log["deploy_outcome"] and "log" in sources:
+            outcomes = outcomes + [log["deploy_outcome"]]
         entry["deploy"] = {
             "module_before": row("module_before") or log.get("module_before"),
             "module_to_install": row("module_to_install") or log.get("module_to_install"),
@@ -683,6 +719,13 @@ def comment_body(entry: dict) -> str:
         human = human[: max(0, MAX_COMMENT - len(machine) - len(marker) - 200)]
         human += "\n\n(cut short to fit a comment: the JSON block below is whole)\n"
         body = f"{marker}\n{human}\n{machine}"
+    if len(body) > MAX_COMMENT and (entry.get("admin") or {}).get("reply"):
+        # Still too long: the reply is in the log and the summary, the
+        # argument only here. Keep the argument whole and say so.
+        short = json.loads(json.dumps(entry))
+        short["admin"]["reply"] = None
+        short["admin"]["reply_omitted"] = "too long for a comment beside the argument; see the run's log"
+        return comment_body(short)
     if len(body) > MAX_COMMENT:
         die(f"run {entry['run_id']} attempt {entry['run_attempt']}: the record does not fit in a comment")
     check_no_secrets(body)
@@ -792,11 +835,28 @@ def journal_issue(api, repo: str, target: str, create: bool) -> dict | None:
     return created
 
 
+# Who may write journal entries: the journal job and the backfill job, both
+# as the workflow token's bot. A comment by anyone else, marker or not, is
+# not an entry: it neither counts as journaled nor feeds a replay, so that
+# a commenter cannot hide an attempt or forge one. (Anyone who can write to
+# the repository can still post as the bot from a workflow of their own; the
+# journal is as trustworthy as write access, like the run history itself.)
+TRUSTED_AUTHORS = {"github-actions[bot]"}
+
+
 def journal_entries(api, repo: str, issue: dict | None) -> list[dict]:
+    """The issue's entries: valid records, by a trusted author. Others are
+    named, once each, and left out."""
     if not issue or issue.get("dry"):
         return []
     out = []
     for c in get_pages(api, f"repos/{repo}/issues/{issue['number']}/comments"):
+        if not MARKER_RE.match(c.get("body") or ""):
+            continue
+        author = (c.get("user") or {}).get("login")
+        if author not in TRUSTED_AUTHORS:
+            warn(f"comment {c.get('html_url')} by {author} carries a journal marker; ignored (not a trusted author)")
+            continue
         e = parse_comment(c)
         if e:
             out.append(e)
@@ -804,14 +864,7 @@ def journal_entries(api, repo: str, issue: dict | None) -> list[dict]:
 
 
 def journaled_keys(api, repo: str, issue: dict | None) -> set[tuple[int, int]]:
-    if not issue or issue.get("dry"):
-        return set()
-    keys = set()
-    for c in get_pages(api, f"repos/{repo}/issues/{issue['number']}/comments"):
-        m = MARKER_RE.match(c.get("body") or "")
-        if m:
-            keys.add((int(m.group(1)), int(m.group(2))))
-    return keys
+    return {(e["run_id"], e["run_attempt"]) for e in journal_entries(api, repo, issue)}
 
 
 # ------------------------------------------------------------- the commands --
@@ -860,7 +913,19 @@ def record_run(api, repo: str, run: dict, upto: int | None, now: str, issues: di
     return posted
 
 
+def require_bot(args) -> None:
+    """Entries count only when the workflow token's bot posts them (see
+    TRUSTED_AUTHORS): posting from anywhere else would add comments that
+    the journal then ignores."""
+    if not args.dry_run and not args.fixtures and os.environ.get("GITHUB_ACTIONS") != "true":
+        die(
+            "entries count only when the workflow posts them: dispatch "
+            "session-canister-journal-check.yml with backfill=true (preview with --dry-run)"
+        )
+
+
 def cmd_record(api, args, now) -> int:
+    require_bot(args)
     run = api.get(f"repos/{args.repo}/actions/runs/{args.run}")
     if not (run.get("path") or "").endswith(WORKFLOW):
         die(f"run {args.run} is not a run of {WORKFLOW}")
@@ -880,6 +945,7 @@ def cmd_show(api, args, now) -> int:
 
 
 def cmd_backfill(api, args, now) -> int:
+    require_bot(args)
     issues: dict = {}
     for run in sorted(list_runs(api, args.repo), key=lambda r: r["id"]):
         if args.target and run_target(run) not in (args.target, None):
@@ -941,13 +1007,87 @@ def parse_time(s: str) -> dt.datetime:
     return t.astimezone(dt.timezone.utc)
 
 
-def is_revocation_purge(arg: str) -> bool:
-    c = re.sub(r"\s+", "", arg or "")
-    return "opened_by=variant{Is" in c or re.search(r"(?<![A-Za-z_])kid=variant\{Is", c) is not None
+def _candid():
+    """scripts/check-admin-argument.py, which parses Candid values the way the
+    apply job checks them: quoted and hashed labels, comments, annotations."""
+    import importlib.util
+
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "check-admin-argument.py")
+    spec = importlib.util.spec_from_file_location("check_admin_argument", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.dont_write_bytecode = True
+    spec.loader.exec_module(mod)
+    return mod
 
 
-def sets_authorized(arg: str) -> bool:
-    return re.search(r"(?<![A-Za-z_])authorized\s*=", arg or "") is not None
+CANDID = _candid()
+
+
+def _unwrap(v):
+    while v and v[0] == "annotated":
+        v = v[1]
+    return v
+
+
+def _is(label, name: str) -> bool:
+    """A Candid label that names `name`: written out, quoted, or hashed."""
+    return label == name or label == CANDID.idl_hash(name)
+
+
+def candid_fields(arg: str | None) -> dict | None:
+    """The fields of the argument's one record, label -> value (as
+    check-admin-argument.py parses them), or None when it cannot be read."""
+    if not arg:
+        return None
+    try:
+        values = CANDID.parse_args(arg)
+    except Exception:  # its ParseError, or anything a malformed text raises
+        return None
+    if len(values) != 1:
+        return None
+    v = _unwrap(values[0])
+    if not v or v[0] != "record":
+        return None
+    return {label: _unwrap(value) for label, value in v[1]}
+
+
+def _field(fields: dict, name: str):
+    for label, value in fields.items():
+        if _is(label, name):
+            return value
+    return None
+
+
+def is_revocation_purge(arg: str | None) -> bool | None:
+    """Whether a purge filter selects by `opened_by` or `kid` (`variant { Is
+    = … }`, however spelled): a revocation (8.6, 4.6). None when the argument
+    cannot be read."""
+    fields = candid_fields(arg)
+    if fields is None:
+        return None
+    for name in ("opened_by", "kid"):
+        v = _field(fields, name)
+        if v and v[0] == "variant" and _is(v[1], "Is"):
+            return True
+    return False
+
+
+def config_parts(arg: str | None) -> tuple[bool, bool] | None:
+    """(sets the allow-list, sets anything else) for an admin_update_config
+    patch: a field with an `opt` value sets it, one that is `null` (or left
+    out) does not. None when the argument cannot be read."""
+    fields = candid_fields(arg)
+    if fields is None:
+        return None
+    allow = rest = False
+    for label, value in fields.items():
+        if not value or value[0] == "null":
+            continue
+        if _is(label, "authorized"):
+            allow = True
+        else:
+            rest = True
+    return allow, rest
 
 
 def classify(e: dict) -> tuple[str, str]:
@@ -960,7 +1100,7 @@ def classify(e: dict) -> tuple[str, str]:
         return "skip", "the canister refused the call (Err); changed nothing"
     if not e.get("reached_call"):
         return "skip", "stopped before its Admin call step; changed nothing"
-    if re.sub(r"\s+", "", a.get("argument") or "") == "(record{})" and a.get("method") == "admin_update_config":
+    if a.get("method") == "admin_update_config" and a.get("argument_complete") and config_parts(a.get("argument")) == (False, False):
         return "skip", "admin_update_config(record {}) changes nothing (8.10 step 4); skip it if it is this procedure's"
     if cls == "Ok":
         return "replay", "Ok"
@@ -969,23 +1109,36 @@ def classify(e: dict) -> tuple[str, str]:
     return "inspect", "reached its Admin call step with no final outcome (submitted or none): compare with get_status / get_key_checks"
 
 
+UNCERTAIN = "uncertain: its argument cannot be read whole, check it by hand"
+
+
 def group(e: dict) -> list[str]:
+    """Where an entry goes in 8.10: step 5 (key checks, retirements,
+    revocation purges), step 3 (the allow-list) or step 8 (the rest). An
+    argument that cannot be read whole, or parsed, is marked uncertain and
+    put where it might belong, never left out."""
     a = e.get("admin") or {}
     m = a.get("method")
+    arg = a.get("argument") if a.get("argument_complete") else None
     if m in ("admin_set_key_check", "admin_retire_kid"):
         return ["key (step 5)"]
     if m == "admin_purge_sessions":
-        return ["key (step 5): revocation purge"] if is_revocation_purge(a.get("argument")) else ["rest (step 8): purge, bound created_to to T_snap"]
+        rev = is_revocation_purge(arg)
+        if rev is None:
+            return ["key (step 5): revocation purge?", "rest (step 8): purge?", UNCERTAIN]
+        return ["key (step 5): revocation purge"] if rev else ["rest (step 8): purge, bound created_to to T_snap"]
     if m == "admin_update_config":
+        parts = config_parts(arg)
+        if parts is None:
+            return ["allow-list (step 3)?", "rest (step 8)?", UNCERTAIN]
+        allow, rest = parts
         g = []
-        if sets_authorized(a.get("argument")):
+        if allow:
             g.append("allow-list (step 3)")
-        if re.sub(r"\s+", "", a.get("argument") or "") not in ("(record{})",) and (
-            not sets_authorized(a.get("argument")) or re.search(r";\s*\w+\s*=", a.get("argument") or "")
-        ):
-            g.append("rest (step 8)" + (", without authorized" if sets_authorized(a.get("argument")) else ""))
-        return g or ["rest (step 8)"]
-    return ["?"]
+        if rest:
+            g.append("rest (step 8)" + (", without authorized" if allow else ""))
+        return g or ["rest (step 8): sets nothing"]
+    return ["?", UNCERTAIN]
 
 
 def cmd_replay(api, args, now) -> int:
@@ -1016,8 +1169,8 @@ def cmd_replay(api, args, now) -> int:
             notes.append("the argument may be cut short: read it from the run, or the hand notes")
         if e["_comment"]["edited"]:
             notes.append("the comment was edited after it was posted")
-        if e["_comment"]["author"] != "github-actions[bot]":
-            notes.append(f"posted by {e['_comment']['author']} (a backfill?), not the journal job")
+        if UNCERTAIN in (group(e) if verdict != "skip" else []):
+            notes.append(UNCERTAIN)
         picked.append({"entry": e, "verdict": verdict, "why": why, "groups": group(e) if verdict != "skip" else [], "notes": notes})
 
     # A purge that may still have been running at T_snap: the last Ok purge
@@ -1030,16 +1183,38 @@ def cmd_replay(api, args, now) -> int:
             running = [e]
         elif e.get("reached_call") and cls in ("submitted", "none", "call failed", "unrecognized reply"):
             running.append(e)
-    running = [e for e in running if is_revocation_purge((e.get("admin") or {}).get("argument"))]
+    # Revocations only, but an argument that cannot be read whole might be
+    # one: kept, and flagged.
+    running = [
+        e
+        for e in running
+        if is_revocation_purge((e.get("admin") or {}).get("argument") if (e.get("admin") or {}).get("argument_complete") else None)
+        is not False
+    ]
 
-    allow = [p for p in picked if p["verdict"] != "skip" and any(g.startswith("allow-list") for g in p["groups"])]
+    allow = [p for p in picked if p["verdict"] != "skip" and "allow-list (step 3)" in p["groups"]]
+    allow_maybe = [p for p in picked if p["verdict"] != "skip" and "allow-list (step 3)?" in p["groups"]]
     # Runs since T_snap with no entry: the journal may be incomplete.
+    # And purges before T_snap with no entry, made since the last purge the
+    # journal shows answered Ok before it: one of them may have been a
+    # revocation still running at T_snap.
     gaps = []
     if not args.no_check:
         keys = {(e["run_id"], e["run_attempt"]) for e in uniq}
+        last_ok = max(
+            (started(e) for e in before if (e.get("admin") or {}).get("outcome_class") == "Ok"),
+            default=None,
+        )
         for run in list_runs(api, args.repo):
-            if run_target(run) != args.target or not run.get("updated_at") or parse_time(run["updated_at"]) <= t_snap:
+            if run_target(run) != args.target or not run.get("updated_at"):
                 continue
+            if run.get("status") != "completed":
+                gaps.append(f"run {run['id']}: still {run.get('status')} ({run.get('html_url')}): let it end first (8.10)")
+                continue
+            if parse_time(run["updated_at"]) <= t_snap:
+                is_purge = (run.get("display_title") or "").startswith(f"{args.target}: admin_purge_sessions")
+                if not is_purge or (last_ok and parse_time(run["updated_at"]) < last_ok):
+                    continue
             for attempt in range(1, (run.get("run_attempt") or 1) + 1):
                 if (run["id"], attempt) not in keys:
                     gaps.append(f"run {run['id']} attempt {attempt}: {run.get('display_title')} ({run.get('html_url')}/attempts/{attempt})")
@@ -1065,6 +1240,7 @@ def cmd_replay(api, args, now) -> int:
                 for p in picked
             ],
             "allow_list_from": allow[-1]["entry"]["run_id"] if allow else None,
+            "allow_list_uncertain": [p["entry"]["run_id"] for p in allow_maybe],
             "purges_maybe_running_at_t_snap": [{"run_id": e["run_id"], "run_attempt": e["run_attempt"], "argument": e["admin"]["argument"]} for e in running],
             "missing_entries": gaps,
         }, indent=1))
@@ -1099,6 +1275,9 @@ def cmd_replay(api, args, now) -> int:
         print(f"Step 3, the allow-list: #{picked.index(allow[-1]) + 1}'s `authorized` (the latest entry that set it)")
     else:
         print("Step 3, the allow-list: no entry since T_snap set it; use the current list")
+    for p in allow_maybe:
+        if not allow or picked.index(p) > picked.index(allow[-1]):
+            print(f"  BUT #{picked.index(p) + 1} may have set it too: {UNCERTAIN}")
     listing("Step 8, the rest, oldest first", lambda p: any(g.startswith("rest") for g in p["groups"]))
     if running:
         print()
@@ -1118,21 +1297,34 @@ def cmd_replay(api, args, now) -> int:
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY") or "dfinity/imcp2")
-    ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--fixtures")
+    # The common options go before or after the command alike: each
+    # subcommand takes them too, and leaves the value given before it alone
+    # unless given again (SUPPRESS).
+    def common(p, top):
+        d = (lambda v: v) if top else (lambda v: argparse.SUPPRESS)
+        p.add_argument("--repo", default=d(os.environ.get("GITHUB_REPOSITORY") or "dfinity/imcp2"))
+        p.add_argument("--dry-run", action="store_true", default=d(False))
+        p.add_argument("--fixtures", default=d(None))
+
+    common(ap, True)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("record", "show"):
+
+    def add(name):
         p = sub.add_parser(name)
+        common(p, False)
+        return p
+
+    for name in ("record", "show"):
+        p = add(name)
         p.add_argument("--run", type=int, required=True)
         p.add_argument("--attempt", type=int)
         p.add_argument("--json", action="store_true")
-    p = sub.add_parser("backfill")
+    p = add("backfill")
     p.add_argument("--target", choices=TARGETS)
-    p = sub.add_parser("report")
+    p = add("report")
     p.add_argument("--target", choices=TARGETS)
     p.add_argument("--strict", action="store_true")
-    p = sub.add_parser("replay")
+    p = add("replay")
     p.add_argument("--target", choices=TARGETS, required=True)
     p.add_argument("--since", required=True, help="T_snap: ISO 8601 with a zone, or Unix seconds (or nanoseconds)")
     p.add_argument("--json", action="store_true")

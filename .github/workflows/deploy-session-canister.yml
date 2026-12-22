@@ -122,9 +122,9 @@
 #
 # SETUP of the journal: nothing. The first entry for a target creates its
 # issue and the two labels; pin the issue by hand (pinning has no REST
-# endpoint). scripts/session-canister-journal.py backfill journals the runs
-# made before the journal job existed, or whose journal job never ran;
-# session-canister-journal-check.yml reports such runs weekly.
+# endpoint). session-canister-journal-check.yml reports weekly the runs with
+# no entry (made before the journal job existed, or whose journal job never
+# ran), and journals them when dispatched with `backfill`.
 name: Deploy session canister
 
 run-name: >-
@@ -227,6 +227,15 @@ jobs:
               esac
               if [[ -z "${ARGUMENT//[[:space:]]/}" ]]; then
                 echo "::error::admin mode needs the Candid argument; admin_update_config with no change is (record {})"
+                exit 1
+              fi
+              # The journal job copies the whole argument, twice (as text and
+              # as JSON), into one issue comment, which GitHub caps at 65536
+              # characters: refused here, before anything is called, rather
+              # than left out of the journal after the call. Every documented
+              # argument is far shorter.
+              if [ "$(jq -rn --arg a "$ARGUMENT" '$a | tojson | length')" -gt 16384 ]; then
+                echo "::error::the argument is longer than the admin journal can hold (16384 characters, JSON-escaped); nothing was called"
                 exit 1
               fi
               ;;
@@ -560,5 +569,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python3 -I scripts/session-canister-journal.py record \
-            --repo "$GITHUB_REPOSITORY" --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
+          python3 -I scripts/session-canister-journal.py --repo "$GITHUB_REPOSITORY" \
+            record --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"

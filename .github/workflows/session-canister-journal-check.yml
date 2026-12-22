@@ -2,23 +2,55 @@
 # every attempt of deploy-session-canister.yml (runbook 2.3): each attempt's
 # journal job posts one, but a run whose journal job never ran (its runner
 # lost, say) has none, and its summaries expire with the logs. Fails, listing
-# them, when an attempt whose apply job started has no entry; an operator then
-# backfills them:
-#   python3 scripts/session-canister-journal.py backfill
-# Read-only: no environment, and a token that can read the runs and issues.
+# them, when an attempt whose apply job started has no entry.
+#
+# Dispatched with `backfill`, it first posts the missing entries, as the
+# journal job does: as the workflow token's bot, the only author whose
+# comments the journal counts (scripts/session-canister-journal.py), so that
+# no other commenter can hide or forge an entry. Preview what it would post
+# with `python3 scripts/session-canister-journal.py --dry-run backfill`.
+#   gh workflow run session-canister-journal-check.yml --ref main -f backfill=true
+# No environment: neither job can reach the controller key.
 name: Session canister journal check
 
 on:
   schedule:
     - cron: '43 7 * * 1'
   workflow_dispatch:
+    inputs:
+      backfill:
+        description: Post the missing journal entries first.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
+  backfill:
+    name: Backfill the journal
+    if: github.event_name == 'workflow_dispatch' && inputs.backfill
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read  # the runs, their jobs, logs and artifacts
+      issues: write  # the journal issues and their comments
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Post the missing entries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/session-canister-journal.py --repo "$GITHUB_REPOSITORY" backfill
+
   report:
     name: Every attempt is journaled
+    needs: backfill
+    if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -37,7 +69,7 @@ jobs:
         run: |
           set -euo pipefail
           rc=0
-          python3 -I scripts/session-canister-journal.py report --repo "$GITHUB_REPOSITORY" \
+          python3 -I scripts/session-canister-journal.py --repo "$GITHUB_REPOSITORY" report \
             >"$RUNNER_TEMP/report.txt" || rc=$?
           cat "$RUNNER_TEMP/report.txt"
           {
@@ -48,7 +80,7 @@ jobs:
             echo '```'
             if [ "$rc" != 0 ]; then
               echo
-              echo "Backfill: \`python3 scripts/session-canister-journal.py backfill\` (runbook 2.3)."
+              echo "Backfill: dispatch this workflow with \`backfill\` (runbook 2.3)."
             fi
           } >>"$GITHUB_STEP_SUMMARY"
           exit "$rc"
