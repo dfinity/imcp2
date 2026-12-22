@@ -236,6 +236,8 @@ gh workflow run deploy-session-canister.yml --ref main \
 - **The release job's summary** shows the digest it verified.
 - **The apply job's summary** records the method, argument, target, canister, release, requester,
   approvers and result.
+- **The journal job** copies that record to the target's journal issue (the admin journal, below).
+  It has no environment, so it never meets the controller key.
 - **Finding the release installed now.** Read the module hash, and name the release whose
   `imcp2-session-canister.wasm.gz.sha256` holds the same digest. An `rc-X.Y.Z-N` and the
   `vX.Y.Z` promoted from it carry the same module, so either tag names it. The last successful
@@ -256,13 +258,37 @@ records it, and a snapshot load can be followed by a replay ([8.10](#810-disaste
 - The summaries are kept only as long as the repository's log retention: the whole argument
   (*Record the request*), and each attempt's *Outcome* rows and approvers. A load replays every
   run since its snapshot (8.10, step 2), and the deploy job's snapshot is as old as the last
-  upgrade, which can be older than that retention. So archive each attempt's summaries somewhere
-  durable before its logs expire, and keep them until an upgrade has taken a newer snapshot. Keep
-  older entries as long as that snapshot: the last `admin_purge_sessions` run before it that
-  answered `Ok`, and every later one before it that may have been submitted (no final *Outcome*,
-  8.10, step 2). A deploy does not wait for a purge to finish, so the snapshot can hold such a job
-  part-way, and a load counts it (8.10, step 2).
-  <!-- TODO(reconcile): ownership decision. Name the durable place for journal entries (design record, 13 item 12). -->
+  upgrade, which can be older than that retention.
+- **The journal issues are the durable copy:** *session-canister admin journal (staging)* and
+  *session-canister admin journal (prod)*, labelled `session-canister-journal` and
+  `target:<target>`. The workflow's `journal` job runs after every attempt, failed, cancelled and
+  refused ones included, and adds one comment per attempt to its target's issue. The first entry
+  for a target creates the issue and its labels: pin it by hand. Keep the issues open, and do not
+  edit or delete their comments (GitHub marks an edited comment, and the replay below flags it).
+  - **An admin entry holds** when the apply job started (UTC), the method, the whole argument,
+    every *Outcome* row and the last one, the canister's reply, whether the attempt reached its
+    *Admin call* step, the requester and approvers, the canister and the release.
+  - **A deploy entry holds** the snapshot the attempt took (`snapshot <id> taken`), *Module
+    before*, the module after, the outcome and the `get_status` line, failed attempts included.
+  - **Each comment** shows a table and the argument and reply in full, and ends with the same
+    record as a JSON block, which `scripts/session-canister-journal.py` reads back.
+  - **Where an entry comes from.** The apply job hands its record to the journal job as an artifact
+    (`session-canister-journal-<attempt>`), in its last step. An attempt without one (its runner
+    lost first, or a run from before the journal job) is read from its job log, while that lasts,
+    and else from the run's steps and title. An argument read from the title says it **may be cut
+    short**; take the whole one from the hand notes, or the run's log if it still has one.
+  - **Gaps.** An attempt whose journal job never ran (its runner lost, say) has no entry.
+    `session-canister-journal-check.yml` lists such attempts every week and fails if one of them
+    reached its apply job. Backfill them while their logs last:
+
+    ```sh
+    python3 scripts/session-canister-journal.py report              # attempts with no entry
+    python3 scripts/session-canister-journal.py --dry-run backfill  # what backfill would post
+    python3 scripts/session-canister-journal.py backfill
+    ```
+
+    A run that GitHub cancelled before any job ran (a newer dispatch evicted it, below) has no
+    entry either; `report` lists it apart, as one that changed nothing.
 - If you ever call an `admin_*` method by hand, record it in the incident notes as a journal entry.
 - **The argument is checked before the call** against the method's parameter types in the
   installed module's own interface (its `candid:service` metadata, which the release's `.did` must
@@ -286,7 +312,8 @@ records it, and a snapshot load can be followed by a replay ([8.10](#810-disaste
   has no final outcome, look for its filter in `get_status`'s `purge_job` (running, or done with a
   `started_at` after the run began).
 - **When a call was made** is when its run's apply job (named `admin on <target>`) started, which
-  each attempt's summary shows as *Started (UTC)*. It is not the run's creation time: a run waits
+  each attempt's summary shows as *Started (UTC)*, and its journal entry as *Apply job started
+  (UTC)*. It is not the run's creation time: a run waits
   for approval, and a re-run makes its call again later under the same run.
 
 ```sh
@@ -1445,8 +1472,9 @@ succeeds or fails (a failed install, hash check or smoke test).
   last successful run: a later attempt that failed may have replaced it. The *Snapshot (taken
   before the upgrade)* row is written only once an attempt succeeds, and has no time.
 - **Find the attempt that took it,** failed ones included: its log says `snapshot <id> taken`
-  with that id. That attempt's *Module before* row, written before the stop, names the module
-  the snapshot holds.
+  with that id, and so does its journal entry (*Snapshot taken*, 2.3), which outlives the log.
+  That attempt's *Module before* row, written before the stop, names the module the snapshot
+  holds.
 - It carries that module: **loading it also rolls the code back** to that release.
 
 **Hold the target for the whole recovery.** Steps 1 and 3 run by hand, outside the workflow's
@@ -1467,17 +1495,33 @@ Steps:
 
 2. **Pick the journal entries to replay, before the load:** step 3 sets the allow-list before the
    canister starts, and step 5 replays the key entries as soon as it is back, so have them at
-   hand. List the admin journal (2.3), and keep this target's `admin` runs whose apply job
-   started after `T_snap`, in any attempt (for a run whose logs have expired, read its archived
-   summaries, 2.3): a run created before the snapshot counts if it was approved, or re-run, after
-   it.
-   Every such run's `updated_at` is after `T_snap`, so check the attempts of those runs. Order the
-   entries by that start time; "oldest first" in steps 5 and 8 means this order.
+   hand. Read the target's journal issue (2.3), and keep its `admin` entries whose apply job
+   started after `T_snap`, in any attempt: a run created before the snapshot counts if it was
+   approved, or re-run, after it. Order the entries by that start time; "oldest first" in steps 5
+   and 8 means this order. The replay helper prints them so, each marked as the rules below
+   mark it, and split for steps 3, 5 and 8:
+
+   ```sh
+   python3 scripts/session-canister-journal.py replay --target <staging|prod> --since <T_SNAP>
+   ```
+
+   - `<T_SNAP>` is ISO 8601 with a zone (`2026-12-01T12:00:00Z`), or Unix seconds or
+     nanoseconds.
+   - It also lists this target's attempts since `T_snap` that have **no entry**, and then exits
+     with 1: backfill them first (2.3). It names the revocation purges before `T_snap` that may
+     still have been running then (below), and flags an argument that may be cut short, a comment
+     edited after it was posted, and one not posted by the journal job.
+   - Check its marks against the rules below before you act on them: it reads the *Outcome* rows
+     and the steps reached, and tells a revocation purge or an allow-list change by its argument's
+     text.
+   - Where an entry is missing and its run's logs remain, the run itself is the record: every
+     such run's `updated_at` is after `T_snap`, so check the attempts of those runs (2.3).
    - **Replay** every run whose last *Outcome* row is `Ok`.
    - **Inspect** a run whose last outcome is `call failed` or `unrecognized reply`, and a run that
      reached its *Admin call* step but has no final outcome (cancelled, timed out, failed, or its
      runner lost): its summary's last *Outcome* row says `submitted`, or it has no *Admin call*
-     section at all. `gh run view <RUN_ID> --verbose` lists the steps a run reached. Once icp has
+     section at all. `gh run view <RUN_ID> --verbose` lists the steps a run reached, and its journal
+     entry says whether it reached the call (*Reached the call*). Once icp has
      submitted a call, the IC executes it whatever becomes of the run, so such a call may or may
      not have taken effect: compare its intent with `get_status` and `get_key_checks` now, while
      they still show the state the run left (after the load they show the snapshot's), or simply

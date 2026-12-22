@@ -48,6 +48,10 @@
 #                         the metadata it read
 #   ICP                   the icp binary (default: icp)
 #   GITHUB_STEP_SUMMARY   where the record goes (unset: nowhere)
+#   SESSION_CANISTER_RECORD  where a machine-readable copy of the record goes,
+#                         one JSON object per line (unset: nowhere): the rows
+#                         the summary gets, which the workflow's journal job
+#                         reads (scripts/session-canister-journal.py)
 
 set -euo pipefail
 
@@ -119,6 +123,16 @@ fence_for() {
     awk '{ if (length > n) n = length } END { print n + 0 }')"
   while ((${#fence} <= longest)); do fence+='`'; done
   printf '%s' "$fence"
+}
+
+# Appends {"<key>": "<value>"} as one line to $SESSION_CANISTER_RECORD, when
+# it is set: the machine-readable copy of a row of the record, for the admin
+# journal (the workflow hands the file to its journal job). Every Outcome row
+# gets one, in the order the summary gets them, so the last one is the final
+# outcome, as in the summary.
+record() {
+  [[ -n "${SESSION_CANISTER_RECORD:-}" ]] || return 0
+  jq -nc --arg k "$1" --arg v "$2" '{($k): $v}' >>"$SESSION_CANISTER_RECORD"
 }
 
 # A fenced block of verbatim text in the summary (see fence_for).
@@ -227,6 +241,10 @@ cmd_deploy() {
     "| Controller acting | \`$me\` |" \
     "| Module before | \`$before\` |" \
     "| Module to install | \`$want\` |"
+  record canister "$CANISTER_ID"
+  record controller "$me"
+  record module_before "$before"
+  record module_to_install "$want"
 
   if [[ "$before" == none ]]; then
     die "$CANISTER_ID has no module: install it first, with its Init argument (see the runbook); this only upgrades"
@@ -241,6 +259,8 @@ cmd_deploy() {
     smoke_test "$commit"
     summary "| Outcome | already installed; nothing upgraded |" \
       "| get_status | $status_line |" ""
+    record outcome "already installed; nothing upgraded"
+    record get_status "$status_line"
     return 0
   fi
 
@@ -261,10 +281,12 @@ cmd_deploy() {
   if [[ "$count" -gt 1 ]]; then
     icp_canister snapshot list "$CANISTER_ID" >&2 || true
     summary "| Outcome | refused before the stop: $count snapshots, where this deploy replaces one |" ""
+    record outcome "refused before the stop: $count snapshots, where this deploy replaces one"
     die "$CANISTER_ID has $count snapshots; delete the ones no longer needed (icp canister snapshot delete) so that one is left for this deploy to replace"
   fi
   if [[ "$count" -eq 1 && ! "$snapshots" =~ ^[0-9a-f]+$ ]]; then
     summary "| Outcome | refused before the stop: a snapshot id this script does not recognize |" ""
+    record outcome "refused before the stop: a snapshot id this script does not recognize"
     die "the snapshot of $CANISTER_ID has an id this script does not recognize (icp canister snapshot list shows it); nothing was changed"
   fi
 
@@ -291,6 +313,7 @@ cmd_deploy() {
   snapshot_id="$(jq -r '.snapshot_id // empty' <<<"$created")"
   [[ "$snapshot_id" =~ ^[0-9a-f]+$ ]] || die "unexpected output from icp canister snapshot create: $created"
   echo "snapshot $snapshot_id taken"
+  record snapshot_id "$snapshot_id"
 
   # stdin from /dev/null: should icp find anything to confirm (an interface
   # that is not compatible with the installed one, say), it refuses rather
@@ -307,6 +330,9 @@ cmd_deploy() {
     "| Module after | \`$installed\` |" \
     "| Outcome | upgraded and running |" \
     "| get_status | $status_line |" ""
+  record module_after "$installed"
+  record outcome "upgraded and running"
+  record get_status "$status_line"
 }
 
 restart_after_failure() {
@@ -315,9 +341,11 @@ restart_after_failure() {
   echo "deploy-session-canister: failed once $CANISTER_ID was being stopped; starting it again on the module it now runs" >&2
   if icp_canister start "$CANISTER_ID"; then
     summary "| Outcome | **failed** (exit $rc); canister started again on the module it now runs |"
+    record outcome "failed (exit $rc); canister started again on the module it now runs"
   else
     echo "deploy-session-canister: could not start $CANISTER_ID: start it by hand (icp canister start)" >&2
     summary "| Outcome | **failed** (exit $rc); the canister could **not** be started again |"
+    record outcome "failed (exit $rc); the canister could not be started again"
   fi
 }
 
@@ -347,6 +375,8 @@ cmd_admin() {
       "| | |" "|---|---|" \
       "| Canister | \`$CANISTER_ID\` |" \
       "| Outcome | refused before the call: the given interface is not the installed module's |" ""
+    record canister "$CANISTER_ID"
+    record outcome "refused before the call: the given interface is not the installed module's"
     die "$SESSION_CANISTER_DID is not the interface of the module $CANISTER_ID runs (its candid:service), so nothing was called: name the release that is deployed"
   fi
 
@@ -364,6 +394,9 @@ cmd_admin() {
       "| Canister | \`$CANISTER_ID\` |" \
       "| Outcome | refused before the call: the argument does not match the interface |" ""
     summary_block "Why:" "$problems"
+    record canister "$CANISTER_ID"
+    record outcome "refused before the call: the argument does not match the interface"
+    record why "$problems"
     print_verbatim "$problems" >&2
     die "$method: the argument does not match the interface (above), so nothing was called"
   }
@@ -393,6 +426,10 @@ cmd_admin() {
     "| Installed module | \`$installed\` |" \
     "| Controller acting | \`$me\` |" \
     "| Outcome | submitted; if no later outcome row follows, inspect |" ""
+  record canister "$CANISTER_ID"
+  record installed_module "$installed"
+  record controller "$me"
+  record outcome "submitted; if no later outcome row follows, inspect"
 
   # Typed with the interface checked above, never left to icp: without
   # --candid it fetches candid:service again, and if that fetch fails, icp
@@ -424,6 +461,8 @@ cmd_admin() {
 
   summary "| | |" "|---|---|" "| Outcome | $outcome |" ""
   summary_block "Result:" "${out:-(none)}"
+  record outcome "$outcome"
+  record reply "$out"
 
   [[ "$outcome" == Ok ]] || die "$method: $outcome"
 }

@@ -1,0 +1,1153 @@
+#!/usr/bin/env python3
+"""The session canister's admin journal, kept on GitHub issues.
+
+Every attempt of .github/workflows/deploy-session-canister.yml, deploy or
+admin, gets one comment on its target's journal issue, "session-canister admin
+journal (<target>)", labelled `session-canister-journal` and `target:<target>`.
+The comment holds the record a human reads (a table, the whole argument, the
+canister's reply) and the same record as a fenced JSON block that this script
+reads back. Unlike the run's summaries, which expire with the repository's log
+retention, the comments stay: the runbook (docs/shared-sessions-operations.md,
+2.3 and 8.10) names them the journal's durable copy.
+
+Commands (REST only, through `gh api`):
+
+  record   --run ID [--attempt N]
+           Journals attempts 1..N of one run (N: the run's latest attempt)
+           that have no entry yet. The workflow's journal job runs this.
+  backfill [--target T]
+           The same for every run of the workflow (every page of the list).
+  report   [--target T] [--strict]
+           Lists the attempts that have no entry. Exits 1 if one whose apply
+           job started has none (with --strict, if any has none).
+  replay   --target T --since T_SNAP
+           Prints the journal entries since T_SNAP as runbook 8.10 step 2
+           picks them: in the order their apply jobs started, each marked
+           replay, inspect or skip, and split into the key entries (step 5),
+           the allow-list (step 3) and the rest (step 8).
+  show     --run ID [--attempt N]
+           Prints the entries record would post, and posts nothing.
+
+Where an entry's data comes from, best first: the record the apply job hands
+over (artifact session-canister-journal-<attempt>: request.json, written by
+"Record the request", and record.jsonl, written by
+scripts/deploy-session-canister.sh), then the job's log (an attempt from before
+the artifact existed, or whose runner was lost before it could upload), then
+the run itself (its jobs and steps, its title). The entry says which
+(`sources`), and whether the argument is known whole (`argument_complete`):
+a run title cuts a long argument short.
+
+Nothing secret reaches an entry: it holds named fields only, read from the
+places above (the log masks secrets), and a body that holds the token this
+script runs with, or anything shaped like a private key, is refused.
+
+Options: --repo OWNER/NAME (default $GITHUB_REPOSITORY, else dfinity/imcp2),
+--dry-run (read, but post nothing: print what would be posted), --json
+(replay, show: JSON instead of text), --fixtures DIR (tests: answer the API
+from files, see scripts/session-canister-journal.test.sh).
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import zipfile
+
+WORKFLOW = "deploy-session-canister.yml"
+LABEL = "session-canister-journal"
+TARGETS = ("staging", "prod")
+SCHEMA = "session-canister-journal/1"
+# The first line of every journal comment: only there, so that a marker
+# quoted in an argument or a reply cannot pass for an entry.
+MARKER_RE = re.compile(r"\A<!-- session-canister-journal run=(\d+) attempt=(\d+) -->\n")
+ADMIN_METHODS = (
+    "admin_update_config",
+    "admin_set_key_check",
+    "admin_retire_kid",
+    "admin_purge_sessions",
+)
+# The env lines of the job log this script reads; no other.
+LOG_ENV_KEYS = (
+    "TARGET",
+    "MODE",
+    "CANISTER_ID",
+    "METHOD",
+    "ARGUMENT",
+    "TAG",
+    "COMMIT",
+    "SHA256",
+    "REQUESTER",
+)
+MAX_COMMENT = 65000  # GitHub refuses a comment body over 65536 characters
+
+
+class Fail(Exception):
+    pass
+
+
+def die(msg: str) -> None:
+    raise Fail(msg)
+
+
+def warn(msg: str) -> None:
+    print(f"session-canister-journal: warning: {msg}", file=sys.stderr)
+
+
+# ------------------------------------------------------------------ the API --
+
+
+class GhApi:
+    """The REST API, through `gh api`. GraphQL is never used."""
+
+    def __init__(self, dry_run: bool):
+        self.dry_run = dry_run
+
+    def _run(self, args: list[str], body: dict | None = None) -> bytes:
+        cmd = ["gh", "api", *args]
+        inp = None
+        if body is not None:
+            cmd += ["--input", "-"]
+            inp = json.dumps(body).encode()
+        p = subprocess.run(cmd, input=inp, capture_output=True)
+        if p.returncode != 0:
+            raise ApiError(args[-1] if args else "?", p.stderr.decode(errors="replace").strip())
+        return p.stdout
+
+    def get(self, path: str):
+        return json.loads(self._run([path]) or b"null")
+
+    def get_bytes(self, path: str) -> bytes:
+        return self._run([path])
+
+    def send(self, method: str, path: str, body: dict):
+        if self.dry_run:
+            print(f"--- dry run: {method} {path}")
+            print(body.get("body", json.dumps(body, indent=2)))
+            print("--- end")
+            return None
+        return json.loads(self._run(["-X", method, path], body) or b"null")
+
+
+class ApiError(Exception):
+    def __init__(self, path: str, msg: str):
+        super().__init__(f"{path}: {msg}")
+        self.path = path
+        self.msg = msg
+
+
+class FixtureApi:
+    """Answers GETs from files, for the tests: the path, with every character
+    outside [A-Za-z0-9._-] replaced by `_`, under DIR (a .json, or a raw file
+    for logs and zips). Writes go to DIR/state.json, which later GETs of
+    issues and comments read, so that one test can run the script twice."""
+
+    def __init__(self, root: str, dry_run: bool):
+        self.root = root
+        self.dry_run = dry_run
+        self.state_path = os.path.join(root, "state.json")
+        if os.path.exists(self.state_path):
+            with open(self.state_path) as f:
+                self.state = json.load(f)
+        else:
+            self.state = {"issues": [], "comments": {}, "labels": [], "writes": []}
+
+    def _save(self):
+        with open(self.state_path, "w") as f:
+            json.dump(self.state, f, indent=1)
+
+    @staticmethod
+    def _name(path: str) -> str:
+        return re.sub(r"[^A-Za-z0-9._-]", "_", path)
+
+    def _file(self, path: str) -> str:
+        return os.path.join(self.root, self._name(path))
+
+    def get(self, path: str):
+        m = re.match(r"repos/[^/]+/[^/]+/issues\?(.*)$", path)
+        if m:
+            q = dict(kv.split("=", 1) for kv in m.group(1).split("&"))
+            want = set(q.get("labels", "").split(","))
+            page = int(q.get("page", "1"))
+            hits = [i for i in self.state["issues"] if want <= set(i["labels_names"])]
+            hits.sort(key=lambda i: i["number"])
+            return hits[(page - 1) * 100 : page * 100]
+        m = re.match(r"repos/[^/]+/[^/]+/issues/(\d+)/comments\?(.*)$", path)
+        if m:
+            q = dict(kv.split("=", 1) for kv in m.group(2).split("&"))
+            page = int(q.get("page", "1"))
+            return self.state["comments"].get(m.group(1), [])[(page - 1) * 100 : page * 100]
+        f = self._file(path)
+        if os.path.exists(f + ".json"):
+            with open(f + ".json") as fh:
+                return json.load(fh)
+        raise ApiError(path, "HTTP 404: Not Found (fixture " + self._name(path) + ".json)")
+
+    def get_bytes(self, path: str) -> bytes:
+        f = self._file(path)
+        if os.path.exists(f):
+            with open(f, "rb") as fh:
+                return fh.read()
+        raise ApiError(path, "HTTP 404: Not Found (fixture " + self._name(path) + ")")
+
+    def send(self, method: str, path: str, body: dict):
+        self.state["writes"].append({"method": method, "path": path})
+        if self.dry_run:
+            print(f"--- dry run: {method} {path}")
+            print(body.get("body", json.dumps(body, indent=2)))
+            print("--- end")
+            self._save()
+            return None
+        if re.match(r"repos/[^/]+/[^/]+/labels$", path):
+            if body["name"] in self.state["labels"]:
+                self._save()
+                raise ApiError(path, "HTTP 422: already_exists")
+            self.state["labels"].append(body["name"])
+            self._save()
+            return {"name": body["name"]}
+        if re.match(r"repos/[^/]+/[^/]+/issues$", path):
+            n = 1 + max([i["number"] for i in self.state["issues"]] + [0])
+            issue = {
+                "number": n,
+                "title": body["title"],
+                "state": "open",
+                "labels": [{"name": x} for x in body.get("labels", [])],
+                "labels_names": body.get("labels", []),
+                "html_url": f"https://github.com/o/r/issues/{n}",
+            }
+            self.state["issues"].append(issue)
+            self._save()
+            return issue
+        m = re.match(r"repos/[^/]+/[^/]+/issues/(\d+)/comments$", path)
+        if m:
+            cs = self.state["comments"].setdefault(m.group(1), [])
+            c = {
+                "id": 1000 + sum(len(v) for v in self.state["comments"].values()),
+                "body": body["body"],
+                "user": {"login": "github-actions[bot]"},
+                "created_at": "2026-12-22T17:00:00Z",
+                "updated_at": "2026-12-22T17:00:00Z",
+                "html_url": f"https://github.com/o/r/issues/{m.group(1)}#c",
+            }
+            cs.append(c)
+            self._save()
+            return c
+        m = re.match(r"repos/[^/]+/[^/]+/issues/(\d+)$", path)
+        if m:
+            for i in self.state["issues"]:
+                if str(i["number"]) == m.group(1):
+                    i.update({k: v for k, v in body.items() if k in ("state", "state_reason")})
+            self._save()
+            return {}
+        self._save()
+        return {}
+
+
+def get_pages(api, path: str, key: str | None = None) -> list:
+    """Every item of a paged list: per_page=100&page=N until a short page.
+    (gh's --paginate can stop after the first page.)"""
+    sep = "&" if "?" in path else "?"
+    out: list = []
+    page = 1
+    while True:
+        res = api.get(f"{path}{sep}per_page=100&page={page}")
+        items = res.get(key, []) if key else res
+        if not isinstance(items, list):
+            die(f"unexpected reply from {path}")
+        out.extend(items)
+        if len(items) < 100:
+            return out
+        page += 1
+
+
+# ------------------------------------------------------------- the entries --
+
+
+def outcome_class(outcome: str | None) -> str:
+    """The class of an admin Outcome row, as runbook 8.10 step 2 reads it."""
+    if not outcome:
+        return "none"
+    for cls in ("Ok", "Err", "submitted", "call failed", "unrecognized reply", "refused before the call"):
+        if outcome == cls or outcome.startswith(cls + " ") or outcome.startswith(cls + ":") or outcome.startswith(cls + ";"):
+            return cls
+    return "other"
+
+
+TS_RE = re.compile(r"^\ufeff?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?")
+ENV_RE = re.compile(r"^  ([A-Z][A-Z0-9_]*): ?(.*)$")
+VERBATIM_START = re.compile(r"^::stop-commands::\S+$")
+VERBATIM_END = re.compile(r"^::(?:\*\*\*|verbatim-[0-9a-f]+)::$")
+
+
+def parse_log(text: str) -> dict:
+    """What a job log of the apply job says: the env of its steps (the keys in
+    LOG_ENV_KEYS only) and the lines scripts/deploy-session-canister.sh prints.
+    Best effort, for attempts with no record of their own."""
+    lines = [TS_RE.sub("", l) for l in text.splitlines()]
+    out: dict = {"env": {}}
+    in_env = False
+    i = 0
+    n = len(lines)
+
+    def verbatim(start: int) -> tuple[str | None, int]:
+        if start < n and VERBATIM_START.match(lines[start]):
+            j = start + 1
+            body = []
+            while j < n and not VERBATIM_END.match(lines[j]):
+                body.append(lines[j])
+                j += 1
+            if j < n:
+                return "\n".join(body), j + 1
+        return None, start
+
+    while i < n:
+        line = lines[i]
+        if line == "env:":
+            in_env = True
+            i += 1
+            continue
+        if in_env:
+            m = ENV_RE.match(line)
+            if m:
+                if m.group(1) in LOG_ENV_KEYS:
+                    # A value of several lines goes on on lines without the
+                    # two-space indent of a key.
+                    val = [m.group(2)]
+                    j = i + 1
+                    while j < n and not ENV_RE.match(lines[j]) and not lines[j].startswith("##["):
+                        val.append(lines[j])
+                        j += 1
+                    out["env"].setdefault(m.group(1), "\n".join(val))
+                    i = j
+                    continue
+                i += 1
+                continue
+            in_env = False
+        m = re.match(r"^calling (admin_\w+) on (\S+) \(module ([0-9a-f]{64}|none)\) as (\S+) with:$", line)
+        if m:
+            out["called"] = True
+            out["method"] = m.group(1)
+            out["canister_id"] = m.group(2)
+            out["installed_module"] = m.group(3)
+            arg, i = verbatim(i + 1)
+            if arg is not None:
+                out["argument"] = arg
+            continue
+        m = re.match(r"^result \((.*)\):$", line)
+        if m:
+            out["outcome"] = m.group(1)
+            reply, i = verbatim(i + 1)
+            if reply is not None:
+                out["reply"] = reply
+            continue
+        m = re.match(r"^canister (\S+): module ([0-9a-f]{64}|none); deploying ([0-9a-f]{64}) as \S+$", line)
+        if m:
+            out["canister_id"] = m.group(1)
+            out["module_before"] = m.group(2)
+            out["module_to_install"] = m.group(3)
+        m = re.match(r"^snapshot ([0-9a-f]+) taken$", line)
+        if m:
+            out["snapshot_id"] = m.group(1)
+        if re.match(r"^module [0-9a-f]{64} is already installed", line):
+            out["deploy_outcome"] = "already installed; nothing upgraded"
+        m = re.match(r"^upgraded \S+: \S+ -> ([0-9a-f]{64})$", line)
+        if m:
+            out["module_after"] = m.group(1)
+            out["deploy_outcome"] = "upgraded and running"
+        if line.startswith("deploy-session-canister: "):
+            msg = line[len("deploy-session-canister: ") :]
+            out["error"] = msg
+            if "failed once" in msg and "being stopped" in msg:
+                out["deploy_outcome"] = "failed; see the log"
+            if re.search(r"has \d+ snapshots;|snapshot of \S+ has an id this script does not recognize", msg):
+                out["deploy_outcome"] = "refused before the stop: " + msg
+            if re.search(r"the argument does not match the interface|is not the interface of the module", msg):
+                out["refused"] = msg
+        m = re.match(r"^get_status: (.*)$", line)
+        if m:
+            out["get_status"] = m.group(1)
+        i += 1
+    return out
+
+
+def read_record(blob: bytes) -> dict:
+    """request.json and record.jsonl from the artifact's zip."""
+    rec: dict = {}
+    with zipfile.ZipFile(io.BytesIO(blob)) as z:
+        names = z.namelist()
+        if "request.json" in names:
+            rec["request"] = json.loads(z.read("request.json"))
+        if "record.jsonl" in names:
+            rows = []
+            for line in z.read("record.jsonl").decode().splitlines():
+                if line.strip():
+                    rows.append(json.loads(line))
+            rec["rows"] = rows
+    return rec
+
+
+def apply_job_of(jobs: list[dict], attempt: int | None = None) -> dict | None:
+    """The apply job that ran in this attempt. A re-run of failed jobs only
+    can list, under the new attempt, a job that ran in an earlier one: that
+    one belongs to the earlier attempt's entry."""
+    hits = [
+        j
+        for j in jobs
+        if re.match(r"^(deploy|admin) on (staging|prod)$", j.get("name", ""))
+        and (attempt is None or j.get("run_attempt", attempt) == attempt)
+    ]
+    return hits[-1] if hits else None
+
+
+def step(job: dict | None, name: str) -> dict | None:
+    for s in (job or {}).get("steps") or []:
+        if s.get("name") == name:
+            return s
+    return None
+
+
+def reached(job: dict | None, name: str) -> bool:
+    """Whether the job started the step: it ran, or is running, or a lost
+    runner left it unfinished; not skipped, not still queued."""
+    s = step(job, name)
+    if not s:
+        return False
+    if s.get("conclusion") == "skipped":
+        return False
+    return s.get("status") in ("in_progress", "completed") or bool(s.get("started_at"))
+
+
+def build_entry(api, repo: str, run: dict, attempt: int, now: str) -> dict:
+    run_id = run["id"]
+    try:
+        att = api.get(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}")
+    except ApiError:
+        att = run if run.get("run_attempt") == attempt else {}
+    jobs = get_pages(api, f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs", "jobs")
+    job = apply_job_of(jobs, attempt)
+    release_job = next((j for j in jobs if j.get("name", "").startswith("Verify ")), None)
+    sources: list[str] = ["run"]
+
+    # The apply job's own record, if it handed one over.
+    rec: dict = {}
+    try:
+        arts = api.get(f"repos/{repo}/actions/runs/{run_id}/artifacts?name=session-canister-journal-{attempt}")
+        art = next((a for a in arts.get("artifacts", []) if not a.get("expired")), None)
+        if art:
+            rec = read_record(api.get_bytes(f"repos/{repo}/actions/artifacts/{art['id']}/zip"))
+            sources.append("artifact")
+    except (ApiError, zipfile.BadZipFile, json.JSONDecodeError) as e:
+        warn(f"run {run_id} attempt {attempt}: no usable record artifact ({e})")
+    req = rec.get("request") or {}
+    rows = rec.get("rows") or []
+
+    def row(key: str) -> str | None:
+        vals = [r[key] for r in rows if key in r]
+        return vals[-1] if vals else None
+
+    outcomes = [r["outcome"] for r in rows if "outcome" in r]
+
+    # The log, when the record lacks what it would hold.
+    log: dict = {"env": {}}
+    if job and (not req or (job.get("status") == "completed" and not rows and reached_any(job))):
+        try:
+            log = parse_log(api.get_bytes(f"repos/{repo}/actions/jobs/{job['id']}/logs").decode("utf-8", "replace"))
+            sources.append("log")
+        except ApiError as e:
+            warn(f"run {run_id} attempt {attempt}: no log ({e.msg})")
+    env = log["env"]
+
+    title = run.get("display_title") or ""
+    tm = re.match(r"^(staging|prod): (?:deploy (\S+)|(admin_\w+) (.*))$", title, re.S)
+    target = req.get("target") or env.get("TARGET")
+    if not target and job:
+        target = job["name"].split(" on ", 1)[1]
+    if not target and tm:
+        target = tm.group(1)
+    if target not in TARGETS:
+        target = None
+    mode = req.get("mode") or env.get("MODE")
+    if not mode and job:
+        mode = job["name"].split(" on ", 1)[0]
+    if not mode and tm:
+        mode = "deploy" if tm.group(2) else "admin"
+    if mode not in ("deploy", "admin"):
+        mode = None
+    tag = req.get("tag") or env.get("TAG")
+    if not tag and release_job:
+        tag = release_job["name"][len("Verify ") :]
+    if not tag and tm and tm.group(2):
+        tag = tm.group(2)
+
+    actor = (att.get("triggering_actor") or {}).get("login") if att else None
+    approvals = req.get("approvals")
+    if approvals is None:
+        try:
+            approvals = [
+                {"user": a["user"]["login"], "state": a["state"]}
+                for a in api.get(f"repos/{repo}/actions/runs/{run_id}/approvals")
+            ]
+            approvals_note = "the run's, all attempts"
+        except (ApiError, KeyError, TypeError):
+            approvals, approvals_note = [], "unavailable"
+    else:
+        approvals_note = "at the request"
+
+    entry: dict = {
+        "schema": SCHEMA,
+        "run_id": run_id,
+        "run_attempt": attempt,
+        "run_url": f"{run.get('html_url') or f'https://github.com/{repo}/actions/runs/{run_id}'}/attempts/{attempt}",
+        "title": title,
+        "head_branch": run.get("head_branch"),
+        "head_sha": run.get("head_sha"),
+        "target": target,
+        "mode": mode,
+        "tag": tag,
+        "commit": req.get("commit") or env.get("COMMIT"),
+        "module_sha256": req.get("module_sha256") or env.get("SHA256"),
+        "canister_id": req.get("canister_id") or row("canister") or env.get("CANISTER_ID") or log.get("canister_id"),
+        "requester": req.get("requester") or env.get("REQUESTER") or actor,
+        "approvals": approvals,
+        "approvals_from": approvals_note,
+        "run_created_at": run.get("created_at"),
+        "attempt_conclusion": (att or {}).get("conclusion"),
+        "apply_job": None,
+        "started_at": None,
+        "reached_call": False,
+        "sources": sources,
+        "recorded_at": now,
+    }
+    if job:
+        entry["apply_job"] = {
+            "id": job["id"],
+            "name": job["name"],
+            "status": job.get("status"),
+            "conclusion": job.get("conclusion"),
+            "started_at": job.get("started_at"),
+            "completed_at": job.get("completed_at"),
+            "steps_reached": [s["name"] for s in job.get("steps") or [] if reached(job, s["name"])],
+        }
+        # When the call was made: the apply job's start, not the run's.
+        entry["started_at"] = job.get("started_at")
+
+    if mode == "admin":
+        call = "Admin call"
+        entry["reached_call"] = reached(job, call)
+        method = req.get("method") or env.get("METHOD") or log.get("method") or (tm.group(3) if tm and tm.group(3) else None)
+        if method not in ADMIN_METHODS:
+            method = None
+        if "argument" in req:
+            argument, arg_src, complete = req["argument"], "artifact", True
+        elif "argument" in log:
+            argument, arg_src, complete = log["argument"], "log (Admin call)", True
+        elif "ARGUMENT" in env:
+            argument, arg_src, complete = env["ARGUMENT"], "log (env)", "\n" not in env["ARGUMENT"]
+        elif tm and tm.group(4) is not None:
+            argument, arg_src, complete = tm.group(4), "run title", False
+        else:
+            argument, arg_src, complete = None, None, False
+        # From the log: the rows the summary had (the script marks a call
+        # submitted before it sends it, then adds its outcome).
+        submitted = "submitted; if no later outcome row follows, inspect"
+        if not outcomes and log.get("called"):
+            outcomes = [submitted] + ([log["outcome"]] if log.get("outcome") else [])
+        elif not outcomes and log.get("refused"):
+            outcomes = ["refused before the call: " + log["refused"]]
+        last = outcomes[-1] if outcomes else None
+        entry["admin"] = {
+            "method": method,
+            "argument": argument,
+            "argument_complete": complete,
+            "argument_from": arg_src,
+            "outcomes": outcomes,
+            "outcome": last,
+            "outcome_class": outcome_class(last),
+            "reply": row("reply") if row("reply") is not None else log.get("reply"),
+            "installed_module": row("installed_module") or log.get("installed_module"),
+        }
+        if row("why"):
+            entry["admin"]["why"] = row("why")
+    elif mode == "deploy":
+        entry["reached_call"] = reached(job, "Deploy")
+        if not outcomes and log.get("deploy_outcome"):
+            outcomes = [log["deploy_outcome"]]
+        entry["deploy"] = {
+            "module_before": row("module_before") or log.get("module_before"),
+            "module_to_install": row("module_to_install") or log.get("module_to_install"),
+            "snapshot_id": row("snapshot_id") or log.get("snapshot_id"),
+            "module_after": row("module_after") or log.get("module_after"),
+            "outcomes": outcomes,
+            "outcome": outcomes[-1] if outcomes else None,
+            "get_status": row("get_status") or log.get("get_status"),
+        }
+    if log.get("error"):
+        entry["error"] = log["error"]
+    return entry
+
+
+def reached_any(job: dict) -> bool:
+    return reached(job, "Admin call") or reached(job, "Deploy")
+
+
+# ----------------------------------------------------------- the comments --
+
+
+def fence_for(text: str, minimum: int = 3) -> str:
+    """Longer than every run of backticks in the text, so nothing in it can
+    close the block (as scripts/deploy-session-canister.sh's fence_for)."""
+    longest = max([len(m) for m in re.findall(r"`+", text)] + [0])
+    return "`" * max(minimum, longest + 1)
+
+
+def cell(value) -> str:
+    """A table cell: code, on one line, with nothing that ends the cell or the
+    code span, and no @mention (it is in code)."""
+    if value is None or value == "" or value == []:
+        return "(none)"
+    s = re.sub(r"\s+", " ", str(value)).replace("|", "\\|")
+    f = "`" * (max([len(m) for m in re.findall(r"`+", s)] + [0]) + 1)
+    pad = " " if s.startswith("`") or s.endswith("`") else ""
+    return f"{f}{pad}{s}{pad}{f}"
+
+
+def render(entry: dict) -> str:
+    t = entry.get("target") or "?"
+    mode = entry.get("mode")
+    a = entry.get("admin") or {}
+    d = entry.get("deploy") or {}
+    if mode == "admin":
+        head = f"### {cell(a.get('method'))} on {t}: {a.get('outcome_class')}"
+    elif mode == "deploy":
+        head = f"### deploy {cell(entry.get('tag'))} on {t}: {cell(d.get('outcome'))}"
+    else:
+        head = f"### run {entry['run_id']} on {t}: no apply job"
+    rows = [
+        ("Run", f"{entry['run_url']} (run {entry['run_id']}, attempt {entry['run_attempt']}, ref `{entry.get('head_branch') or '?'}`)"),
+        ("Apply job started (UTC)", cell(entry.get("started_at"))),
+        ("Reached the call", "yes" if entry.get("reached_call") else "no"),
+        ("Target", f"{cell(t)}, canister {cell(entry.get('canister_id'))}"),
+        ("Release", f"{cell(entry.get('tag'))}, commit {cell(entry.get('commit'))}, module {cell(entry.get('module_sha256'))}"),
+        ("Requested by", cell(entry.get("requester"))),
+        (
+            "Approved by",
+            (", ".join(f"{cell(x.get('user'))} ({cell(x.get('state'))})" for x in entry.get("approvals") or []) or "(none recorded)")
+            + f" ({entry.get('approvals_from')})",
+        ),
+    ]
+    if mode == "admin":
+        rows += [
+            ("Method", cell(a.get("method"))),
+            ("Outcome", cell(a.get("outcome"))),
+            ("Outcome rows", " → ".join(cell(o) for o in a.get("outcomes") or []) or "(none)"),
+            ("Installed module", cell(a.get("installed_module"))),
+            ("Argument from", f"{a.get('argument_from') or '(none)'}{'' if a.get('argument_complete') else ', **may be cut short**'}"),
+        ]
+    elif mode == "deploy":
+        rows += [
+            ("Module before", cell(d.get("module_before"))),
+            ("Snapshot taken", cell(d.get("snapshot_id"))),
+            ("Module after", cell(d.get("module_after"))),
+            ("Outcome", cell(d.get("outcome"))),
+            ("get_status", cell(d.get("get_status"))),
+        ]
+    if entry.get("apply_job"):
+        j = entry["apply_job"]
+        rows.append(("Apply job", f"{cell(j['name'])}: {j.get('status')}, {j.get('conclusion') or 'no conclusion'}"))
+    rows.append(("Sources", ", ".join(entry.get("sources") or [])))
+    out = [head, "", "| | |", "|---|---|"]
+    out += [f"| {k} | {v} |" for k, v in rows]
+    out.append("")
+    if mode == "admin":
+        for label, text in (("Argument", a.get("argument")), ("Reply", a.get("reply")), ("Why", a.get("why"))):
+            if text is not None:
+                f = fence_for(text)
+                out += [f"{label}:", "", f, text, f, ""]
+    return "\n".join(out)
+
+
+def comment_body(entry: dict) -> str:
+    js = json.dumps(entry, indent=1, sort_keys=True, ensure_ascii=False)
+    jf = fence_for(js)
+    marker = f"<!-- session-canister-journal run={entry['run_id']} attempt={entry['run_attempt']} -->"
+    machine = f"<details><summary>Journal record (JSON)</summary>\n\n{jf}json\n{js}\n{jf}\n\n</details>\n"
+    human = render(entry)
+    body = f"{marker}\n{human}\n{machine}"
+    if len(body) > MAX_COMMENT:
+        # The JSON is the record: shorten the human-readable part only.
+        human = human[: max(0, MAX_COMMENT - len(machine) - len(marker) - 200)]
+        human += "\n\n(cut short to fit a comment: the JSON block below is whole)\n"
+        body = f"{marker}\n{human}\n{machine}"
+    if len(body) > MAX_COMMENT:
+        die(f"run {entry['run_id']} attempt {entry['run_attempt']}: the record does not fit in a comment")
+    check_no_secrets(body)
+    return body
+
+
+def check_no_secrets(body: str) -> None:
+    for var in ("GH_TOKEN", "GITHUB_TOKEN"):
+        v = os.environ.get(var)
+        if v and len(v) >= 8 and v in body:
+            die(f"refusing to post: the body holds ${var}")
+    if re.search(r"-----BEGIN [A-Z ]*PRIVATE KEY-----", body):
+        die("refusing to post: the body holds something shaped like a private key")
+
+
+def parse_comment(c: dict) -> dict | None:
+    """The JSON record of a journal comment, checked against its marker."""
+    body = c.get("body") or ""
+    m = MARKER_RE.match(body)
+    if not m:
+        return None
+    # The JSON block is the last part of the body: its fence is longer than
+    # any run of backticks inside it, so the first line that is that fence
+    # alone ends it.
+    jm = None
+    for jm in re.finditer(r"^(`{3,})json\n(.*?)\n\1$\n*</details>\n*\Z", body, re.S | re.M):
+        pass
+    if not jm:
+        warn(f"comment {c.get('html_url')}: a journal marker but no JSON block")
+        return None
+    try:
+        entry = json.loads(jm.group(2))
+    except json.JSONDecodeError:
+        warn(f"comment {c.get('html_url')}: its JSON block does not parse")
+        return None
+    if str(entry.get("run_id")) != m.group(1) or str(entry.get("run_attempt")) != m.group(2):
+        warn(f"comment {c.get('html_url')}: its JSON names another run than its marker")
+        return None
+    entry["_comment"] = {
+        "url": c.get("html_url"),
+        "author": (c.get("user") or {}).get("login"),
+        "edited": c.get("updated_at") != c.get("created_at"),
+    }
+    return entry
+
+
+# -------------------------------------------------------------- the issues --
+
+
+def issue_title(target: str) -> str:
+    return f"session-canister admin journal ({target})"
+
+
+def find_issues(api, repo: str, target: str) -> list[dict]:
+    issues = get_pages(api, f"repos/{repo}/issues?labels={LABEL},target:{target}&state=all")
+    return sorted((i for i in issues if "pull_request" not in i), key=lambda i: i["number"])
+
+
+def ensure_labels(api, repo: str, target: str) -> None:
+    for name, color, desc in (
+        (LABEL, "5319e7", "The session canister's admin journal (deploy-session-canister.yml)"),
+        (f"target:{target}", "c5def5", f"Session canister target: {target}"),
+    ):
+        try:
+            api.send("POST", f"repos/{repo}/labels", {"name": name, "color": color, "description": desc})
+        except ApiError as e:
+            if "already_exists" not in e.msg and "422" not in e.msg:
+                raise
+
+
+def journal_issue(api, repo: str, target: str, create: bool) -> dict | None:
+    """The target's journal issue: the lowest-numbered issue with both
+    labels. Created when there is none. Two writers that both create one (a
+    journal job and a backfill, say) settle on the lowest number again; the
+    one that created a higher one closes it as a duplicate, before it holds
+    any entry."""
+    issues = find_issues(api, repo, target)
+    if issues or not create:
+        if len(issues) > 1:
+            warn(f"{len(issues)} journal issues for {target}; using #{issues[0]['number']}, the oldest")
+        return issues[0] if issues else None
+    ensure_labels(api, repo, target)
+    body = (
+        f"The durable copy of the session canister's admin journal for **{target}**: one comment per "
+        f"attempt of `.github/workflows/{WORKFLOW}` on this target, written by its journal job "
+        f"(`scripts/session-canister-journal.py`). Runbook: `docs/shared-sessions-operations.md`, 2.3 "
+        f"and 8.10.\n\nDo not edit or delete the comments, and keep this issue pinned and open; "
+        f"comment here only through that script.\n"
+    )
+    created = api.send(
+        "POST",
+        f"repos/{repo}/issues",
+        {"title": issue_title(target), "body": body, "labels": [LABEL, f"target:{target}"]},
+    )
+    if created is None:  # dry run
+        return {"number": 0, "html_url": "(dry run: a new issue)", "dry": True}
+    issues = find_issues(api, repo, target)
+    if issues and issues[0]["number"] != created["number"]:
+        api.send(
+            "PATCH",
+            f"repos/{repo}/issues/{created['number']}",
+            {"state": "closed", "state_reason": "not_planned"},
+        )
+        warn(f"another writer created #{issues[0]['number']} first; closed #{created['number']}")
+        return issues[0]
+    print(f"created the {target} journal issue: {created.get('html_url')} (pin it by hand)")
+    return created
+
+
+def journal_entries(api, repo: str, issue: dict | None) -> list[dict]:
+    if not issue or issue.get("dry"):
+        return []
+    out = []
+    for c in get_pages(api, f"repos/{repo}/issues/{issue['number']}/comments"):
+        e = parse_comment(c)
+        if e:
+            out.append(e)
+    return out
+
+
+def journaled_keys(api, repo: str, issue: dict | None) -> set[tuple[int, int]]:
+    if not issue or issue.get("dry"):
+        return set()
+    keys = set()
+    for c in get_pages(api, f"repos/{repo}/issues/{issue['number']}/comments"):
+        m = MARKER_RE.match(c.get("body") or "")
+        if m:
+            keys.add((int(m.group(1)), int(m.group(2))))
+    return keys
+
+
+# ------------------------------------------------------------- the commands --
+
+
+def list_runs(api, repo: str) -> list[dict]:
+    path = f"repos/{repo}/actions/workflows/{WORKFLOW}/runs"
+    runs = get_pages(api, path, "workflow_runs")
+    total = api.get(f"{path}?per_page=1").get("total_count")
+    if total is not None and total != len(runs):
+        warn(f"listed {len(runs)} runs, but the workflow reports {total}: the list may be incomplete")
+    return runs
+
+
+def run_target(run: dict) -> str | None:
+    m = re.match(r"^(staging|prod): ", run.get("display_title") or "")
+    return m.group(1) if m else None
+
+
+def record_run(api, repo: str, run: dict, upto: int | None, now: str, issues: dict, post: bool = True) -> list[dict]:
+    """Journals the attempts 1..upto of the run that have no entry yet."""
+    last = upto or run.get("run_attempt") or 1
+    posted = []
+    for attempt in range(1, last + 1):
+        entry = build_entry(api, repo, run, attempt, now)
+        target = entry["target"]
+        if not target:
+            warn(f"run {run['id']} attempt {attempt}: cannot tell its target; not journaled")
+            continue
+        if not post:
+            posted.append(entry)
+            continue
+        # Built (and checked for secrets) before anything is written.
+        body = comment_body(entry)
+        if target not in issues:
+            issue = journal_issue(api, repo, target, create=True)
+            issues[target] = (issue, journaled_keys(api, repo, issue))
+        issue, keys = issues[target]
+        if (run["id"], attempt) in keys:
+            print(f"run {run['id']} attempt {attempt}: already in the {target} journal")
+            continue
+        api.send("POST", f"repos/{repo}/issues/{issue['number']}/comments", {"body": body})
+        keys.add((run["id"], attempt))
+        print(f"run {run['id']} attempt {attempt}: journaled on the {target} journal ({issue.get('html_url')})")
+        posted.append(entry)
+    return posted
+
+
+def cmd_record(api, args, now) -> int:
+    run = api.get(f"repos/{args.repo}/actions/runs/{args.run}")
+    if not (run.get("path") or "").endswith(WORKFLOW):
+        die(f"run {args.run} is not a run of {WORKFLOW}")
+    record_run(api, args.repo, run, args.attempt, now, {})
+    return 0
+
+
+def cmd_show(api, args, now) -> int:
+    run = api.get(f"repos/{args.repo}/actions/runs/{args.run}")
+    entries = record_run(api, args.repo, run, args.attempt, now, {}, post=False)
+    for e in entries:
+        if args.json:
+            print(json.dumps(e, indent=1, sort_keys=True))
+        else:
+            print(comment_body(e))
+    return 0
+
+
+def cmd_backfill(api, args, now) -> int:
+    issues: dict = {}
+    for run in sorted(list_runs(api, args.repo), key=lambda r: r["id"]):
+        if args.target and run_target(run) not in (args.target, None):
+            continue
+        if run.get("status") != "completed":
+            print(f"run {run['id']}: still {run.get('status')}; left for its journal job")
+            continue
+        record_run(api, args.repo, run, None, now, issues)
+    return 0
+
+
+def cmd_report(api, args, now) -> int:
+    targets = [args.target] if args.target else list(TARGETS)
+    keys: set = set()
+    for t in targets:
+        keys |= journaled_keys(api, args.repo, journal_issue(api, args.repo, t, create=False))
+    missing_applied, missing_other = [], []
+    for run in sorted(list_runs(api, args.repo), key=lambda r: r["id"]):
+        t = run_target(run)
+        if t and t not in targets:
+            continue
+        if run.get("status") != "completed":
+            continue
+        for attempt in range(1, (run.get("run_attempt") or 1) + 1):
+            if (run["id"], attempt) in keys:
+                continue
+            jobs = get_pages(api, f"repos/{args.repo}/actions/runs/{run['id']}/attempts/{attempt}/jobs", "jobs")
+            job = apply_job_of(jobs, attempt)
+            line = f"{run['id']}\t{attempt}\t{t or '?'}\t{run.get('display_title')}\t{run.get('html_url')}/attempts/{attempt}"
+            if job and job.get("started_at") and job.get("conclusion") != "skipped":
+                missing_applied.append(line + f"\tapply job {job.get('conclusion') or job.get('status')}")
+            else:
+                missing_other.append(line + "\tno apply job ran")
+    for line in missing_applied:
+        print("MISSING\t" + line)
+    for line in missing_other:
+        print("missing (changed nothing)\t" + line)
+    print(f"{len(missing_applied)} attempts whose apply job started have no journal entry; "
+          f"{len(missing_other)} without an apply job have none")
+    if missing_applied or (args.strict and missing_other):
+        print("backfill them: scripts/session-canister-journal.py backfill", file=sys.stderr)
+        return 1
+    return 0
+
+
+def parse_time(s: str) -> dt.datetime:
+    s = s.strip()
+    if re.fullmatch(r"\d+", s):
+        v = int(s)
+        if v > 10**15:  # nanoseconds, as the IC reports times
+            v //= 10**9
+        return dt.datetime.fromtimestamp(v, dt.timezone.utc)
+    s = s.replace(" UTC", "Z")
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    t = dt.datetime.fromisoformat(s)
+    if t.tzinfo is None:
+        die(f"{s}: give a time zone (Z for UTC)")
+    return t.astimezone(dt.timezone.utc)
+
+
+def is_revocation_purge(arg: str) -> bool:
+    c = re.sub(r"\s+", "", arg or "")
+    return "opened_by=variant{Is" in c or re.search(r"(?<![A-Za-z_])kid=variant\{Is", c) is not None
+
+
+def sets_authorized(arg: str) -> bool:
+    return re.search(r"(?<![A-Za-z_])authorized\s*=", arg or "") is not None
+
+
+def classify(e: dict) -> tuple[str, str]:
+    """replay / inspect / skip for an admin entry, as runbook 8.10 step 2."""
+    a = e.get("admin") or {}
+    cls = a.get("outcome_class")
+    if cls == "refused before the call":
+        return "skip", "refused before the call; changed nothing"
+    if cls == "Err":
+        return "skip", "the canister refused the call (Err); changed nothing"
+    if not e.get("reached_call"):
+        return "skip", "stopped before its Admin call step; changed nothing"
+    if re.sub(r"\s+", "", a.get("argument") or "") == "(record{})" and a.get("method") == "admin_update_config":
+        return "skip", "admin_update_config(record {}) changes nothing (8.10 step 4); skip it if it is this procedure's"
+    if cls == "Ok":
+        return "replay", "Ok"
+    if cls in ("call failed", "unrecognized reply"):
+        return "inspect", cls
+    return "inspect", "reached its Admin call step with no final outcome (submitted or none): compare with get_status / get_key_checks"
+
+
+def group(e: dict) -> list[str]:
+    a = e.get("admin") or {}
+    m = a.get("method")
+    if m in ("admin_set_key_check", "admin_retire_kid"):
+        return ["key (step 5)"]
+    if m == "admin_purge_sessions":
+        return ["key (step 5): revocation purge"] if is_revocation_purge(a.get("argument")) else ["rest (step 8): purge, bound created_to to T_snap"]
+    if m == "admin_update_config":
+        g = []
+        if sets_authorized(a.get("argument")):
+            g.append("allow-list (step 3)")
+        if re.sub(r"\s+", "", a.get("argument") or "") not in ("(record{})",) and (
+            not sets_authorized(a.get("argument")) or re.search(r";\s*\w+\s*=", a.get("argument") or "")
+        ):
+            g.append("rest (step 8)" + (", without authorized" if sets_authorized(a.get("argument")) else ""))
+        return g or ["rest (step 8)"]
+    return ["?"]
+
+
+def cmd_replay(api, args, now) -> int:
+    t_snap = parse_time(args.since)
+    issue = journal_issue(api, args.repo, args.target, create=False)
+    if not issue:
+        die(f"no journal issue for {args.target} (labels {LABEL}, target:{args.target})")
+    entries = [e for e in journal_entries(api, args.repo, issue) if e.get("target") == args.target]
+    # One entry per attempt: the first comment for it.
+    seen, uniq = set(), []
+    for e in entries:
+        k = (e["run_id"], e["run_attempt"])
+        if k not in seen:
+            seen.add(k)
+            uniq.append(e)
+    admin = [e for e in uniq if e.get("mode") == "admin"]
+
+    def started(e):
+        s = e.get("started_at")
+        return parse_time(s) if s else None
+
+    since = sorted((e for e in admin if started(e) and started(e) > t_snap), key=started)
+    picked = []
+    for e in since:
+        verdict, why = classify(e)
+        notes = []
+        if not (e.get("admin") or {}).get("argument_complete"):
+            notes.append("the argument may be cut short: read it from the run, or the hand notes")
+        if e["_comment"]["edited"]:
+            notes.append("the comment was edited after it was posted")
+        if e["_comment"]["author"] != "github-actions[bot]":
+            notes.append(f"posted by {e['_comment']['author']} (a backfill?), not the journal job")
+        picked.append({"entry": e, "verdict": verdict, "why": why, "groups": group(e) if verdict != "skip" else [], "notes": notes})
+
+    # A purge that may still have been running at T_snap: the last Ok purge
+    # before it, and every later one before it that may have been submitted.
+    before = sorted((e for e in admin if started(e) and started(e) <= t_snap and (e.get("admin") or {}).get("method") == "admin_purge_sessions"), key=started)
+    running = []
+    for e in before:
+        cls = (e.get("admin") or {}).get("outcome_class")
+        if cls == "Ok":
+            running = [e]
+        elif e.get("reached_call") and cls in ("submitted", "none", "call failed", "unrecognized reply"):
+            running.append(e)
+    running = [e for e in running if is_revocation_purge((e.get("admin") or {}).get("argument"))]
+
+    allow = [p for p in picked if p["verdict"] != "skip" and any(g.startswith("allow-list") for g in p["groups"])]
+    # Runs since T_snap with no entry: the journal may be incomplete.
+    gaps = []
+    if not args.no_check:
+        keys = {(e["run_id"], e["run_attempt"]) for e in uniq}
+        for run in list_runs(api, args.repo):
+            if run_target(run) != args.target or not run.get("updated_at") or parse_time(run["updated_at"]) <= t_snap:
+                continue
+            for attempt in range(1, (run.get("run_attempt") or 1) + 1):
+                if (run["id"], attempt) not in keys:
+                    gaps.append(f"run {run['id']} attempt {attempt}: {run.get('display_title')} ({run.get('html_url')}/attempts/{attempt})")
+
+    if args.json:
+        print(json.dumps({
+            "target": args.target,
+            "t_snap": t_snap.isoformat(),
+            "entries": [
+                {
+                    "verdict": p["verdict"],
+                    "why": p["why"],
+                    "groups": p["groups"],
+                    "notes": p["notes"],
+                    "run_id": p["entry"]["run_id"],
+                    "run_attempt": p["entry"]["run_attempt"],
+                    "started_at": p["entry"]["started_at"],
+                    "method": p["entry"]["admin"]["method"],
+                    "argument": p["entry"]["admin"]["argument"],
+                    "outcome": p["entry"]["admin"]["outcome"],
+                    "comment": p["entry"]["_comment"]["url"],
+                }
+                for p in picked
+            ],
+            "allow_list_from": allow[-1]["entry"]["run_id"] if allow else None,
+            "purges_maybe_running_at_t_snap": [{"run_id": e["run_id"], "run_attempt": e["run_attempt"], "argument": e["admin"]["argument"]} for e in running],
+            "missing_entries": gaps,
+        }, indent=1))
+        return 1 if gaps else 0
+
+    print(f"Admin journal of {args.target} since T_snap {t_snap.isoformat()} (runbook 8.10 step 2), "
+          f"oldest first, by the apply job's start; from {issue.get('html_url')}")
+    print()
+    for i, p in enumerate(picked, 1):
+        e, a = p["entry"], p["entry"]["admin"]
+        print(f"{i}. {p['verdict'].upper():8} {e['started_at']}  {a['method']}  run {e['run_id']} attempt {e['run_attempt']}")
+        print(f"   why: {p['why']}")
+        if p["groups"]:
+            print(f"   goes to: {'; '.join(p['groups'])}")
+        print(f"   outcome: {a.get('outcome') or '(none)'}")
+        print("   argument:")
+        for line in (a.get("argument") or "(unknown)").splitlines():
+            print(f"     {line}")
+        for n in p["notes"]:
+            print(f"   NOTE: {n}")
+        print(f"   {e['_comment']['url']}")
+    if not picked:
+        print("(no admin entry since T_snap)")
+    print()
+
+    def listing(title, pred):
+        sel = [p for p in picked if p["verdict"] != "skip" and pred(p)]
+        print(f"{title}: " + (", ".join(f"#{picked.index(p) + 1} ({p['verdict']})" for p in sel) or "none"))
+
+    listing("Step 5, key checks, retirements and revocation purges, oldest first", lambda p: any(g.startswith("key") for g in p["groups"]))
+    if allow:
+        print(f"Step 3, the allow-list: #{picked.index(allow[-1]) + 1}'s `authorized` (the latest entry that set it)")
+    else:
+        print("Step 3, the allow-list: no entry since T_snap set it; use the current list")
+    listing("Step 8, the rest, oldest first", lambda p: any(g.startswith("rest") for g in p["groups"]))
+    if running:
+        print()
+        print("Revocation purges that may have been running at T_snap (count them for step 3, unless you saw them done before it):")
+        for e in running:
+            print(f"  run {e['run_id']} attempt {e['run_attempt']} ({e['started_at']}, {e['admin']['outcome_class']}): {e['admin']['argument']}")
+    print()
+    print("Add any admin call made by hand since T_snap (the incident notes).")
+    if gaps:
+        print()
+        print("WARNING: runs of this target since T_snap with no journal entry (backfill, then run this again):")
+        for g in gaps:
+            print(f"  {g}")
+        return 1
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY") or "dfinity/imcp2")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--fixtures")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("record", "show"):
+        p = sub.add_parser(name)
+        p.add_argument("--run", type=int, required=True)
+        p.add_argument("--attempt", type=int)
+        p.add_argument("--json", action="store_true")
+    p = sub.add_parser("backfill")
+    p.add_argument("--target", choices=TARGETS)
+    p = sub.add_parser("report")
+    p.add_argument("--target", choices=TARGETS)
+    p.add_argument("--strict", action="store_true")
+    p = sub.add_parser("replay")
+    p.add_argument("--target", choices=TARGETS, required=True)
+    p.add_argument("--since", required=True, help="T_snap: ISO 8601 with a zone, or Unix seconds (or nanoseconds)")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--no-check", action="store_true", help="do not look for runs with no entry")
+    args = ap.parse_args(argv)
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", args.repo):
+        die(f"--repo {args.repo!r} is not OWNER/NAME")
+    api = FixtureApi(args.fixtures, args.dry_run) if args.fixtures else GhApi(args.dry_run)
+    now = os.environ.get("JOURNAL_NOW") or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {"record": cmd_record, "show": cmd_show, "backfill": cmd_backfill, "report": cmd_report, "replay": cmd_replay}[args.cmd](api, args, now)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (Fail, ApiError) as e:
+        print(f"session-canister-journal: {e}", file=sys.stderr)
+        sys.exit(2)

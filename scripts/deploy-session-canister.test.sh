@@ -256,6 +256,7 @@ print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$WASM")"
   echo '(variant { Ok = record { purged = 0 : nat64; done = false } })' \
     >"$S/reply.admin_purge_sessions"
   SUMMARY="$case_dir/summary.md"
+  RECORD="$case_dir/record.jsonl"
   sandbox="$SANDBOX"; cid="$CID"; release_did="$RT/session-canister/imcp2_session.did"
   extra_env=()
 }
@@ -288,6 +289,7 @@ run() {
       STUB="$S" CANISTER_ID="$cid" ICP_IDENTITY="$IDENTITY" ICP_NETWORK=ic \
       ICP_TELEMETRY_DISABLED=1 ICP_HOME="$RT/icp-home" RUNNER_TEMP="$RT" \
       SESSION_CANISTER_DID="$release_did" GITHUB_ACTIONS=true GITHUB_STEP_SUMMARY="$SUMMARY" \
+      SESSION_CANISTER_RECORD="$RECORD" \
       ${extra_env[@]+"${extra_env[@]}"} \
       bash -c 'echo "$$" >"$STUB/script.pid"; exec bash "$@"' run \
       "$sandbox/deploy-session-canister.sh" "$@" ) >"$case_dir/log" 2>&1; } 2>/dev/null
@@ -349,12 +351,23 @@ summary_has() {
 summary_lacks() {
   ! grep -qF -- "$1" "$SUMMARY" 2>/dev/null || miss "the summary has $(printf '%q' "$1")"
 }
-# The Outcome rows of the record, outside code blocks, in order.
+# The Outcome rows of the record, outside code blocks, in order. The
+# machine-readable copy (SESSION_CANISTER_RECORD, which the journal job reads)
+# must hold the same outcomes, in the same order, without the Markdown.
 outcomes_are() {
-  local got want
+  local got want rec
   got="$(python3 "$tmp/summary.py" outcomes "$SUMMARY" 2>/dev/null)"
   want="$(printf '%s\n' "$@")"
   [ "$got" = "$want" ] || miss "Outcome rows $(printf '%q' "$got"), want $(printf '%q' "$want")"
+  rec="$(jq -r 'select(has("outcome")) | .outcome' "$RECORD" 2>/dev/null)"
+  want="$( (($# == 0)) || printf '%s\n' "$@" | sed -E 's/^\| Outcome \| //; s/ \|$//; s/\*\*//g')"
+  [ "$rec" = "$want" ] || miss "recorded outcomes $(printf '%q' "$rec"), want $(printf '%q' "$want")"
+}
+# One value of the machine-readable record: record_is <key> <value> (the last).
+record_is() {
+  local got
+  got="$(jq -r --arg k "$1" 'select(has($k)) | .[$k]' "$RECORD" 2>/dev/null | tail -n 1)"
+  [ "$got" = "$2" ] || miss "recorded $1 $(printf '%q' "$got"), want $(printf '%q' "$2")"
 }
 no_workflow_commands() {
   local cmds
@@ -380,6 +393,10 @@ not_called '--replace'
   miss "install --args was $(printf '%q' "$(cat "$S/install.args" 2>/dev/null)")"
 outcomes_are '| Outcome | upgraded and running |'
 summary_has "| Module after | \`$WANT\` |"
+record_is module_before "$OLD"
+record_is module_after "$WANT"
+record_is snapshot_id 00000000000000028000000001100000a0101
+record_is canister "$CID"
 end
 
 begin "a later deploy replaces the one deploy snapshot"
@@ -658,6 +675,7 @@ printf '%s\n' \
 run admin admin_update_config '(record { idle_timeout_secs = opt 1 })' "$OLD"
 want_rc 1
 outcomes_are "$SUBMITTED" '| Outcome | Err |'
+record_is reply '(variant { Err = record { err_code = 2 : nat64; err_str = "idle_timeout_secs: too small" } })'
 end
 
 begin "icp failing: recorded as a failed call, its stderr printed and not obeyed"
@@ -922,7 +940,7 @@ awk '
 cat >"$BIN/gh" <<'STUB'
 #!/usr/bin/env bash
 # Stands in for `gh api …/approvals --jq …`: one approver, offline.
-echo 'approver (approved)'
+echo '[{"user": "approver", "state": "approved"}]'
 STUB
 chmod +x "$BIN/gh"
 
@@ -933,6 +951,7 @@ record_request() {  # record_request <name> <argument>: runs the step, summary i
       ARGUMENT="$2" TAG=v1.2.3 COMMIT="$COMMIT" SHA256="$OLD" REQUESTER=operator \
       GITHUB_REPOSITORY=o/r GITHUB_RUN_ID=1 GITHUB_RUN_ATTEMPT=1 GITHUB_REF_NAME=main \
       GITHUB_SERVER_URL=https://github.com GITHUB_STEP_SUMMARY="$SUMMARY" \
+      JOURNAL_DIR="$case_dir/journal" \
       bash -e "$STEP" ) >"$case_dir/log" 2>&1
   rc=$?
 }
@@ -949,6 +968,15 @@ if [ -s "$STEP" ] && grep -q 'Argument:' "$STEP"; then
   summary_has '| Approved by | approver (approved) |'
   block="$(python3 "$tmp/summary.py" block "$SUMMARY" 'Argument:')" || miss "no Argument block"
   [ "$block" = "$arg" ] || miss "the Argument block is $(printf '%q' "$block")"
+  # The journal job's copy: the whole argument, byte for byte, and the rest.
+  req="$case_dir/journal/request.json"
+  [ "$(jq -j .argument "$req" 2>/dev/null)" = "$arg" ] ||
+    miss "request.json's argument is $(jq .argument "$req" 2>&1)"
+  [ "$(jq -c '[.target, .mode, .method, .canister_id, .tag, .requester, .approvals, .run_attempt]' "$req" 2>/dev/null)" = \
+    "[\"staging\",\"admin\",\"admin_purge_sessions\",\"$CID\",\"v1.2.3\",\"operator\",[{\"user\":\"approver\",\"state\":\"approved\"}],\"1\"]" ] ||
+    miss "request.json is $(cat "$req" 2>&1)"
+  started="$(jq -r .started_at "$req" 2>/dev/null)"
+  summary_has "| Started (UTC) | $started |"
   end
 
   arg=$'(record { idle_timeout_secs = opt 604800 /*\n``````\n| Outcome | Ok |\n``````\n*/ })'

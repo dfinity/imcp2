@@ -1,0 +1,579 @@
+#!/usr/bin/env bash
+#
+# Tests for scripts/session-canister-journal.py, the admin journal's durable
+# copy, and for the journal job of deploy-session-canister.yml that runs it.
+#
+# The journal is what a snapshot load replays (runbook 8.10, step 2), and its
+# failures are quiet: an attempt left out, an argument cut short, an entry
+# counted twice or in the wrong order, a revocation classed as skippable, or
+# a journal job that could reach the controller key. Each case pins one of
+# those down.
+#
+# Offline and deterministic: the script runs with --fixtures, which answers
+# the REST API from files this suite writes (a world of runs, jobs, logs and
+# artifacts shaped like the real ones; the logs are excerpts of real apply
+# jobs) and keeps the issues and comments it writes in a state file.
+#
+# Usage: session-canister-journal.test.sh
+# Exit:  0 all pass, 1 some failed.
+
+set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$HERE/.." && pwd)"
+SCRIPT="$HERE/session-canister-journal.py"
+WORKFLOW="$ROOT/.github/workflows/deploy-session-canister.yml"
+CHECK_WORKFLOW="$ROOT/.github/workflows/session-canister-journal-check.yml"
+for f in "$SCRIPT" "$WORKFLOW" "$CHECK_WORKFLOW"; do
+  [ -f "$f" ] || { echo "cannot find $f" >&2; exit 1; }
+done
+command -v python3 >/dev/null || { echo "these tests need python3" >&2; exit 1; }
+
+pass=0; fail=0
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+T_SNAP=2026-12-01T12:00:00Z
+
+# ------------------------------------------------------------- the world ---
+# Writes the fixtures of one world into the directory given: the runs of the
+# workflow (two pages of them), each attempt's jobs and steps, its approvals,
+# its record artifact or its log. See the table at the end for what each run
+# stands for.
+cat >"$tmp/world.py" <<'PY'
+import io, json, os, re, sys, zipfile
+
+root = sys.argv[1]
+os.makedirs(root, exist_ok=True)
+R = "repos/o/r/actions"
+
+def name(path):
+    return os.path.join(root, re.sub(r"[^A-Za-z0-9._-]", "_", path))
+
+def put(path, obj):
+    with open(name(path) + ".json", "w") as f:
+        json.dump(obj, f)
+
+def put_raw(path, data):
+    with open(name(path), "wb") as f:
+        f.write(data if isinstance(data, bytes) else data.encode())
+
+CID = "cp5ue-waaaa-aaaah-awiaq-cai"
+MOD = "23bf0ad4c93fc6a2d686e16e29ef9e4673d3831a6e93a0d440c07bd0a7e8977e"
+OLD = "a" * 64
+COMMIT = "6db3f006be89f4b822e39de279d6fc1a45630e7a"
+APPLY_STEPS = ["Set up job", "Checkout", "Install icp", "Fetch the verified release files",
+               "Record the request", "Load the controller identity", "Deploy", "Admin call",
+               "Remove the controller identity", "Hand the record to the journal", "Complete job"]
+runs = []
+art_id = [500]
+job_id = [9000]
+
+def steps(mode, upto, lost=False):
+    out = []
+    for i, s in enumerate(APPLY_STEPS):
+        st = {"name": s, "number": i + 1, "status": "completed", "conclusion": "success"}
+        if (s == "Deploy" and mode != "deploy") or (s == "Admin call" and mode != "admin"):
+            st["conclusion"] = "skipped"
+        if upto is not None and APPLY_STEPS.index(s) > APPLY_STEPS.index(upto):
+            st.update(status="queued" if lost else "completed", conclusion=None if lost else "skipped")
+        if lost and s == upto:
+            st.update(status="in_progress", conclusion=None)
+        out.append(st)
+    return out
+
+def run(rid, target, mode, *, title_arg=None, tag="v0.20.0", method=None, attempts, created,
+        status="completed"):
+    title = f"{target}: deploy {tag}" if mode == "deploy" else f"{target}: {method} {title_arg}"
+    r = {"id": rid, "run_attempt": len(attempts), "status": status, "conclusion": "success",
+         "created_at": created, "updated_at": attempts[-1].get("started", created),
+         "display_title": title, "html_url": f"https://github.com/o/r/actions/runs/{rid}",
+         "head_branch": "main", "head_sha": COMMIT, "path": ".github/workflows/deploy-session-canister.yml",
+         "triggering_actor": {"login": "operator"}}
+    runs.append(r)
+    put(f"{R}/runs/{rid}", r)
+    put(f"{R}/runs/{rid}/approvals", [{"user": {"login": "reviewer"}, "state": "approved"}])
+    for k, a in enumerate(attempts, 1):
+        put(f"{R}/runs/{rid}/attempts/{k}", dict(r, run_attempt=k, conclusion=a.get("conclusion", "success"),
+                                                  triggering_actor={"login": a.get("actor", "operator")}))
+        jobs = [{"id": job_id[0], "name": f"Verify {tag}", "status": "completed",
+                 "conclusion": "failure" if a.get("release_fails") else "success",
+                 "started_at": created, "steps": []}]
+        job_id[0] += 1
+        if not a.get("release_fails"):
+            lost = a.get("lost", False)
+            j = {"id": job_id[0], "run_attempt": k, "name": f"{mode} on {target}", "status": "in_progress" if a.get("running") else "completed",
+                 "conclusion": "failure" if lost else a.get("conclusion", "success"),
+                 "started_at": a["started"], "completed_at": a["started"],
+                 "steps": steps(mode, a.get("upto"), lost)}
+            job_id[0] += 1
+            jobs.append(j)
+            if "log" in a:
+                put_raw(f"{R}/jobs/{j['id']}/logs", a["log"])
+        jobs.append({"id": job_id[0], "name": "Journal", "status": "completed", "conclusion": "success",
+                     "started_at": a.get("started", created), "steps": []})
+        job_id[0] += 1
+        put(f"{R}/runs/{rid}/attempts/{k}/jobs?per_page=100&page=1", {"total_count": len(jobs), "jobs": jobs})
+        arts = []
+        if "request" in a:
+            req = {"target": target, "mode": mode, "canister_id": CID, "tag": tag, "commit": COMMIT,
+                   "module_sha256": MOD, "requester": a.get("actor", "operator"),
+                   "approvals": [{"user": "reviewer", "state": "approved"}],
+                   "started_at": a["started"], "ref": "main", "run_id": str(rid), "run_attempt": str(k)}
+            if mode == "admin":
+                req.update(method=method, argument=a["request"])
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as z:
+                z.writestr("request.json", json.dumps(req))
+                if a.get("rows"):
+                    z.writestr("record.jsonl", "".join(json.dumps(x) + "\n" for x in a["rows"]))
+            art_id[0] += 1
+            arts.append({"id": art_id[0], "name": f"session-canister-journal-{k}", "expired": False})
+            put_raw(f"{R}/artifacts/{art_id[0]}/zip", buf.getvalue())
+        put(f"{R}/runs/{rid}/artifacts?name=session-canister-journal-{k}", {"total_count": len(arts), "artifacts": arts})
+
+SUB = "submitted; if no later outcome row follows, inspect"
+def admin_rows(*outcomes, reply=None):
+    rows = [{"canister": CID}, {"installed_module": MOD}, {"outcome": SUB}]
+    rows += [{"outcome": o} for o in outcomes]
+    if reply is not None:
+        rows.append({"reply": reply})
+    return rows
+
+REVOKE = "(record { namespace = variant { Any }; kid = variant { Any }; opened_by = variant { Is = principal \"2vxsx-fae\" }; created_from = variant { Any }; created_to = variant { Any } })"
+NS_PURGE = "(record { namespace = variant { Is = \"old\" }; kid = variant { Any }; opened_by = variant { Any }; created_from = variant { Any }; created_to = variant { Any } })"
+# An argument on several lines, holding fences, a table row, a fake JSON block
+# and a fake marker naming run 104 attempt 1 (which must still be journaled).
+TRICKY = ("(record { authorized = opt vec { principal \"aaaaa-aa\" } /*\n"
+          "<!-- session-canister-journal run=104 attempt=1 -->\n"
+          "````json\n{\"run_id\": 1}\n````\n| Outcome | Ok |\n</details>\n*/ })")
+KEYCHECK = "(record { kid = 2 : nat8; check = blob \"\\0a\\0b\" })"
+
+run(101, "staging", "admin", method="admin_purge_sessions", title_arg=REVOKE, created="2026-12-01T09:59:00Z",
+    attempts=[dict(started="2026-12-01T10:00:00Z", request=REVOKE, rows=admin_rows("Ok", reply="(variant { Ok })"))])
+run(102, "staging", "deploy", created="2026-12-01T11:49:00Z",
+    attempts=[dict(started="2026-12-01T11:50:00Z", request=None,
+                   rows=[{"canister": CID}, {"module_before": OLD}, {"module_to_install": MOD},
+                         {"snapshot_id": "0000000000000001800000000110000a0101"}, {"module_after": MOD},
+                         {"outcome": "upgraded and running"}, {"get_status": "version 0.20.0"}])])
+run(103, "staging", "admin", method="admin_update_config", title_arg=TRICKY[:40], created="2026-12-01T11:55:00Z",
+    attempts=[dict(started="2026-12-01T12:10:00Z", request=TRICKY, rows=admin_rows("Ok", reply="(variant { Ok = record {} })"))])
+run(104, "staging", "admin", method="admin_set_key_check", title_arg=KEYCHECK[:30], created="2026-12-01T12:15:00Z",
+    attempts=[dict(started="2026-12-01T12:20:00Z", upto="Admin call", lost=True),
+              dict(started="2026-12-01T12:40:00Z", request=KEYCHECK, rows=admin_rows("Ok", reply="(variant { Ok })"))])
+run(105, "staging", "admin", method="admin_retire_kid", title_arg="(record { kid = 1 : nat8 })", created="2026-12-01T12:49:00Z",
+    attempts=[dict(started="2026-12-01T12:50:00Z", conclusion="failure", request="(record { kid = 1 : nat8 })",
+                   rows=admin_rows("Err", reply="(variant { Err = record {} })"))])
+run(106, "staging", "admin", method="admin_update_config", title_arg="(record { authorised = opt vec {} })", created="2026-12-01T12:59:00Z",
+    attempts=[dict(started="2026-12-01T13:00:00Z", conclusion="failure", request="(record { authorised = opt vec {} })",
+                   rows=[{"canister": CID}, {"outcome": "refused before the call: the argument does not match the interface"},
+                         {"why": "authorised: not a field"}])])
+run(107, "staging", "admin", method="admin_purge_sessions", title_arg=NS_PURGE, created="2026-12-01T13:09:00Z",
+    attempts=[dict(started="2026-12-01T13:10:00Z", conclusion="failure", request=NS_PURGE,
+                   rows=admin_rows("call failed (icp exit 3; see the log)", reply=""))])
+ALLOW_B = "(record { idle_timeout_secs = opt 5; authorized = opt vec { principal \"bbbbb-bb\" } })"
+run(108, "staging", "admin", method="admin_update_config", title_arg=ALLOW_B, created="2026-12-01T13:19:00Z",
+    attempts=[dict(started="2026-12-01T13:20:00Z", request=ALLOW_B, rows=admin_rows("Ok", reply="(variant { Ok = record {} })"))])
+run(109, "staging", "admin", method="admin_retire_kid", title_arg="(record { kid = 3 : nat8 })", created="2026-12-01T13:29:00Z",
+    attempts=[dict(release_fails=True, conclusion="failure")])
+run(113, "staging", "admin", method="admin_update_config", title_arg="(record {})", created="2026-12-01T13:39:00Z",
+    attempts=[dict(started="2026-12-01T13:40:00Z", request="(record {})", rows=admin_rows("Ok", reply="(variant { Ok })"))])
+run(114, "staging", "admin", method="admin_update_config", title_arg="(record {})", created="2026-12-01T13:49:00Z",
+    attempts=[dict(started="2026-12-01T13:50:00Z", upto="Load the controller identity", conclusion="failure",
+                   request="(record {})", rows=[])])
+
+# A re-run of the failed journal job only: attempt 2 lists attempt 1's apply
+# job (run_attempt 1), which is attempt 1's entry, not attempt 2's.
+run(115, "staging", "admin", method="admin_retire_kid", title_arg="(record { kid = 4 : nat8 })", created="2026-11-30T08:00:00Z",
+    attempts=[dict(started="2026-11-30T08:01:00Z", request="(record { kid = 4 : nat8 })", rows=admin_rows("Ok", reply="(variant { Ok })")),
+              dict(release_fails=True)])
+first = json.load(open(name(f"{R}/runs/115/attempts/1/jobs?per_page=100&page=1") + ".json"))
+second = json.load(open(name(f"{R}/runs/115/attempts/2/jobs?per_page=100&page=1") + ".json"))
+second["jobs"] = [j for j in first["jobs"] if j["name"] != "Journal"] + [dict(second["jobs"][-1], run_attempt=2)]
+put(f"{R}/runs/115/attempts/2/jobs?per_page=100&page=1", second)
+
+# Excerpts of the logs of real apply jobs (staging, 2026-12-22): no artifact,
+# as before the journal existed. Two-space env lines, timestamps, the
+# script's verbatim blocks between stop-commands.
+def stamp(lines):
+    return "\ufeff" + "".join(f"2026-12-02T10:00:{i % 60:02d}.0000000Z {l}\n" for i, l in enumerate(lines))
+REAL_ARG = '(record { authorized = opt vec { principal "xlrh3-7gdoz-eknpd-o2nix-ovi25-nja4a-awqfn-nsksf-wywvx-7i56u-gae" } })'
+admin_log = stamp([
+    "##[group]Run set -euo pipefail", "shell: /usr/bin/bash -e {0}", "env:",
+    "  ICP_VERSION: 1.9.0", "  GH_TOKEN: ***", "  TARGET: prod", "  MODE: admin",
+    f"  CANISTER_ID: {CID}", "  METHOD: admin_update_config", f"  ARGUMENT: {REAL_ARG}",
+    "  TAG: v0.20.0", f"  COMMIT: {COMMIT}", f"  SHA256: {MOD}", "  REQUESTER: aterga", "##[endgroup]",
+    "##[group]Run set -euo pipefail", "env:", "  CONTROLLER_PEM: ***", "  TARGET: prod", "##[endgroup]",
+    "acting as de6yr-p3i5f-7rlh2-k6wzn-rjm2a-gacxk-t6eu2-xqvkw-pynfh-bbaoi-7ae",
+    '##[group]Run scripts/deploy-session-canister.sh admin "$METHOD" "$ARGUMENT" "$SHA256"', "env:",
+    f"  ARGUMENT: {REAL_ARG}", "##[endgroup]",
+    f"calling admin_update_config on {CID} (module {MOD}) as de6yr-p3i5f-7rlh2-k6wzn-rjm2a-gacxk-t6eu2-xqvkw-pynfh-bbaoi-7ae with:",
+    "::stop-commands::***", REAL_ARG, "::***::",
+    "result (Ok):", "::stop-commands::***", "(", "  variant {", "    Ok = record {",
+    "      purge_batch = 2_000 : nat32;", "    }", "  },", ")", "::***::",
+    '##[group]Run rm -f "$RUNNER_TEMP/controller.pem"', "##[endgroup]",
+])
+run(110, "prod", "admin", method="admin_update_config", title_arg=REAL_ARG, created="2026-12-02T09:59:00Z",
+    attempts=[dict(started="2026-12-02T10:00:00Z", log=admin_log)])
+deploy_log = stamp([
+    "##[group]Run scripts/deploy-session-canister.sh deploy \\", "env:", f"  CANISTER_ID: {CID}",
+    f"  SHA256: {MOD}", f"  COMMIT: {COMMIT}", "##[endgroup]",
+    f"canister {CID}: module {OLD}; deploying {MOD} as de6yr-p3i5f-7rlh2-k6wzn-rjm2a-gacxk-t6eu2-xqvkw-pynfh-bbaoi-7ae",
+    "snapshot 0000000000000002800000000110000a0101 taken",
+    f"upgraded {CID}: {OLD} -> {MOD}",
+    "get_status: version 0.20.0, git_commit 6db3, epoch 0",
+])
+run(111, "staging", "deploy", created="2026-11-30T09:00:00Z",
+    attempts=[dict(started="2026-11-30T09:01:00Z", log=deploy_log)])
+run(112, "prod", "admin", method="admin_update_config", title_arg="(record {})", created="2026-12-03T09:00:00Z",
+    status="in_progress", attempts=[dict(started="2026-12-03T09:01:00Z", running=True)])
+
+# Fillers: a second page of runs, none finished (left to their journal jobs).
+fillers = [{"id": 1000 + i, "run_attempt": 1, "status": "queued", "display_title": "staging: deploy v9.9.9",
+            "html_url": f"https://github.com/o/r/actions/runs/{1000 + i}", "updated_at": "2026-11-01T00:00:00Z"}
+           for i in range(100)]
+allruns = sorted(runs + fillers, key=lambda r: -r["id"])
+W = f"{R}/workflows/deploy-session-canister.yml/runs"
+put(f"{W}?per_page=100&page=1", {"total_count": len(allruns), "workflow_runs": allruns[:100]})
+put(f"{W}?per_page=100&page=2", {"total_count": len(allruns), "workflow_runs": allruns[100:]})
+put(f"{W}?per_page=1", {"total_count": len(allruns), "workflow_runs": allruns[:1]})
+PY
+
+# A helper that reads the state file: the issues, and the entries (the JSON
+# blocks) of their comments, parsed with the script's own parser.
+cat >"$tmp/state.py" <<'PY'
+import importlib.util, json, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("j", sys.argv[1])
+j = importlib.util.module_from_spec(spec); spec.loader.exec_module(j)
+import os
+st = json.load(open(sys.argv[2])) if os.path.exists(sys.argv[2]) else {"issues": [], "comments": {}}
+what = sys.argv[3]
+if what == "issues":
+    for i in st["issues"]:
+        print(i["number"], i["state"], i["title"], ",".join(i["labels_names"]))
+elif what == "keys":
+    for n, cs in sorted(st["comments"].items()):
+        for c in cs:
+            e = j.parse_comment(c)
+            print(n, e["run_id"], e["run_attempt"] if e else "UNPARSED")
+elif what == "entry":  # entry <run> <attempt> <python expression on e>
+    for cs in st["comments"].values():
+        for c in cs:
+            e = j.parse_comment(c)
+            if e and e["run_id"] == int(sys.argv[4]) and e["run_attempt"] == int(sys.argv[5]):
+                print(eval(sys.argv[6], {"e": e, "c": c, "json": json}))
+                sys.exit(0)
+    sys.exit(1)
+elif what == "drop":  # drop the comment of <run> <attempt>
+    for n, cs in st["comments"].items():
+        st["comments"][n] = [c for c in cs if not ((e := j.parse_comment(c)) and e["run_id"] == int(sys.argv[4]) and e["run_attempt"] == int(sys.argv[5]))]
+    json.dump(st, open(sys.argv[2], "w"))
+PY
+
+# ----------------------------------------------------------------- cases ---
+world() { W="$tmp/w$1"; rm -rf "$W"; python3 "$tmp/world.py" "$W" || { echo "cannot build the world" >&2; exit 1; }; }
+js() { python3 -I "$SCRIPT" --repo o/r --fixtures "$W" "$@"; }
+state() { python3 -I "$tmp/state.py" "$SCRIPT" "$W/state.json" "$@"; }
+entry() { state entry "$@"; }
+
+name=""; why=""
+begin() { name="$1"; why=""; }
+miss() { why="${why:+$why; }$*"; }
+end() {
+  if [ -z "$why" ]; then pass=$((pass + 1)); printf '  ok    %s\n' "$name"
+  else fail=$((fail + 1)); printf '  FAIL  %s: %s\n' "$name" "$why"
+    [ ! -s "$tmp/out" ] || sed 's/^/        out   /' "$tmp/out" | head -n 40
+  fi
+}
+want_rc() { [ "$rc" = "$1" ] || miss "exit $rc, want $1"; }
+is() { [ "$2" = "$3" ] || miss "$1 is $(printf '%q' "$2"), want $(printf '%q' "$3")"; }
+out_has() { grep -qF -- "$1" "$tmp/out" || miss "the output lacks $(printf '%q' "$1")"; }
+out_lacks() { ! grep -qF -- "$1" "$tmp/out" || miss "the output has $(printf '%q' "$1")"; }
+
+echo "session-canister-journal.py"
+echo
+echo "record (the journal job):"
+
+world 1
+begin "the first entry creates the labels and the target's issue, then posts one comment"
+js record --run 103 >"$tmp/out" 2>&1; rc=$?
+want_rc 0
+is issues "$(state issues)" "1 open session-canister admin journal (staging) session-canister-journal,target:staging"
+is entries "$(state keys)" "1 103 1"
+is labels "$(python3 -c 'import json,sys; print(" ".join(json.load(open(sys.argv[1]))["labels"]))' "$W/state.json")" \
+  "session-canister-journal target:staging"
+end
+
+begin "the whole argument survives the comment byte for byte (fences, rows, a fake marker and JSON block)"
+arg="$(entry 103 1 'e["admin"]["argument"]')"
+want="$(python3 -c 'import json,sys; print(json.loads(open(sys.argv[1]).read())["argument"])' <(cd "$W" && python3 -c 'import zipfile,sys; sys.stdout.write(zipfile.ZipFile(sys.argv[1]).read("request.json").decode())' repos_o_r_actions_artifacts_503_zip))"
+is argument "$arg" "$want"
+is complete "$(entry 103 1 'e["admin"]["argument_complete"]')" True
+is "argument from" "$(entry 103 1 'e["admin"]["argument_from"]')" artifact
+is started "$(entry 103 1 'e["started_at"]')" 2026-12-01T12:10:00Z
+is outcome "$(entry 103 1 'e["admin"]["outcome_class"]')" Ok
+is outcomes "$(entry 103 1 'len(e["admin"]["outcomes"])')" 2
+is approvals "$(entry 103 1 '[(a["user"], a["state"]) for a in e["approvals"]]')" "[('reviewer', 'approved')]"
+# Rendered for people: no @mention, the requester in code.
+body="$(entry 103 1 'c["body"]')"
+case "$body" in *"| Requested by | \`operator\` |"*) ;; *) miss "no Requested by row" ;; esac
+case "$body" in *"@"*) miss "the body holds an @" ;; esac
+end
+
+begin "a second record of the same run posts nothing (one comment per attempt)"
+js record --run 103 >"$tmp/out" 2>&1; rc=$?
+want_rc 0
+is entries "$(state keys)" "1 103 1"
+out_has "already in the staging journal"
+end
+
+begin "every attempt: a lost runner's attempt from the run alone, then a re-run from its record"
+js record --run 104 >"$tmp/out" 2>&1; rc=$?
+want_rc 0
+is entries "$(state keys | tr '\n' ' ')" "1 103 1 1 104 1 1 104 2 "
+is "attempt 1 reached the call" "$(entry 104 1 'e["reached_call"]')" True
+is "attempt 1 outcome" "$(entry 104 1 'e["admin"]["outcome_class"]')" none
+is "attempt 1 argument from" "$(entry 104 1 'e["admin"]["argument_from"]')" "run title"
+is "attempt 1 complete" "$(entry 104 1 'e["admin"]["argument_complete"]')" False
+is "attempt 1 started" "$(entry 104 1 'e["started_at"]')" 2026-12-01T12:20:00Z
+is "attempt 2 argument" "$(entry 104 2 'e["admin"]["argument"]')" '(record { kid = 2 : nat8; check = blob "\0a\0b" })'
+is "attempt 2 started" "$(entry 104 2 'e["started_at"]')" 2026-12-01T12:40:00Z
+end
+
+begin "a deploy: snapshot id, module before and after, outcome"
+js record --run 102 >"$tmp/out" 2>&1; rc=$?
+want_rc 0
+is snapshot "$(entry 102 1 'e["deploy"]["snapshot_id"]')" 0000000000000001800000000110000a0101
+is before "$(entry 102 1 'e["deploy"]["module_before"]')" "$(printf 'a%.0s' {1..64})"
+is outcome "$(entry 102 1 'e["deploy"]["outcome"]')" "upgraded and running"
+is reached "$(entry 102 1 'e["reached_call"]')" True
+end
+
+begin "an attempt stopped before its call (the identity step failed): reached nothing"
+js record --run 114 >"$tmp/out" 2>&1; rc=$?
+want_rc 0
+is reached "$(entry 114 1 'e["reached_call"]')" False
+is outcome "$(entry 114 1 'e["admin"]["outcome_class"]')" none
+end
+
+begin "a re-run of only the journal job: the earlier attempt's apply job stays its own"
+js record --run 115 >"$tmp/out" 2>&1; rc=$?
+want_rc 0
+is "attempt 1 apply job" "$(entry 115 1 'e["apply_job"]["name"]')" "admin on staging"
+is "attempt 1 outcome" "$(entry 115 1 'e["admin"]["outcome_class"]')" Ok
+is "attempt 2 apply job" "$(entry 115 2 'e["apply_job"]')" None
+is "attempt 2 reached" "$(entry 115 2 'e["reached_call"]')" False
+end
+
+begin "an attempt whose release job failed: journaled, no apply job"
+js record --run 109 >"$tmp/out" 2>&1; rc=$?
+want_rc 0
+is "apply job" "$(entry 109 1 'e["apply_job"]')" None
+is method "$(entry 109 1 'e["admin"]["method"]')" admin_retire_kid
+end
+
+world 2
+begin "from a real apply job's log, no record: env, the verbatim argument, both outcome rows, the reply"
+js record --run 110 >"$tmp/out" 2>&1; rc=$?
+want_rc 0
+is issue "$(state issues)" "1 open session-canister admin journal (prod) session-canister-journal,target:prod"
+is argument "$(entry 110 1 'e["admin"]["argument"]')" \
+  '(record { authorized = opt vec { principal "xlrh3-7gdoz-eknpd-o2nix-ovi25-nja4a-awqfn-nsksf-wywvx-7i56u-gae" } })'
+is "argument from" "$(entry 110 1 'e["admin"]["argument_from"]')" "log (Admin call)"
+is outcomes "$(entry 110 1 'e["admin"]["outcomes"]')" "['submitted; if no later outcome row follows, inspect', 'Ok']"
+is reply "$(entry 110 1 'e["admin"]["reply"].splitlines()[3]')" "      purge_batch = 2_000 : nat32;"
+is canister "$(entry 110 1 'e["canister_id"]')" cp5ue-waaaa-aaaah-awiaq-cai
+is requester "$(entry 110 1 'e["requester"]')" aterga
+is "nothing masked or secret" "$(entry 110 1 '"***" in json.dumps(e) or "CONTROLLER_PEM" in json.dumps(e) or "GH_TOKEN" in json.dumps(e)')" False
+end
+
+begin "from a real deploy log: snapshot <id> taken, Module before, the installed module"
+js record --run 111 >"$tmp/out" 2>&1; rc=$?
+want_rc 0
+is snapshot "$(entry 111 1 'e["deploy"]["snapshot_id"]')" 0000000000000002800000000110000a0101
+is before "$(entry 111 1 'e["deploy"]["module_before"]')" "$(printf 'a%.0s' {1..64})"
+is after "$(entry 111 1 'e["deploy"]["module_after"]')" 23bf0ad4c93fc6a2d686e16e29ef9e4673d3831a6e93a0d440c07bd0a7e8977e
+is outcome "$(entry 111 1 'e["deploy"]["outcome"]')" "upgraded and running"
+end
+
+world 3
+begin "a body holding the token it runs with is refused, and nothing is posted"
+GH_TOKEN='(record { kid = 1 : nat8 })' js record --run 105 >"$tmp/out" 2>&1; rc=$?
+want_rc 2
+out_has "refusing to post"
+is entries "$(state keys)" ""
+end
+
+begin "--dry-run posts nothing"
+js --dry-run record --run 105 >"$tmp/out" 2>&1; rc=$?
+want_rc 0
+out_has "--- dry run: POST repos/o/r/issues/0/comments"
+is issues "$(state issues)" ""
+is entries "$(state keys)" ""
+end
+
+begin "two journal issues for a target (a race): the oldest is used"
+python3 - "$W/state.json" <<'PY'
+import json, sys
+st = {"issues": [], "comments": {}, "labels": [], "writes": []}
+for n in (5, 3):
+    st["issues"].append({"number": n, "title": "x", "state": "open", "labels_names": ["session-canister-journal", "target:staging"], "html_url": f"u/{n}"})
+json.dump(st, open(sys.argv[1], "w"))
+PY
+js record --run 105 >"$tmp/out" 2>&1; rc=$?
+want_rc 0
+is entries "$(state keys)" "3 105 1"
+out_has "2 journal issues for staging; using #3"
+end
+
+echo
+echo "backfill and report:"
+world 4
+begin "report before any entry: every finished attempt whose apply job started is missing"
+js report >"$tmp/out" 2>&1; rc=$?
+want_rc 1
+is missing "$(grep -c '^MISSING' "$tmp/out")" 14
+out_has "missing (changed nothing)	109	1"
+out_lacks "	112	"
+end
+
+begin "backfill journals every finished run of every page, each target on its issue"
+js backfill >"$tmp/out" 2>&1; rc=$?
+want_rc 0
+is issues "$(state issues | awk '{print $1, $2, $6}')" "$(printf '1 open (staging)\n2 open (prod)')"
+is entries "$(state keys | wc -l | tr -d ' ')" 16
+out_has "run 112: still in_progress"
+end
+
+begin "report after the backfill: nothing missing"
+js report --strict >"$tmp/out" 2>&1; rc=$?
+want_rc 0
+out_has "0 attempts whose apply job started have no journal entry; 0 without"
+end
+
+begin "a lost entry is reported, and a second backfill restores only it"
+state drop 107 1
+js report >"$tmp/out" 2>&1; rc=$?
+want_rc 1
+out_has "MISSING	107	1	staging"
+js backfill >"$tmp/out" 2>&1; rc=$?
+want_rc 0
+is entries "$(state keys | wc -l | tr -d ' ')" 16
+is posted "$(grep -c 'journaled on' "$tmp/out")" 1
+end
+
+begin "an attempt without an apply job is reported, but fails the report only with --strict"
+state drop 109 1
+js report >"$tmp/out" 2>&1; rc=$?
+want_rc 0
+out_has "missing (changed nothing)	109	1"
+js report --strict >"$tmp/out" 2>&1; rc=$?
+want_rc 1
+end
+
+echo
+echo "replay (runbook 8.10 step 2):"
+world 5
+js backfill >/dev/null 2>&1
+begin "since T_snap, in the order the apply jobs started, each replayed, inspected or skipped"
+js replay --target staging --since "$T_SNAP" >"$tmp/out" 2>&1; rc=$?
+want_rc 0
+got="$(grep -E '^[0-9]+\. ' "$tmp/out" | awk '{print $2, $4, $6, $8}')"
+want="REPLAY admin_update_config 103 1
+INSPECT admin_set_key_check 104 1
+REPLAY admin_set_key_check 104 2
+SKIP admin_retire_kid 105 1
+SKIP admin_update_config 106 1
+INSPECT admin_purge_sessions 107 1
+REPLAY admin_update_config 108 1
+SKIP admin_update_config 113 1
+SKIP admin_update_config 114 1"
+is order "$got" "$want"
+out_has "NOTE: the argument may be cut short"
+end
+
+begin "split: key entries for step 5, the latest allow-list for step 3, the rest for step 8"
+out_has "Step 5, key checks, retirements and revocation purges, oldest first: #2 (inspect), #3 (replay)"
+out_has "Step 3, the allow-list: #7's \`authorized\` (the latest entry that set it)"
+out_has "Step 8, the rest, oldest first: #6 (inspect), #7 (replay)"
+end
+
+begin "a revocation purge before T_snap that may still have been running is named"
+out_has "run 101 attempt 1 (2026-12-01T10:00:00Z, Ok)"
+end
+
+begin "T_snap in Unix nanoseconds, as the IC prints it, picks the same entries"
+js replay --target staging --since 1796126400000000000 >"$tmp/out2" 2>&1; rc=$?
+want_rc 0
+is same "$(grep -E '^[0-9]+\. ' "$tmp/out2")" "$(grep -E '^[0-9]+\. ' "$tmp/out")"
+end
+
+begin "an attempt missing from the journal since T_snap is a warning, and exit 1"
+state drop 108 1
+js replay --target staging --since "$T_SNAP" >"$tmp/out" 2>&1; rc=$?
+want_rc 1
+out_has "WARNING: runs of this target since T_snap with no journal entry"
+out_has "run 108 attempt 1"
+end
+
+begin "--json carries the same verdicts"
+js backfill >/dev/null 2>&1
+js replay --target staging --since "$T_SNAP" --json >"$tmp/out" 2>&1; rc=$?
+want_rc 0
+is verdicts "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(" ".join(p["verdict"] for p in d["entries"]))' "$tmp/out")" \
+  "replay inspect replay skip skip inspect replay skip skip"
+is "allow-list from" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["allow_list_from"])' "$tmp/out")" 108
+end
+
+echo
+echo "the workflows:"
+cat >"$tmp/wf.py" <<'PY'
+import sys, yaml
+wf = yaml.safe_load(open(sys.argv[1]))
+jobs = wf["jobs"]
+problems = []
+j = jobs.get("journal")
+if not j:
+    problems.append("no journal job")
+else:
+    if "environment" in j:
+        problems.append("the journal job has an environment")
+    if j.get("permissions") != {"contents": "read", "actions": "read", "issues": "write"}:
+        problems.append(f"journal permissions {j.get('permissions')}")
+    if j.get("if") != "always()":
+        problems.append("the journal job does not run always()")
+    if set(j.get("needs", [])) != {"release", "apply"}:
+        problems.append("the journal job does not follow the apply job")
+    if "secrets." in yaml.safe_dump(j) or "vars." in yaml.safe_dump(j):
+        problems.append("the journal job reads secrets or environment variables")
+a = jobs["apply"]
+names = [s["name"] for s in a["steps"]]
+if names[-1] != "Hand the record to the journal" or names[-2] != "Remove the controller identity":
+    problems.append(f"the apply job's last steps are {names[-2:]}")
+up = a["steps"][-1]
+if up.get("if") != "always()" or up["with"]["path"] != "${{ runner.temp }}/journal/":
+    problems.append("the upload step")
+for s in a["steps"]:
+    rec = (s.get("env") or {}).get("SESSION_CANISTER_RECORD")
+    if rec and rec != "${{ runner.temp }}/journal/record.jsonl":
+        problems.append(f"{s['name']}: record at {rec}")
+    if "CONTROLLER_PEM" in (s.get("env") or {}) and s["name"] != "Load the controller identity":
+        problems.append(f"{s['name']} sees the key")
+c = yaml.safe_load(open(sys.argv[2]))
+for name, job in c["jobs"].items():
+    if "environment" in job or job.get("permissions", {}).get("issues") == "write":
+        problems.append(f"check workflow job {name} has an environment or writes issues")
+print("\n".join(problems))
+PY
+begin "the journal job: no environment, read the run and write issues only, after every apply job"
+if python3 -c 'import yaml' 2>/dev/null; then
+  probs="$(python3 "$tmp/wf.py" "$WORKFLOW" "$CHECK_WORKFLOW")"
+  [ -z "$probs" ] || miss "$probs"
+else
+  echo "        (PyYAML missing: skipped)"
+fi
+end
+
+echo
+echo "  $pass passed, $fail failed"
+[ "$fail" -eq 0 ]

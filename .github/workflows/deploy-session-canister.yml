@@ -25,8 +25,19 @@
 #         The summaries (the whole argument, canister, module, result,
 #         approver) are kept only as long as the repository's log retention,
 #         while a load replays every run since its snapshot, which is as old
-#         as the last upgrade: archive each attempt's summaries before its
-#         logs expire (runbook 2.3). A run that stopped before its
+#         as the last upgrade. So the `journal` job copies each attempt's
+#         record, deploy or admin, failed, cancelled and refused ones too, to
+#         a comment on the target's journal issue ("session-canister admin
+#         journal (<target>)", labels session-canister-journal and
+#         target:<target>), the journal's durable copy (runbook 2.3). It has
+#         no environment, so it never meets the controller key: it reads the
+#         record the apply job hands over (artifact
+#         session-canister-journal-<attempt>: request.json from "Record the
+#         request", record.jsonl from the script), else the job's log and
+#         steps, through scripts/session-canister-journal.py, which also
+#         backfills, reports attempts with no entry, and lists the entries a
+#         load replays (replay --target <t> --since <T_snap>).
+#         A run that stopped before its
 #         "Admin call" step changed nothing, nor did a call the canister
 #         refused (Err). Once icp has submitted the call, the IC executes it
 #         whatever becomes of the run, so a run that reached that step
@@ -104,7 +115,16 @@
 # its digest. The PEM is written to a mode-600 file under RUNNER_TEMP and
 # imported as an icp identity kept under RUNNER_TEMP too (ICP_HOME); both
 # copies are removed when the job ends, whatever the outcome, and neither is
-# ever printed.
+# ever printed. The record the apply job hands to the journal job is a
+# directory of its own (RUNNER_TEMP/journal), uploaded only after both are
+# removed, and holds only what the summaries show. The `journal` job has no
+# environment and a token that reads the run and writes issues.
+#
+# SETUP of the journal: nothing. The first entry for a target creates its
+# issue and the two labels; pin the issue by hand (pinning has no REST
+# endpoint). scripts/session-canister-journal.py backfill journals the runs
+# made before the journal job existed, or whose journal job never ran;
+# session-canister-journal-check.yml reports such runs weekly.
 name: Deploy session canister
 
 run-name: >-
@@ -371,10 +391,34 @@ jobs:
           COMMIT: ${{ needs.release.outputs.commit }}
           SHA256: ${{ needs.release.outputs.sha256 }}
           REQUESTER: ${{ github.triggering_actor }}
+          # The journal job's copy of this record (see the journal job).
+          JOURNAL_DIR: ${{ runner.temp }}/journal
         run: |
           set -euo pipefail
-          approvals="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" \
-            --jq '[.[] | "\(.user.login) (\(.state))"] | join(", ")' 2>/dev/null || true)"
+          approvals_json="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" \
+            --jq '[.[] | {user: .user.login, state}]' 2>/dev/null || true)"
+          jq -e 'type == "array"' <<<"$approvals_json" >/dev/null 2>&1 || approvals_json='[]'
+          approvals="$(jq -r 'map("\(.user) (\(.state))") | join(", ")' <<<"$approvals_json")"
+          started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          # The same record, machine-readable, the whole argument included,
+          # for the journal job: it is uploaded whatever becomes of the steps
+          # after this one (the last step of this job), and holds nothing
+          # that is not in this summary.
+          if [ -n "${JOURNAL_DIR:-}" ]; then
+            mkdir -p "$JOURNAL_DIR"
+            jq -n --arg target "$TARGET" --arg mode "$MODE" --arg canister_id "$CANISTER_ID" \
+              --arg method "$METHOD" --arg argument "$ARGUMENT" --arg tag "$TAG" \
+              --arg commit "$COMMIT" --arg module_sha256 "$SHA256" --arg requester "$REQUESTER" \
+              --argjson approvals "$approvals_json" --arg started_at "$started" \
+              --arg run_id "$GITHUB_RUN_ID" --arg run_attempt "$GITHUB_RUN_ATTEMPT" \
+              --arg ref "$GITHUB_REF_NAME" \
+              '{target: $target, mode: $mode, canister_id: $canister_id, tag: $tag,
+                commit: $commit, module_sha256: $module_sha256, requester: $requester,
+                approvals: $approvals, started_at: $started_at, ref: $ref,
+                run_id: $run_id, run_attempt: $run_attempt}
+               + (if $mode == "admin" then {method: $method, argument: $argument} else {} end)' \
+              >"$JOURNAL_DIR/request.json"
+          fi
           {
             if [ "$MODE" = admin ]; then
               echo "## Admin journal entry: \`$METHOD\` on $TARGET"
@@ -389,7 +433,7 @@ jobs:
             echo "| Requested by | \`$REQUESTER\` |"
             echo "| Approved by | ${approvals:-(none recorded)} |"
             echo "| Run | $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID (attempt $GITHUB_RUN_ATTEMPT), ref \`$GITHUB_REF_NAME\` |"
-            echo "| Started (UTC) | $(date -u +%Y-%m-%dT%H:%M:%SZ) |"
+            echo "| Started (UTC) | $started |"
             echo
             # The whole argument, here rather than in the "Admin call" step:
             # GitHub reads a step's summary when the step ends, so one written
@@ -449,6 +493,8 @@ jobs:
           SESSION_CANISTER_DID: ${{ runner.temp }}/session-canister/imcp2_session.did
           SHA256: ${{ needs.release.outputs.sha256 }}
           COMMIT: ${{ needs.release.outputs.commit }}
+          # The machine-readable copy of the record, for the journal job.
+          SESSION_CANISTER_RECORD: ${{ runner.temp }}/journal/record.jsonl
         run: |
           scripts/deploy-session-canister.sh deploy \
             "$RUNNER_TEMP/session-canister/imcp2-session-canister.wasm.gz" "$SHA256" "$COMMIT"
@@ -463,6 +509,8 @@ jobs:
           SHA256: ${{ needs.release.outputs.sha256 }}
           METHOD: ${{ inputs.method }}
           ARGUMENT: ${{ inputs.argument }}
+          # The machine-readable copy of the record, for the journal job.
+          SESSION_CANISTER_RECORD: ${{ runner.temp }}/journal/record.jsonl
         run: scripts/deploy-session-canister.sh admin "$METHOD" "$ARGUMENT" "$SHA256"
 
       - name: Remove the controller identity
@@ -470,3 +518,47 @@ jobs:
         run: |
           rm -f "$RUNNER_TEMP/controller.pem"
           rm -rf "$RUNNER_TEMP/icp-home"
+
+      # The record of this attempt, for the journal job: request.json (from
+      # "Record the request") and record.jsonl (the script's rows). Only that
+      # directory, which nothing writes key material to, and only after the
+      # identity is gone. A runner lost before this step uploads nothing; the
+      # journal job then falls back to the run's jobs, steps and log.
+      - name: Hand the record to the journal
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: session-canister-journal-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/journal/
+          retention-days: 30
+          if-no-files-found: ignore
+
+  # The admin journal's durable copy (runbook 2.3): one comment per attempt
+  # on the target's journal issue, "session-canister admin journal
+  # (<target>)", labelled session-canister-journal and target:<target>.
+  # Runs after every attempt, failed, cancelled and refused ones included.
+  # No environment, so it never gets the controller key; its token can read
+  # the run and write issues, nothing else. It records every attempt of this
+  # run up to this one that has no entry yet, so re-running it fills a gap.
+  journal:
+    name: Journal
+    needs: [release, apply]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read  # the run's jobs, steps, log, artifacts and approvals
+      issues: write  # the journal issue and its comments
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Append to the admin journal
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -I scripts/session-canister-journal.py record \
+            --repo "$GITHUB_REPOSITORY" --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"

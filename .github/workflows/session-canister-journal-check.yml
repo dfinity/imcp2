@@ -1,0 +1,54 @@
+# Checks, weekly, that the session canister's admin journal has an entry for
+# every attempt of deploy-session-canister.yml (runbook 2.3): each attempt's
+# journal job posts one, but a run whose journal job never ran (its runner
+# lost, say) has none, and its summaries expire with the logs. Fails, listing
+# them, when an attempt whose apply job started has no entry; an operator then
+# backfills them:
+#   python3 scripts/session-canister-journal.py backfill
+# Read-only: no environment, and a token that can read the runs and issues.
+name: Session canister journal check
+
+on:
+  schedule:
+    - cron: '43 7 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  report:
+    name: Every attempt is journaled
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read  # the runs, their jobs
+      issues: read   # the journal issues
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Report attempts with no journal entry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rc=0
+          python3 -I scripts/session-canister-journal.py report --repo "$GITHUB_REPOSITORY" \
+            >"$RUNNER_TEMP/report.txt" || rc=$?
+          cat "$RUNNER_TEMP/report.txt"
+          {
+            echo "### Session canister admin journal"
+            echo
+            echo '```'
+            cat "$RUNNER_TEMP/report.txt"
+            echo '```'
+            if [ "$rc" != 0 ]; then
+              echo
+              echo "Backfill: \`python3 scripts/session-canister-journal.py backfill\` (runbook 2.3)."
+            fi
+          } >>"$GITHUB_STEP_SUMMARY"
+          exit "$rc"
