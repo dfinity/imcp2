@@ -323,8 +323,9 @@ jobs:
   # as submitted before it goes out, and to keeping text from the argument
   # out of the log's workflow commands.
   #
-  # Both are offline: the real scripts against the real interface and a
-  # stubbed `icp`, so they need no network, no canister and no credentials.
+  # All are offline: the real scripts against the real interface and a
+  # stubbed `icp` (or fixtures of the REST API), so they need no network, no
+  # canister and no credentials.
   session-canister-scripts:
     name: Session canister operator scripts
     runs-on: ubuntu-24.04
@@ -341,3 +342,9 @@ jobs:
 
       - name: Test the operations script
         run: bash scripts/deploy-session-canister.test.sh
+
+      # The admin journal's durable copy (scripts/session-canister-journal.py,
+      # run by deploy-session-canister.yml's journal job), against a fixture
+      # world of runs, logs and records: what a snapshot load replays.
+      - name: Test the admin journal
+        run: bash scripts/session-canister-journal.test.sh
