@@ -407,13 +407,13 @@ def parse_log(text: str) -> dict:
                 out["argument_whole"] = whole
             if arg is None or not whole:
                 # Cut short, or never ended: what follows may be the rest of
-                # the argument, so no outcome or reply is read from this log.
+                # the argument (another call, a result), so nothing after it
+                # is read.
                 out["framing_uncertain"] = True
-                if arg is None:
-                    i += 1
+                break
             continue
         m = re.match(r"^result \((.*)\):$", line)
-        if m and (out.get("framing_uncertain") or not out.get("argument_whole")):
+        if m and not out.get("argument_whole"):
             # A result counts only right after a call block known whole.
             i += 1
             continue
@@ -422,6 +422,19 @@ def parse_log(text: str) -> dict:
             reply, i, _ = verbatim(i + 1)
             if reply is not None:
                 out["reply"] = reply
+            # The call's last words: what the reply's block holds past a
+            # masked token's look-alike is never read as more output.
+            break
+        if VERBATIM_START.match(line):
+            # A block no call or result line opened (icp's stderr, a
+            # diagnostic): skipped whole if its end is sure; else its text
+            # may run on past where it seems to end, and nothing after it is
+            # read.
+            text, j, whole = verbatim(i)
+            if text is None or not whole:
+                out["framing_uncertain"] = True
+                break
+            i = j
             continue
         m = re.match(r"^canister (\S+): module ([0-9a-f]{64}|none); deploying ([0-9a-f]{64}) as \S+$", line)
         if m:
@@ -454,6 +467,11 @@ def parse_log(text: str) -> dict:
             if out.get("already_installed") and "deploy_outcome" not in out:
                 out["deploy_outcome"] = "already installed; nothing upgraded"
         i += 1
+    if out.get("framing_uncertain"):
+        # Nothing read after the block counts, and a refusal or failure read
+        # before it is not the call's last word.
+        for k in ("outcome", "reply", "refused", "deploy_outcome"):
+            out.pop(k, None)
     return out
 
 

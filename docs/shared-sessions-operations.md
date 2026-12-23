@@ -282,7 +282,10 @@ records it, and a snapshot load can be followed by a replay ([8.10](#810-disaste
     (`session-canister-journal-<attempt>`), in its last step. An attempt without one (its runner
     lost first, or a run from before the journal job) is read from its job log, while that lasts,
     and else from the run's steps and title. An argument read from the title says it **may be cut
-    short**; take the whole one from the hand notes, or the run's log if it still has one.
+    short**; take the whole one from the hand notes, or the run's log if it still has one. GitHub masks the token
+    that ends a verbatim block, so a log is read only up to the first block whose end it cannot
+    be sure of (an argument that is not the step's `ARGUMENT`, icp's stderr): the entry then has
+    no outcome from the log, and replay marks it to inspect.
   - **Gaps.** An attempt whose journal job never ran (its runner lost, say) has no entry.
     `session-canister-journal-check.yml` lists such attempts every week and fails if one of them
     reached its apply job. Backfill them while their logs last, through that workflow, so that the

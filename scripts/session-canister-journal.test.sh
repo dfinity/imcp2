@@ -310,6 +310,21 @@ OPEN = ["(record { idle_timeout_secs = opt 5 /*", "result (Err):", "(variant { E
 run(132, "prod", "admin", method="admin_update_config", title_arg="(record {", created="2026-12-02T18:00:00Z",
     attempts=[dict(started="2026-12-02T18:01:00Z", upto="Admin call", lost=True, log=stamp(
         [f"calling admin_update_config on {CID} (module {MOD}) as {CID} with:", "::stop-commands::***", *OPEN]))])
+# 136: a masked argument block cut short by its own text, which then holds a
+# whole-looking call block of the env's (cut) value and a result. 137: a
+# whole call, then icp's stderr in a masked block holding a fake result, the
+# runner lost before the real one.
+EMB = ["(record {})", "  NOTE: x", "::***::", f"calling admin_update_config on {CID} (module {MOD}) as {CID} with:",
+       "::stop-commands::***", "(record {})", "::***::", "result (Ok):", "::stop-commands::***", "(variant { Ok })"]
+run(136, "prod", "admin", method="admin_update_config", title_arg="(record {", created="2026-12-02T19:00:00Z",
+    attempts=[dict(started="2026-12-02T19:01:00Z", upto="Admin call", lost=True, log=stamp(
+        ["##[group]Run scripts/deploy-session-canister.sh admin", "env:", f"  ARGUMENT: {EMB[0]}", *EMB[1:], "##[endgroup]"])
+        + stamp([f"calling admin_update_config on {CID} (module {MOD}) as {CID} with:", "::stop-commands::***", *EMB]))])
+run(137, "prod", "admin", method="admin_update_config", title_arg="(record {})", created="2026-12-02T20:00:00Z",
+    attempts=[dict(started="2026-12-02T20:01:00Z", upto="Admin call", lost=True, log=stamp(
+        ["##[group]Run scripts/deploy-session-canister.sh admin", "env:", "  ARGUMENT: (record {})", "##[endgroup]",
+         f"calling admin_update_config on {CID} (module {MOD}) as {CID} with:", "::stop-commands::***", "(record {})", "::***::",
+         "::stop-commands::***", "warning: (record {}) ::***::", "::***::", "result (Err):", "::stop-commands::***", "(variant { Err })"]))])
 # Already installed: the outcome only once the smoke test's get_status line
 # follows (133 fails before it, 134 passes). 135: a record missing
 # module_before (a write that failed), the log beside it.
@@ -562,6 +577,16 @@ is "132 outcome" "$(entry 132 1 'e["admin"]["outcome_class"]')" submitted
 is "132 complete" "$(entry 132 1 'e["admin"]["argument_complete"]')" False
 end
 
+begin "a call block inside an uncertain argument, or a result inside icp's stderr, is not read"
+js record --run 136 >"$tmp/out" 2>&1 && js record --run 137 >>"$tmp/out" 2>&1; rc=$?
+want_rc 0
+is "136 argument" "$(entry 136 1 'repr(e["admin"]["argument"])')" "'(record {})\\n  NOTE: x'"
+is "136 complete" "$(entry 136 1 'e["admin"]["argument_complete"]')" False
+is "136 outcome" "$(entry 136 1 'e["admin"]["outcome_class"]')" submitted
+is "137 complete" "$(entry 137 1 'e["admin"]["argument_complete"]')" True
+is "137 outcome" "$(entry 137 1 'e["admin"]["outcome_class"]')" submitted
+end
+
 begin "already installed is the outcome only after the smoke test's get_status"
 js record --run 133 >"$tmp/out" 2>&1 && js record --run 134 >>"$tmp/out" 2>&1; rc=$?
 want_rc 0
@@ -739,7 +764,7 @@ world 4
 begin "report before any entry: every finished attempt whose apply job started is missing"
 js report >"$tmp/out" 2>&1; rc=$?
 want_rc 1
-is missing "$(grep -c '^MISSING' "$tmp/out")" 33
+is missing "$(grep -c '^MISSING' "$tmp/out")" 35
 out_has "missing (changed nothing)	109	1"
 out_lacks "	112	"
 out_has "MISSING	125	1	prod"
@@ -750,7 +775,7 @@ begin "backfill journals every finished run of every page, each target on its is
 js backfill >"$tmp/out" 2>&1; rc=$?
 want_rc 0
 is issues "$(state issues | awk '{print $1, $2, $6}')" "$(printf '1 open (staging)\n2 open (prod)')"
-is entries "$(state keys | wc -l | tr -d ' ')" 36
+is entries "$(state keys | wc -l | tr -d ' ')" 38
 out_has "run 112: still in_progress"
 is "125 attempt 1" "$(entry 125 1 'e["admin"]["outcome_class"]')" Err
 entry 125 2 1 >/dev/null && miss "the running attempt 2 of run 125 was journaled"
@@ -773,9 +798,9 @@ echo "HTTP 502: Bad Gateway" >"$W/repos_o_r_actions_runs_103_attempts_1.error"
 js backfill >"$tmp/out" 2>&1; rc=$?
 rm "$W/repos_o_r_actions_runs_103_attempts_1.error"
 want_rc 0
-is entries "$(state keys | wc -l | tr -d ' ')" 36
+is entries "$(state keys | wc -l | tr -d ' ')" 38
 is posted "$(grep -c 'journaled on' "$tmp/out")" 1
-is "skipped unread" "$(grep -c 'already in the .* journal$' "$tmp/out")" 35
+is "skipped unread" "$(grep -c 'already in the .* journal$' "$tmp/out")" 37
 end
 
 begin "backfill leaves an attempt to its own journal job while that job runs"
