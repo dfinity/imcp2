@@ -1529,7 +1529,9 @@ Steps:
      edited after it was posted. GitHub gives a job's start to the second: an entry that started
      within a second of `T_snap` is kept and flagged, as it may be on either side. It fails if
      GitHub's list of runs is not as long as the count it reports (a run dispatched meanwhile):
-     run it again. It ignores, and
+     run it again. It names every edited entry it does not list (an edit can change the
+     fields it sorts by), and exits with 1 while one of them was posted after `T_snap`: read
+     those against their runs. It ignores, and
      names, comments not posted by the workflows' bot (2.3).
    - Check its marks against the rules below before you act on them: it reads the *Outcome* rows
      and the steps reached, and tells a revocation purge or an allow-list change by the fields of

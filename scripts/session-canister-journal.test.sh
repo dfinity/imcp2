@@ -296,6 +296,32 @@ run(130, "prod", "admin", method="admin_update_config", title_arg="(record {", c
     attempts=[dict(started="2026-12-02T16:01:00Z", request=SEP_ARG,
                    rows=admin_rows("Ok", reply="(variant { Ok = record { note = \"x\u2028y\" } })"),
                    rows_tail='{"get_status": "vers')])
+# Runners lost in the call, with argument text that looks like the script's
+# output: in the step's env (a line shaped like an env key, then a fake
+# result), and in a call block that never ends.
+ENVY = ["(record { idle_timeout_secs = opt 5 /*", "  NOTE: x",
+        f"calling admin_update_config on {CID} (module {MOD}) as {CID} with:", "::stop-commands::fake", "(record {})", "::fake::",
+        "result (Err):", "::stop-commands::fake", "(variant { Err = record {} })", "::fake::", "*/ })"]
+run(131, "prod", "admin", method="admin_update_config", title_arg="(record {", created="2026-12-02T17:00:00Z",
+    attempts=[dict(started="2026-12-02T17:01:00Z", upto="Admin call", lost=True, log=stamp(
+        ["##[group]Run scripts/deploy-session-canister.sh admin", "env:", f"  ARGUMENT: {ENVY[0]}", *ENVY[1:],
+         "  SHA256: " + MOD, "##[endgroup]"]))])
+OPEN = ["(record { idle_timeout_secs = opt 5 /*", "result (Err):", "(variant { Err = record {} })", "*/ })"]
+run(132, "prod", "admin", method="admin_update_config", title_arg="(record {", created="2026-12-02T18:00:00Z",
+    attempts=[dict(started="2026-12-02T18:01:00Z", upto="Admin call", lost=True, log=stamp(
+        [f"calling admin_update_config on {CID} (module {MOD}) as {CID} with:", "::stop-commands::***", *OPEN]))])
+# Already installed: the outcome only once the smoke test's get_status line
+# follows (133 fails before it, 134 passes). 135: a record missing
+# module_before (a write that failed), the log beside it.
+AI = [f"canister {CID}: module {MOD}; deploying {MOD} as {CID}", f"module {MOD} is already installed: no stop, snapshot or upgrade"]
+run(133, "prod", "deploy", created="2026-11-30T11:00:00Z",
+    attempts=[dict(started="2026-11-30T11:01:00Z", conclusion="failure", log=stamp(AI + ["deploy-session-canister: get_status did not answer Ok"]))])
+run(134, "prod", "deploy", created="2026-11-30T12:00:00Z",
+    attempts=[dict(started="2026-11-30T12:01:00Z", log=stamp(AI + ["get_status: version 0.20.0, git_commit 6db3, epoch 0"]))])
+run(135, "prod", "deploy", created="2026-11-30T13:00:00Z",
+    attempts=[dict(started="2026-11-30T13:01:00Z", request="", log=deploy_log,
+                   rows=[{"canister": CID}, {"module_to_install": MOD}, {"snapshot_id": "0000000000000002800000000110000a0101"},
+                         {"module_after": MOD}, {"outcome": "upgraded and running"}, {"get_status": "version 0.20.0"}])])
 # A record that stops at "submitted" (cancelled before its outcome row), and
 # a log that has the outcome.
 run(122, "prod", "admin", method="admin_update_config", title_arg="(record {})", created="2026-12-02T13:00:00Z",
@@ -528,6 +554,39 @@ is reached "$(entry 128 1 'e["reached_call"]')" True
 is "110 complete (the env shows it whole)" "$(js show --json --run 110 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["admin"]["argument_complete"])')" True
 end
 
+begin "argument text shaped like an env key, or a call block that never ends, yields no result"
+js record --run 131 >"$tmp/out" 2>&1 && js record --run 132 >>"$tmp/out" 2>&1; rc=$?
+want_rc 0
+is "131 outcome" "$(entry 131 1 'e["admin"]["outcome_class"]')" none
+is "132 outcome" "$(entry 132 1 'e["admin"]["outcome_class"]')" submitted
+is "132 complete" "$(entry 132 1 'e["admin"]["argument_complete"]')" False
+end
+
+begin "already installed is the outcome only after the smoke test's get_status"
+js record --run 133 >"$tmp/out" 2>&1 && js record --run 134 >>"$tmp/out" 2>&1; rc=$?
+want_rc 0
+is "133 outcome" "$(entry 133 1 'e["deploy"]["outcome"]')" None
+is "134 outcome" "$(entry 134 1 'e["deploy"]["outcome"]')" "already installed; nothing upgraded"
+end
+
+begin "a deploy record missing a value written before its ending takes it from the log"
+js record --run 135 >"$tmp/out" 2>&1; rc=$?
+want_rc 0
+is "module before" "$(entry 135 1 'e["deploy"]["module_before"]')" "$(printf 'a%.0s' {1..64})"
+is "snapshot from the record" "$(entry 135 1 'e["deploy"]["snapshot_id"]')" 0000000000000002800000000110000a0101
+end
+
+begin "a comment too long shows no human-readable block, cut or whole; the JSON keeps them"
+js record --run 105 >/dev/null 2>&1
+cp "$W/state.json" "$tmp/state8"
+state edit 105 1 'e["admin"]["argument"] = "(record {} /* " + "````" + "a" * 20000 + " */)"; e["admin"]["reply"] = "r" * 20000'
+is "body under the cap" "$(entry 105 1 'len(c["body"]) <= 65000')" True
+is "no blocks" "$(entry 105 1 '"Argument:\n" in c["body"] or "Reply:\n" in c["body"]')" False
+out="$(entry 105 1 '"too long to show here" in c["body"]')"; is note "$out" True
+is "json whole" "$(entry 105 1 'len(e["admin"]["argument"]), len(e["admin"]["reply"])')" "(20022, 20000)"
+cp "$tmp/state8" "$W/state.json"
+end
+
 begin "U+2028 stays inside a line (log and record); a record row cut short keeps the rows before it"
 js record --run 129 >"$tmp/out" 2>&1 && js record --run 130 >>"$tmp/out" 2>&1; rc=$?
 want_rc 0
@@ -680,7 +739,7 @@ world 4
 begin "report before any entry: every finished attempt whose apply job started is missing"
 js report >"$tmp/out" 2>&1; rc=$?
 want_rc 1
-is missing "$(grep -c '^MISSING' "$tmp/out")" 28
+is missing "$(grep -c '^MISSING' "$tmp/out")" 33
 out_has "missing (changed nothing)	109	1"
 out_lacks "	112	"
 out_has "MISSING	125	1	prod"
@@ -691,7 +750,7 @@ begin "backfill journals every finished run of every page, each target on its is
 js backfill >"$tmp/out" 2>&1; rc=$?
 want_rc 0
 is issues "$(state issues | awk '{print $1, $2, $6}')" "$(printf '1 open (staging)\n2 open (prod)')"
-is entries "$(state keys | wc -l | tr -d ' ')" 31
+is entries "$(state keys | wc -l | tr -d ' ')" 36
 out_has "run 112: still in_progress"
 is "125 attempt 1" "$(entry 125 1 'e["admin"]["outcome_class"]')" Err
 entry 125 2 1 >/dev/null && miss "the running attempt 2 of run 125 was journaled"
@@ -714,9 +773,9 @@ echo "HTTP 502: Bad Gateway" >"$W/repos_o_r_actions_runs_103_attempts_1.error"
 js backfill >"$tmp/out" 2>&1; rc=$?
 rm "$W/repos_o_r_actions_runs_103_attempts_1.error"
 want_rc 0
-is entries "$(state keys | wc -l | tr -d ' ')" 31
+is entries "$(state keys | wc -l | tr -d ' ')" 36
 is posted "$(grep -c 'journaled on' "$tmp/out")" 1
-is "skipped unread" "$(grep -c 'already in the .* journal$' "$tmp/out")" 30
+is "skipped unread" "$(grep -c 'already in the .* journal$' "$tmp/out")" 35
 end
 
 begin "backfill leaves an attempt to its own journal job while that job runs"
@@ -863,6 +922,29 @@ out_has "its comment was edited after it was posted"
 js replay --target staging --since "$T_SNAP" --json >"$tmp/out2" 2>&1
 is "json" "$(python3 -c 'import json,sys; print([(p["run_id"], p["edited"]) for p in json.load(open(sys.argv[1]))["purges_maybe_running_at_t_snap"]])' "$tmp/out2")" \
   "[(101, False), (118, True), (119, False)]"
+cp "$tmp/state7" "$W/state.json"
+end
+
+begin "an edited Ok purge does not vouch that the purges before it are journaled"
+cp "$W/state.json" "$tmp/state7"
+state drop 101 1
+state edit 118 1 'c["updated_at"] = "2026-12-22T00:00:00Z"'
+js replay --target staging --since "$T_SNAP" >"$tmp/out" 2>&1; rc=$?
+want_rc 1
+out_has "run 101 attempt 1"
+cp "$tmp/state7" "$W/state.json"
+end
+
+begin "an entry edited out of the list (its mode changed) is named, and replay is not done"
+cp "$W/state.json" "$tmp/state7"
+state edit 108 1 'e["mode"] = "deploy"; c["updated_at"] = "2026-12-22T00:00:00Z"'
+js replay --target staging --since "$T_SNAP" >"$tmp/out" 2>&1; rc=$?
+want_rc 1
+out_lacks "admin_update_config  run 108 attempt 1"
+out_has "run 108 attempt 1, posted after T_snap: it may belong in the list"
+js replay --target staging --since "$T_SNAP" --json >"$tmp/out2" 2>&1; rc=$?
+want_rc 1
+is json "$(python3 -c 'import json,sys; print([(x["run_id"], x["after_t_snap"]) for x in json.load(open(sys.argv[1]))["edited_not_listed"]])' "$tmp/out2")" "[(108, True)]"
 cp "$tmp/state7" "$W/state.json"
 end
 

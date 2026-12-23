@@ -326,6 +326,10 @@ def parse_log(text: str) -> dict:
     lines = [TS_RE.sub("", l) for l in text.split("\n")]
     out: dict = {"env": {}}
     in_env = False
+    # Between ##[group] and ##[endgroup] the runner prints a step's header
+    # (its script, its env): never the script's own output, though an env
+    # value (an argument) may look like it.
+    in_group = False
     i = 0
     n = len(lines)
 
@@ -356,7 +360,15 @@ def parse_log(text: str) -> dict:
 
     while i < n:
         line = lines[i]
-        if line == "env:":
+        if line.startswith("##[group]"):
+            in_group, in_env = True, False
+            i += 1
+            continue
+        if line.startswith("##[endgroup]"):
+            in_group = in_env = False
+            i += 1
+            continue
+        if in_group and line == "env:":
             in_env = True
             i += 1
             continue
@@ -377,23 +389,32 @@ def parse_log(text: str) -> dict:
                 i += 1
                 continue
             in_env = False
+        if in_group:
+            i += 1
+            continue
         m = re.match(r"^calling (admin_\w+) on (\S+) \(module ([0-9a-f]{64}|none)\) as (\S+) with:$", line)
         if m:
             out["called"] = True
             out["method"] = m.group(1)
             out["canister_id"] = m.group(2)
             out["installed_module"] = m.group(3)
+            # A call starts afresh: nothing read before it is its result.
+            for k in ("outcome", "reply", "argument", "argument_whole"):
+                out.pop(k, None)
             arg, i, whole = verbatim(i + 1, out["env"].get("ARGUMENT"))
             if arg is not None:
                 out["argument"] = arg
                 out["argument_whole"] = whole
-                if not whole:
-                    # What follows may be the rest of the argument: no
-                    # outcome or reply is read from this log.
-                    out["framing_uncertain"] = True
+            if arg is None or not whole:
+                # Cut short, or never ended: what follows may be the rest of
+                # the argument, so no outcome or reply is read from this log.
+                out["framing_uncertain"] = True
+                if arg is None:
+                    i += 1
             continue
         m = re.match(r"^result \((.*)\):$", line)
-        if m and out.get("framing_uncertain"):
+        if m and (out.get("framing_uncertain") or not out.get("argument_whole")):
+            # A result counts only right after a call block known whole.
             i += 1
             continue
         if m:
@@ -411,7 +432,9 @@ def parse_log(text: str) -> dict:
         if m:
             out["snapshot_id"] = m.group(1)
         if re.match(r"^module [0-9a-f]{64} is already installed", line):
-            out["deploy_outcome"] = "already installed; nothing upgraded"
+            # Not the outcome yet: the canister may still be started, and
+            # the smoke test must pass; its get_status line says it did.
+            out["already_installed"] = True
         m = re.match(r"^upgraded \S+: \S+ -> ([0-9a-f]{64})$", line)
         if m:
             out["module_after"] = m.group(1)
@@ -428,6 +451,8 @@ def parse_log(text: str) -> dict:
         m = re.match(r"^get_status: (.*)$", line)
         if m:
             out["get_status"] = m.group(1)
+            if out.get("already_installed") and "deploy_outcome" not in out:
+                out["deploy_outcome"] = "already installed; nothing upgraded"
         i += 1
     return out
 
@@ -539,11 +564,19 @@ def build_entry(api, repo: str, run: dict, attempt: int, now: str) -> dict:
     last = outcomes[-1] if outcomes else ""
     keys = {k for r in rows for k in r}
     if reached(job, "Admin call"):
-        complete = outcome_class(last) in ("Ok", "Err") and "reply" in keys
+        complete = outcome_class(last) in ("Ok", "Err") and {"reply", "canister", "installed_module"} <= keys
     elif reached(job, "Deploy"):
-        complete = (last == "upgraded and running" and "snapshot_id" in keys) or last == "already installed; nothing upgraded"
+        # Every value the ending writes, and those written before it: a row
+        # may be missing though a later one is there (a write that failed
+        # is only a warning).
+        base = {"canister", "module_before", "module_to_install", "get_status"}
+        complete = (last == "upgraded and running" and base | {"snapshot_id", "module_after"} <= keys) or (
+            last == "already installed; nothing upgraded" and base <= keys
+        )
     else:
         complete = True
+    if rec.get("rows_cut"):
+        complete = False
     if job and (not req or (job.get("status") == "completed" and not complete)):
         try:
             log = parse_log(api.get_bytes(f"repos/{repo}/actions/jobs/{job['id']}/logs").decode("utf-8", "replace"))
@@ -721,7 +754,7 @@ def cell(value) -> str:
     return f"{f}{pad}{s}{pad}{f}"
 
 
-def render(entry: dict) -> str:
+def render(entry: dict, blocks: bool = True) -> str:
     t = entry.get("target") or "?"
     mode = entry.get("mode")
     a = entry.get("admin") or {}
@@ -769,10 +802,13 @@ def render(entry: dict) -> str:
     out += [f"| {k} | {v} |" for k, v in rows]
     out.append("")
     if mode == "admin":
-        for label, text in (("Argument", a.get("argument")), ("Reply", a.get("reply")), ("Why", a.get("why"))):
-            if text is not None:
+        texts = [(label, text) for label, text in (("Argument", a.get("argument")), ("Reply", a.get("reply")), ("Why", a.get("why"))) if text is not None]
+        if blocks:
+            for label, text in texts:
                 f = fence_for(text)
                 out += [f"{label}:", "", f, text, f, ""]
+        elif texts:
+            out += [f"({', '.join(l for l, _ in texts)}: too long to show here beside the record; whole in the JSON block below.)", ""]
     return "\n".join(out)
 
 
@@ -784,9 +820,9 @@ def comment_body(entry: dict) -> str:
     human = render(entry)
     body = f"{marker}\n{human}\n{machine}"
     if len(body) > MAX_COMMENT:
-        # The JSON is the record: shorten the human-readable part only.
-        human = human[: max(0, MAX_COMMENT - len(machine) - len(marker) - 200)]
-        human += "\n\n(cut short to fit a comment: the JSON block below is whole)\n"
+        # The JSON is the record: leave out the human-readable blocks whole
+        # (a block cut part-way could leave a fence open over what follows).
+        human = render(entry, blocks=False)
         body = f"{marker}\n{human}\n{machine}"
     for field in ("reply", "why"):
         if len(body) > MAX_COMMENT and (entry.get("admin") or {}).get(field):
@@ -839,6 +875,7 @@ def parse_comment(c: dict) -> dict | None:
         "url": c.get("html_url"),
         "author": (c.get("user") or {}).get("login"),
         "edited": c.get("updated_at") != c.get("created_at"),
+        "created_at": c.get("created_at"),
     }
     return entry
 
@@ -1271,7 +1308,8 @@ def cmd_replay(api, args, now) -> int:
     issue = journal_issue(api, args.repo, args.target, create=False)
     if not issue:
         die(f"no journal issue for {args.target} (labels {LABEL}, target:{args.target})")
-    entries = [e for e in journal_entries(api, args.repo, issue) if e.get("target") == args.target]
+    all_entries = journal_entries(api, args.repo, issue)
+    entries = [e for e in all_entries if e.get("target") == args.target]
     # One entry per attempt: the first comment for it.
     seen, uniq = set(), []
     for e in entries:
@@ -1324,6 +1362,21 @@ def cmd_replay(api, args, now) -> int:
         is not False
     ]
 
+    # An edited entry can have been edited out of the lists above (its mode,
+    # target, method or start changed): every edited entry not listed is
+    # named. Its comment's own creation time, which no edit changes, says
+    # whether it may belong after T_snap; if so, the replay is not done.
+    listed = {id(p["entry"]) for p in picked} | {id(e) for e in running}
+    edited_other = [e for e in all_entries if e["_comment"]["edited"] and id(e) not in listed]
+    edited_after = [
+        e for e in edited_other
+        if not e["_comment"].get("created_at") or parse_time(e["_comment"]["created_at"]) > t_snap - near
+    ]
+
+    def edited_info(e):
+        return {"run_id": e["run_id"], "run_attempt": e["run_attempt"], "comment": e["_comment"]["url"],
+                "comment_created_at": e["_comment"].get("created_at"), "after_t_snap": e in edited_after}
+
     # The allow-list comes from the latest entry that set it and answered
     # Ok; an entry after it that may have set it too (inspect, or an
     # argument that could not be read) is pending until someone looks.
@@ -1355,7 +1408,7 @@ def cmd_replay(api, args, now) -> int:
     if not args.no_check:
         keys = {(e["run_id"], e["run_attempt"]) for e in uniq}
         last_ok = max(
-            (started(e) for e in before if (e.get("admin") or {}).get("outcome_class") == "Ok"),
+            (started(e) for e in before if (e.get("admin") or {}).get("outcome_class") == "Ok" and not e["_comment"]["edited"]),
             default=None,
         )
         for run in list_runs(api, args.repo):
@@ -1399,8 +1452,9 @@ def cmd_replay(api, args, now) -> int:
             ],
             "purges_maybe_running_at_t_snap": [purge_info(e) for e in running],
             "missing_entries": gaps,
+            "edited_not_listed": [edited_info(e) for e in edited_other],
         }, indent=1))
-        return 1 if gaps else 0
+        return 1 if gaps or edited_after else 0
 
     print(f"Admin journal of {args.target} since T_snap {t_snap.isoformat()} (runbook 8.10 step 2), "
           f"oldest first, by the apply job's start; from {issue.get('html_url')}")
@@ -1446,11 +1500,20 @@ def cmd_replay(api, args, now) -> int:
             print(f"    {e['comment']}")
     print()
     print("Add any admin call made by hand since T_snap (the incident notes).")
-    if gaps:
+    if edited_other:
         print()
-        print("WARNING: runs of this target since T_snap with no journal entry (backfill, then run this again):")
-        for g in gaps:
-            print(f"  {g}")
+        print("Edited entries not listed above (an edit may have moved them out; read each against its run):")
+        for e in map(edited_info, edited_other):
+            when = "posted after T_snap: it may belong in the list" if e["after_t_snap"] else "posted before T_snap"
+            print(f"  run {e['run_id']} attempt {e['run_attempt']}, {when}: {e['comment']}")
+    if gaps or edited_after:
+        print()
+        if gaps:
+            print("WARNING: runs of this target since T_snap with no journal entry (backfill, then run this again):")
+            for g in gaps:
+                print(f"  {g}")
+        if edited_after:
+            print("WARNING: edited entries posted after T_snap are not in the list: settle them by hand (above)")
         return 1
     return 0
 
