@@ -315,28 +315,28 @@ def outcome_class(outcome: str | None) -> str:
 TS_RE = re.compile(r"^\ufeff?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?")
 ENV_RE = re.compile(r"^  ([A-Z][A-Z0-9_]*): ?(.*)$")
 VERBATIM_START = re.compile(r"^::stop-commands::(\S+)$")
-# What the script prints right after a verbatim block: another block, its
-# result line, its error lines, a new step, or nothing.
-AFTER_VERBATIM = re.compile(r"^(?:::stop-commands::|result \(|deploy-session-canister: |##\[|$)")
 
 
 def parse_log(text: str) -> dict:
     """What a job log of the apply job says: the env of its steps (the keys in
     LOG_ENV_KEYS only) and the lines scripts/deploy-session-canister.sh prints.
     Best effort, for attempts with no record of their own."""
-    lines = [TS_RE.sub("", l) for l in text.splitlines()]
+    # LF only: str.splitlines() also breaks at U+2028 and the like, which an
+    # argument may hold (in a Candid comment, say).
+    lines = [TS_RE.sub("", l) for l in text.split("\n")]
     out: dict = {"env": {}}
     in_env = False
     i = 0
     n = len(lines)
 
-    def verbatim(start: int) -> tuple[str | None, int, bool]:
+    def verbatim(start: int, expect: str | None = None) -> tuple[str | None, int, bool]:
         """The text of the block that starts at `start`, the line after it,
         and whether the text is surely whole. The block ends at the line
         `::<token>::` of its own token. GitHub masks the token in the log
         (`***`), and a line of the text reading `::***::` would then end it
-        early: such a block is whole only if what follows it is what the
-        script prints next."""
+        early, and what follows (a `result (…):` line, say) would be text of
+        the argument: a masked block is whole only if it is `expect`, the
+        value the step's env shows (never without one)."""
         m = VERBATIM_START.match(lines[start]) if start < n else None
         if m:
             end = f"::{m.group(1)}::"
@@ -346,8 +346,12 @@ def parse_log(text: str) -> dict:
                 body.append(lines[j])
                 j += 1
             if j < n:
-                whole = m.group(1) != "***" or j + 1 >= n or bool(AFTER_VERBATIM.match(lines[j + 1]))
-                return "\n".join(body), j + 1, whole
+                text = "\n".join(body)
+                if m.group(1) != "***":
+                    whole = True
+                else:
+                    whole = expect is not None and text == expect
+                return text, j + 1, whole
         return None, start, False
 
     while i < n:
@@ -379,12 +383,19 @@ def parse_log(text: str) -> dict:
             out["method"] = m.group(1)
             out["canister_id"] = m.group(2)
             out["installed_module"] = m.group(3)
-            arg, i, whole = verbatim(i + 1)
+            arg, i, whole = verbatim(i + 1, out["env"].get("ARGUMENT"))
             if arg is not None:
                 out["argument"] = arg
                 out["argument_whole"] = whole
+                if not whole:
+                    # What follows may be the rest of the argument: no
+                    # outcome or reply is read from this log.
+                    out["framing_uncertain"] = True
             continue
         m = re.match(r"^result \((.*)\):$", line)
+        if m and out.get("framing_uncertain"):
+            i += 1
+            continue
         if m:
             out["outcome"] = m.group(1)
             reply, i, _ = verbatim(i + 1)
@@ -429,10 +440,18 @@ def read_record(blob: bytes) -> dict:
         if "request.json" in names:
             rec["request"] = json.loads(z.read("request.json"))
         if "record.jsonl" in names:
+            # LF only (a JSON string may hold U+2028); a row cut short (the
+            # runner lost while writing it) ends the rows read, and keeps
+            # those before it and the request.
             rows = []
-            for line in z.read("record.jsonl").decode().splitlines():
-                if line.strip():
-                    rows.append(json.loads(line))
+            for line in z.read("record.jsonl").split(b"\n"):
+                if not line.strip():
+                    continue
+                try:
+                    rows.append(json.loads(line.decode()))
+                except (ValueError, UnicodeDecodeError):
+                    rec["rows_cut"] = True
+                    break
             rec["rows"] = rows
     return rec
 
@@ -714,7 +733,7 @@ def render(entry: dict) -> str:
     else:
         head = f"### run {entry['run_id']} on {t}: no apply job"
     rows = [
-        ("Run", f"{entry['run_url']} (run {entry['run_id']}, attempt {entry['run_attempt']}, ref `{entry.get('head_branch') or '?'}`)"),
+        ("Run", f"{entry['run_url']} (run {entry['run_id']}, attempt {entry['run_attempt']}, ref {cell(entry.get('head_branch') or '?')})"),
         ("Apply job started (UTC)", cell(entry.get("started_at"))),
         ("Reached the call", "yes" if entry.get("reached_call") else "no"),
         ("Target", f"{cell(t)}, canister {cell(entry.get('canister_id'))}"),
@@ -924,11 +943,20 @@ def journaled_keys(api, repo: str, issue: dict | None) -> set[tuple[int, int]]:
 
 def list_runs(api, repo: str) -> list[dict]:
     path = f"repos/{repo}/actions/workflows/{WORKFLOW}/runs"
-    runs = get_pages(api, path, "workflow_runs")
-    total = api.get(f"{path}?per_page=1").get("total_count")
-    if total is not None and total != len(runs):
-        warn(f"listed {len(runs)} runs, but the workflow reports {total}: the list may be incomplete")
-    return runs
+    # A run dispatched while the pages are read shifts them: a run can be
+    # read twice, or missed. The list counts only if it holds as many runs
+    # as the workflow reports; else it is read again, a few times, and then
+    # the command fails rather than vouch for an incomplete journal.
+    for tries_left in (2, 1, 0):
+        runs = list({r["id"]: r for r in get_pages(api, path, "workflow_runs")}.values())
+        total = api.get(f"{path}?per_page=1").get("total_count")
+        if total is None or total == len(runs):
+            return runs
+        if tries_left:
+            warn(f"listed {len(runs)} runs, but the workflow reports {total}; reading the list again")
+            time.sleep(5 if isinstance(api, GhApi) else 0)
+    die(f"listed {len(runs)} runs, but the workflow reports {total}: the run list is incomplete; try again")
+    raise AssertionError("unreachable")
 
 
 def run_target(run: dict) -> str | None:
@@ -1257,11 +1285,16 @@ def cmd_replay(api, args, now) -> int:
         s = e.get("started_at")
         return parse_time(s) if s else None
 
-    since = sorted((e for e in admin if started(e) and started(e) > t_snap), key=started)
+    # GitHub gives a job's start to the second: an entry within a second of
+    # T_snap may have started after it, and is kept, flagged.
+    near = dt.timedelta(seconds=1)
+    since = sorted((e for e in admin if started(e) and started(e) > t_snap - near), key=started)
     picked = []
     for e in since:
         verdict, why = classify(e)
         notes = []
+        if abs(started(e) - t_snap) < near:
+            notes.append("started within a second of T_snap (GitHub gives seconds only): it may be before or after the snapshot; check it")
         if not (e.get("admin") or {}).get("argument_complete"):
             notes.append("the argument may be cut short: read it from the run, or the hand notes")
         if e["_comment"]["edited"]:
@@ -1276,16 +1309,18 @@ def cmd_replay(api, args, now) -> int:
     running = []
     for e in before:
         cls = (e.get("admin") or {}).get("outcome_class")
-        if cls == "Ok":
+        if cls == "Ok" and not e["_comment"]["edited"]:
             running = [e]
-        elif e.get("reached_call") and cls in ("submitted", "none", "call failed", "unrecognized reply"):
+        elif e["_comment"]["edited"] or (e.get("reached_call") and cls in ("submitted", "none", "call failed", "unrecognized reply")):
+            # An edited entry says what it says now: kept, for a look.
             running.append(e)
-    # Revocations only, but an argument that cannot be read whole might be
-    # one: kept, and flagged.
+    # Revocations only, but an argument that cannot be read whole, or an
+    # edited entry, might be one: kept, and flagged.
     running = [
         e
         for e in running
-        if is_revocation_purge((e.get("admin") or {}).get("argument") if (e.get("admin") or {}).get("argument_complete") else None)
+        if e["_comment"]["edited"]
+        or is_revocation_purge((e.get("admin") or {}).get("argument") if (e.get("admin") or {}).get("argument_complete") else None)
         is not False
     ]
 
@@ -1310,6 +1345,7 @@ def cmd_replay(api, args, now) -> int:
             "argument_complete": bool(a.get("argument_complete")),
             "revocation": "unknown" if not a.get("argument_complete") or is_revocation_purge(a.get("argument")) is None else "yes",
             "comment": (e.get("_comment") or {}).get("url"),
+            "edited": bool((e.get("_comment") or {}).get("edited")),
         }
     # Runs since T_snap with no entry: the journal may be incomplete.
     # And purges before T_snap with no entry, made since the last purge the
@@ -1377,7 +1413,7 @@ def cmd_replay(api, args, now) -> int:
             print(f"   goes to: {'; '.join(p['groups'])}")
         print(f"   outcome: {a.get('outcome') or '(none)'}")
         print("   argument:")
-        for line in (a.get("argument") or "(unknown)").splitlines():
+        for line in (a.get("argument") or "(unknown)").split("\n"):
             print(f"     {line}")
         for n in p["notes"]:
             print(f"   NOTE: {n}")
@@ -1405,6 +1441,8 @@ def cmd_replay(api, args, now) -> int:
             print(f"  run {e['run_id']} attempt {e['run_attempt']} ({e['started_at']}, {e['outcome_class']}, revocation: {e['revocation']}): {e['argument'] or '(unknown)'}")
             if not e["argument_complete"]:
                 print(f"    the journal holds only part of its argument: {UNCERTAIN}")
+            if e["edited"]:
+                print("    its comment was edited after it was posted: check it against the run")
             print(f"    {e['comment']}")
     print()
     print("Add any admin call made by hand since T_snap (the incident notes).")

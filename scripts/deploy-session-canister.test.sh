@@ -678,6 +678,23 @@ outcomes_are "$SUBMITTED" '| Outcome | Err |'
 record_is reply '(variant { Err = record { err_code = 2 : nat64; err_str = "idle_timeout_secs: too small" } })'
 end
 
+begin "a journal record that cannot be written is a warning: the call's outcome stands"
+RECORD="$case_dir/no-such-dir/record.jsonl"
+run admin admin_update_config '(record {})' "$OLD"
+want_rc 0
+summary_has '| Outcome | Ok |'
+logged 'could not add outcome to the journal record'
+end
+
+begin "a reply longer than one process argument can be is recorded whole"
+python3 -c 'print("(variant { Ok = record { note = \"" + "x" * 200000 + "\" } })")' >"$S/reply.admin_update_config"
+run admin admin_update_config '(record {})' "$OLD"
+want_rc 0
+outcomes_are "$SUBMITTED" '| Outcome | Ok |'
+[ "$(jq -r 'select(has("reply")) | .reply' "$RECORD" 2>/dev/null)" = "$(cat "$S/reply.admin_update_config")" ] ||
+  miss "the recorded reply is not the reply"
+end
+
 begin "icp failing: recorded as a failed call, its stderr printed and not obeyed"
 echo 3 >"$S/rc.admin_update_config"
 : >"$S/reply.admin_update_config"

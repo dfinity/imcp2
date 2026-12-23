@@ -1524,8 +1524,12 @@ Steps:
    - It also lists this target's attempts since `T_snap` that have **no entry**, and then exits
      with 1: backfill them first (2.3). So it does for the purges before `T_snap` with no entry
      since the last one that answered `Ok`, and for runs of this target still in progress. It
-     names the purges before `T_snap` that may still have been running then (below), and flags an
-     argument that may be cut short and a comment edited after it was posted. It ignores, and
+     names the purges before `T_snap` that may still have been running then (below), an edited one
+     among them whatever it now says, and flags an argument that may be cut short and a comment
+     edited after it was posted. GitHub gives a job's start to the second: an entry that started
+     within a second of `T_snap` is kept and flagged, as it may be on either side. It fails if
+     GitHub's list of runs is not as long as the count it reports (a run dispatched meanwhile):
+     run it again. It ignores, and
      names, comments not posted by the workflows' bot (2.3).
    - Check its marks against the rules below before you act on them: it reads the *Outcome* rows
      and the steps reached, and tells a revocation purge or an allow-list change by the fields of

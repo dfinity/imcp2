@@ -125,7 +125,7 @@ def run(rid, target, mode, *, title_arg=None, tag="v0.20.0", method=None, attemp
             with zipfile.ZipFile(buf, "w") as z:
                 z.writestr("request.json", json.dumps(req))
                 if a.get("rows"):
-                    z.writestr("record.jsonl", "".join(json.dumps(x) + "\n" for x in a["rows"]))
+                    z.writestr("record.jsonl", "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in a["rows"]) + a.get("rows_tail", ""))
             art_id[0] += 1
             arts.append({"id": art_id[0], "name": f"session-canister-journal-{k}", "expired": False})
             put_raw(f"{R}/artifacts/{art_id[0]}/zip", buf.getvalue())
@@ -276,6 +276,26 @@ run(120, "prod", "admin", method="admin_update_config", title_arg="(record {", c
 run(121, "prod", "admin", method="admin_update_config", title_arg="(record {", created="2026-12-02T12:00:00Z",
     attempts=[dict(started="2026-12-02T12:01:00Z", log=call_log("***",
         ["(record { idle_timeout_secs = opt 5 /*", "::***::", "still the argument */ })"], "Ok"))])
+# A masked token, an argument that holds `::***::` and then a fake result:
+# its runner lost before any real result. The env shows the whole argument,
+# so the block is known to be cut short, and the fake result is not read.
+TRAP = ["(record { idle_timeout_secs = opt 5 /*", "::***::", "result (Err):", "::stop-commands::***",
+        "(variant { Err = record {} })", "::***::", "*/ })"]
+run(128, "prod", "admin", method="admin_update_config", title_arg="(record {", created="2026-12-02T14:00:00Z",
+    attempts=[dict(started="2026-12-02T14:01:00Z", upto="Admin call", lost=True, log=stamp(
+        ["##[group]Run scripts/deploy-session-canister.sh admin", "env:", f"  ARGUMENT: {TRAP[0]}", *TRAP[1:],
+         "  SHA256: " + MOD, "##[endgroup]"]) + call_log("***", TRAP))])
+# U+2028 in the argument (log and record) and in the reply, and a record
+# whose last row was cut short while being written.
+SEP_ARG = "(record { idle_timeout_secs = opt 5 // a\u2028authorized = opt vec {};\n})"
+run(129, "prod", "admin", method="admin_update_config", title_arg="(record {", created="2026-12-02T15:00:00Z",
+    attempts=[dict(started="2026-12-02T15:01:00Z", log=stamp(
+        ["##[group]Run scripts/deploy-session-canister.sh admin", "env:", "  ARGUMENT: " + SEP_ARG.split("\n")[0], "})", "##[endgroup]"])
+        + call_log("***", SEP_ARG.split("\n"), "Ok"))])
+run(130, "prod", "admin", method="admin_update_config", title_arg="(record {", created="2026-12-02T16:00:00Z",
+    attempts=[dict(started="2026-12-02T16:01:00Z", request=SEP_ARG,
+                   rows=admin_rows("Ok", reply="(variant { Ok = record { note = \"x\u2028y\" } })"),
+                   rows_tail='{"get_status": "vers')])
 # A record that stops at "submitted" (cancelled before its outcome row), and
 # a log that has the outcome.
 run(122, "prod", "admin", method="admin_update_config", title_arg="(record {})", created="2026-12-02T13:00:00Z",
@@ -346,7 +366,7 @@ elif what == "edit":  # edit <run> <attempt> <python statement on e, the bot's e
             e = j.parse_comment(c)
             if e and e["run_id"] == int(sys.argv[4]) and e["run_attempt"] == int(sys.argv[5]):
                 del e["_comment"]
-                exec(sys.argv[6], {"e": e, "st": st, "j": j})
+                exec(sys.argv[6], {"e": e, "c": c, "st": st, "j": j})
                 cs[i] = dict(c, body=j.comment_body(e))
     json.dump(st, open(sys.argv[2], "w"))
 elif what == "drop":  # drop the comment of <run> <attempt>
@@ -499,6 +519,28 @@ is "120 complete" "$(entry 120 1 'e["admin"]["argument_complete"]')" True
 is "121 complete" "$(entry 121 1 'e["admin"]["argument_complete"]')" False
 end
 
+begin "a masked log block cut short by its own text: the argument uncertain, the fake result not read"
+js record --run 128 >"$tmp/out" 2>&1; rc=$?
+want_rc 0
+is complete "$(entry 128 1 'e["admin"]["argument_complete"]')" False
+is outcome "$(entry 128 1 'e["admin"]["outcome_class"]')" submitted
+is reached "$(entry 128 1 'e["reached_call"]')" True
+is "110 complete (the env shows it whole)" "$(js show --json --run 110 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["admin"]["argument_complete"])')" True
+end
+
+begin "U+2028 stays inside a line (log and record); a record row cut short keeps the rows before it"
+js record --run 129 >"$tmp/out" 2>&1 && js record --run 130 >>"$tmp/out" 2>&1; rc=$?
+want_rc 0
+is "129 argument" "$(entry 129 1 'repr(e["admin"]["argument"])')" \
+  "$(python3 -c 'print(repr("(record { idle_timeout_secs = opt 5 // a\u2028authorized = opt vec {};\n})"))')"
+is "129 complete" "$(entry 129 1 'e["admin"]["argument_complete"]')" True
+is "130 argument" "$(entry 130 1 'repr(e["admin"]["argument"])')" \
+  "$(python3 -c 'print(repr("(record { idle_timeout_secs = opt 5 // a\u2028authorized = opt vec {};\n})"))')"
+is "130 outcome" "$(entry 130 1 'e["admin"]["outcome_class"]')" Ok
+is "130 reply" "$(entry 130 1 'repr(e["admin"]["reply"])')" "$(python3 -c 'print(repr("(variant { Ok = record { note = \"x\u2028y\" } })"))')"
+is "130 from" "$(entry 130 1 'e["admin"]["argument_from"]')" artifact
+end
+
 begin "a record that stops at submitted takes the logged outcome"
 js record --run 122 >"$tmp/out" 2>&1; rc=$?
 want_rc 0
@@ -522,6 +564,12 @@ is "body under the cap" "$(entry 105 1 'len(c["body"]) <= 65000')" True
 is why "$(entry 105 1 'e["admin"].get("why")')" None
 is "why omitted" "$(entry 105 1 'e["admin"]["why_omitted"]')" "too long for a comment beside the argument; see the run's log"
 is argument "$(entry 105 1 'e["admin"]["argument"]')" "(record { kid = 1 : nat8 })"
+end
+
+begin "a ref holding backticks and a pipe stays inside its cell"
+state edit 105 1 'e["head_branch"] = "x`|@y"'
+# shellcheck disable=SC2016 # Python, with Markdown backticks
+is cell "$(entry 105 1 '"ref ``x`\\|@y``)" in c["body"]')" True
 end
 
 begin "a refused dispatch with no apply job keeps its target from the title"
@@ -632,7 +680,7 @@ world 4
 begin "report before any entry: every finished attempt whose apply job started is missing"
 js report >"$tmp/out" 2>&1; rc=$?
 want_rc 1
-is missing "$(grep -c '^MISSING' "$tmp/out")" 25
+is missing "$(grep -c '^MISSING' "$tmp/out")" 28
 out_has "missing (changed nothing)	109	1"
 out_lacks "	112	"
 out_has "MISSING	125	1	prod"
@@ -643,7 +691,7 @@ begin "backfill journals every finished run of every page, each target on its is
 js backfill >"$tmp/out" 2>&1; rc=$?
 want_rc 0
 is issues "$(state issues | awk '{print $1, $2, $6}')" "$(printf '1 open (staging)\n2 open (prod)')"
-is entries "$(state keys | wc -l | tr -d ' ')" 28
+is entries "$(state keys | wc -l | tr -d ' ')" 31
 out_has "run 112: still in_progress"
 is "125 attempt 1" "$(entry 125 1 'e["admin"]["outcome_class"]')" Err
 entry 125 2 1 >/dev/null && miss "the running attempt 2 of run 125 was journaled"
@@ -666,9 +714,9 @@ echo "HTTP 502: Bad Gateway" >"$W/repos_o_r_actions_runs_103_attempts_1.error"
 js backfill >"$tmp/out" 2>&1; rc=$?
 rm "$W/repos_o_r_actions_runs_103_attempts_1.error"
 want_rc 0
-is entries "$(state keys | wc -l | tr -d ' ')" 28
+is entries "$(state keys | wc -l | tr -d ' ')" 31
 is posted "$(grep -c 'journaled on' "$tmp/out")" 1
-is "skipped unread" "$(grep -c 'already in the .* journal$' "$tmp/out")" 27
+is "skipped unread" "$(grep -c 'already in the .* journal$' "$tmp/out")" 30
 end
 
 begin "backfill leaves an attempt to its own journal job while that job runs"
@@ -795,6 +843,41 @@ want_rc 0
 is same "$(grep -E '^[0-9]+\. ' "$tmp/out2")" "$(grep -E '^[0-9]+\. ' "$tmp/out")"
 end
 
+begin "an entry in T_snap's second (GitHub gives seconds) is kept and flagged"
+cp "$W/state.json" "$tmp/state7"
+state edit 105 1 'e["started_at"] = "2026-12-01T11:59:59Z"'
+js replay --target staging --since 1796126399500000000 >"$tmp/out" 2>&1; rc=$?
+out_has "admin_retire_kid  run 105 attempt 1"
+out_has "started within a second of T_snap"
+cp "$tmp/state7" "$W/state.json"
+end
+
+# Its outcome may have been edited too: an edited Ok purge does not clear the
+# purges before it (101) as done.
+begin "an edited purge before T_snap is kept among those that may have been running, flagged (text and --json)"
+cp "$W/state.json" "$tmp/state7"
+state edit 118 1 'c["updated_at"] = "2026-12-22T00:00:00Z"'
+js replay --target staging --since "$T_SNAP" >"$tmp/out" 2>&1; rc=$?
+out_has "run 118 attempt 1 (2026-12-01T11:00:00Z, Ok"
+out_has "its comment was edited after it was posted"
+js replay --target staging --since "$T_SNAP" --json >"$tmp/out2" 2>&1
+is "json" "$(python3 -c 'import json,sys; print([(p["run_id"], p["edited"]) for p in json.load(open(sys.argv[1]))["purges_maybe_running_at_t_snap"]])' "$tmp/out2")" \
+  "[(101, False), (118, True), (119, False)]"
+cp "$tmp/state7" "$W/state.json"
+end
+
+begin "a run list shorter than the workflow's count fails, rather than vouch for the journal"
+f="$(cd "$W" && printf '%s\n' *runs_per_page_1.json)"
+cp "$W/$f" "$tmp/count"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); d["total_count"] += 1; json.dump(d, open(sys.argv[1], "w"))' "$W/$f"
+js replay --target staging --since "$T_SNAP" >"$tmp/out" 2>&1; rc=$?
+want_rc 2
+out_has "the run list is incomplete"
+js report >"$tmp/out" 2>&1; rc=$?
+want_rc 2
+cp "$tmp/count" "$W/$f"
+end
+
 begin "an attempt missing from the journal since T_snap is a warning, and exit 1"
 state drop 108 1
 js replay --target staging --since "$T_SNAP" >"$tmp/out" 2>&1; rc=$?
@@ -840,6 +923,8 @@ if names[-1] != "Hand the record to the journal" or names[-2] != "Remove the con
 up = a["steps"][-1]
 if up.get("if") != "always()" or up["with"]["path"] != "${{ runner.temp }}/journal/":
     problems.append("the upload step")
+if up.get("continue-on-error") is not True:
+    problems.append("the upload step can fail the apply job (a re-run of failed jobs would repeat the call)")
 for s in a["steps"]:
     rec = (s.get("env") or {}).get("SESSION_CANISTER_RECORD")
     if rec and rec != "${{ runner.temp }}/journal/record.jsonl":

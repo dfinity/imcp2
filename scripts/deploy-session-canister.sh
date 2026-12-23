@@ -132,7 +132,11 @@ fence_for() {
 # outcome, as in the summary.
 record() {
   [[ -n "${SESSION_CANISTER_RECORD:-}" ]] || return 0
-  jq -nc --arg k "$1" --arg v "$2" '{($k): $v}' >>"$SESSION_CANISTER_RECORD"
+  # A copy for the journal: the value goes on stdin (a long reply can pass
+  # the limit of one argument), and a failure is a warning, never the
+  # operation's outcome.
+  printf '%s' "$2" | jq -Rsc --arg k "$1" '{($k): .}' >>"$SESSION_CANISTER_RECORD" 2>/dev/null ||
+    echo "deploy-session-canister: warning: could not add $1 to the journal record; the journal reads the log instead" >&2
 }
 
 # A fenced block of verbatim text in the summary (see fence_for).

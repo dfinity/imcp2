@@ -539,6 +539,10 @@ jobs:
       # journal job then falls back to the run's jobs, steps and log.
       - name: Hand the record to the journal
         if: always()
+        # The record is a copy: an upload that fails must not fail the job,
+        # or a re-run of failed jobs would repeat the call. The journal then
+        # reads the job's log instead.
+        continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: session-canister-journal-${{ github.run_attempt }}
