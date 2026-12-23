@@ -307,6 +307,9 @@ records it, and a snapshot load can be followed by a replay ([8.10](#810-disaste
 - If you ever call an `admin_*` method by hand, record it in the incident notes as a journal entry.
 - **An argument is at most 16384 characters,** JSON-escaped: the journal holds it whole, twice,
   in one comment, which GitHub caps. The release job refuses a longer one before anything runs.
+  It also refuses an argument with a line that starts with `##[`: the job log would read it as
+  the runner's own step markers, and the journal could not tell where the argument ends when the
+  log is all it has (a comment can say the same without starting the line so).
 - **The argument is checked before the call** against the method's parameter types in the
   installed module's own interface (its `candid:service` metadata, which the release's `.did` must
   equal; `scripts/check-admin-argument.py`). A field or tag they do not declare, at any depth and

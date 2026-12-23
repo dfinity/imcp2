@@ -238,6 +238,14 @@ jobs:
                 echo "::error::the argument is longer than the admin journal can hold (16384 characters, JSON-escaped); nothing was called"
                 exit 1
               fi
+              # A line starting ##[ would read, in the job log, as the
+              # runner's own step markers: the journal could no longer tell
+              # where the argument ends when it has only the log to go by.
+              # No Candid argument needs one (a comment can say it otherwise).
+              if grep -q '^##\[' <<<"$ARGUMENT"; then
+                echo "::error::a line of the argument starts with ##[, which the job log would read as the runner's own markers; nothing was called"
+                exit 1
+              fi
               ;;
             *) echo "::error::mode must be deploy or admin"; exit 1 ;;
           esac

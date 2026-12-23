@@ -325,6 +325,15 @@ run(137, "prod", "admin", method="admin_update_config", title_arg="(record {})",
         ["##[group]Run scripts/deploy-session-canister.sh admin", "env:", "  ARGUMENT: (record {})", "##[endgroup]",
          f"calling admin_update_config on {CID} (module {MOD}) as {CID} with:", "::stop-commands::***", "(record {})", "::***::",
          "::stop-commands::***", "warning: (record {}) ::***::", "::***::", "result (Err):", "::stop-commands::***", "(variant { Err })"]))])
+# 138: an argument with a line ##[endgroup] (from before the workflow refused
+# such lines): the header seems to end there, and the argument's next lines,
+# a call block of the env's cut value and a fake result, look like output.
+HDR = ["(record {})", "##[endgroup]", f"calling admin_update_config on {CID} (module {MOD}) as {CID} with:",
+       "::stop-commands::***", "(record {})", "::***::", "result (Err):", "::stop-commands::***", "(variant { Err })", "::***::"]
+run(138, "prod", "admin", method="admin_update_config", title_arg="(record {})", created="2026-12-02T21:00:00Z",
+    attempts=[dict(started="2026-12-02T21:01:00Z", upto="Admin call", lost=True, log=stamp(
+        ["##[group]Run scripts/deploy-session-canister.sh admin", "env:", f"  ARGUMENT: {HDR[0]}", *HDR[1:], "##[endgroup]",
+         f"calling admin_update_config on {CID} (module {MOD}) as {CID} with:", "::stop-commands::***", *HDR, "::***::"]))])
 # Already installed: the outcome only once the smoke test's get_status line
 # follows (133 fails before it, 134 passes). 135: a record missing
 # module_before (a write that failed), the log beside it.
@@ -577,7 +586,7 @@ is "132 outcome" "$(entry 132 1 'e["admin"]["outcome_class"]')" submitted
 is "132 complete" "$(entry 132 1 'e["admin"]["argument_complete"]')" False
 end
 
-begin "a call block inside an uncertain argument, or a result inside icp's stderr, is not read"
+begin "a call block inside an uncertain argument, a result inside icp's stderr, or after unpaired step markers, is not read"
 js record --run 136 >"$tmp/out" 2>&1 && js record --run 137 >>"$tmp/out" 2>&1; rc=$?
 want_rc 0
 is "136 argument" "$(entry 136 1 'repr(e["admin"]["argument"])')" "'(record {})\\n  NOTE: x'"
@@ -585,6 +594,10 @@ is "136 complete" "$(entry 136 1 'e["admin"]["argument_complete"]')" False
 is "136 outcome" "$(entry 136 1 'e["admin"]["outcome_class"]')" submitted
 is "137 complete" "$(entry 137 1 'e["admin"]["argument_complete"]')" True
 is "137 outcome" "$(entry 137 1 'e["admin"]["outcome_class"]')" submitted
+js record --run 138 >"$tmp/out" 2>&1; rc=$?
+want_rc 0
+is "138 complete" "$(entry 138 1 'e["admin"]["argument_complete"]')" False
+is "138 outcome" "$(entry 138 1 'e["admin"]["outcome_class"]')" submitted
 end
 
 begin "already installed is the outcome only after the smoke test's get_status"
@@ -764,7 +777,7 @@ world 4
 begin "report before any entry: every finished attempt whose apply job started is missing"
 js report >"$tmp/out" 2>&1; rc=$?
 want_rc 1
-is missing "$(grep -c '^MISSING' "$tmp/out")" 35
+is missing "$(grep -c '^MISSING' "$tmp/out")" 36
 out_has "missing (changed nothing)	109	1"
 out_lacks "	112	"
 out_has "MISSING	125	1	prod"
@@ -775,7 +788,7 @@ begin "backfill journals every finished run of every page, each target on its is
 js backfill >"$tmp/out" 2>&1; rc=$?
 want_rc 0
 is issues "$(state issues | awk '{print $1, $2, $6}')" "$(printf '1 open (staging)\n2 open (prod)')"
-is entries "$(state keys | wc -l | tr -d ' ')" 38
+is entries "$(state keys | wc -l | tr -d ' ')" 39
 out_has "run 112: still in_progress"
 is "125 attempt 1" "$(entry 125 1 'e["admin"]["outcome_class"]')" Err
 entry 125 2 1 >/dev/null && miss "the running attempt 2 of run 125 was journaled"
@@ -798,9 +811,9 @@ echo "HTTP 502: Bad Gateway" >"$W/repos_o_r_actions_runs_103_attempts_1.error"
 js backfill >"$tmp/out" 2>&1; rc=$?
 rm "$W/repos_o_r_actions_runs_103_attempts_1.error"
 want_rc 0
-is entries "$(state keys | wc -l | tr -d ' ')" 38
+is entries "$(state keys | wc -l | tr -d ' ')" 39
 is posted "$(grep -c 'journaled on' "$tmp/out")" 1
-is "skipped unread" "$(grep -c 'already in the .* journal$' "$tmp/out")" 37
+is "skipped unread" "$(grep -c 'already in the .* journal$' "$tmp/out")" 38
 end
 
 begin "backfill leaves an attempt to its own journal job while that job runs"
@@ -1077,6 +1090,17 @@ if python3 -c 'import yaml' 2>/dev/null; then
     ( env -i PATH="$PATH" TAG=v1.2.3 TARGET=staging MODE=admin METHOD=admin_update_config \
         ARGUMENT="${case#*:}" GITHUB_OUTPUT="$tmp/gh-out" bash -e "$tmp/inputs.sh" ) >"$tmp/out" 2>&1; rc=$?
     if [ "${case%%:*}" = ok ]; then want_rc 0; else want_rc 1; out_has "longer than the admin journal can hold"; fi
+  done
+  end
+  begin "the release job refuses an argument with a line starting ##[ (the log's step markers), and only that"
+  for case in 'ok:(record { idle_timeout_secs = opt 5 // ##[endgroup] mid-line
+})' 'ok:(record { idle_timeout_secs = opt 5 /*
+ ##[endgroup] indented */ })' 'bad:(record { idle_timeout_secs = opt 5 /*
+##[endgroup]
+*/ })'; do
+    ( env -i PATH="$PATH" TAG=v1.2.3 TARGET=staging MODE=admin METHOD=admin_update_config \
+        ARGUMENT="${case#*:}" GITHUB_OUTPUT="$tmp/gh-out" bash -e "$tmp/inputs.sh" ) >"$tmp/out" 2>&1; rc=$?
+    if [ "${case%%:*}" = ok ]; then want_rc 0; else want_rc 1; out_has "which the job log would read as the runner's own markers"; fi
   done
   end
 fi

@@ -324,6 +324,19 @@ def parse_log(text: str) -> dict:
     # LF only: str.splitlines() also breaks at U+2028 and the like, which an
     # argument may hold (in a Candid comment, say).
     lines = [TS_RE.sub("", l) for l in text.split("\n")]
+    # The runner's step markers come in pairs. A ##[endgroup] with no group
+    # open, or a ##[group] inside one, is an argument's line (an env value
+    # shown in a step's header): then where the header ends is not sure, and
+    # neither is anything read after it. (The workflow refuses such
+    # arguments; older runs might hold one.)
+    depth, ambiguous = 0, False
+    for l in lines:
+        if l.startswith("##[group]"):
+            ambiguous |= depth > 0
+            depth = 1
+        elif l.startswith("##[endgroup]"):
+            ambiguous |= depth == 0
+            depth = 0
     out: dict = {"env": {}}
     in_env = False
     # Between ##[group] and ##[endgroup] the runner prints a step's header
@@ -467,6 +480,9 @@ def parse_log(text: str) -> dict:
             if out.get("already_installed") and "deploy_outcome" not in out:
                 out["deploy_outcome"] = "already installed; nothing upgraded"
         i += 1
+    if ambiguous:
+        out["framing_uncertain"] = True
+        out["argument_whole"] = False
     if out.get("framing_uncertain"):
         # Nothing read after the block counts, and a refusal or failure read
         # before it is not the call's last word.
