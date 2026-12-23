@@ -224,8 +224,21 @@ deploy_log = stamp([
 ])
 run(111, "staging", "deploy", created="2026-11-30T09:00:00Z",
     attempts=[dict(started="2026-11-30T09:01:00Z", log=deploy_log)])
+# Records missing one value each, with the log beside them: the reply (admin)
+# and the snapshot id (deploy) are read from the log, the rest from the record.
+run(126, "prod", "admin", method="admin_update_config", title_arg=REAL_ARG, created="2026-12-02T10:59:00Z",
+    attempts=[dict(started="2026-12-02T11:00:00Z", request=REAL_ARG, rows=admin_rows("Ok"), log=admin_log)])
+run(127, "prod", "deploy", created="2026-11-30T09:59:00Z",
+    attempts=[dict(started="2026-11-30T10:00:00Z", request="", log=deploy_log,
+                   rows=[{"canister": CID}, {"module_before": "a" * 64}, {"module_to_install": MOD}, {"outcome": "upgraded and running"}])])
 run(112, "prod", "admin", method="admin_update_config", title_arg="(record {})", created="2026-12-03T09:00:00Z",
     status="in_progress", attempts=[dict(started="2026-12-03T09:01:00Z", running=True)])
+# Re-run: attempt 1 ended (Err), attempt 2 is running, so the run as a
+# whole reads in_progress. Attempt 1 is due a journal entry all the same.
+run(125, "prod", "admin", method="admin_retire_kid", title_arg="(record { kid = 3 : nat8 })", created="2026-12-03T10:00:00Z",
+    status="in_progress", attempts=[
+        dict(started="2026-12-03T10:01:00Z", request="(record { kid = 3 : nat8 })", rows=admin_rows("Err", reply='(variant { Err = "unknown kid" })')),
+        dict(started="2026-12-03T10:20:00Z", running=True)])
 
 # Revocation purge with quoted labels and tag, and a config patch whose
 # `authorized = null` sets no list (after T_snap).
@@ -326,6 +339,15 @@ elif what == "forge":  # forge <run> <attempt> <author> <outcome_class>: a copy 
     else:
         st["comments"]["1"].append({"id": 9999, "user": {"login": author}, "created_at": "x", "updated_at": "x",
             "body": f"<!-- session-canister-journal run={run} attempt={att} -->\nnothing to see"})
+    json.dump(st, open(sys.argv[2], "w"))
+elif what == "edit":  # edit <run> <attempt> <python statement on e, the bot's entry>, then render it again
+    for cs in st["comments"].values():
+        for i, c in enumerate(cs):
+            e = j.parse_comment(c)
+            if e and e["run_id"] == int(sys.argv[4]) and e["run_attempt"] == int(sys.argv[5]):
+                del e["_comment"]
+                exec(sys.argv[6], {"e": e, "st": st, "j": j})
+                cs[i] = dict(c, body=j.comment_body(e))
     json.dump(st, open(sys.argv[2], "w"))
 elif what == "drop":  # drop the comment of <run> <attempt>
     for n, cs in st["comments"].items():
@@ -459,6 +481,16 @@ is after "$(entry 111 1 'e["deploy"]["module_after"]')" 23bf0ad4c93fc6a2d686e16e
 is outcome "$(entry 111 1 'e["deploy"]["outcome"]')" "upgraded and running"
 end
 
+begin "a record missing the reply or the snapshot id takes it from the log, and keeps the rest"
+js record --run 126 >"$tmp/out" 2>&1 && js record --run 127 >>"$tmp/out" 2>&1; rc=$?
+want_rc 0
+is "126 argument from" "$(entry 126 1 'e["admin"]["argument_from"]')" artifact
+is "126 reply" "$(entry 126 1 'e["admin"]["reply"].splitlines()[3]')" "      purge_batch = 2_000 : nat32;"
+is "126 outcomes" "$(entry 126 1 'e["admin"]["outcomes"]')" "['submitted; if no later outcome row follows, inspect', 'Ok']"
+is "127 snapshot" "$(entry 127 1 'e["deploy"]["snapshot_id"]')" 0000000000000002800000000110000a0101
+is "127 outcome" "$(entry 127 1 'e["deploy"]["outcome"]')" "upgraded and running"
+end
+
 begin "a log block ends at its own token only; a masked token makes the argument uncertain"
 js record --run 120 >"$tmp/out" 2>&1 && js record --run 121 >>"$tmp/out" 2>&1; rc=$?
 want_rc 0
@@ -480,6 +512,16 @@ want_rc 0
 is "argument length" "$(entry 124 1 'len(e["admin"]["argument"])')" 8045
 is reply "$(entry 124 1 'e["admin"]["reply"]')" None
 is "comment length under the cap" "$(entry 124 1 'len(c["body"]) <= 65000')" True
+end
+
+begin "a why too long for a comment is left out, the argument and outcome kept"
+js record --run 105 >"$tmp/out" 2>&1; rc=$?
+want_rc 0
+state edit 105 1 'e["admin"]["why"] = "w" * 70000'
+is "body under the cap" "$(entry 105 1 'len(c["body"]) <= 65000')" True
+is why "$(entry 105 1 'e["admin"].get("why")')" None
+is "why omitted" "$(entry 105 1 'e["admin"]["why_omitted"]')" "too long for a comment beside the argument; see the run's log"
+is argument "$(entry 105 1 'e["admin"]["argument"]')" "(record { kid = 1 : nat8 })"
 end
 
 begin "a refused dispatch with no apply job keeps its target from the title"
@@ -510,6 +552,66 @@ is issues "$(state issues)" ""
 is entries "$(state keys)" ""
 end
 
+begin "gh api: a passing server error is tried again; 404 and 403 are not, and only 404 is absence"
+mkdir -p "$tmp/bin"
+cat >"$tmp/bin/gh" <<'SH'
+#!/bin/sh
+n=$(cat "$GH_COUNT" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" >"$GH_COUNT"
+case "$GH_MODE" in
+  flaky) [ "$n" -ge 3 ] && { echo '{"ok": 1}'; exit 0; }; echo "gh: HTTP 502: Bad Gateway" >&2; exit 1 ;;
+  down) echo "gh: HTTP 503: Service Unavailable" >&2; exit 1 ;;
+  *) echo "gh: HTTP $GH_MODE" >&2; exit 1 ;;
+esac
+SH
+chmod +x "$tmp/bin/gh"
+got=$(PATH="$tmp/bin:$PATH" GH_COUNT="$tmp/count" python3 - "$SCRIPT" <<'PY'
+import importlib.util, os, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("j", sys.argv[1])
+j = importlib.util.module_from_spec(spec); spec.loader.exec_module(j)
+j.time.sleep = lambda s: None
+api = j.GhApi(False)
+for mode in ("flaky", "down", "404: Not Found", "403: Forbidden"):
+    os.environ["GH_MODE"] = mode
+    if os.path.exists(os.environ["GH_COUNT"]):
+        os.remove(os.environ["GH_COUNT"])
+    try:
+        r = api.get("x")
+        res = f"ok {r}"
+    except j.ApiError as e:
+        res = f"error gone={e.gone}"
+    print(mode.split(":")[0], open(os.environ["GH_COUNT"]).read().strip(), res)
+PY
+)
+is calls "$got" "$(printf "flaky 3 ok {'ok': 1}\ndown 4 error gone=False\n404 1 error gone=True\n403 1 error gone=False")"
+end
+
+begin "a server error is not taken for a missing log: nothing posted, and the next backfill journals it"
+log_id=$(python3 -c 'import json,sys; print(next(j["id"] for j in json.load(open(sys.argv[1]))["jobs"] if " on " in j["name"]))' \
+  "$W/repos_o_r_actions_runs_110_attempts_1_jobs_per_page_100_page_1.json")
+echo "HTTP 502: Bad Gateway" >"$W/repos_o_r_actions_jobs_${log_id}_logs.error"
+js record --run 110 >"$tmp/out" 2>&1; rc=$?
+want_rc 2
+out_has "HTTP 502"
+entry 110 1 1 >/dev/null && miss "run 110 was journaled from lesser sources"
+js backfill >"$tmp/out" 2>&1; rc=$?
+want_rc 1
+out_has "run 110: "
+out_has "not journaled, try again later"
+entry 110 1 1 >/dev/null && miss "the backfill journaled run 110 from lesser sources"
+entry 111 1 1 >/dev/null || miss "the other runs were not journaled"
+rm "$W/repos_o_r_actions_jobs_${log_id}_logs.error"
+echo "HTTP 500: Internal Server Error" >"$W/repos_o_r_actions_runs_110_attempts_1.error"
+js record --run 110 >"$tmp/out" 2>&1; rc=$?
+want_rc 2
+entry 110 1 1 >/dev/null && miss "run 110 was journaled without its attempt"
+rm "$W/repos_o_r_actions_runs_110_attempts_1.error"
+js backfill >"$tmp/out" 2>&1; rc=$?
+want_rc 0
+is "110 from the log" "$(entry 110 1 'e["admin"]["argument_from"]')" "log (Admin call)"
+end
+
+world 3
 begin "two journal issues for a target (a race): the oldest is used"
 python3 - "$W/state.json" <<'PY'
 import json, sys
@@ -530,17 +632,21 @@ world 4
 begin "report before any entry: every finished attempt whose apply job started is missing"
 js report >"$tmp/out" 2>&1; rc=$?
 want_rc 1
-is missing "$(grep -c '^MISSING' "$tmp/out")" 22
+is missing "$(grep -c '^MISSING' "$tmp/out")" 25
 out_has "missing (changed nothing)	109	1"
 out_lacks "	112	"
+out_has "MISSING	125	1	prod"
+out_lacks "	125	2"
 end
 
 begin "backfill journals every finished run of every page, each target on its issue"
 js backfill >"$tmp/out" 2>&1; rc=$?
 want_rc 0
 is issues "$(state issues | awk '{print $1, $2, $6}')" "$(printf '1 open (staging)\n2 open (prod)')"
-is entries "$(state keys | wc -l | tr -d ' ')" 25
+is entries "$(state keys | wc -l | tr -d ' ')" 28
 out_has "run 112: still in_progress"
+is "125 attempt 1" "$(entry 125 1 'e["admin"]["outcome_class"]')" Err
+entry 125 2 1 >/dev/null && miss "the running attempt 2 of run 125 was journaled"
 end
 
 begin "report after the backfill: nothing missing"
@@ -554,9 +660,35 @@ state drop 107 1
 js report >"$tmp/out" 2>&1; rc=$?
 want_rc 1
 out_has "MISSING	107	1	staging"
+# A journaled attempt is skipped before anything about it is read: an
+# error reading it would otherwise fail the backfill.
+echo "HTTP 502: Bad Gateway" >"$W/repos_o_r_actions_runs_103_attempts_1.error"
+js backfill >"$tmp/out" 2>&1; rc=$?
+rm "$W/repos_o_r_actions_runs_103_attempts_1.error"
+want_rc 0
+is entries "$(state keys | wc -l | tr -d ' ')" 28
+is posted "$(grep -c 'journaled on' "$tmp/out")" 1
+is "skipped unread" "$(grep -c 'already in the .* journal$' "$tmp/out")" 27
+end
+
+begin "backfill leaves an attempt to its own journal job while that job runs"
+state drop 108 1
+f="$W/repos_o_r_actions_runs_108_attempts_1_jobs_per_page_100_page_1.json"
+cp "$f" "$tmp/jobs108"
+python3 - "$f" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+for j in d["jobs"]:
+    if j["name"] == "Journal":
+        j["status"] = "in_progress"
+json.dump(d, open(sys.argv[1], "w"))
+PY
 js backfill >"$tmp/out" 2>&1; rc=$?
 want_rc 0
-is entries "$(state keys | wc -l | tr -d ' ')" 25
+out_has "run 108 attempt 1: its journal job is still in_progress; left to it"
+entry 108 1 1 >/dev/null && miss "the backfill posted beside a running journal job"
+cp "$tmp/jobs108" "$f"
+js backfill >"$tmp/out" 2>&1; rc=$?
 is posted "$(grep -c 'journaled on' "$tmp/out")" 1
 end
 
@@ -594,7 +726,8 @@ end
 
 begin "split: key entries for step 5, the latest allow-list for step 3, the rest for step 8"
 out_has "Step 5, key checks, retirements and revocation purges, oldest first: #2 (inspect), #3 (replay), #10 (replay)"
-out_has "Step 3, the allow-list: #7's \`authorized\` (the latest entry that set it)"
+out_has "Step 3, the allow-list: #7's \`authorized\` (the latest entry that set it and answered Ok)"
+out_lacks "PENDING"
 out_has "Step 8, the rest, oldest first: #6 (inspect), #7 (replay), #11 (replay)"
 end
 
@@ -604,9 +737,33 @@ is "117 goes to" "$(grep -A2 'run 117 attempt 1' "$tmp/out" | grep 'goes to')" "
 end
 
 begin "a purge before T_snap that may still have been running is named, a possible revocation kept"
-out_has "run 119 attempt 1 (2026-12-01T11:30:00Z, none)"
+out_has "run 119 attempt 1 (2026-12-01T11:30:00Z, none, revocation: unknown)"
 out_lacks "run 118 attempt 1 (2026"
 out_lacks "run 101 attempt 1 (2026"
+end
+
+begin "a later allow-list change that failed or was cut short is pending, not chosen (text and --json)"
+cp "$W/state.json" "$tmp/state6"
+state edit 113 1 'e["admin"].update(argument="(record { authorized = opt vec { principal \"2vxsx-fae\" } })", outcome="call failed", outcome_class="call failed", argument_complete=True); e["reached_call"] = True'
+state edit 117 1 'e["admin"].update(argument=e["admin"]["argument"][:20], argument_complete=False)'
+js replay --target staging --since "$T_SNAP" >"$tmp/out" 2>&1; rc=$?
+want_rc 0
+out_has "Step 3, the allow-list: #7's \`authorized\` (the latest entry that set it and answered Ok)"
+out_has "PENDING #8 (inspect) may have set it later: inspect it before you choose"
+out_has "PENDING #11 (replay) may have set it later"
+js replay --target staging --since "$T_SNAP" --json >"$tmp/out2" 2>&1
+is "json pending" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["allow_list_from"], [(p["run_id"], p["verdict"]) for p in d["allow_list_pending"]])' "$tmp/out2")" \
+  "108 [(113, 'inspect'), (117, 'replay')]"
+cp "$tmp/state6" "$W/state.json"
+end
+
+begin "a possibly running purge with a cut-short argument says so, with its entry (text and --json)"
+js replay --target staging --since "$T_SNAP" >"$tmp/out" 2>&1; rc=$?
+out_has "run 119 attempt 1 (2026-12-01T11:30:00Z, none, revocation: unknown)"
+out_has "the journal holds only part of its argument"
+js replay --target staging --since "$T_SNAP" --json >"$tmp/out2" 2>&1
+is "json purge" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); p=d["purges_maybe_running_at_t_snap"][0]; print(p["run_id"], p["argument_complete"], p["revocation"], bool(p["comment"]))' "$tmp/out2")" \
+  "119 False unknown True"
 end
 
 begin "a purge before T_snap missing from the journal is a warning too, and exit 1"

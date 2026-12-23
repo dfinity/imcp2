@@ -295,7 +295,12 @@ records it, and a snapshot load can be followed by a replay ([8.10](#810-disaste
     ```
 
     A run that GitHub cancelled before any job ran (a newer dispatch evicted it, below) has no
-    entry either; `report` lists it apart, as one that changed nothing.
+    entry either; `report` lists it apart, as one that changed nothing. Both check every ended
+    attempt, the earlier attempts of a run being re-run included. Backfill leaves an attempt to
+    its own journal job while that job runs, and reads the issue again just before it posts; if
+    the two ever both post, the first entry of an attempt is the one that counts. A source that
+    fails for any reason but being gone (404, 410) fails the attempt, after a few tries, rather
+    than journal it from less: the next backfill takes it.
 - If you ever call an `admin_*` method by hand, record it in the incident notes as a journal entry.
 - **An argument is at most 16384 characters,** JSON-escaped: the journal holds it whole, twice,
   in one comment, which GitHub caps. The release job refuses a longer one before anything runs.
@@ -1560,9 +1565,12 @@ Steps:
      the **revocation purges** (`admin_purge_sessions` by `opened_by` for a stolen identity, 8.6, or
      by `kid` for a leaked key, 4.6); step 3 sets the allow-list; step 8 replays everything else
      (the rest of the configuration, other purges). `authorized` replaces the whole list (6.3), so
-     restoring it takes one list, the one the latest entry that set `authorized` sent; replaying
-     older lists, even for a moment, would admit again a node removed since. Note that list, and
-     leave `authorized` out of the `admin_update_config` entries step 8 replays.
+     restoring it takes one list, the one the latest entry that set `authorized` and answered `Ok`
+     sent; replaying older lists, even for a moment, would admit again a node removed since. A
+     later entry that may have set it (one to inspect, or one whose argument is uncertain) comes
+     first if it took effect: the helper names such entries as **pending**, so settle them before
+     you choose. Note that list, and leave `authorized` out of the `admin_update_config` entries
+     step 8 replays.
 3. **Load it, and set the allow-list before the canister runs anything.** Upgrade the stopped,
    restored canister in place to the module it now runs, with an `Upgrade` patch for
    `authorized`. That replaces the snapshot's allow-list before the first message, and re-arms the

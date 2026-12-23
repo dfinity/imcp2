@@ -62,6 +62,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import zipfile
 
 WORKFLOW = "deploy-session-canister.yml"
@@ -119,10 +120,20 @@ class GhApi:
         if body is not None:
             cmd += ["--input", "-"]
             inp = json.dumps(body).encode()
-        p = subprocess.run(cmd, input=inp, capture_output=True)
-        if p.returncode != 0:
-            raise ApiError(args[-1] if args else "?", p.stderr.decode(errors="replace").strip())
-        return p.stdout
+        # A server error or a dropped connection is tried again, a few times,
+        # before it counts: an attempt journaled from what a passing outage
+        # left readable would be marked journaled for good.
+        for delay in (2, 5, 15, None):
+            p = subprocess.run(cmd, input=inp, capture_output=True)
+            if p.returncode == 0:
+                return p.stdout
+            err = p.stderr.decode(errors="replace").strip()
+            # (A write tried again may land twice; readers keep the first
+            # entry of an attempt.)
+            if delay is None or not TRANSIENT.search(err):
+                raise ApiError(args[-1] if args else "?", err)
+            time.sleep(delay)
+        raise AssertionError("unreachable")
 
     def get(self, path: str):
         return json.loads(self._run([path]) or b"null")
@@ -139,11 +150,20 @@ class GhApi:
         return json.loads(self._run(["-X", method, path], body) or b"null")
 
 
+TRANSIENT = re.compile(r"HTTP 5\d\d|HTTP 429|timeout|timed out|connection reset|EOF|TLS handshake|no such host", re.I)
+
+
 class ApiError(Exception):
     def __init__(self, path: str, msg: str):
         super().__init__(f"{path}: {msg}")
         self.path = path
         self.msg = msg
+
+    @property
+    def gone(self) -> bool:
+        """The source does not exist, or no longer: expired logs and
+        artifacts (404, 410). Any other failure is not taken for absence."""
+        return bool(re.search(r"HTTP 40[4]|HTTP 410", self.msg))
 
 
 class FixtureApi:
@@ -173,6 +193,13 @@ class FixtureApi:
     def _file(self, path: str) -> str:
         return os.path.join(self.root, self._name(path))
 
+    @staticmethod
+    def _error(f: str):
+        # DIR/<name>.error holds the error that GET answers, for the tests.
+        if os.path.exists(f + ".error"):
+            with open(f + ".error") as fh:
+                raise ApiError(os.path.basename(f), fh.read().strip())
+
     def get(self, path: str):
         m = re.match(r"repos/[^/]+/[^/]+/issues\?(.*)$", path)
         if m:
@@ -188,6 +215,7 @@ class FixtureApi:
             page = int(q.get("page", "1"))
             return self.state["comments"].get(m.group(1), [])[(page - 1) * 100 : page * 100]
         f = self._file(path)
+        self._error(f)
         if os.path.exists(f + ".json"):
             with open(f + ".json") as fh:
                 return json.load(fh)
@@ -195,6 +223,7 @@ class FixtureApi:
 
     def get_bytes(self, path: str) -> bytes:
         f = self._file(path)
+        self._error(f)
         if os.path.exists(f):
             with open(f, "rb") as fh:
                 return fh.read()
@@ -443,7 +472,9 @@ def build_entry(api, repo: str, run: dict, attempt: int, now: str) -> dict:
     run_id = run["id"]
     try:
         att = api.get(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}")
-    except ApiError:
+    except ApiError as e:
+        if not e.gone:
+            raise
         att = run if run.get("run_attempt") == attempt else {}
     jobs = get_pages(api, f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs", "jobs")
     job = apply_job_of(jobs, attempt)
@@ -458,8 +489,15 @@ def build_entry(api, repo: str, run: dict, attempt: int, now: str) -> dict:
         if art:
             rec = read_record(api.get_bytes(f"repos/{repo}/actions/artifacts/{art['id']}/zip"))
             sources.append("artifact")
-    except (ApiError, zipfile.BadZipFile, json.JSONDecodeError) as e:
-        warn(f"run {run_id} attempt {attempt}: no usable record artifact ({e})")
+    except ApiError as e:
+        if not e.gone:
+            # Not absent, unreadable just now: fail, so that the journal job
+            # (or the next backfill) tries again, rather than post an entry
+            # from lesser sources that would then count as journaled.
+            raise
+        warn(f"run {run_id} attempt {attempt}: no record artifact ({e.msg})")
+    except (zipfile.BadZipFile, json.JSONDecodeError) as e:
+        warn(f"run {run_id} attempt {attempt}: an unreadable record artifact ({e})")
     req = rec.get("request") or {}
     rows = rec.get("rows") or []
 
@@ -474,17 +512,26 @@ def build_entry(api, repo: str, run: dict, attempt: int, now: str) -> dict:
     # before its row was recorded). The record's values win; the log fills
     # in what it lacks.
     log: dict = {"env": {}}
-    last_cls = outcome_class(outcomes[-1] if outcomes else None)
-    incomplete = reached_any(job or {}) and (
-        not rows
-        or (reached(job, "Admin call") and last_cls in ("submitted", "none"))
-        or (reached(job, "Deploy") and (not outcomes or not any("snapshot_id" in r or "module_before" in r for r in rows)))
-    )
-    if job and (not req or (job.get("status") == "completed" and incomplete)):
+    # Each field is checked on its own: a record is complete only when it
+    # ends the way a finished call or deploy ends, with what that ending
+    # writes (the reply; a snapshot after an upgrade). Anything else, a
+    # failure included (an EXIT trap's row can follow a snapshot logged but
+    # not recorded), reads the log too.
+    last = outcomes[-1] if outcomes else ""
+    keys = {k for r in rows for k in r}
+    if reached(job, "Admin call"):
+        complete = outcome_class(last) in ("Ok", "Err") and "reply" in keys
+    elif reached(job, "Deploy"):
+        complete = (last == "upgraded and running" and "snapshot_id" in keys) or last == "already installed; nothing upgraded"
+    else:
+        complete = True
+    if job and (not req or (job.get("status") == "completed" and not complete)):
         try:
             log = parse_log(api.get_bytes(f"repos/{repo}/actions/jobs/{job['id']}/logs").decode("utf-8", "replace"))
             sources.append("log")
         except ApiError as e:
+            if not e.gone:
+                raise
             warn(f"run {run_id} attempt {attempt}: no log ({e.msg})")
     env = log["env"]
 
@@ -523,7 +570,11 @@ def build_entry(api, repo: str, run: dict, attempt: int, now: str) -> dict:
                 for a in api.get(f"repos/{repo}/actions/runs/{run_id}/approvals")
             ]
             approvals_note = "the run's, all attempts"
-        except (ApiError, KeyError, TypeError):
+        except ApiError as e:
+            if not e.gone:
+                raise
+            approvals, approvals_note = [], "unavailable"
+        except (KeyError, TypeError):
             approvals, approvals_note = [], "unavailable"
     else:
         approvals_note = "at the request"
@@ -611,8 +662,7 @@ def build_entry(api, repo: str, run: dict, attempt: int, now: str) -> dict:
         entry["reached_call"] = reached(job, "Deploy")
         if not outcomes and log.get("deploy_outcome"):
             outcomes = [log["deploy_outcome"]]
-        elif outcomes and log.get("deploy_outcome") and outcomes[-1] != log["deploy_outcome"] and "log" in sources:
-            outcomes = outcomes + [log["deploy_outcome"]]
+
         entry["deploy"] = {
             "module_before": row("module_before") or log.get("module_before"),
             "module_to_install": row("module_to_install") or log.get("module_to_install"),
@@ -719,13 +769,15 @@ def comment_body(entry: dict) -> str:
         human = human[: max(0, MAX_COMMENT - len(machine) - len(marker) - 200)]
         human += "\n\n(cut short to fit a comment: the JSON block below is whole)\n"
         body = f"{marker}\n{human}\n{machine}"
-    if len(body) > MAX_COMMENT and (entry.get("admin") or {}).get("reply"):
-        # Still too long: the reply is in the log and the summary, the
-        # argument only here. Keep the argument whole and say so.
-        short = json.loads(json.dumps(entry))
-        short["admin"]["reply"] = None
-        short["admin"]["reply_omitted"] = "too long for a comment beside the argument; see the run's log"
-        return comment_body(short)
+    for field in ("reply", "why"):
+        if len(body) > MAX_COMMENT and (entry.get("admin") or {}).get(field):
+            # Still too long: the reply and the refusal's reasons are in the
+            # log and the summary, the argument only here. Keep the argument
+            # (and the outcome) whole, and say what was left out.
+            short = json.loads(json.dumps(entry))
+            short["admin"][field] = None
+            short["admin"][f"{field}_omitted"] = "too long for a comment beside the argument; see the run's log"
+            return comment_body(short)
     if len(body) > MAX_COMMENT:
         die(f"run {entry['run_id']} attempt {entry['run_attempt']}: the record does not fit in a comment")
     check_no_secrets(body)
@@ -884,11 +936,42 @@ def run_target(run: dict) -> str | None:
     return m.group(1) if m else None
 
 
-def record_run(api, repo: str, run: dict, upto: int | None, now: str, issues: dict, post: bool = True) -> list[dict]:
-    """Journals the attempts 1..upto of the run that have no entry yet."""
+def load_journal(api, repo: str, target: str, issues: dict) -> tuple[dict | None, set]:
+    """The target's journal issue (None if there is none yet) and the
+    attempts it holds, read once per command."""
+    if target not in issues:
+        issue = journal_issue(api, repo, target, create=False)
+        issues[target] = (issue, journaled_keys(api, repo, issue))
+    return issues[target]
+
+
+def finished_attempts(run: dict) -> int:
+    """How many of the run's attempts have ended: all, or all but the
+    latest while it is re-run (the run's status is then that attempt's)."""
+    n = run.get("run_attempt") or 1
+    return n if run.get("status") == "completed" else n - 1
+
+
+def record_run(api, repo: str, run: dict, upto: int | None, now: str, issues: dict, post: bool = True,
+               backfill: bool = False) -> list[dict]:
+    """Journals the attempts 1..upto of the run that have no entry yet. An
+    attempt the journal already holds is skipped before anything about it
+    is read, when the run's title names its target."""
     last = upto or run.get("run_attempt") or 1
     posted = []
     for attempt in range(1, last + 1):
+        t = run_target(run)
+        if post and t and (run["id"], attempt) in load_journal(api, repo, t, issues)[1]:
+            print(f"run {run['id']} attempt {attempt}: already in the {t} journal")
+            continue
+        if backfill:
+            # The attempt's own journal job may be posting now: leave it that
+            # attempt (no shared concurrency group, whose pending-job eviction
+            # would cancel journal jobs).
+            jobs = get_pages(api, f"repos/{repo}/actions/runs/{run['id']}/attempts/{attempt}/jobs", "jobs")
+            if any(j.get("name") == "Journal" and j.get("status") != "completed" for j in jobs):
+                print(f"run {run['id']} attempt {attempt}: its journal job is still {next(j['status'] for j in jobs if j.get('name') == 'Journal')}; left to it")
+                continue
         entry = build_entry(api, repo, run, attempt, now)
         target = entry["target"]
         if not target:
@@ -899,10 +982,16 @@ def record_run(api, repo: str, run: dict, upto: int | None, now: str, issues: di
             continue
         # Built (and checked for secrets) before anything is written.
         body = comment_body(entry)
-        if target not in issues:
+        issue, keys = load_journal(api, repo, target, issues)
+        if issue is None:
             issue = journal_issue(api, repo, target, create=True)
-            issues[target] = (issue, journaled_keys(api, repo, issue))
-        issue, keys = issues[target]
+            issues[target] = (issue, keys)
+        elif backfill:
+            # Read again just before posting: a journal job may have posted
+            # since the backfill began. (Should both post, readers keep the
+            # first entry of an attempt.)
+            keys = journaled_keys(api, repo, issue)
+            issues[target] = (issue, keys)
         if (run["id"], attempt) in keys:
             print(f"run {run['id']} attempt {attempt}: already in the {target} journal")
             continue
@@ -947,13 +1036,23 @@ def cmd_show(api, args, now) -> int:
 def cmd_backfill(api, args, now) -> int:
     require_bot(args)
     issues: dict = {}
+    failed = []
     for run in sorted(list_runs(api, args.repo), key=lambda r: r["id"]):
         if args.target and run_target(run) not in (args.target, None):
             continue
-        if run.get("status") != "completed":
+        done = finished_attempts(run)
+        if done < 1:
             print(f"run {run['id']}: still {run.get('status')}; left for its journal job")
             continue
-        record_run(api, args.repo, run, None, now, issues)
+        try:
+            record_run(api, args.repo, run, done, now, issues, backfill=True)
+        except ApiError as e:
+            # Left for the next backfill; the other runs go on.
+            warn(f"run {run['id']}: {e}; not journaled, try again later")
+            failed.append(run["id"])
+    if failed:
+        print(f"{len(failed)} runs could not be read whole just now: {', '.join(map(str, failed))}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -967,9 +1066,7 @@ def cmd_report(api, args, now) -> int:
         t = run_target(run)
         if t and t not in targets:
             continue
-        if run.get("status") != "completed":
-            continue
-        for attempt in range(1, (run.get("run_attempt") or 1) + 1):
+        for attempt in range(1, finished_attempts(run) + 1):
             if (run["id"], attempt) in keys:
                 continue
             jobs = get_pages(api, f"repos/{args.repo}/actions/runs/{run['id']}/attempts/{attempt}/jobs", "jobs")
@@ -986,7 +1083,7 @@ def cmd_report(api, args, now) -> int:
     print(f"{len(missing_applied)} attempts whose apply job started have no journal entry; "
           f"{len(missing_other)} without an apply job have none")
     if missing_applied or (args.strict and missing_other):
-        print("backfill them: scripts/session-canister-journal.py backfill", file=sys.stderr)
+        print("backfill them: dispatch session-canister-journal-check.yml with backfill=true", file=sys.stderr)
         return 1
     return 0
 
@@ -1192,8 +1289,28 @@ def cmd_replay(api, args, now) -> int:
         is not False
     ]
 
-    allow = [p for p in picked if p["verdict"] != "skip" and "allow-list (step 3)" in p["groups"]]
-    allow_maybe = [p for p in picked if p["verdict"] != "skip" and "allow-list (step 3)?" in p["groups"]]
+    # The allow-list comes from the latest entry that set it and answered
+    # Ok; an entry after it that may have set it too (inspect, or an
+    # argument that could not be read) is pending until someone looks.
+    allow = [p for p in picked if p["verdict"] == "replay" and "allow-list (step 3)" in p["groups"]]
+    after = picked.index(allow[-1]) if allow else -1
+    allow_pending = [
+        p for p in picked[after + 1:]
+        if p["verdict"] != "skip" and ({"allow-list (step 3)", "allow-list (step 3)?"} & set(p["groups"]))
+    ]
+
+    def purge_info(e):
+        a = e.get("admin") or {}
+        return {
+            "run_id": e["run_id"],
+            "run_attempt": e["run_attempt"],
+            "started_at": e.get("started_at"),
+            "outcome_class": a.get("outcome_class"),
+            "argument": a.get("argument"),
+            "argument_complete": bool(a.get("argument_complete")),
+            "revocation": "unknown" if not a.get("argument_complete") or is_revocation_purge(a.get("argument")) is None else "yes",
+            "comment": (e.get("_comment") or {}).get("url"),
+        }
     # Runs since T_snap with no entry: the journal may be incomplete.
     # And purges before T_snap with no entry, made since the last purge the
     # journal shows answered Ok before it: one of them may have been a
@@ -1240,8 +1357,11 @@ def cmd_replay(api, args, now) -> int:
                 for p in picked
             ],
             "allow_list_from": allow[-1]["entry"]["run_id"] if allow else None,
-            "allow_list_uncertain": [p["entry"]["run_id"] for p in allow_maybe],
-            "purges_maybe_running_at_t_snap": [{"run_id": e["run_id"], "run_attempt": e["run_attempt"], "argument": e["admin"]["argument"]} for e in running],
+            "allow_list_pending": [
+                {"run_id": p["entry"]["run_id"], "run_attempt": p["entry"]["run_attempt"], "verdict": p["verdict"], "comment": p["entry"]["_comment"]["url"]}
+                for p in allow_pending
+            ],
+            "purges_maybe_running_at_t_snap": [purge_info(e) for e in running],
             "missing_entries": gaps,
         }, indent=1))
         return 1 if gaps else 0
@@ -1272,18 +1392,20 @@ def cmd_replay(api, args, now) -> int:
 
     listing("Step 5, key checks, retirements and revocation purges, oldest first", lambda p: any(g.startswith("key") for g in p["groups"]))
     if allow:
-        print(f"Step 3, the allow-list: #{picked.index(allow[-1]) + 1}'s `authorized` (the latest entry that set it)")
+        print(f"Step 3, the allow-list: #{picked.index(allow[-1]) + 1}'s `authorized` (the latest entry that set it and answered Ok)")
     else:
-        print("Step 3, the allow-list: no entry since T_snap set it; use the current list")
-    for p in allow_maybe:
-        if not allow or picked.index(p) > picked.index(allow[-1]):
-            print(f"  BUT #{picked.index(p) + 1} may have set it too: {UNCERTAIN}")
+        print("Step 3, the allow-list: no entry since T_snap set it and answered Ok; use the current list")
+    for p in allow_pending:
+        print(f"  PENDING #{picked.index(p) + 1} ({p['verdict']}) may have set it later: inspect it before you choose ({p['entry']['_comment']['url']})")
     listing("Step 8, the rest, oldest first", lambda p: any(g.startswith("rest") for g in p["groups"]))
     if running:
         print()
         print("Revocation purges that may have been running at T_snap (count them for step 3, unless you saw them done before it):")
-        for e in running:
-            print(f"  run {e['run_id']} attempt {e['run_attempt']} ({e['started_at']}, {e['admin']['outcome_class']}): {e['admin']['argument']}")
+        for e in map(purge_info, running):
+            print(f"  run {e['run_id']} attempt {e['run_attempt']} ({e['started_at']}, {e['outcome_class']}, revocation: {e['revocation']}): {e['argument'] or '(unknown)'}")
+            if not e["argument_complete"]:
+                print(f"    the journal holds only part of its argument: {UNCERTAIN}")
+            print(f"    {e['comment']}")
     print()
     print("Add any admin call made by hand since T_snap (the incident notes).")
     if gaps:

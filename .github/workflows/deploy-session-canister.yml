@@ -406,8 +406,12 @@ jobs:
           set -euo pipefail
           approvals_json="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" \
             --jq '[.[] | {user: .user.login, state}]' 2>/dev/null || true)"
-          jq -e 'type == "array"' <<<"$approvals_json" >/dev/null 2>&1 || approvals_json='[]'
-          approvals="$(jq -r 'map("\(.user) (\(.state))") | join(", ")' <<<"$approvals_json")"
+          # Unreadable is recorded as null, not as an empty list: the journal
+          # then reads the approvals itself rather than record none.
+          if ! jq -e 'type == "array"' <<<"$approvals_json" >/dev/null 2>&1; then
+            approvals_json=null
+          fi
+          approvals="$(jq -r 'if . == null then "(could not be read)" else map("\(.user) (\(.state))") | join(", ") end' <<<"$approvals_json")"
           started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           # The same record, machine-readable, the whole argument included,
           # for the journal job: it is uploaded whatever becomes of the steps

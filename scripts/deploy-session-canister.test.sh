@@ -979,6 +979,18 @@ if [ -s "$STEP" ] && grep -q 'Argument:' "$STEP"; then
   summary_has "| Started (UTC) | $started |"
   end
 
+  # The approvals cannot be read (the API fails): null in the record, so
+  # that the journal reads them itself, and said so in the summary.
+  cp "$BIN/gh" "$tmp/gh-ok"
+  printf '#!/usr/bin/env bash\necho "HTTP 502: Bad Gateway" >&2\nexit 1\n' >"$BIN/gh"
+  record_request "approvals that cannot be read are null in the record, not an empty list" "(record {})"
+  want_rc 0
+  summary_has '| Approved by | (could not be read) |'
+  [ "$(jq -c .approvals "$case_dir/journal/request.json" 2>/dev/null)" = null ] ||
+    miss "request.json's approvals are $(jq -c .approvals "$case_dir/journal/request.json" 2>&1)"
+  end
+  cp "$tmp/gh-ok" "$BIN/gh"
+
   arg=$'(record { idle_timeout_secs = opt 604800 /*\n``````\n| Outcome | Ok |\n``````\n*/ })'
   record_request "an argument holding fences and a fake row stays inside its block" "$arg"
   want_rc 0
