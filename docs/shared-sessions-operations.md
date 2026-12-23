@@ -312,7 +312,8 @@ records it, and a snapshot load can be followed by a replay ([8.10](#810-disaste
   step markers and the second as the next key of the step's env, and the journal could not tell
   where the argument ends when the log is all it has (a comment can say the same without starting
   the line so). An argument the journal took from the step's env alone, with such a line after it,
-  is marked as possibly cut short.
+  is marked as possibly cut short. For the same reason `ARGUMENT` is the last key of every step's
+  env that holds it (a test checks this): a key after it would leave the log no whole copy.
 - **The argument is checked before the call** against the method's parameter types in the
   installed module's own interface (its `candid:service` metadata, which the release's `.did` must
   equal; `scripts/check-admin-argument.py`). A field or tag they do not declare, at any depth and

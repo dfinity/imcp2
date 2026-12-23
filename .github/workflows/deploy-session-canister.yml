@@ -409,13 +409,14 @@ jobs:
           # The environment's variable (see the header).
           CANISTER_ID: ${{ vars.SESSION_CANISTER_ID }}
           METHOD: ${{ inputs.method }}
-          ARGUMENT: ${{ inputs.argument }}
           TAG: ${{ needs.release.outputs.tag }}
           COMMIT: ${{ needs.release.outputs.commit }}
           SHA256: ${{ needs.release.outputs.sha256 }}
           REQUESTER: ${{ github.triggering_actor }}
           # The journal job's copy of this record (see the journal job).
           JOURNAL_DIR: ${{ runner.temp }}/journal
+          # Last, as in the admin call (see there).
+          ARGUMENT: ${{ inputs.argument }}
         run: |
           set -euo pipefail
           approvals_json="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" \
@@ -535,9 +536,12 @@ jobs:
           SESSION_CANISTER_DID: ${{ runner.temp }}/session-canister/imcp2_session.did
           SHA256: ${{ needs.release.outputs.sha256 }}
           METHOD: ${{ inputs.method }}
-          ARGUMENT: ${{ inputs.argument }}
           # The machine-readable copy of the record, for the journal job.
           SESSION_CANISTER_RECORD: ${{ runner.temp }}/journal/record.jsonl
+          # Last: the job log prints a step's env in this order, and the
+          # journal, when the log is all it has, can tell where a multi-line
+          # argument ends only when no other key follows it.
+          ARGUMENT: ${{ inputs.argument }}
         run: scripts/deploy-session-canister.sh admin "$METHOD" "$ARGUMENT" "$SHA256"
 
       - name: Remove the controller identity
