@@ -216,6 +216,14 @@ jobs:
           esac
           case "$MODE" in
             deploy)
+              # The apply job's log shows the argument input in a step's
+              # env whatever the mode, and the journal may have only that
+              # log to go by: a deploy takes none, so none can pose there
+              # as the deploy's own output.
+              if [[ -n "$ARGUMENT" ]]; then
+                echo "::error::deploy mode takes no argument (it is for admin mode); nothing was deployed"
+                exit 1
+              fi
               if [[ "$TARGET" == prod && "$tag" == rc-* ]]; then
                 echo "::warning::deploying a candidate ($tag) to prod; prod normally runs a promoted vX.Y.Z"
               fi

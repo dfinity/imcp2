@@ -240,6 +240,15 @@ run(139, "prod", "admin", method="admin_update_config", title_arg="(record {", c
         "::stop-commands::***", *ML_LINES, "::***::",
         "result (Ok):", "::stop-commands::***", "(variant { Ok })", "::***::",
     ]))])
+# 140: the env shows the whole argument (ARGUMENT last), and the masked call
+# block is cut short by the argument's own text: the env's copy is the one.
+CUT = ["(record {} /*", "::***::", "*/)"]
+run(140, "prod", "admin", method="admin_update_config", title_arg="(record {", created="2026-12-02T23:00:00Z",
+    attempts=[dict(started="2026-12-02T23:01:00Z", upto="Admin call", lost=True, log=stamp([
+        '##[group]Run scripts/deploy-session-canister.sh admin "$METHOD" "$ARGUMENT" "$SHA256"', "env:",
+        f"  SHA256: {MOD}", "  METHOD: admin_update_config", f"  ARGUMENT: {CUT[0]}", *CUT[1:], "##[endgroup]",
+        f"calling admin_update_config on {CID} (module {MOD}) as {CID} with:", "::stop-commands::***", *CUT, "::***::",
+    ]))])
 run(111, "staging", "deploy", created="2026-11-30T09:00:00Z",
     attempts=[dict(started="2026-11-30T09:01:00Z", log=deploy_log)])
 # Records missing one value each, with the log beside them: the reply (admin)
@@ -402,7 +411,7 @@ elif what == "keys":
     for n, cs in sorted(st["comments"].items()):
         for c in cs:
             e = j.parse_comment(c)
-            print(n, e["run_id"], e["run_attempt"] if e else "UNPARSED")
+            print(n, *((e["run_id"], e["run_attempt"]) if e else ("UNPARSED",)))
 elif what == "entry":  # entry <run> <attempt> <python expression on e>
     for cs in st["comments"].values():
         for c in cs:
@@ -618,6 +627,11 @@ js record --run 138 >"$tmp/out" 2>&1; rc=$?
 want_rc 0
 is "138 complete" "$(entry 138 1 'e["admin"]["argument_complete"]')" False
 is "138 outcome" "$(entry 138 1 'e["admin"]["outcome_class"]')" submitted
+js record --run 140 >"$tmp/out" 2>&1; rc=$?
+want_rc 0
+is "140 argument (the env's whole copy)" "$(entry 140 1 'repr(e["admin"]["argument"])')" "'(record {} /*\\n::***::\\n*/)'"
+is "140 complete" "$(entry 140 1 'e["admin"]["argument_complete"]')" True
+is "140 from" "$(entry 140 1 'e["admin"]["argument_from"]')" "log (env)"
 js record --run 139 >"$tmp/out" 2>&1; rc=$?
 want_rc 0
 is "139 (this workflow's header order) outcome" "$(entry 139 1 'e["admin"]["outcome_class"]')" Ok
@@ -802,7 +816,7 @@ world 4
 begin "report before any entry: every finished attempt whose apply job started is missing"
 js report >"$tmp/out" 2>&1; rc=$?
 want_rc 1
-is missing "$(grep -c '^MISSING' "$tmp/out")" 37
+is missing "$(grep -c '^MISSING' "$tmp/out")" 38
 out_has "missing (changed nothing)	109	1"
 out_lacks "	112	"
 out_has "MISSING	125	1	prod"
@@ -813,7 +827,7 @@ begin "backfill journals every finished run of every page, each target on its is
 js backfill >"$tmp/out" 2>&1; rc=$?
 want_rc 0
 is issues "$(state issues | awk '{print $1, $2, $6}')" "$(printf '1 open (staging)\n2 open (prod)')"
-is entries "$(state keys | wc -l | tr -d ' ')" 40
+is entries "$(state keys | wc -l | tr -d ' ')" 41
 out_has "run 112: still in_progress"
 is "125 attempt 1" "$(entry 125 1 'e["admin"]["outcome_class"]')" Err
 entry 125 2 1 >/dev/null && miss "the running attempt 2 of run 125 was journaled"
@@ -836,9 +850,9 @@ echo "HTTP 502: Bad Gateway" >"$W/repos_o_r_actions_runs_103_attempts_1.error"
 js backfill >"$tmp/out" 2>&1; rc=$?
 rm "$W/repos_o_r_actions_runs_103_attempts_1.error"
 want_rc 0
-is entries "$(state keys | wc -l | tr -d ' ')" 40
+is entries "$(state keys | wc -l | tr -d ' ')" 41
 is posted "$(grep -c 'journaled on' "$tmp/out")" 1
-is "skipped unread" "$(grep -c 'already in the .* journal$' "$tmp/out")" 39
+is "skipped unread" "$(grep -c 'already in the .* journal$' "$tmp/out")" 40
 end
 
 begin "backfill leaves an attempt to its own journal job while that job runs"
@@ -983,6 +997,32 @@ out_has "run 101 attempt 1 (2026"
 cp "$tmp/state7" "$W/state.json"
 end
 
+begin "T_snap in nanoseconds keeps its fraction of a second"
+js replay --target staging --since 1796126399500000000 --json >"$tmp/out" 2>&1
+is t_snap "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["t_snap"])' "$tmp/out")" "2026-12-01T11:59:59.500000+00:00"
+end
+
+begin "a run title with a line break is printed on one line (report and replay)"
+cp "$W/state.json" "$tmp/state7"
+cp "$W"/*runs_per_page_100_page_* "$tmp/"
+python3 -c 'import json,sys
+for f in sys.argv[1:]:
+    d = json.load(open(f))
+    for r in d["workflow_runs"]:
+        if r["id"] == 105:
+            r["display_title"] += "\n::error::forged\r\u2028x"
+    json.dump(d, open(f, "w"))' "$W"/*runs_per_page_100_page_*
+state drop 105 1
+js report >"$tmp/out" 2>&1; rc=$?
+want_rc 1
+js replay --target staging --since "$T_SNAP" >>"$tmp/out" 2>&1
+grep -q '^::' "$tmp/out" && miss "a line of the output starts with ::"
+python3 -c 'import sys; t=open(sys.argv[1], encoding="utf-8").read(); sys.exit("\r" in t or "\u2028" in t)' "$tmp/out" || miss "a control character reached the output"
+out_has "(record { kid = 1 : nat8 }) ::error::forged  x"
+for f in "$tmp"/*runs_per_page_100_page_*; do cp "$f" "$W/"; done
+cp "$tmp/state7" "$W/state.json"
+end
+
 begin "a run missing from the journal, last updated in T_snap's second, is a gap"
 cp "$W/state.json" "$tmp/state7"
 cp "$W"/*runs_per_page_100_page_* "$tmp/"
@@ -1010,8 +1050,9 @@ js replay --target staging --since "$T_SNAP" >"$tmp/out" 2>&1; rc=$?
 out_has "run 118 attempt 1 (2026-12-01T11:00:00Z, Ok"
 out_has "its comment was edited after it was posted"
 js replay --target staging --since "$T_SNAP" --json >"$tmp/out2" 2>&1
-is "json" "$(python3 -c 'import json,sys; print([(p["run_id"], p["edited"]) for p in json.load(open(sys.argv[1]))["purges_maybe_running_at_t_snap"]])' "$tmp/out2")" \
-  "[(101, False), (118, True), (119, False)]"
+is "json" "$(python3 -c 'import json,sys; print([(p["run_id"], p["edited"], p["revocation"]) for p in json.load(open(sys.argv[1]))["purges_maybe_running_at_t_snap"]])' "$tmp/out2")" \
+  "[(101, False, 'yes'), (118, True, 'no'), (119, False, 'unknown')]"
+out_has "run 118 attempt 1 (2026-12-01T11:00:00Z, Ok, revocation: no)"
 cp "$tmp/state7" "$W/state.json"
 end
 
@@ -1160,6 +1201,13 @@ if python3 -c 'import yaml' 2>/dev/null; then
     if [ "${case%%:*}" = ok ]; then want_rc 0; else want_rc 1; out_has "which the job log would read as the runner's own markers"; fi
   done
   end
+  begin "the release job refuses any argument in deploy mode"
+  for case in "ok:" "bad:(record {})" "bad: "; do
+    ( env -i PATH="$PATH" TAG=v1.2.3 TARGET=staging MODE=deploy METHOD=none \
+        ARGUMENT="${case#*:}" GITHUB_OUTPUT="$tmp/gh-out" bash -e "$tmp/inputs.sh" ) >"$tmp/out" 2>&1; rc=$?
+    if [ "${case%%:*}" = ok ]; then want_rc 0; else want_rc 1; out_has "deploy mode takes no argument"; fi
+  done
+  end
   begin "the release job refuses an argument line shaped like an env key (two spaces, NAME:), and only that"
   for case in 'ok:(record { idle_timeout_secs = opt 5 /*
    NOTE: three spaces
@@ -1177,6 +1225,8 @@ begin "the journal job: no environment, read the run and write issues only, afte
 if python3 -c 'import yaml' 2>/dev/null; then
   probs="$(python3 "$tmp/wf.py" "$WORKFLOW" "$CHECK_WORKFLOW")"
   [ -z "$probs" ] || miss "$probs"
+elif [ -n "${CI:-}" ]; then
+  miss "PyYAML missing: the workflow checks cannot run"
 else
   echo "        (PyYAML missing: skipped)"
 fi

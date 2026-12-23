@@ -26,7 +26,8 @@ Commands (REST only, through `gh api`):
            replay, inspect or skip, and split into the key entries (step 5),
            the allow-list (step 3) and the rest (step 8).
   show     --run ID [--attempt N]
-           Prints the entries record would post, and posts nothing.
+           Prints the entries of attempts 1..N as record would build them,
+           journaled or not, and posts nothing.
 
 Where an entry's data comes from, best first: the record the apply job hands
 over (artifact session-canister-journal-<attempt>: request.json, written by
@@ -755,7 +756,7 @@ def build_entry(api, repo: str, run: dict, attempt: int, now: str) -> dict:
             method = None
         if "argument" in req:
             argument, arg_src, complete = req["argument"], "artifact", True
-        elif "argument" in log:
+        elif "argument" in log and (log.get("argument_whole") or not log.get("env_argument_whole")):
             argument, arg_src, complete = log["argument"], "log (Admin call)", log.get("argument_whole", False)
         elif "ARGUMENT" in env:
             # Whole only if a step's header shows it with nothing shaped like
@@ -807,10 +808,6 @@ def build_entry(api, repo: str, run: dict, attempt: int, now: str) -> dict:
     if log.get("error"):
         entry["error"] = log["error"]
     return entry
-
-
-def reached_any(job: dict) -> bool:
-    return reached(job, "Admin call") or reached(job, "Deploy")
 
 
 # ----------------------------------------------------------- the comments --
@@ -1216,7 +1213,7 @@ def cmd_report(api, args, now) -> int:
                 continue
             jobs = get_pages(api, f"repos/{args.repo}/actions/runs/{run['id']}/attempts/{attempt}/jobs", "jobs")
             job = apply_job_of(jobs, attempt)
-            line = f"{run['id']}\t{attempt}\t{t or '?'}\t{run.get('display_title')}\t{run.get('html_url')}/attempts/{attempt}"
+            line = f"{run['id']}\t{attempt}\t{t or '?'}\t{one_line(run.get('display_title'))}\t{run.get('html_url')}/attempts/{attempt}"
             if job and job.get("started_at") and job.get("conclusion") != "skipped":
                 missing_applied.append(line + f"\tapply job {job.get('conclusion') or job.get('status')}")
             else:
@@ -1233,12 +1230,19 @@ def cmd_report(api, args, now) -> int:
     return 0
 
 
+def one_line(s: str | None) -> str:
+    """A run title as one line of plain text, for output a workflow prints
+    or puts in its summary: no line breaks or other control characters
+    (a line of its own could read as a workflow command)."""
+    return re.sub(r"[\x00-\x1f\x7f\u0085\u2028\u2029]", " ", s or "")
+
+
 def parse_time(s: str) -> dt.datetime:
     s = s.strip()
     if re.fullmatch(r"\d+", s):
         v = int(s)
         if v > 10**15:  # nanoseconds, as the IC reports times
-            v //= 10**9
+            return dt.datetime.fromtimestamp(v // 10**9, dt.timezone.utc) + dt.timedelta(microseconds=v % 10**9 // 1000)
         return dt.datetime.fromtimestamp(v, dt.timezone.utc)
     s = s.replace(" UTC", "Z")
     if s.endswith("Z"):
@@ -1478,7 +1482,7 @@ def cmd_replay(api, args, now) -> int:
             "outcome_class": a.get("outcome_class"),
             "argument": a.get("argument"),
             "argument_complete": bool(a.get("argument_complete")),
-            "revocation": "unknown" if not a.get("argument_complete") or is_revocation_purge(a.get("argument")) is None else "yes",
+            "revocation": {True: "yes", False: "no"}.get(is_revocation_purge(a.get("argument")) if a.get("argument_complete") else None, "unknown"),
             "comment": (e.get("_comment") or {}).get("url"),
             "edited": bool((e.get("_comment") or {}).get("edited")),
         }
@@ -1505,7 +1509,7 @@ def cmd_replay(api, args, now) -> int:
                     continue
             for attempt in range(1, (run.get("run_attempt") or 1) + 1):
                 if (run["id"], attempt) not in keys:
-                    gaps.append(f"run {run['id']} attempt {attempt}: {run.get('display_title')} ({run.get('html_url')}/attempts/{attempt})")
+                    gaps.append(f"run {run['id']} attempt {attempt}: {one_line(run.get('display_title'))} ({run.get('html_url')}/attempts/{attempt})")
 
     if args.json:
         print(json.dumps({
