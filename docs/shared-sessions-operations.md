@@ -307,9 +307,12 @@ records it, and a snapshot load can be followed by a replay ([8.10](#810-disaste
 - If you ever call an `admin_*` method by hand, record it in the incident notes as a journal entry.
 - **An argument is at most 16384 characters,** JSON-escaped: the journal holds it whole, twice,
   in one comment, which GitHub caps. The release job refuses a longer one before anything runs.
-  It also refuses an argument with a line that starts with `##[`: the job log would read it as
-  the runner's own step markers, and the journal could not tell where the argument ends when the
-  log is all it has (a comment can say the same without starting the line so).
+  It also refuses an argument with a line that starts with `##[`, or with two spaces and a
+  capitalised name and a colon (`  NOTE:`): the job log would read the first as the runner's own
+  step markers and the second as the next key of the step's env, and the journal could not tell
+  where the argument ends when the log is all it has (a comment can say the same without starting
+  the line so). An argument the journal took from the step's env alone, with such a line after it,
+  is marked as possibly cut short.
 - **The argument is checked before the call** against the method's parameter types in the
   installed module's own interface (its `candid:service` metadata, which the release's `.did` must
   equal; `scripts/check-admin-argument.py`). A field or tag they do not declare, at any depth and
@@ -1533,7 +1536,9 @@ Steps:
      names the purges before `T_snap` that may still have been running then (below), an edited one
      among them whatever it now says, and flags an argument that may be cut short and a comment
      edited after it was posted. GitHub gives a job's start to the second: an entry that started
-     within a second of `T_snap` is kept and flagged, as it may be on either side. It fails if
+     within a second of `T_snap` is kept and flagged, as it may be on either side; such an entry
+     does not clear the purges before it as done, and a run last updated in that second with no
+     entry counts as missing. It fails if
      GitHub's list of runs is not as long as the count it reports (a run dispatched meanwhile):
      run it again. It names every edited entry it does not list (an edit can change the
      fields it sorts by), and exits with 1 while one of them was posted after `T_snap`: read

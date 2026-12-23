@@ -239,11 +239,17 @@ jobs:
                 exit 1
               fi
               # A line starting ##[ would read, in the job log, as the
-              # runner's own step markers: the journal could no longer tell
-              # where the argument ends when it has only the log to go by.
-              # No Candid argument needs one (a comment can say it otherwise).
+              # runner's own step markers, and a line shaped like an env key
+              # (two spaces, NAME:) as the next key of a step's env: the
+              # journal could no longer tell where the argument ends when it
+              # has only the log to go by. No Candid argument needs either (a
+              # comment can say it otherwise).
               if grep -q '^##\[' <<<"$ARGUMENT"; then
                 echo "::error::a line of the argument starts with ##[, which the job log would read as the runner's own markers; nothing was called"
+                exit 1
+              fi
+              if grep -qE '^  [A-Z][A-Z0-9_]*:' <<<"$ARGUMENT"; then
+                echo "::error::a line of the argument is shaped like an env key (two spaces, NAME:), which the job log would read as the next key of the step's env; nothing was called"
                 exit 1
               fi
               ;;

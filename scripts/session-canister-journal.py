@@ -343,8 +343,25 @@ def parse_log(text: str) -> dict:
     # (its script, its env): never the script's own output, though an env
     # value (an argument) may look like it.
     in_group = False
+    # A step's env shows ARGUMENT whole only where no line shaped like an env
+    # key follows it in the same header: such a line is either the next key
+    # or a line of the argument, and which one the log cannot say. Hence,
+    # per header: each ARGUMENT value and whether it is so known whole; and
+    # the keys shown after ARGUMENT, which may be argument text, kept apart.
+    args: list[list] = []  # [value, whole]
+    after_arg: dict = {}
+    group_arg: list | None = None
     i = 0
     n = len(lines)
+
+    def end_group(closed: bool) -> None:
+        nonlocal group_arg
+        if group_arg is not None and not closed:
+            group_arg[1] = False
+        group_arg = None
+
+    def env_argument() -> str | None:
+        return next((v for v, whole in args if whole), None)
 
     def verbatim(start: int, expect: str | None = None) -> tuple[str | None, int, bool]:
         """The text of the block that starts at `start`, the line after it,
@@ -374,10 +391,12 @@ def parse_log(text: str) -> dict:
     while i < n:
         line = lines[i]
         if line.startswith("##[group]"):
+            end_group(closed=False)
             in_group, in_env = True, False
             i += 1
             continue
         if line.startswith("##[endgroup]"):
+            end_group(closed=True)
             in_group = in_env = False
             i += 1
             continue
@@ -388,6 +407,10 @@ def parse_log(text: str) -> dict:
         if in_env:
             m = ENV_RE.match(line)
             if m:
+                if group_arg is not None:
+                    # Something shaped like a key after ARGUMENT: its value
+                    # may stop short here.
+                    group_arg[1] = False
                 if m.group(1) in LOG_ENV_KEYS:
                     # A value of several lines goes on on lines without the
                     # two-space indent of a key.
@@ -396,7 +419,14 @@ def parse_log(text: str) -> dict:
                     while j < n and not ENV_RE.match(lines[j]) and not lines[j].startswith("##["):
                         val.append(lines[j])
                         j += 1
-                    out["env"].setdefault(m.group(1), "\n".join(val))
+                    value = "\n".join(val)
+                    if m.group(1) == "ARGUMENT":
+                        group_arg = [value, True]
+                        args.append(group_arg)
+                    elif group_arg is not None:
+                        after_arg.setdefault(m.group(1), value)
+                    else:
+                        out["env"].setdefault(m.group(1), value)
                     i = j
                     continue
                 i += 1
@@ -414,7 +444,7 @@ def parse_log(text: str) -> dict:
             # A call starts afresh: nothing read before it is its result.
             for k in ("outcome", "reply", "argument", "argument_whole"):
                 out.pop(k, None)
-            arg, i, whole = verbatim(i + 1, out["env"].get("ARGUMENT"))
+            arg, i, whole = verbatim(i + 1, env_argument())
             if arg is not None:
                 out["argument"] = arg
                 out["argument_whole"] = whole
@@ -480,9 +510,23 @@ def parse_log(text: str) -> dict:
             if out.get("already_installed") and "deploy_outcome" not in out:
                 out["deploy_outcome"] = "already installed; nothing upgraded"
         i += 1
+    end_group(closed=False)
+    # The keys shown after ARGUMENT are the step's own only if the argument
+    # is known to hold no line shaped like a key (one header shows it whole);
+    # else they may be its text, and are left out.
+    whole_arg = env_argument()
+    if whole_arg is not None:
+        out["env"]["ARGUMENT"] = whole_arg
+        for k, v in after_arg.items():
+            out["env"].setdefault(k, v)
+        out["env_argument_whole"] = True
+    elif args:
+        out["env"]["ARGUMENT"] = args[0][0]
+        out["env_argument_whole"] = False
     if ambiguous:
         out["framing_uncertain"] = True
         out["argument_whole"] = False
+        out["env_argument_whole"] = False
     if out.get("framing_uncertain"):
         # Nothing read after the block counts, and a refusal or failure read
         # before it is not the call's last word.
@@ -714,7 +758,9 @@ def build_entry(api, repo: str, run: dict, attempt: int, now: str) -> dict:
         elif "argument" in log:
             argument, arg_src, complete = log["argument"], "log (Admin call)", log.get("argument_whole", False)
         elif "ARGUMENT" in env:
-            argument, arg_src, complete = env["ARGUMENT"], "log (env)", "\n" not in env["ARGUMENT"]
+            # Whole only if a step's header shows it with nothing shaped like
+            # an env key after it (see parse_log).
+            argument, arg_src, complete = env["ARGUMENT"], "log (env)", bool(log.get("env_argument_whole"))
         elif tm and tm.group(4) is not None:
             argument, arg_src, complete = tm.group(4), "run title", False
         else:
@@ -1377,7 +1423,9 @@ def cmd_replay(api, args, now) -> int:
 
     # A purge that may still have been running at T_snap: the last Ok purge
     # before it, and every later one before it that may have been submitted.
-    before = sorted((e for e in admin if started(e) and started(e) <= t_snap and (e.get("admin") or {}).get("method") == "admin_purge_sessions"), key=started)
+    # Surely before T_snap: an entry within its second is in `since`
+    # (flagged) instead, and cannot clear the purges before it.
+    before = sorted((e for e in admin if started(e) and started(e) <= t_snap - near and (e.get("admin") or {}).get("method") == "admin_purge_sessions"), key=started)
     running = []
     for e in before:
         cls = (e.get("admin") or {}).get("outcome_class")
@@ -1451,7 +1499,7 @@ def cmd_replay(api, args, now) -> int:
             if run.get("status") != "completed":
                 gaps.append(f"run {run['id']}: still {run.get('status')} ({run.get('html_url')}): let it end first (8.10)")
                 continue
-            if parse_time(run["updated_at"]) <= t_snap:
+            if parse_time(run["updated_at"]) <= t_snap - near:
                 is_purge = (run.get("display_title") or "").startswith(f"{args.target}: admin_purge_sessions")
                 if not is_purge or (last_ok and parse_time(run["updated_at"]) < last_ok):
                     continue

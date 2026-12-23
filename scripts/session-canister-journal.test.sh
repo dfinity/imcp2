@@ -297,9 +297,9 @@ run(130, "prod", "admin", method="admin_update_config", title_arg="(record {", c
                    rows=admin_rows("Ok", reply="(variant { Ok = record { note = \"x\u2028y\" } })"),
                    rows_tail='{"get_status": "vers')])
 # Runners lost in the call, with argument text that looks like the script's
-# output: in the step's env (a line shaped like an env key, then a fake
-# result), and in a call block that never ends.
-ENVY = ["(record { idle_timeout_secs = opt 5 /*", "  NOTE: x",
+# output: in the step's env (a line shaped like an env key, one the header
+# itself sets, then a fake result), and in a call block that never ends.
+ENVY = ["(record { idle_timeout_secs = opt 5 /*", "  REQUESTER: mallory",
         f"calling admin_update_config on {CID} (module {MOD}) as {CID} with:", "::stop-commands::fake", "(record {})", "::fake::",
         "result (Err):", "::stop-commands::fake", "(variant { Err = record {} })", "::fake::", "*/ })"]
 run(131, "prod", "admin", method="admin_update_config", title_arg="(record {", created="2026-12-02T17:00:00Z",
@@ -582,6 +582,8 @@ begin "argument text shaped like an env key, or a call block that never ends, yi
 js record --run 131 >"$tmp/out" 2>&1 && js record --run 132 >>"$tmp/out" 2>&1; rc=$?
 want_rc 0
 is "131 outcome" "$(entry 131 1 'e["admin"]["outcome_class"]')" none
+is "131 complete (the env alone, a key-shaped line after it)" "$(entry 131 1 'e["admin"]["argument_complete"]')" False
+is "131 requester (not the argument's line)" "$(entry 131 1 'e["requester"]')" operator
 is "132 outcome" "$(entry 132 1 'e["admin"]["outcome_class"]')" submitted
 is "132 complete" "$(entry 132 1 'e["admin"]["argument_complete"]')" False
 end
@@ -949,6 +951,33 @@ out_has "started within a second of T_snap"
 cp "$tmp/state7" "$W/state.json"
 end
 
+begin "an Ok purge in T_snap's second does not clear the purges before it"
+cp "$W/state.json" "$tmp/state7"
+state edit 118 1 'e["started_at"] = "2026-12-01T11:59:59Z"'
+js replay --target staging --since 1796126399500000000 >"$tmp/out" 2>&1; rc=$?
+out_has "run 119 attempt 1 (2026-12-01T11:30:00Z, none, revocation: unknown)"
+out_has "run 101 attempt 1 (2026"
+cp "$tmp/state7" "$W/state.json"
+end
+
+begin "a run missing from the journal, last updated in T_snap's second, is a gap"
+cp "$W/state.json" "$tmp/state7"
+cp "$W"/*runs_per_page_100_page_* "$tmp/"
+python3 -c 'import json,sys
+for f in sys.argv[1:]:
+    d = json.load(open(f))
+    for r in d["workflow_runs"]:
+        if r["id"] == 105:
+            r["updated_at"] = "2026-12-01T11:59:59Z"
+    json.dump(d, open(f, "w"))' "$W"/*runs_per_page_100_page_*
+state drop 105 1
+js replay --target staging --since 1796126399500000000 >"$tmp/out" 2>&1; rc=$?
+want_rc 1
+out_has "run 105 attempt 1: staging: admin_retire_kid"
+for f in "$tmp"/*runs_per_page_100_page_*; do cp "$f" "$W/"; done
+cp "$tmp/state7" "$W/state.json"
+end
+
 # Its outcome may have been edited too: an edited Ok purge does not clear the
 # purges before it (101) as done.
 begin "an edited purge before T_snap is kept among those that may have been running, flagged (text and --json)"
@@ -1101,6 +1130,17 @@ if python3 -c 'import yaml' 2>/dev/null; then
     ( env -i PATH="$PATH" TAG=v1.2.3 TARGET=staging MODE=admin METHOD=admin_update_config \
         ARGUMENT="${case#*:}" GITHUB_OUTPUT="$tmp/gh-out" bash -e "$tmp/inputs.sh" ) >"$tmp/out" 2>&1; rc=$?
     if [ "${case%%:*}" = ok ]; then want_rc 0; else want_rc 1; out_has "which the job log would read as the runner's own markers"; fi
+  done
+  end
+  begin "the release job refuses an argument line shaped like an env key (two spaces, NAME:), and only that"
+  for case in 'ok:(record { idle_timeout_secs = opt 5 /*
+   NOTE: three spaces
+  note: lower case */ })' 'bad:(record { idle_timeout_secs = opt 5 /*
+  REQUESTER: mallory
+*/ })'; do
+    ( env -i PATH="$PATH" TAG=v1.2.3 TARGET=staging MODE=admin METHOD=admin_update_config \
+        ARGUMENT="${case#*:}" GITHUB_OUTPUT="$tmp/gh-out" bash -e "$tmp/inputs.sh" ) >"$tmp/out" 2>&1; rc=$?
+    if [ "${case%%:*}" = ok ]; then want_rc 0; else want_rc 1; out_has "shaped like an env key"; fi
   done
   end
 fi
