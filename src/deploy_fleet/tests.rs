@@ -3008,6 +3008,71 @@ async fn a_slow_canister_holds_a_followed_call_no_longer_than_its_time() {
     assert!(asked.elapsed() < Duration::from_secs(5), "held for {:?}", asked.elapsed());
 }
 
+// A node asked to deploy an upload that is held nowhere says so only once
+// all of the canister agrees that no deploy of it was begun. Here one was,
+// on a node that is not among the upload's holders by now, the home is back
+// without the upload or a record, and the replicas the nodes ask show
+// nothing: the call is told that the deploy runs, not to upload again. And
+// with the canister out of reach nothing is said of the upload at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_without_the_upload_asks_the_canister_before_saying_so() {
+    use crate::shared::memory_canister::QueryReply;
+    let mut f = Fleets::sharing("1").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let upload_id = f.uploaded(others[0], &session).await;
+    f.claimed(others[2], &session, &upload_id).await;
+    f.restart(home).await;
+    f.d.canister().set_query_hook(|_, reply| {
+        if let QueryReply::GetDeployRecords { reply: Ok(ok), .. } = reply {
+            ok.items.iter_mut().for_each(|item| *item = None);
+        }
+    });
+
+    let answer = f.deploy(others[1], &session, &upload_id).await;
+    assert!(answer.contains("running on another server"), "{answer}");
+    assert!(answer.contains("do not upload again"), "{answer}");
+    assert_eq!(f.running(), [0; NODES], "and nothing was begun for it");
+
+    // Nothing is known: neither that it runs, nor that it never began.
+    f.d.canister().set_down(true);
+    let answer = f.deploy(others[1], &session, &upload_id).await;
+    assert!(answer.contains("could not find out"), "{answer}");
+    assert!(answer.contains("do not upload again"), "{answer}");
+    f.d.canister().set_down(false);
+
+    // An upload no deploy was begun of is said to be gone, as before.
+    f.d.canister().clear_query_hook();
+    let never = f.uploaded(others[0], &session).await;
+    f.restart(home).await;
+    let answer = f.deploy(others[1], &session, &never).await;
+    assert!(answer.contains("upload the archive again"), "{answer}");
+}
+
+// The first look at what the nodes share is under the call's own time, as
+// everything a call waits on is. A call whose time runs out before the
+// canister has answered begins nothing and says so: it is not held for the
+// look's own, longer bound, to begin a deploy for a caller that has been
+// told nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_whose_time_is_up_before_the_first_look_begins_nothing() {
+    let deploy = crate::deploy::DeployConfig {
+        answer_within: Duration::from_millis(600),
+        ..Default::default()
+    };
+    let f = Fleets::of(Spec { deploy, ..Spec::default() }, "1", timing(), true).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let upload_id = f.uploaded(others[0], &session).await;
+    f.d.canister().set_delay(Duration::from_secs(8));
+    let answer = f.deploy(home, &session, &upload_id).await;
+    f.d.canister().set_delay(Duration::ZERO);
+    assert!(answer.contains("could not be established in time"), "{answer}");
+    assert!(answer.contains("Nothing was begun"), "{answer}");
+    assert_eq!(f.running(), [0; NODES]);
+    assert_eq!(f.held()[home], 1, "and the upload waits for the call that follows");
+}
+
 // A deploy whose node went down while it ran, and stays down, is not followed
 // for ever. Once its record has not been written for as long as a lease
 // stands, the same call through any node is answered at once: interrupted,

@@ -115,7 +115,7 @@ pub use host::{
     occupies, AllowedPlugins, BundleLimits, PluginLimits, BLOCK_BYTES, ENTRY_BYTES, KNOWN_PLUGINS,
 };
 use identity::RefreshingIdentity;
-use jobs::{Began, Claim};
+use jobs::{Began, Claim, Confirmed};
 pub use jobs::{
     Claimed, FoundRecord, FoundRecords, Jobs, Lease, LeaseOp, NotPublished, ShareTiming, Shared,
     SharedRecord, StoredRecord, Takeover, WeakJobs, CUT_OFF, DEFAULT_ANSWER_WITHIN,
@@ -562,6 +562,14 @@ fn alias_of(principal: &Principal, asked: &str) -> JobKey {
     JobKey::new(&format!("principal:{}", principal.to_text()), asked)
 }
 
+/// What a call is told whose time ran out, or that ended, before the
+/// servers that share their deploys said whether this one was begun.
+const WHERE_IT_RUNS: &str = "whether this deploy was already begun on another server of this     deployment could not be established in time. Nothing was begun. Call icp_deploy again with     the same arguments; do not upload again";
+
+/// What a call is told when this server holds no such upload and could not
+/// find out whether the deploy was begun elsewhere.
+const NOT_KNOWN_ELSEWHERE: &str = "this server does not hold the upload, and could not find out     from the servers it shares deploys with whether this deploy was already begun on one of     them. Nothing was deployed. Call icp_deploy again with the same arguments in a minute, and     do not upload again before it has answered";
+
 /// What a call is told when who is asking could not be established in the
 /// time a call has, for a deploy that may be theirs.
 const WHO_IS_ASKING: &str = "a deploy asked for with these arguments is known to this server, \
@@ -836,6 +844,18 @@ const STALLED_ELSEWHERE: &str = "this deploy was begun by an earlier call on ano
     this deployment, which has given no sign of it since; nothing new was begun. Call icp_deploy \
     again with EXACTLY the same arguments to read what that deploy had come to, and do not \
     upload or deploy again before it has answered";
+
+/// What a job comes to here that stands for a deploy begun before, on
+/// another node or by an earlier process of this one: that deploy's result
+/// where it has one, and otherwise the word to make the same call again.
+fn began_elsewhere(began: Began) -> JobEnd {
+    match began {
+        Began::Ended(end) | Began::CutOff(end) => end,
+        Began::Running { .. } => JobEnd::Refused(RUNS_ELSEWHERE.into()),
+        Began::Stalled { .. } => JobEnd::Refused(STALLED_ELSEWHERE.into()),
+        Began::Elsewhere { .. } => JobEnd::Refused(RESULT_ELSEWHERE.into()),
+    }
+}
 
 /// Where a call for a deploy that another node began is answered
 /// ([`IcDeployTools::runs_on`]).
@@ -1153,6 +1173,13 @@ impl IcDeployTools {
         self
     }
 
+    /// Whether this server shares its deploys with other nodes
+    /// ([`Jobs::shared_through`]): what a deploy came to may then be on
+    /// record where this server knows nothing of it.
+    pub fn shares_deploys(&self) -> bool {
+        self.jobs.is_shared()
+    }
+
     /// Whether this server receives its bundles by upload, not by path.
     pub fn has_uploads(&self) -> bool {
         self.uploads.is_some()
@@ -1299,7 +1326,24 @@ impl IcDeployTools {
         if self.jobs.is_shared() && self.jobs.get(&own).is_none() {
             let wait = self.jobs.share_timing().wait;
             let looking = self.jobs.find_shared(&own, Some(&asked));
-            let found = tokio::time::timeout(wait, looking).await.unwrap_or_default();
+            // Under the call's own time and its end too, as everything a
+            // call waits on is. A look given up for its own bound (`wait`)
+            // lets the call go on, and the claim says whether a deploy
+            // begins. One the call's time or its end cut short begins
+            // nothing: the caller is told to ask again.
+            let gone = client_gone(&ctx);
+            let client_gone = async {
+                match &gone {
+                    Some(gone) => gone.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let found = tokio::select! {
+                found = tokio::time::timeout(wait, looking) => found.unwrap_or_default(),
+                _ = ctx.ct.cancelled() => return Ok(err(WHERE_IT_RUNS.into())),
+                () = client_gone => return Ok(err(WHERE_IT_RUNS.into())),
+                () = tokio::time::sleep_until(deadline) => return Ok(err(WHERE_IT_RUNS.into())),
+            };
             if let Some(
                 began @ (Began::Running { .. } | Began::Stalled { .. } | Began::Elsewhere { .. }),
             ) = found.own
@@ -1785,6 +1829,23 @@ impl IcDeployTools {
                                 None => return interrupted_before_it_began(),
                             }
                         }
+                        // Nor are they told so on a hint that showed no
+                        // record of this deploy: another node may run it, or
+                        // hold what it came to, and a replica can lag or
+                        // withhold. What all of the store holds says.
+                        match until(&stop, self.jobs.confirm(&job)).await {
+                            Some(Confirmed::Absent) => {}
+                            Some(Confirmed::Began(began)) => {
+                                drop(claim);
+                                return (Some(began_elsewhere(began)), Told::Nothing);
+                            }
+                            Some(Confirmed::Unknown(e)) => {
+                                tracing::warn!(%e, "whether a deploy began elsewhere is not known");
+                                let why = RequestError::server_fault(NOT_KNOWN_ELSEWHERE);
+                                return (Some(JobEnd::Refused(why.0)), Told::Nothing);
+                            }
+                            None => return interrupted_before_it_began(),
+                        }
                         return rejected(format!(
                             "no upload '{bundle}' for this session: it may have expired ({} \
                              minutes after the upload, or after the last deploy of it), been \
@@ -1899,13 +1960,7 @@ impl IcDeployTools {
             Claim::Began(began) => {
                 keep(&mut upload);
                 drop((upload, claim));
-                let end = match began {
-                    Began::Ended(end) | Began::CutOff(end) => end,
-                    Began::Running { .. } => JobEnd::Refused(RUNS_ELSEWHERE.into()),
-                    Began::Stalled { .. } => JobEnd::Refused(STALLED_ELSEWHERE.into()),
-                    Began::Elsewhere { .. } => JobEnd::Refused(RESULT_ELSEWHERE.into()),
-                };
-                return (Some(end), Told::Nothing);
+                return (Some(began_elsewhere(began)), Told::Nothing);
             }
             Claim::SessionBusy => {
                 keep(&mut upload);
@@ -2082,6 +2137,13 @@ impl IcDeployTools {
                 // that is stopping waits for its slots to be free, and then
                 // for its store's hand-backs to go out.
                 let end = ran(&output, unfinished);
+                // An upload this deploy used up is off the store's record
+                // before the result is on the registry's: a process that
+                // went between the two would otherwise find the bundle
+                // again, with a result that says it is used up.
+                if let (false, Some(upload)) = (unfinished, &upload) {
+                    upload.used_up();
+                }
                 // No renewal from here on: the end gives the lease up.
                 drop(lease);
                 let tidy = || {

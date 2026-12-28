@@ -73,6 +73,11 @@ pub struct ShareTiming {
     /// How often a call following a deploy that runs on another node looks
     /// at its record again.
     pub poll: Duration,
+    /// For how long a claim that got no answer may yet be stored: the life
+    /// of the call that carried it, and a margin. The record of a deploy
+    /// refused for want of that answer is taken off again and again until
+    /// then.
+    pub claim_lands_within: Duration,
 }
 
 impl Default for ShareTiming {
@@ -84,6 +89,9 @@ impl Default for ShareTiming {
             give_up_after: Duration::from_secs(75),
             wait: Duration::from_secs(5),
             poll: Duration::from_secs(5),
+            // An ingress message lives three minutes as the node's agent
+            // sends it.
+            claim_lands_within: Duration::from_secs(300),
         }
     }
 }
@@ -94,6 +102,11 @@ pub struct SharedRecord {
     /// The job's key.
     pub key: String,
     /// What was asked, whoever asked: what the pointer is stored under.
+    /// One pointer to a thing asked, the first job's to be claimed under
+    /// it, which takes what was asked to be one user's: so it is where the
+    /// arguments name an upload, an upload being one session's. Were two
+    /// users to ask the same (a bundle named by path), the pointer would
+    /// find the first one's deploy alone, and the other's by its own key.
     pub asked: String,
     /// Greater than every earlier publish of the job.
     pub rev: u64,
@@ -183,14 +196,16 @@ pub trait Shared: Send + Sync + 'static {
     /// later deploy) is given up already: the record is stored all the same.
     async fn publish(&self, record: &SharedRecord, lease: LeaseOp) -> Result<(), NotPublished>;
 
-    /// Remove this node's record of the job `key` if it is numbered within
-    /// `revs`, and the session's `lease` (its session, and the number it was
-    /// claimed with) if that very one stands: the deploy was refused before
-    /// it ran, and the same call is to ask afresh. Anything else under those
-    /// keys is left, and that is no error: `Err` is no answer.
+    /// Remove this node's record of the job `key`, and its pointer under
+    /// `asked`, each if it is numbered within `revs`; and the session's
+    /// `lease` (its session, and the number it was claimed with) if that
+    /// very one stands: the deploy was refused before it ran, and the same
+    /// call is to ask afresh. Anything else under those keys is left, and
+    /// that is no error: `Err` is no answer.
     async fn withdraw(
         &self,
         key: &str,
+        asked: &str,
         revs: std::ops::RangeInclusive<u64>,
         lease: Option<(&str, u64)>,
     ) -> Result<(), String>;
@@ -261,6 +276,17 @@ pub struct FoundShared {
     /// ended, and its result was taken in: whether it is the caller's is
     /// theirs to establish ([`Jobs::by_alias`]).
     pub asked: bool,
+}
+
+/// Whether a deploy was begun before, by what all of the store holds
+/// ([`Jobs::confirm`]).
+pub enum Confirmed {
+    /// No record of it, or nothing shared.
+    Absent,
+    /// It was.
+    Began(Began),
+    /// The store gave no answer.
+    Unknown(String),
 }
 
 /// What became of a claim ([`Jobs::claim`]).
@@ -590,6 +616,53 @@ impl Jobs {
         job.claimed.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// What the record `stored` under the key of `job`, as all of the store
+    /// holds it, says of the deploy: begun before, and `job` stands for that
+    /// deploy from here on. `None` for a record this very process left
+    /// behind, of a deploy it knows no more: nothing in the way.
+    fn stands_for(
+        &self,
+        shared: &Arc<dyn Shared>,
+        job: &Arc<Job>,
+        stored: StoredRecord,
+    ) -> Option<Began> {
+        let Ok(record) = serde_json::from_slice::<Record>(&stored.bytes) else {
+            return Some(Began::Elsewhere { node: None, ended: false });
+        };
+        // Whoever ran it is who its result is.
+        let ran_by = record.node.clone();
+        let began = self.began(shared, record.clone(), stored.own, stored.age)?;
+        match &began {
+            // This node's to answer for from now on, with what the record
+            // held.
+            Began::CutOff(_) => {
+                self.recovered(job, stored.rev);
+                let mut state = job.state();
+                state.ids = record.ids;
+                state.log = record.log;
+            }
+            _ => job.state().node = ran_by,
+        }
+        Some(began)
+    }
+
+    /// Whether the deploy of `job` was begun before, by what all of the
+    /// store holds: for a deploy this node cannot run (it holds no such
+    /// bundle), before it says so. A hint that showed no record is not
+    /// enough for that: told there is no such upload, the caller uploads
+    /// and deploys again, over what a deploy running elsewhere creates.
+    pub async fn confirm(&self, job: &Arc<Job>) -> Confirmed {
+        let Some(shared) = self.shared().cloned() else { return Confirmed::Absent };
+        match shared.read(job.key.as_str()).await {
+            Err(e) => Confirmed::Unknown(e),
+            Ok(None) => Confirmed::Absent,
+            Ok(Some(stored)) => match self.stands_for(&shared, job, stored) {
+                Some(began) => Confirmed::Began(began),
+                None => Confirmed::Absent,
+            },
+        }
+    }
+
     /// Claim `job` for this node before its deploy creates anything, with
     /// the lease of `session`: stored, the deploy is this node's alone to
     /// run, on whichever node the same call or another of the session lands.
@@ -628,37 +701,19 @@ impl Jobs {
                     // revision of this claim, so that nothing else under
                     // those keys is touched if it was not.
                     holds(job);
+                    job.state().claim_unanswered = true;
                     return Claim::Unavailable(why);
                 }
                 Claimed::Began { record, own, age, rev } => {
-                    let Ok(record) = serde_json::from_slice::<Record>(&record) else {
-                        return Claim::Began(Began::Elsewhere { node: None, ended: false });
-                    };
-                    // Whoever ran it is who its result is: this job stands
-                    // for theirs from here on.
-                    let ran_by = record.node.clone();
-                    match self.began(&shared, record.clone(), own, age) {
+                    let stored = StoredRecord { bytes: record, own, age, rev };
+                    match self.stands_for(&shared, job, stored) {
                         // Left by this process, which knows no such deploy:
                         // stored over.
                         None if !takeover.job => takeover.job = true,
                         None => {
                             return Claim::Unavailable("its own record stood in the way".into())
                         }
-                        Some(Began::CutOff(end)) => {
-                            // This node's to answer for from now on, with
-                            // what the record held: read by consensus, as
-                            // the answer to a claim is.
-                            self.recovered(job, rev);
-                            let mut state = job.state();
-                            state.ids = record.ids;
-                            state.log = record.log;
-                            drop(state);
-                            return Claim::Began(Began::CutOff(end));
-                        }
-                        Some(began) => {
-                            job.state().node = ran_by;
-                            return Claim::Began(began);
-                        }
+                        Some(began) => return Claim::Began(began),
                     }
                 }
                 Claimed::SessionBusy { job: holder, own } => {
@@ -817,10 +872,14 @@ impl Jobs {
             return;
         }
         let wait = shared.timing().wait;
-        let (jobs, job) = (self.clone(), job.clone());
+        // A weak hold: tried for as long as the result is kept, this must
+        // not keep the registry, and the lock on its directory, past a
+        // server that was dropped with a result still unsaid.
+        let (weak, job) = (self.downgrade(), job.clone());
         let publishing = tokio::spawn(async move {
             let mut pause = Duration::from_secs(1);
             loop {
+                let Some(jobs) = weak.upgrade() else { return };
                 // The lease is taken from the job at each try, and given
                 // back to it if the try fails: released once, by the number
                 // it was claimed with, so that a try that lands late gives
@@ -841,6 +900,7 @@ impl Jobs {
                 if !jobs.keeps(&job) {
                     return;
                 }
+                drop(jobs);
                 tokio::time::sleep(pause).await;
                 pause = (pause * 2).min(Duration::from_secs(60));
             }
@@ -867,21 +927,32 @@ impl Jobs {
         if !job.claimed.swap(false, SeqCst) {
             return;
         }
-        let wait = shared.timing().wait;
+        let timing = shared.timing();
         let job = job.clone();
         let withdrawing = tokio::spawn(async move {
             let _sharing = job.sharing.lock().await;
-            let (revs, lease) = {
+            let (revs, lease, unanswered) = {
                 let mut state = job.state();
-                (state.first_rev..=state.rev, state.lease.take())
+                (state.first_rev..=state.rev, state.lease.take(), state.claim_unanswered)
             };
             let lease = lease.as_ref().map(|(session, rev)| (session.as_str(), *rev));
             let started = Instant::now();
+            // A claim that got no answer can be stored yet, after a
+            // withdrawal that found nothing to take: the call that carried
+            // it lives on for a while. So it is withdrawn again, by the
+            // same numbers, until it no longer can be.
+            let lands_until = unanswered.then(|| started + timing.claim_lands_within);
             let mut pause = Duration::from_secs(1);
             loop {
-                match shared.withdraw(job.key.as_str(), revs.clone(), lease).await {
-                    Ok(()) => return,
-                    Err(e) => tracing::warn!(%e, "a refused deploy is still on record"),
+                let withdrawn =
+                    shared.withdraw(job.key.as_str(), &job.asked, revs.clone(), lease).await;
+                match (withdrawn, lands_until) {
+                    (Ok(()), Some(until)) if Instant::now() < until => {
+                        tokio::time::sleep(timing.renew_every).await;
+                        continue;
+                    }
+                    (Ok(()), _) => return,
+                    (Err(e), _) => tracing::warn!(%e, "a refused deploy is still on record"),
                 }
                 if started.elapsed() >= WITHDRAW_FOR {
                     return;
@@ -890,7 +961,7 @@ impl Jobs {
                 pause = (pause * 2).min(Duration::from_secs(60));
             }
         });
-        let _ = tokio::time::timeout(wait, withdrawing).await;
+        let _ = tokio::time::timeout(timing.wait, withdrawing).await;
     }
 
     /// The times sharing works by ([`Shared::timing`]).
@@ -969,6 +1040,12 @@ impl Jobs {
             if let Began::Ended(end) | Began::CutOff(end) = &began {
                 record.end = Some(end.clone());
                 record.ended_at.get_or_insert_with(now);
+                // An end made here is numbered as the record was read, and
+                // says so where it is written: a process that starts over it
+                // publishes it under that number still.
+                if cut_off_here {
+                    (record.rev, record.pinned) = (stored.rev, true);
+                }
                 let key = JobKey(record.key.clone());
                 let value = serde_json::to_value(&record).ok()?;
                 let taken_in = self.adopt(vec![value]).await;
@@ -1046,11 +1123,18 @@ pub(crate) mod testing {
         pub(crate) writes: AtomicUsize,
         /// The next claim is stored, and its answer lost.
         pub(crate) lose_answer: AtomicBool,
+        /// The next claim gets no answer, and is stored only when the test
+        /// lets it land ([`Self::land_claim`]): a call still on its way.
+        pub(crate) hold_claim: AtomicBool,
+        held_claim: Mutex<Option<(String, SharedRecord, Lease)>>,
         /// How many reads by consensus were answered.
         pub(crate) reads: AtomicUsize,
         /// What a lagging replica shows under a job's key in place of what
         /// the store holds: for [`Shared::find`] alone, which is a hint.
         pub(crate) stale: Mutex<HashMap<String, StoredRecord>>,
+        /// A replica that withholds every record: [`Shared::find`] shows
+        /// none.
+        pub(crate) withheld: AtomicBool,
     }
 
     impl Store {
@@ -1074,6 +1158,16 @@ pub(crate) mod testing {
         /// The number the live entry under `key` is stored with.
         pub(crate) fn rev_of(&self, key: &str) -> Option<u64> {
             self.stored(key).map(|(.., rev)| rev)
+        }
+
+        /// Let the claim held back ([`Self::hold_claim`]) be stored, as a
+        /// call that was slow to arrive would.
+        pub(crate) async fn land_claim(self: &Arc<Self>) {
+            let held = self.held_claim.lock().unwrap().take();
+            let (name, record, lease) = held.expect("a claim was held back");
+            let claimed =
+                self.node(&name, quick()).claim(&record, &lease, Takeover::default()).await;
+            assert!(matches!(claimed, Claimed::Ours), "{claimed:?}");
         }
 
         /// The record of the job `key` as the node `name` reads it now.
@@ -1124,6 +1218,7 @@ pub(crate) mod testing {
             give_up_after: Duration::from_millis(300),
             wait: Duration::from_millis(500),
             poll: Duration::from_millis(50),
+            claim_lands_within: Duration::from_millis(1_500),
         }
     }
 
@@ -1171,6 +1266,12 @@ pub(crate) mod testing {
         async fn claim(&self, record: &SharedRecord, lease: &Lease, takeover: Takeover) -> Claimed {
             if let Err(why) = self.up() {
                 return Claimed::Unavailable(why);
+            }
+            // Unanswered, and not stored yet: the call is still on its way.
+            if self.store.hold_claim.swap(false, SeqCst) {
+                let held = (self.name.clone(), record.clone(), lease.clone());
+                *self.store.held_claim.lock().unwrap() = Some(held);
+                return Claimed::Unavailable("no answer in time".into());
             }
             let now = Instant::now();
             let mut entries = self.store.entries();
@@ -1249,14 +1350,17 @@ pub(crate) mod testing {
         async fn withdraw(
             &self,
             key: &str,
+            asked: &str,
             revs: std::ops::RangeInclusive<u64>,
             lease: Option<(&str, u64)>,
         ) -> Result<(), String> {
             self.up()?;
             let mut entries = self.store.entries();
-            let job = format!("job:{key}");
-            if entries.get(&job).is_some_and(|e| e.owner == self.name && revs.contains(&e.rev)) {
-                entries.remove(&job);
+            for stored in [format!("job:{key}"), format!("asked:{asked}")] {
+                let ours = |e: &Entry| e.owner == self.name && revs.contains(&e.rev);
+                if entries.get(&stored).is_some_and(ours) {
+                    entries.remove(&stored);
+                }
             }
             if let Some((session, rev)) = lease {
                 let key = format!("lease:{session}");
@@ -1269,7 +1373,7 @@ pub(crate) mod testing {
         }
 
         async fn find(&self, key: &str, asked: Option<&str>) -> FoundRecords {
-            if self.up().is_err() {
+            if self.up().is_err() || self.store.withheld.load(SeqCst) {
                 return FoundRecords::default();
             }
             // What a replica shows in place of the record, where a test has
@@ -1812,6 +1916,8 @@ mod tests {
         a.end(&job, JobEnd::Refused("it could not be claimed".into())).await;
         assert!(store.job(job.key()).is_none(), "the record of a deploy that never began");
         assert_eq!(store.lease_of("s"), None, "and its session's lease");
+        let pointer = format!("asked:{}", wanted("1"));
+        assert!(store.held(&pointer).is_none(), "and the pointer to it");
         let again = begun(&b, "s", "1");
         assert!(matches!(b.claim(&again, "s").await, Claim::Ours), "asked afresh, anywhere");
         b.end(&again, ran("deployed")).await;
@@ -1826,6 +1932,109 @@ mod tests {
         store.down.store(false, SeqCst);
         a.end(&job, JobEnd::Refused("it could not be claimed".into())).await;
         assert_eq!(store.rev_of(&stored), Some(7), "left as it stood");
+    }
+
+    // A claim that got no answer may be stored yet, after a withdrawal that
+    // found nothing to take: the call that carried it is still on its way.
+    // So the withdrawal goes on, by the same numbers, for as long as that
+    // call can land, and takes the claim off when it does.
+    #[tokio::test]
+    async fn a_claim_that_lands_after_its_withdrawal_is_taken_off_too() {
+        let store = Arc::new(Store::default());
+        let (a, b) = (node(&store, "a"), node(&store, "b"));
+        let job = begun(&a, "s", "1");
+        store.hold_claim.store(true, SeqCst);
+        assert!(matches!(a.claim(&job, "s").await, Claim::Unavailable(_)));
+        a.end(&job, JobEnd::Refused("it could not be claimed".into())).await;
+        assert!(store.job(job.key()).is_none(), "nothing there yet for the withdrawal to take");
+
+        store.land_claim().await;
+        assert!(store.job(job.key()).is_some() && store.lease_of("s").is_some(), "it landed");
+        settled("the late claim is taken off the record", || {
+            store.job(job.key()).is_none() && store.lease_of("s").is_none()
+        })
+        .await;
+        // The same call, anywhere, asks afresh.
+        let again = begun(&b, "s", "1");
+        assert!(matches!(b.claim(&again, "s").await, Claim::Ours));
+    }
+
+    // The end a node gave a deploy its earlier process left running keeps
+    // its number where it is written. The process that starts over it
+    // publishes it under that number still: where that earlier process's
+    // own last word has landed since, what it says stands.
+    #[tokio::test]
+    async fn a_recovered_end_keeps_its_number_across_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::default());
+        let before = node(&store, "a");
+        let job = store_claimed(&before, begun(&before, "s", "1"), "s").await;
+        let stored = format!("job:{}", job.key().as_str());
+        let read_at = store.rev_of(&stored).unwrap();
+        {
+            let after = Jobs::kept_in(dir.path()).unwrap();
+            after.shared_through(store.node("a", quick()));
+            let found = after.find_shared(job.key(), None).await.own;
+            assert!(matches!(found, Some(Began::CutOff(_))));
+            settled("the cut-off deploy is said so on record", || {
+                store.job(job.key()).is_some_and(|record| !record["end"].is_null())
+            })
+            .await;
+        }
+        // The earlier process's last word lands: what the deploy came to.
+        let mut genuine = store.job(job.key()).unwrap();
+        genuine["end"]["Ran"]["output"]["status"] = "deployed".into();
+        store.put(&stored, "a", read_at + 1, &serde_json::to_vec(&genuine).unwrap());
+
+        // The node starts again, over the end it made, and publishes what
+        // it holds as every start does.
+        let later = Jobs::kept_in(dir.path()).unwrap();
+        assert!(later.get(job.key()).is_some_and(|job| job.has_ended()), "read from disk");
+        let writes = store.writes.load(SeqCst);
+        later.shared_through(store.node("a", quick()));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(store.writes.load(SeqCst), writes, "nothing was written over it");
+        assert_eq!(store.rev_of(&stored), Some(read_at + 1));
+        assert_eq!(store.job(job.key()).unwrap()["end"]["Ran"]["output"]["status"], "deployed");
+    }
+
+    // A result that cannot be said yet is tried again for as long as it is
+    // kept, and that does not keep the registry: a server dropped with a
+    // result unsaid lets go of its directory.
+    #[tokio::test]
+    async fn a_result_unsaid_does_not_keep_the_registry() {
+        let store = Arc::new(Store::default());
+        let jobs = node(&store, "a");
+        let job = store_claimed(&jobs, begun(&jobs, "s", "1"), "s").await;
+        store.down.store(true, SeqCst);
+        jobs.end(&job, ran("deployed")).await;
+        let weak = jobs.downgrade();
+        drop((jobs, job));
+        settled("the registry is not kept by its own retries", || weak.upgrade().is_none()).await;
+    }
+
+    // A node that cannot run a deploy (it holds no such bundle) reads what
+    // all of the store holds before it says so. A replica that shows no
+    // record of the deploy does not make it one that never began: another
+    // node runs it. And a store that gives no answer is not told from one
+    // that holds nothing by guessing.
+    #[tokio::test]
+    async fn a_deploy_a_hint_shows_nothing_of_is_confirmed_by_consensus() {
+        let store = Arc::new(Store::default());
+        let (a, b) = (node(&store, "a"), node(&store, "b"));
+        let running = store_claimed(&a, begun(&a, "s", "1"), "s").await;
+        store.withheld.store(true, SeqCst);
+        assert!(b.find_shared(running.key(), None).await.own.is_none(), "the hint shows nothing");
+        let here = begun(&b, "s", "1");
+        match b.confirm(&here).await {
+            Confirmed::Began(Began::Running { node, .. }) => assert_eq!(node.as_deref(), Some("a")),
+            _ => panic!("a deploy that runs on another node was taken for one that never began"),
+        }
+        assert_eq!(here.node().as_deref(), Some("a"), "it stands for a's deploy");
+        let none = begun(&b, "s", "2");
+        assert!(matches!(b.confirm(&none).await, Confirmed::Absent));
+        store.down.store(true, SeqCst);
+        assert!(matches!(b.confirm(&none).await, Confirmed::Unknown(_)));
     }
 
     // A result that could not be published when the node came to share (the

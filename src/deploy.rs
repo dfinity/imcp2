@@ -975,7 +975,12 @@ async fn deploy_at_holder(
     // the nodes share their deploys, their records say (a look that takes a
     // result in, which this node then answers with like any it knows), and
     // say where a deploy that has not ended runs.
-    let runner = shared_runner(mcp, sid, &bytes).await;
+    // Under the call's own end, as its routing is: a canister slow to answer
+    // holds a cancelled call no longer.
+    let runner = tokio::select! {
+        runner = shared_runner(mcp, sid, &bytes) => runner,
+        _ = call.stop.cancelled() => return cancelled_before_it_began(&bytes),
+    };
     if follows(mcp, sid, &bytes) {
         return serve_call(mcp, parts, bytes, call).await;
     }
@@ -1085,6 +1090,22 @@ async fn deploy_at_holder(
                 unreachable
                     .get_or_insert(format!("the node holding this upload ({name}) is unavailable"));
             }
+        }
+    }
+    // Held nowhere, by every holder's own word. Where the nodes share their
+    // deploys that is the deploy tool's to say, not this routing's: the look
+    // above went by a hint, which may have shown nothing of a deploy that a
+    // node ran before it came back without its upload or its records. The
+    // tool reads what all of the canister holds first (it holds no such
+    // upload either, so it deploys nothing), and answers from that.
+    if refusal.is_none() && unreachable.is_none() && mcp.deploy.shares_deploys() {
+        let verdict = tokio::select! {
+            verdict = fleet.verdict(upload_id, sid) => verdict,
+            _ = call.stop.cancelled() => return cancelled_before_it_began(&bytes),
+            () = &mut cut => return stopping_before_it_began(&bytes),
+        };
+        if let deploy_fleet::copies::Verdict::NotHere = verdict {
+            return serve_call(mcp, parts, bytes, call).await;
         }
     }
     // What to do differs with what stood in the way, and the wrong advice

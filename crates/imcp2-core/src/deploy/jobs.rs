@@ -44,8 +44,8 @@ use tokio_util::sync::CancellationToken;
 pub(super) mod shared;
 
 pub use shared::{
-    Began, Claim, Claimed, FoundRecord, FoundRecords, Lease, LeaseOp, NotPublished, ShareTiming,
-    Shared, SharedRecord, StoredRecord, Takeover, WeakJobs, SHARED_RECORD_BYTES,
+    Began, Claim, Claimed, Confirmed, FoundRecord, FoundRecords, Lease, LeaseOp, NotPublished,
+    ShareTiming, Shared, SharedRecord, StoredRecord, Takeover, WeakJobs, SHARED_RECORD_BYTES,
 };
 
 /// How many attempts the same deploy gets: `attempt` is 1 to this. A deploy
@@ -251,6 +251,10 @@ struct JobState {
     /// deploy an earlier process left running and this one ends
     /// ([`Jobs::recovered`]).
     rev_pinned: bool,
+    /// Its claim got no answer: it may have been stored, and may be yet,
+    /// for as long as the call that carried it can still be taken
+    /// ([`Jobs::withdraw`]).
+    claim_unanswered: bool,
     /// The session whose lease its deploy holds, from its claim to its end,
     /// and the number that claim gave the lease. In memory alone: nothing of
     /// a session is written.
@@ -385,6 +389,7 @@ impl Job {
             node: state.node.clone(),
             boot: state.boot.clone(),
             rev: state.rev,
+            pinned: state.rev_pinned,
             partial: false,
         }
     }
@@ -421,7 +426,8 @@ impl Job {
                 boot: record.boot,
                 rev: record.rev,
                 first_rev: 0,
-                rev_pinned: false,
+                rev_pinned: record.pinned,
+                claim_unanswered: false,
                 lease: None,
             }),
             changed,
@@ -461,9 +467,16 @@ struct Record {
     /// The process that began it ([`JobState::boot`]).
     #[serde(default)]
     boot: Option<String>,
-    /// What this state of it was numbered as it was shared; 0 on disk.
+    /// What this state of it was numbered as it was last shared.
     #[serde(default)]
     rev: u64,
+    /// Its number is to stay `rev`: this is the end a node gave a deploy its
+    /// earlier process left running, stored at the revision the record was
+    /// read at ([`Jobs::recovered`]). Written with the result, so that a
+    /// process that starts over it publishes it under that number still,
+    /// and never over a newer state of the record.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pinned: bool,
     /// Cut down to fit what is shared: it says that the deploy began, where,
     /// and how it ended, and holds neither its mapping nor its log. Nothing
     /// is answered from it but that ([`SHARED_RECORD_BYTES`]).

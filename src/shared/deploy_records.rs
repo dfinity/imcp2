@@ -410,27 +410,33 @@ impl Shared for DeployShare {
     async fn withdraw(
         &self,
         key: &str,
+        asked: &str,
         revs: std::ops::RangeInclusive<u64>,
         lease: Option<(&str, u64)>,
     ) -> Result<(), String> {
-        // The record as it was last numbered, and the lease as it was
-        // claimed. A release removes only the state it names, so one call
-        // cannot say "any of these": where the record stands under an
-        // earlier number of the job's (its last publish did not land), the
-        // answer shows it, and a second call names that one.
-        let mut puts = vec![Self::release(Kind::Job, key, *revs.end())];
+        // The record and the pointer as the job last numbered its record,
+        // and the lease as it was claimed. A release removes only the state
+        // it names, so one call cannot say "any of these": where the record
+        // or the pointer stands under an earlier number of the job's (its
+        // last publish did not land, or the pointer was stored by the claim
+        // and the record published since), the answer shows it, and a
+        // second call names that one.
+        let named = [(Kind::Job, key), (Kind::Asked, asked)];
+        let mut puts: Vec<DeployPut> =
+            named.iter().map(|(kind, name)| Self::release(*kind, name, *revs.end())).collect();
         puts.extend(lease.map(|(session, rev)| Self::release(Kind::Lease, session, rev)));
         let ok = self.send(puts).await.map_err(|e| e.to_string())?;
-        let earlier = ok
-            .outcomes
-            .first()
-            .and_then(|outcome| outcome.existing.as_ref())
-            .filter(|stored| self.own(stored))
-            .map(|stored| stored.rev)
-            .filter(|rev| rev != revs.end() && revs.contains(rev));
-        if let Some(rev) = earlier {
-            let again = vec![Self::release(Kind::Job, key, rev)];
-            self.send(again).await.map_err(|e| e.to_string())?;
+        let earlier: Vec<DeployPut> = named
+            .iter()
+            .zip(&ok.outcomes)
+            .filter_map(|((kind, name), outcome)| {
+                let stored = outcome.existing.as_ref().filter(|stored| self.own(stored))?;
+                let at = stored.rev != *revs.end() && revs.contains(&stored.rev);
+                at.then(|| Self::release(*kind, name, stored.rev))
+            })
+            .collect();
+        if !earlier.is_empty() {
+            self.send(earlier).await.map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -609,10 +615,10 @@ mod tests {
 
         // Taken off the record by its node alone: another node's withdrawal
         // is answered, and removes nothing.
-        a.withdraw("j2", 6..=6, Some(("s", 6))).await.unwrap();
+        a.withdraw("j2", "asked for j2", 6..=6, Some(("s", 6))).await.unwrap();
         assert_eq!(found(a, "j2").await, Some((b"j2".to_vec(), false)));
         assert!(matches!(claimed(a, "s", "j4", 7).await, Claimed::SessionBusy { .. }));
-        b.withdraw("j2", 6..=6, Some(("s", 6))).await.unwrap();
+        b.withdraw("j2", "asked for j2", 6..=6, Some(("s", 6))).await.unwrap();
         assert!(a.find("j2", None).await.job.is_none());
         assert!(matches!(claimed(a, "s", "j4", 7).await, Claimed::Ours), "its lease went too");
     }
@@ -649,7 +655,7 @@ mod tests {
         // A deploy refused and claimed again by the same call: the
         // withdrawal of the first claim comes after the second.
         assert!(matches!(claim("j2", 9, over).await, Claimed::Ours));
-        a.withdraw("j2", 5..=5, Some(("s", 5))).await.unwrap();
+        a.withdraw("j2", "asked for j2", 5..=5, Some(("s", 5))).await.unwrap();
         assert_eq!(found(b, "j2").await, Some((b"j2".to_vec(), false)), "claimed anew, and kept");
         assert!(matches!(claimed(b, "s", "j3", 10).await, Claimed::SessionBusy { .. }));
         match claimed(b, "t", "j2", 10).await {
@@ -657,7 +663,7 @@ mod tests {
             other => panic!("the record of a deploy claimed again was withdrawn: {other:?}"),
         }
         // The withdrawal of that claim itself takes both.
-        a.withdraw("j2", 9..=9, Some(("s", 9))).await.unwrap();
+        a.withdraw("j2", "asked for j2", 9..=9, Some(("s", 9))).await.unwrap();
         assert!(b.find("j2", None).await.job.is_none());
         assert!(matches!(claimed(b, "s", "j3", 11).await, Claimed::Ours));
     }
@@ -673,16 +679,47 @@ mod tests {
         // Claimed at 3, published at 5; a publish at 8 was sent and lost.
         assert!(matches!(claimed(a, "s", "j1", 3).await, Claimed::Ours));
         a.publish(&record("j1", 5, b"so far"), LeaseOp::Renew(lease("s", "j1", 3))).await.unwrap();
-        a.withdraw("j1", 3..=8, Some(("s", 3))).await.unwrap();
+        a.withdraw("j1", "asked for j1", 3..=8, Some(("s", 3))).await.unwrap();
         assert!(b.find("j1", None).await.job.is_none(), "under the number it stood at");
         assert!(matches!(claimed(b, "s", "j9", 9).await, Claimed::Ours), "and its lease");
 
         // What an earlier process left under the key, numbered before this
         // job began: a claim that got no answer withdraws by its own number.
         assert!(matches!(claimed(a, "t", "j2", 2).await, Claimed::Ours));
-        a.withdraw("j2", 20..=20, Some(("t", 20))).await.unwrap();
+        a.withdraw("j2", "asked for j2", 20..=20, Some(("t", 20))).await.unwrap();
         assert_eq!(found(b, "j2").await, Some((b"j2".to_vec(), false)), "not this claim's");
         assert!(matches!(claimed(b, "t", "j8", 21).await, Claimed::SessionBusy { .. }));
+    }
+
+    // A withdrawal takes the pointer the claim stored with its record: left
+    // there, it would name a job that is gone, and the `Keep` of every later
+    // claim under what was asked would leave it so, hiding that claim's
+    // result from whoever looks by what was asked. A pointer another claim
+    // stored is not this one's to take.
+    #[tokio::test]
+    async fn a_withdrawal_takes_the_pointer_its_claim_stored() {
+        let (_cluster, shares) = sharing(2).await;
+        let (a, b) = (&shares[0], &shares[1]);
+        let pointed = |share: &Arc<dyn Shared>, asked: &'static str| {
+            let share = share.clone();
+            async move { held(share.find("some other session's key", Some(asked)).await.asked) }
+        };
+        assert!(matches!(claimed(a, "s", "j1", 3).await, Claimed::Ours));
+        assert_eq!(pointed(b, "asked for j1").await, Some((b"j1".to_vec(), false)));
+        a.withdraw("j1", "asked for j1", 3..=3, Some(("s", 3))).await.unwrap();
+        assert!(pointed(b, "asked for j1").await.is_none());
+        // What was asked is free for the next claim to point from, under
+        // whatever key: its result is found by it.
+        let again = SharedRecord { asked: "asked for j1".into(), ..record("j7", 4, b"j7") };
+        let claimed = b.claim(&again, &lease("t", "j7", 4), Takeover::default()).await;
+        assert!(matches!(claimed, Claimed::Ours), "{claimed:?}");
+        assert_eq!(pointed(a, "asked for j1").await, Some((b"j7".to_vec(), false)));
+
+        // Another node's pointer, and its own from another claim, are left.
+        a.withdraw("j1", "asked for j1", 3..=3, None).await.unwrap();
+        assert_eq!(pointed(a, "asked for j1").await, Some((b"j7".to_vec(), false)));
+        b.withdraw("j9", "asked for j1", 9..=9, None).await.unwrap();
+        assert_eq!(pointed(a, "asked for j1").await, Some((b"j7".to_vec(), false)));
     }
 
     // A deploy refused once its lease had lapsed and another node had taken
@@ -695,7 +732,7 @@ mod tests {
         assert!(matches!(claimed(a, "s", "j1", 1).await, Claimed::Ours));
         cluster.clock.advance(Duration::from_secs(121));
         assert!(matches!(claimed(b, "s", "j2", 2).await, Claimed::Ours), "lapsed, and taken");
-        a.withdraw("j1", 1..=1, Some(("s", 1))).await.unwrap();
+        a.withdraw("j1", "asked for j1", 1..=1, Some(("s", 1))).await.unwrap();
         assert!(b.find("j1", None).await.job.is_none(), "the unused job is off the record");
         assert!(
             matches!(claimed(a, "s", "j3", 3).await, Claimed::SessionBusy { own: false, .. }),
