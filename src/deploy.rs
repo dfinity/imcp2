@@ -1366,6 +1366,9 @@ fn cancel_on_drop(
 /// extracted to and what its archive was, in bytes, and how long it is held.
 #[derive(serde::Serialize)]
 struct Uploaded {
+    #[serde(flatten)]
+    bundle: Option<imcp2_core::deploy::BundleInfo>,
+    max_extracted_bytes: u64,
     upload_id: String,
     bytes: u64,
     archive_bytes: u64,
@@ -1525,6 +1528,8 @@ async fn upload(State(mcp): State<Arc<DeployMcp>>, request: Request) -> Response
         Ok((received, copies)) => (
             StatusCode::CREATED,
             Json(Uploaded {
+                bundle: received.bundle,
+                max_extracted_bytes: mcp.uploads.limits().extracted_bytes,
                 upload_id: received.upload_id,
                 bytes: received.bytes,
                 archive_bytes: received.archive_bytes,
@@ -1926,6 +1931,12 @@ mod tests {
         let upload_id = uploaded["upload_id"].as_str().unwrap().to_string();
         // What it extracted to, which is what the server keeps of it, and
         // what arrived.
+        assert_eq!(uploaded["environments"], serde_json::json!(["ic"]));
+        assert_eq!(uploaded["sync_plugin_sha256"], serde_json::json!([]));
+        assert_eq!(
+            uploaded["max_extracted_bytes"],
+            answer["result"]["structuredContent"]["max_extracted_bytes"]
+        );
         assert_eq!(uploaded["bytes"], BUNDLE_BYTES);
         assert_eq!(uploaded["archive_bytes"], archive.len());
         assert_eq!(put(Some(&ticket), vec![1]).await.unwrap().status(), StatusCode::FORBIDDEN);

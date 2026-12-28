@@ -463,6 +463,8 @@ pub struct Minted {
 /// what its archive was, in bytes, and how long the store holds it.
 #[derive(Debug)]
 pub struct Received {
+    /// Absent when the server accepts any plugin and skips project loading.
+    pub bundle: Option<host::BundleInfo>,
     pub upload_id: String,
     pub bytes: u64,
     pub archive_bytes: u64,
@@ -1320,14 +1322,14 @@ impl Admitted {
             // All of it has arrived and is a bundle's shape: now whether it
             // is one this server will deploy. Said here, on the upload, and
             // the bundle not kept, rather than at the deploy it would fail.
-            vetting.block_on(host::vet_plugins(&extracted.fs, &limits, &plugins)).map_err(|e| {
-                match e {
+            let bundle = vetting
+                .block_on(host::vet_plugins(&extracted.fs, &limits, &plugins))
+                .map_err(|e| match e {
                     VetError::NotABundle(why) => ReceiveError::NotABundle(why),
                     VetError::PluginNotAllowed(why) => ReceiveError::PluginNotAllowed(why),
-                }
-            })?;
+                })?;
             receiving.finish(&id, extracted.bytes);
-            Ok::<_, ReceiveError>((extracted.bytes, extracted.archive_bytes))
+            Ok::<_, ReceiveError>((extracted.bytes, extracted.archive_bytes, bundle))
         });
         let outcome = extracting
             .await
@@ -1341,9 +1343,9 @@ impl Admitted {
                 e => e,
             });
         match outcome {
-            Ok((bytes, archive_bytes)) => {
+            Ok((bytes, archive_bytes, bundle)) => {
                 tracing::info!(session, upload_id, bytes, archive_bytes, "bundle uploaded");
-                Ok(Received { upload_id, bytes, archive_bytes, expires_in: UPLOAD_TTL })
+                Ok(Received { bundle, upload_id, bytes, archive_bytes, expires_in: UPLOAD_TTL })
             }
             Err(e) => {
                 match &e {
@@ -3036,20 +3038,21 @@ pub(crate) mod tests {
         // removed the bundle itself would wait here for the lock, to give
         // the room back. The drop is made on a thread of its own, for one
         // that waits to fail this test and not hang it.
-        let state = uploads.inner.state();
-        let charged = state.bytes;
-        let runtime = tokio::runtime::Handle::current();
-        let dropping = std::thread::spawn(move || {
-            let _on = runtime.enter();
-            drop(taken);
-        });
-        let started = Instant::now();
-        while !dropping.is_finished() {
-            assert!(started.elapsed() < Duration::from_secs(10), "the drop did the removal");
-            std::thread::sleep(Duration::from_millis(5));
+        {
+            let state = uploads.inner.state();
+            let charged = state.bytes;
+            let runtime = tokio::runtime::Handle::current();
+            let dropping = std::thread::spawn(move || {
+                let _on = runtime.enter();
+                drop(taken);
+            });
+            let started = Instant::now();
+            while !dropping.is_finished() {
+                assert!(started.elapsed() < Duration::from_secs(10), "the drop did the removal");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(state.bytes, charged, "charged until it has gone");
         }
-        assert_eq!(state.bytes, charged, "charged until it has gone");
-        drop(state);
         holds(&uploads, 0).await;
         assert!(!bundle_dir.exists());
 

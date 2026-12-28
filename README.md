@@ -614,7 +614,11 @@ What the hosted composition adds to the local one:
   for five minutes, bound to the session that minted it (the upload it produces
   is deployable by that session alone), and sent in a request header so it
   stays out of proxy logs. The route is outside the bearer gate — the ticket is
-  its authentication. An upload is held five minutes for its deploy. A
+  its authentication. A successful `PUT` returns `upload_id` and the root
+  manifest's mainnet `environments` (default `ic` if none are declared).
+  It also lists the accepted `sync_plugin_sha256` hashes and reports
+  `archive_bytes`, extracted `bytes` and `max_extracted_bytes`.
+  An upload is held five minutes for its deploy. A
   deploy that succeeds uses it up; one that ran and ended failed or
   interrupted leaves it, held five minutes more, for the next deploy of it
   under the same id, five deploys in all (so a large bundle is uploaded once

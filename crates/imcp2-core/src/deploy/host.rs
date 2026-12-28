@@ -78,7 +78,7 @@
 
 use std::{
     cell::Cell,
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fmt,
     hash::BuildHasher,
     io::Read,
@@ -102,8 +102,9 @@ use icp_project::{
     files::{Confined, FileSystem, FsError, Scratch},
     host::{Host, Ignore},
     manifest::{
-        plugin::NamedPaths, prebuilt::SourceField, BuildStep, ProjectRootLocate,
-        ProjectRootLocateImpl, SyncStep, PROJECT_MANIFEST,
+        load_manifest_from_path, plugin::NamedPaths, prebuilt::SourceField, BuildStep,
+        EnvironmentManifest, Item, ProjectManifest, ProjectRootLocate, ProjectRootLocateImpl,
+        SyncStep, PROJECT_MANIFEST,
     },
     network::{
         Access, AccessError, CollectFriendlyDomains, Configuration, NetworkAccess, NetworkUrls,
@@ -425,6 +426,51 @@ pub enum VetError {
     PluginNotAllowed(String),
 }
 
+/// What the server learned while vetting the upload. Every plugin listed
+/// here passed the server's allowlist, or the upload would have failed.
+#[derive(Debug, serde::Serialize)]
+pub struct BundleInfo {
+    pub environments: Vec<String>,
+    pub sync_plugin_sha256: BTreeSet<String>,
+}
+
+/// The project loader adds implicit `local` and `ic` environments. Read the
+/// declarations from the root alone, through the same confined, metered
+/// filesystem, then check their resolved networks against the loaded project.
+async fn declared_environments(
+    fs: &BundleFs,
+    limits: &BundleLimits,
+    project: &Project,
+) -> Result<Vec<String>, VetError> {
+    let files = Metered::new(fs.clone(), limits.project_bytes());
+    let root = fs.root();
+    let manifest: ProjectManifest = load_manifest_from_path(&files, &root.join(PROJECT_MANIFEST))
+        .await
+        .map_err(|e| VetError::NotABundle(e.to_string()))?;
+    let mut names = Vec::new();
+    if manifest.environments.is_empty() {
+        names.push(IC.to_owned());
+    }
+    for item in manifest.environments {
+        let env: EnvironmentManifest = match item {
+            Item::Manifest(env) => env,
+            Item::Path(path) => load_manifest_from_path(&files, &root.join(path))
+                .await
+                .map_err(|e| VetError::NotABundle(e.to_string()))?,
+        };
+        names.push(env.name);
+    }
+    names.retain(|name| {
+        !project.member_missing_envs.contains_key(name)
+            && project
+                .environments
+                .get(name)
+                .is_some_and(|env| IcMainnet::mainnet(&env.network).is_ok())
+    });
+    names.sort_unstable();
+    Ok(names)
+}
+
 /// Hold a bundle just extracted to the plugins a server runs, before any
 /// deploy is asked for: every sync plugin of every canister the project
 /// declares, whichever environment a deploy would later name. A bundle that
@@ -438,9 +484,9 @@ pub async fn vet_plugins(
     fs: &BundleFs,
     limits: &BundleLimits,
     plugins: &AllowedPlugins,
-) -> Result<(), VetError> {
+) -> Result<Option<BundleInfo>, VetError> {
     if *plugins == AllowedPlugins::Any {
-        return Ok(());
+        return Ok(None);
     }
     let project =
         host_for(fs.clone(), limits, PluginLimits::default()).project.load().await.map_err(
@@ -481,7 +527,10 @@ pub async fn vet_plugins(
             plugins.check(&local.path, &sha256).map_err(|e| VetError::PluginNotAllowed(at(e)))?;
         }
     }
-    Ok(())
+    Ok(Some(BundleInfo {
+        environments: declared_environments(fs, limits, &project).await?,
+        sync_plugin_sha256: hashes.into_values().collect(),
+    }))
 }
 
 /// The sha256 of the file at `path`, in hex, read through rather than into
@@ -2629,6 +2678,41 @@ mod tests {
         assert!(check(&none).unwrap_err().contains("it runs no sync plugin"));
     }
 
+    #[tokio::test]
+    async fn upload_reports_only_the_roots_declared_mainnet_environments() {
+        let (_dir, into) = scratch();
+        let bundle = archive(&[
+            (
+                "icp.yaml",
+                b"dependencies:
+  - {name: service, path: service}
+environments:
+  - {name: prod, network: ic}
+  - demo.yaml
+  - {name: test, network: local}
+  - {name: unavailable, network: ic}
+",
+            ),
+            (
+                "service/icp.yaml",
+                b"environments:
+  - {name: prod, network: ic}
+  - {name: demo, network: ic}
+  - {name: ic, network: ic}
+  - {name: test, network: local}
+",
+            ),
+            ("demo.yaml", b"name: demo\nnetwork: ic\n"),
+        ]);
+        let fs = extract_bundle(&bundle, &into).unwrap();
+        let info = vet_plugins(&fs, &BundleLimits::LOCAL, &AllowedPlugins::known())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.environments, ["demo", "prod"]);
+        assert!(info.sync_plugin_sha256.is_empty());
+    }
+
     // The same list, held on the upload: the whole project is looked at,
     // since the environment a deploy will name is not known yet, and a
     // bundle with a plugin the server does not run is refused whole. One
@@ -2645,8 +2729,12 @@ mod tests {
         let refused = vet_plugins(&fs, &limits, &AllowedPlugins::known()).await.unwrap_err();
         let VetError::PluginNotAllowed(why) = &refused else { panic!("{refused:?}") };
         assert!(why.contains("canister 'frontend'") && why.contains(&sha), "{why}");
-        vet_plugins(&fs, &limits, &AllowedPlugins::known_and([&sha]).unwrap()).await.unwrap();
-        vet_plugins(&fs, &limits, &AllowedPlugins::Any).await.unwrap();
+        let info = vet_plugins(&fs, &limits, &AllowedPlugins::known_and([&sha]).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.sync_plugin_sha256, BTreeSet::from([sha]));
+        assert!(vet_plugins(&fs, &limits, &AllowedPlugins::Any).await.unwrap().is_none());
 
         // No plugin, nothing to refuse.
         let (_dir, into) = scratch();

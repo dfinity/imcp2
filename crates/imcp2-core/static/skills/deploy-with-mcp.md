@@ -130,8 +130,12 @@ carry the archive itself. Upload it first:
    minutes, and the exact `curl` command to run.
 2. Run that command with the archive's path in place of `<bundle.tar.gz>`.
    It `PUT`s the archive to the server and prints a JSON answer whose
-   `upload_id` names the upload, held for five minutes: deploy it next. A
-   refused upload exits non-zero and prints the server's reason instead
+   `upload_id` names the upload, held for five minutes. Choose the
+   intended name from `environments`, which lists the root manifest's
+   mainnet environments (default `ic` when none are declared). Every hash
+   in `sync_plugin_sha256` is allowed by this server. Compare `bytes` with
+   `max_extracted_bytes` for the extracted size and limit. A refused
+   upload exits non-zero and prints the server's reason instead
    (the limit it passed, why it is not a bundle, the plugin hash a server
    does not run): read it before trying again. The command needs curl 7.76
    or later for `--fail-with-body`; with an older one, drop the flag and
@@ -185,8 +189,8 @@ Pass the bundle, the environment name, and the file's content as
 
 - `bundle_path` must be absolute. On a server that cannot read your
   filesystem, pass `bundle_upload` from the upload above in its place.
-- `environment` is the name as the manifest declares it, `ic` for a default
-  project.
+- `environment` is the name from the upload or the root manifest. A name
+  such as `prod` can target the `ic` network.
 - `canister_ids` is the file's content. Omit it, or send `{}`, on a first
   deploy. Every canister named in it is upgraded in place; every canister the
   bundle names that is missing from it is created.

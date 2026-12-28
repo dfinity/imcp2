@@ -112,7 +112,8 @@ mod uploads;
 
 use destination::{Destination, Target};
 pub use host::{
-    occupies, AllowedPlugins, BundleLimits, PluginLimits, BLOCK_BYTES, ENTRY_BYTES, KNOWN_PLUGINS,
+    occupies, AllowedPlugins, BundleInfo, BundleLimits, PluginLimits, BLOCK_BYTES, ENTRY_BYTES,
+    KNOWN_PLUGINS,
 };
 use identity::RefreshingIdentity;
 use jobs::{Found, Job, JobEnd, JobKey, JobView, MAX_JOBS_PER_OWNER};
@@ -218,9 +219,9 @@ pub struct DeployBundleArgs {
     // Listed by a server with an upload store, which takes this alone.
     #[serde(default)]
     pub bundle_upload: Option<String>,
-    /// The environment to deploy, by name, among those the bundle's manifest
-    /// declares — `ic` for a bundle built with the default settings. It must
-    /// be on the `ic` network: this tool deploys to the Internet Computer only.
+    /// Pick a name from `environments` in the upload response, or from the
+    /// root manifest for a local bundle. The network must be `ic`, but the
+    /// environment may have another name such as `prod`.
     pub environment: String,
     /// Canister ids to start from: canister name → canister id, the contents of
     /// the `<environment>.ids.json` file the icp CLI keeps (or the
@@ -1856,7 +1857,7 @@ impl IcDeployTools {
 
     #[tool(
         name = "icp_deploy_upload",
-        description = "Get a one-time ticket to upload a bundle archive to this server, for icp_deploy to deploy: this server runs elsewhere than the project, so the archive `icp project bundle` wrote cannot be read by path. Returns the upload URL, the ticket, and the exact curl command to run; the command prints a JSON answer whose `upload_id` is what to pass to icp_deploy as `bundle_upload`. The server extracts the archive as it arrives and stops the upload if the archive, or what it extracts to, passes the limits returned here (`max_bytes`, `max_extracted_bytes`); curl may report that as a failed transfer (broken pipe, connection reset) rather than as the server's answer, so read an upload that fails that way as a bundle that is too large. The ticket is good for a few minutes and one upload, and the upload for five minutes; ask for a new ticket after either lapses.",
+        description = "Get a one-time ticket to upload a bundle archive to this server, for icp_deploy to deploy: this server runs elsewhere than the project, so the archive `icp project bundle` wrote cannot be read by path. Returns the upload URL, the ticket, and the exact curl command to run; the command prints a JSON answer whose `upload_id` is what to pass to icp_deploy as `bundle_upload`. Choose the deployment environment from the `environments` it lists. The server extracts the archive as it arrives and stops the upload if the archive, or what it extracts to, passes the limits returned here (`max_bytes`, `max_extracted_bytes`); curl may report that as a failed transfer (broken pipe, connection reset) rather than as the server's answer, so read an upload that fails that way as a bundle that is too large. The ticket is good for a few minutes and one upload, and the upload for five minutes; ask for a new ticket after either lapses.",
         annotations(title = "Get a bundle upload ticket", read_only_hint = false, destructive_hint = false, idempotent_hint = false, open_world_hint = false),
         output_schema = schema_for_output::<UploadTicketOutput>(),
     )]
@@ -1896,7 +1897,8 @@ impl IcDeployTools {
         let text = format!(
             "Upload the bundle within {} minutes by running, with the archive's path in place of \
              <bundle.tar.gz>:\n\n{}\n\nThe command prints a JSON answer; pass its `upload_id` to \
-             icp_deploy as `bundle_upload` within {} minutes. The archive may be at most \
+             icp_deploy as `bundle_upload` within {} minutes. Choose a name from its `environments` for \
+             `environment`. The archive may be at most \
              {} bytes and extract to at most {} bytes; the server extracts it as it arrives and \
              stops the upload at either limit, which curl may report as a failed or reset \
              connection rather than as the server's answer. The ticket is good for one upload.",
@@ -3313,7 +3315,7 @@ mod tests {
     fn a_session_and_a_slot_are_claimed_together() {
         let tools = tools();
         assert_eq!(tools.concurrency(), 1);
-        let claim = tools.claim_for("s").ok().expect("the one slot");
+        let claim = tools.claim_for("s").expect("the one slot");
         assert!(tools.slots.has_session("s"));
         assert!(matches!(tools.claim_for("s"), Err(Refused::SessionBusy)));
         assert!(matches!(tools.claim_for("t"), Err(Refused::Busy)));
