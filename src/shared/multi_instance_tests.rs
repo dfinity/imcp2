@@ -422,7 +422,7 @@ impl Deployment {
     }
 
     /// Let `by` pass, waking whatever waits on the pacer.
-    fn advance(&self, by: Duration) {
+    pub(crate) fn advance(&self, by: Duration) {
         self.pacer.0.advance(by);
     }
 

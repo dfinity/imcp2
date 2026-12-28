@@ -45,7 +45,7 @@ pub(super) mod shared;
 
 pub use shared::{
     Began, Claim, Claimed, FoundRecord, FoundRecords, Lease, LeaseOp, ShareTiming, Shared,
-    SharedRecord, Takeover, SHARED_RECORD_BYTES,
+    SharedRecord, StoredRecord, Takeover, SHARED_RECORD_BYTES,
 };
 
 /// How many attempts the same deploy gets: `attempt` is 1 to this. A deploy

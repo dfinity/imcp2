@@ -118,8 +118,8 @@ use identity::RefreshingIdentity;
 use jobs::{Began, Claim};
 pub use jobs::{
     Claimed, FoundRecord, FoundRecords, Jobs, Lease, LeaseOp, ShareTiming, Shared, SharedRecord,
-    Takeover, CUT_OFF, DEFAULT_ANSWER_WITHIN, DEFAULT_MAX_DURATION, JOB_RECORD_TTL, MAX_ATTEMPTS,
-    SHARED_RECORD_BYTES,
+    StoredRecord, Takeover, CUT_OFF, DEFAULT_ANSWER_WITHIN, DEFAULT_MAX_DURATION, JOB_RECORD_TTL,
+    MAX_ATTEMPTS, SHARED_RECORD_BYTES,
 };
 use jobs::{Found, Job, JobEnd, JobKey, JobView, MAX_JOBS_PER_OWNER};
 pub use observe::{Claiming, DeployObserver, Ended, Refused};
@@ -829,6 +829,27 @@ const RUNS_ELSEWHERE: &str = "this deploy was begun by an earlier call and is ru
     server of this deployment; nothing new was begun. Call icp_deploy again with EXACTLY the same \
     arguments to follow it, and do not upload again";
 
+/// What a call is told whose deploy another node began and no longer gives a
+/// sign of, when it is the claim that finds this: nothing was begun, and the
+/// same call reads what that deploy had come to.
+const STALLED_ELSEWHERE: &str = "this deploy was begun by an earlier call on another server of \
+    this deployment, which has given no sign of it since; nothing new was begun. Call icp_deploy \
+    again with EXACTLY the same arguments to read what that deploy had come to, and do not \
+    upload or deploy again before it has answered";
+
+/// Where a call for a deploy that another node began is answered
+/// ([`IcDeployTools::runs_on`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunsOn {
+    /// On that node: it follows the deploy as it goes, or holds a result too
+    /// large to share. Should it not be reachable, the call is answered from
+    /// the record.
+    Node(String),
+    /// From the record, by the node the call came to: no node is named for
+    /// the deploy, or the one that is has gone silent.
+    Record,
+}
+
 /// What a call is told whose deploy another node began, where the record the
 /// nodes share is too small for its result: that node has it.
 const RESULT_ELSEWHERE: &str = "this deploy was begun by an earlier call on another server of \
@@ -1279,7 +1300,10 @@ impl IcDeployTools {
             let wait = self.jobs.share_timing().wait;
             let looking = self.jobs.find_shared(&own, Some(&asked));
             let found = tokio::time::timeout(wait, looking).await.unwrap_or_default();
-            if let Some(began @ (Began::Running { .. } | Began::Elsewhere { .. })) = found.own {
+            if let Some(
+                began @ (Began::Running { .. } | Began::Stalled { .. } | Began::Elsewhere { .. }),
+            ) = found.own
+            {
                 return Ok(self.follow_elsewhere(&own, began, &ctx, deadline).await);
             }
         }
@@ -1442,6 +1466,11 @@ impl IcDeployTools {
     /// another node hands on), and otherwise with how far its record says it
     /// has got. The record follows the deploy by a write or two, so the
     /// answer can be a little behind what the node running it would say.
+    ///
+    /// A deploy whose node has gone silent is answered at once, as
+    /// interrupted with what that node had published ([`Began::Stalled`]):
+    /// nothing is kept of that answer here, so the same call made once the
+    /// node is back reads what it publishes then.
     async fn follow_elsewhere(
         &self,
         key: &JobKey,
@@ -1466,7 +1495,7 @@ impl IcDeployTools {
         };
         tokio::pin!(over);
         loop {
-            if let Began::Ended(_) | Began::CutOff(_) = &began {
+            if let Began::Ended(_) | Began::CutOff(_) | Began::Stalled { .. } = &began {
                 break;
             }
             tokio::select! {
@@ -1483,6 +1512,10 @@ impl IcDeployTools {
         }
         match began {
             Began::Running { view, .. } => answer(&view),
+            Began::Stalled { node, view, silent } => {
+                let end = jobs::shared::stalled_end(&view, node.as_deref(), silent);
+                answer(&JobView { end: Some(end), ..view })
+            }
             Began::Elsewhere { .. } => err(RESULT_ELSEWHERE.into()),
             Began::Ended(end) | Began::CutOff(end) => match self.jobs.get(key) {
                 Some(job) => answer(&job.view()),
@@ -1499,12 +1532,16 @@ impl IcDeployTools {
         }
     }
 
-    /// The node that runs the deploy `arguments` (an `icp_deploy` call's)
-    /// ask for when `session` makes the call, by what the nodes share, where
-    /// this server does not know that deploy itself and it has not ended:
-    /// for a server that routes calls, to send this one to the node that can
-    /// follow the deploy as it goes. A hint, like everything read there.
-    pub async fn runs_on(&self, session: &str, arguments: &serde_json::Value) -> Option<String> {
+    /// Where the call is answered that asks, as `session`, for the deploy
+    /// `arguments` (an `icp_deploy` call's) name, by what the nodes share,
+    /// where this server does not know that deploy itself and it has not
+    /// ended on record: for a server that routes calls, to send this one to
+    /// the node that can follow the deploy as it goes, and to keep it from
+    /// the nodes that would take it for a new deploy. `None` where nothing
+    /// is shared, the deploy is known here (a result found is taken in by
+    /// the look), or no record of it is read. A hint, like everything read
+    /// there.
+    pub async fn runs_on(&self, session: &str, arguments: &serde_json::Value) -> Option<RunsOn> {
         if !self.jobs.is_shared() {
             return None;
         }
@@ -1518,8 +1555,13 @@ impl IcDeployTools {
         let wait = self.jobs.share_timing().wait;
         let looking = self.jobs.find_shared(&own, None);
         match tokio::time::timeout(wait, looking).await.ok()?.own? {
-            Began::Running { node, .. } => node,
-            _ => None,
+            Began::Running { node: Some(node), .. } | Began::Elsewhere { node: Some(node), .. } => {
+                Some(RunsOn::Node(node))
+            }
+            Began::Running { .. } | Began::Elsewhere { .. } | Began::Stalled { .. } => {
+                Some(RunsOn::Record)
+            }
+            Began::Ended(_) | Began::CutOff(_) => None,
         }
     }
 
@@ -1848,6 +1890,7 @@ impl IcDeployTools {
                 let end = match began {
                     Began::Ended(end) | Began::CutOff(end) => end,
                     Began::Running { .. } => JobEnd::Refused(RUNS_ELSEWHERE.into()),
+                    Began::Stalled { .. } => JobEnd::Refused(STALLED_ELSEWHERE.into()),
                     Began::Elsewhere { .. } => JobEnd::Refused(RESULT_ELSEWHERE.into()),
                 };
                 return (Some(end), Told::Nothing);
@@ -3313,6 +3356,42 @@ mod tests {
         assert_eq!(ended(&next).0["attempt"], 2);
         assert_eq!(*tally_b.0.lock().unwrap(), ["claim:begun", "claim:claimed", "ended:failed"]);
         assert_eq!(store.job(&key_of("s", call(2))).unwrap()["node"], "b");
+    }
+
+    // A call for a deploy another server began goes where it can be
+    // answered: to that server while it gives signs of the deploy, and to
+    // the record once it has gone silent, where the call is answered by
+    // whichever server it came to. Nothing begins for it, though the claim
+    // be what finds it, and nothing of it is kept: the same call reads the
+    // record afresh.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deploy_whose_server_went_silent_is_answered_from_its_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, [(a, _), (b, tally_b)]) = sharing(dir.path());
+        let path = dir.path().join("app.tar.gz");
+        std::fs::write(&path, app_bundle()).unwrap();
+        let call = serde_json::json!({
+            "bundle_path": path, "environment": "ic", "no_create": true, "attempt": 1,
+        });
+        let key = key_of("s", call.clone());
+        let found =
+            a.jobs.find_or_begin(key.clone(), "s", "asked", "bundle", "ic", 1, BTreeMap::new());
+        let Found::Begun(running) = found else { panic!("known") };
+        assert!(matches!(a.jobs.claim(&running, "s").await, Claim::Ours));
+        assert_eq!(b.runs_on("s", &call).await, Some(RunsOn::Node("a".into())));
+        assert_eq!(a.runs_on("s", &call).await, None, "its own server knows it");
+
+        let lease_ttl = jobs::shared::testing::quick().lease_ttl;
+        tokio::time::sleep(lease_ttl + std::time::Duration::from_millis(100)).await;
+        assert_eq!(b.runs_on("s", &call).await, Some(RunsOn::Record));
+        let refused = begun_and_run(&b, "s", call.clone()).await;
+        match &refused.end {
+            Some(JobEnd::Refused(why)) => assert_eq!(why, STALLED_ELSEWHERE),
+            other => panic!("a deploy another server began ran again: {other:?}"),
+        }
+        assert_eq!(*tally_b.0.lock().unwrap(), ["claim:begun"], "nothing ran");
+        assert!(b.jobs.get(&key).is_none(), "forgotten");
+        assert_eq!(store.job(&key).unwrap()["node"], "a", "the first server's record stands");
     }
 
     // A second deploy of a session is refused while the lease of its first

@@ -2979,6 +2979,42 @@ async fn a_deploy_whose_node_cannot_be_reached_is_followed_from_its_record() {
     assert!(asked.elapsed() < Duration::from_millis(1_900), "before the call's time was up");
 }
 
+// A deploy whose node went down while it ran, and stays down, is not followed
+// for ever. Once its record has not been written for as long as a lease
+// stands, the same call through any node is answered at once: interrupted,
+// with what that node had shared, and told what that may be missing. Nothing
+// is kept of the answer, so when the node is back and shares what the deploy
+// came to, that is the answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deploy_whose_node_stays_down_is_answered_as_interrupted_from_its_record() {
+    use imcp2_core::deploy::LeaseOp;
+    let f = Fleets::sharing("1").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let upload_id = f.uploaded(others[0], &session).await;
+    f.claimed(home, &session, &upload_id).await;
+    f.cut_off(home).await;
+    // A lease's time passes, by the canister's clock, with no sign of it.
+    f.d.advance(Duration::from_secs(121));
+
+    let asked = std::time::Instant::now();
+    let answer = f.deploy(others[1], &session, &upload_id).await;
+    assert!(answer.contains("interrupted") && answer.contains("aaaaa-aa"), "{answer}");
+    assert!(answer.contains("has given no sign of it"), "{answer}");
+    assert!(!answer.contains("in_progress"), "{answer}");
+    assert!(asked.elapsed() < Duration::from_millis(1_900), "at once, not followed");
+    assert_eq!(f.running(), [0; NODES], "and nothing was begun for it");
+    let key = upload_key(&upload_id).to_string();
+    assert_eq!(f.results_on(others[1], &key), 0, "nothing of it is kept");
+
+    // Back, the node shares what the deploy came to.
+    let ended = f.shared_record(home, &session, &upload_id, Some("failed"), 2);
+    f.share(home).publish(&ended, LeaseOp::Release(session.sid.clone())).await.unwrap();
+    let answer = f.deploy(others[1], &session, &upload_id).await;
+    assert!(answer.contains("failed") && !answer.contains("no sign of it"), "{answer}");
+    assert_eq!(f.results_on(others[1], &key), 1, "taken in, as any result");
+}
+
 // A call for a deploy that runs elsewhere goes to the node that runs it,
 // past the holders and the fence. Here that node is back from a restart
 // with none of its records: the deploy is its own by the record, begun by a
@@ -3004,7 +3040,7 @@ async fn a_node_back_without_its_records_answers_its_deploy_as_cut_off() {
     loop {
         let found = f.share(others[2]).find(&record.key, None).await.job;
         let shared: Value =
-            found.map(|(bytes, _)| serde_json::from_slice(&bytes).unwrap()).unwrap();
+            found.map(|found| serde_json::from_slice(&found.bytes).unwrap()).unwrap();
         if shared["end"]["Ran"]["output"]["status"] == "interrupted" {
             break;
         }

@@ -111,8 +111,8 @@ use axum::{
 };
 use futures_util::{StreamExt, TryStreamExt};
 use imcp2_core::deploy::{
-    ClientGone, DeploySlots, HandBack, IcDeployTools, ReceiveError, Received, Uploads, WithDeploy,
-    DEPLOY_TOOL, TICKET_HEADER, UPLOAD_TOOL,
+    ClientGone, DeploySlots, HandBack, IcDeployTools, ReceiveError, Received, RunsOn, Uploads,
+    WithDeploy, DEPLOY_TOOL, TICKET_HEADER, UPLOAD_TOOL,
 };
 use rmcp::transport::{
     streamable_http_server::{session::local::LocalSessionManager, tower::StreamableHttpService},
@@ -969,8 +969,19 @@ async fn deploy_at_holder(
     // The node that runs the deploy is asked first, past the holders and the
     // fence: the call begins nothing, and only that node can follow the
     // deploy as it goes. A node that cannot be reached, or no longer knows
-    // the deploy, leaves the call to be answered here, from the record.
-    if let Some(name) = runner.filter(|name| name != fleet.own() && fleet.is_node(name)) {
+    // the deploy, leaves the call to be answered here, from the record. So
+    // does a record that names no node to ask (none at all, none of this
+    // fleet, or one that has gone silent): the holders are not asked for a
+    // deploy that began, since one of them would take the call for a new
+    // one and answer for its upload, not for the deploy.
+    let name = match runner {
+        Some(RunsOn::Node(name)) if name != fleet.own() && fleet.is_node(&name) => Some(name),
+        Some(RunsOn::Node(_) | RunsOn::Record) => {
+            return serve_call(mcp, parts, bytes, call).await;
+        }
+        None => None,
+    };
+    if let Some(name) = name {
         let watch = watch_relayed(mcp, fleet, &name, &bytes, sid, &call.stop);
         let body = Body::from(bytes.clone());
         let forwarded = tokio::select! {
@@ -1088,12 +1099,12 @@ async fn deploy_at_holder(
     tool_error(&bytes, &text)
 }
 
-/// The node that runs the deploy the `icp_deploy` call in `body` asks for
-/// when the session `sid` makes it, by the records the nodes share
-/// ([`IcDeployTools::runs_on`]): `None` where deploys are not shared, the
-/// node knows the deploy itself, or the records show none running. A result
-/// found there is taken in by the look.
-async fn shared_runner(mcp: &DeployMcp, sid: &str, body: &[u8]) -> Option<String> {
+/// Where the `icp_deploy` call in `body` is answered when the session `sid`
+/// makes it, by the records the nodes share ([`IcDeployTools::runs_on`]):
+/// `None` where deploys are not shared, the node knows the deploy itself, or
+/// the records show none that has not ended. A result found there is taken
+/// in by the look.
+async fn shared_runner(mcp: &DeployMcp, sid: &str, body: &[u8]) -> Option<RunsOn> {
     let message = serde_json::from_slice::<serde_json::Value>(body).ok()?;
     mcp.deploy.runs_on(sid, &message["params"]["arguments"]).await
 }
