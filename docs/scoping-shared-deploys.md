@@ -361,6 +361,14 @@ Keys follow the keyring's kids:
     client's own body failed is held against no peer, nor counted or warned of as one.
   - A holder's refusal (421) must arrive whole within 5 s of its head, and its reading gives way
     to a cancellation of the call and to the drain deadline below.
+  - A deploy call waits on the node it is forwarded to for no longer than the call itself has
+    (`DeployConfig::answer_within`, 25 s from when it reached this node), where that is less
+    than the 15 s above. A node that took the hop and has not begun its answer by then is given
+    up on for this call: the call is told that the node did not answer, that the deploy may be
+    running there, and to make the same call again. That is not held against the node, which
+    only the 15 s wait marks down. A node asked when the call's time is already up is given the
+    connect timeout (2 s) to begin its answer: the hop tells it how much time is left, so a
+    node that has the answer gives it at once.
   - Otherwise a forward runs as long as the request it carries: a deploy is bounded by its own
     stop logic, not by the proxy.
 - **A node marked down** is probed every 10 s (`GET /peer/v1/health`) until it answers, which
@@ -889,6 +897,12 @@ counted for more than a call gets), and that node gives it no more. A call that 
 node serving it with none left is answered at once: with how far its deploy has got if that
 node runs it, and otherwise to ask again, with nothing begun.
 
+A look that ran out of time says nothing, and the call goes on to the holders as it does where
+nothing is shared: a canister slow to answer must not cost a call the node that runs its
+deploy. The node a call is then sent to, a holder or the node a record names, is waited on for
+the call's own time (§7.3). When that runs out on the node a record names, the call is told
+that its deploy runs there, and to make the same call again.
+
 **A node that goes silent.** A deploy's record is written with every renewal, and its node stops
 the deploy long before the lease lapses if it cannot renew. So a record that says the deploy
 runs, and has not been written for as long as a lease stands, is of a deploy that has ended on a
@@ -911,6 +925,18 @@ from another node is that node's to publish. One the canister gives no answer fo
 again with growing pauses, for as long as the node keeps it: a start can come before the node
 has a key to seal with. The results go one at a time, and the registry is held only for the one
 on its way: a server dropped meanwhile lets go of its directory once that one is answered.
+
+A deploy the start itself ended (its disk says the deploy ran, and the process that ran it is
+gone) is set against the record before that end is published, by a read by consensus. The disk
+can be behind the canister: a result is published though its write to disk failed.
+
+| The record holds | The node |
+|---|---|
+| the deploy's result, stored by this node | takes it as what the deploy came to, in memory and on disk, and publishes nothing. A stub says how the deploy ended and no more, so the mapping the disk has is kept |
+| the deploy, running | stores `interrupted` over that state at the revision read, as a node without its records does (above) |
+| nothing | publishes `interrupted` like any result |
+| another node's record | leaves it |
+| no answer | publishes nothing until there is one. Calls that reach the node meanwhile are answered `interrupted`, from its disk |
 
 **Uploads kept across a restart.** Without this section every start removes the uploads it
 finds: they belonged to the sessions and tickets of a process that is gone. With shared sessions
@@ -937,7 +963,11 @@ bundles (`Uploads::kept_across_restarts`):
   five deploys. Tickets are not kept.
 - **Used up comes first.** A deploy that succeeds takes its upload's record away before its
   result is written, so a process that went between the two does not hold again a bundle its
-  own records call used up.
+  own records call used up. Should that record not be removable (a disk that takes no write),
+  the node logs an error, and a start may hold the bundle again. It is then the result that
+  keeps the upload from another deploy: a deploy of an upload that a result known to the node
+  says has succeeded, its own or one taken in, discards the bundle and is told there is no
+  such upload.
 - **The record says how the upload stands, or is not there.** One that cannot be written takes
   the one before it away: the next start then removes the bundle, where the older record would
   have it held again with a deploy fewer than it has had. If that one cannot be removed either,
@@ -1250,12 +1280,14 @@ These are independent of routing, and needed for the sizes in question either wa
     is taken; a result not published at the start is tried again; a record too large is cut
     down and said so; a renewal that lands after the withdrawal is taken off too; what is kept
     is published with the registry held for one record at a time; a deploy cut off stays the
-    user's it was;
+    user's it was; a start asks the record before it says a deploy was cut off, and says so
+    over the state that was read;
   - *the tool* (`deploy/mod.rs`): a deploy another server ran is answered and not run again; one
     that cannot be claimed is refused and forgotten, and does not use its upload up; one whose
     server went silent is answered from its record; a result under another session is found
     by what was asked when routing; a user's running deploy under an earlier session is not
-    taken for no upload; a deploy that cannot record taking its upload is not begun;
+    taken for no upload; a deploy that cannot record taking its upload is not begun; an
+    upload a deploy used up is not deployed again though it is held;
   - *four nodes over HTTP* (`src/deploy_fleet/tests.rs`): a result is answered where no copy
     went; a deploy whose node cannot be reached is followed from its record; one whose node
     stays down is answered as interrupted, and by that node's result once it is back; a node
@@ -1263,7 +1295,8 @@ These are independent of routing, and needed for the sizes in question either wa
     followed call no longer than its time; a node without the upload asks the canister before
     saying so; a call whose time is up before the first look begins nothing, within that
     time; a forwarded call is given what is left of its time; a result only its node holds is
-    said so at once;
+    said so at once; a holder that never answers, and a runner that never does, hold a call
+    for its own time;
   - *kept uploads* (`uploads.rs`, `src/deploy.rs`): a bundle whole at the stop is held again
     with its session, count and time left; a partial one, a lapsed one, a pending copy and one
     with an unreadable record are removed; a deploy cut off with the process leaves its bundle
@@ -1272,7 +1305,8 @@ These are independent of routing, and needed for the sizes in question either wa
     of the upload's five; what a copy's holders say is on
     its record for the next process; an upload that leaves is off the record before its tree is
     removed; a record that cannot be written takes the one before it away; a deploy whose
-    taking cannot be recorded is not begun; a store that keeps nothing clears what a keeping one
+    taking cannot be recorded is not begun; a used-up upload whose record cannot be removed is
+    said so; a store that keeps nothing clears what a keeping one
     left; a state that shares its deploys lets go of its directory when it is dropped; a claim
     and a lost lease are counted through the state's own observer.
 - **Not covered by a test:** the keep-alive timing on a real partition. For §7.10: the place
