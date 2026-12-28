@@ -135,29 +135,40 @@ For example:
 > (including me) can read and call it through this connector. Say so if
 > you'd rather not, and I'll deploy without it.
 
-"Clearly within" means all of the following hold:
+"Clearly within" means every condition the terms set holds, as far as you
+can tell from the project and from what the user has said. Judge by these
+conditions alone, and add no others of your own:
 
-- The user operates the app, or is authorized to act for its operator.
-  Only the operator can accept.
-- Every canister the manifest lists is operated by them or under their
-  authority.
-- The app has no financial functions. That means no token transfers,
-  ledgers, payments, trading, staking or custody of funds.
-- Nothing in it impersonates someone, deceives users, or facilitates
-  unlawful activity.
+- **Operator (§1):** the user operates the app, or is authorized to act for
+  its operator. Only the operator can accept.
+- **Canisters (§5):** every canister the manifest lists is operated by them
+  or under their authority.
+- **Published interface (§6):** the Candid interface and `getApiDoc`
+  describe the methods accurately. They do not present a state-changing
+  method as read-only or harmless, or hide a fee or transfer a method
+  performs. Nothing in them tries to steer an agent beyond using the API.
+- **Privacy policy (§8):** an accurate privacy policy is available to the
+  app's users.
+- **Participation rules (§9):** the app does not impersonate a person,
+  organization or other app, or misrepresent its operator. It is not
+  designed to deceive or defraud users or to facilitate unlawful activity,
+  and it does not interfere with the connector or with other apps.
 
 **Otherwise, ask, and default to no.** Summarize the specific concern and
 let the user choose. For example:
 
-> Your app has financial functions, so accepting the ICP MCP App Operator
-> Terms (link) may not be compliant. Do you still want to accept the terms
-> (y), or should we deploy this app without accepting them (N)? Without
-> them, agents, including me, won't be able to talk to this app directly
-> through the Internet Computer MCP.
+> I couldn't find a privacy policy for your app, and the ICP MCP App
+> Operator Terms (link) require the operator to keep one available to its
+> users, so accepting them may not be compliant.
+> Do you still want to accept the terms (y), or should we
+> deploy this app without accepting them (N)? Without them, agents,
+> including me, won't be able to talk to this app directly through the
+> Internet Computer MCP.
 
-Name the concern you saw: financial methods, canisters the user does not
-operate, building the app for someone else who operates it, or anything
-else. If the user answers no, or does not answer, deploy without the
+Name the condition in question and what you saw: a canister the user does
+not operate, an app built for someone else who operates it, no privacy
+policy, an API doc that hides a transfer, or another of the conditions
+above. If the user answers no, or does not answer, deploy without the
 manifest. Then say in the result that the canisters are not reachable here.
 
 When the concern is authority (the user may not operate the app, or one of

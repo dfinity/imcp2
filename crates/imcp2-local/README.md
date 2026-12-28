@@ -231,8 +231,9 @@ A backend-only project gets a small static-site canister to serve the
 manifest. Publishing the manifest accepts the [ICP MCP App Operator
 Terms](https://internetcomputer.org/icp-mcp/app-operator-terms/) for your
 app. The agent tells you when it adds one, so you can opt out. If your app
-may not be within those terms, for example because it moves funds, the agent
-asks first, and the default answer is no.
+may not meet a condition of those terms, for example because it lists a
+canister you don't operate or has no privacy policy, the agent asks first,
+and the default answer is no.
 
 One deploy runs at a time: a call for another deploy while one is running is
 refused rather than queued, since the mapping it carries would be stale by

@@ -2417,9 +2417,23 @@ mod tests {
             // A "yes" from someone who is not the operator accepts nothing:
             // only the operator can accept the terms.
             "a plain \"yes\" to the terms is not enough",
+            // The conditions are the terms' own, each by its section, and
+            // the agent judges by them alone.
+            "add no others of your own",
+            "**Operator (§1):**",
+            "**Canisters (§5):**",
+            "**Published interface (§6):**",
+            "**Privacy policy (§8):**",
+            "**Participation rules (§9):**",
         ] {
             assert!(folded.contains(needle), "the skill must say `{needle}`");
         }
+        // The terms do not bar any kind of app, so neither does the guide:
+        // what the connector refuses to call is its own policy, not a
+        // condition for accepting the terms.
+        let terms = &body[step("### The ICP MCP App Operator Terms")
+            ..step("### Generate the manifest at build time")];
+        assert!(!terms.to_lowercase().contains("financial"), "{terms}");
         // And the answer step has the agent tell the user when the bundle
         // published no manifest, rather than leave them to find out.
         let read = &body[step("### Read the answer")..step("### Deploy again after a failure")];
