@@ -56,6 +56,33 @@
 > encrypted content (record identifier, timestamps, reason) until ten minutes
 > after the grant's expiry; and the records sit on the nodes of one Internet
 > Computer subnet, whose locations the network's governance sets.
+>
+> **Deploy records to review before any deployment enables them (2026-12-28):**
+> a deployment that shares sign-ins can also share its deploys through the same
+> canister (`IMCP2_DEPLOY_SHARED_RECORDS`, off by default;
+> `docs/scoping-shared-deploys.md` §7.10). With that on, an encrypted record of
+> each deploy a user runs through the Service is stored in the canister: the
+> identifiers of the canisters the deploy was given and created, the last lines
+> of its log, its result, which server ran it and the folder it worked in there,
+> and one-way values derived from the session and from the principal the deploy
+> acted as. A failed deploy's result can name that principal in the clear inside
+> the record (the message that asks the user to fund it does). It is sealed
+> under the same key as a session record, kept for one day after the deploy ends
+> (26 hours at the most) and then deleted at the canister's next cleanup. It
+> cannot be deleted earlier, and the pre-upgrade snapshot described above holds
+> a copy of the records present when it was taken. Unencrypted, the canister
+> holds a record identifier (a one-way value), which server stored the record,
+> when it was created, last written and expires, and its size. Separately, an
+> uploaded project bundle then stays on the server's disk across a restart of
+> the Service, for what is left of its time (five minutes from upload, and five
+> more after each deploy that did not succeed, five deploys at the most), where
+> a restart deleted it before. Sections 1 and 4 carry proposed wording, marked
+> "NEEDS LEGAL/PRODUCT SIGN-OFF: deploy records". Note for the review: this text
+> does not yet describe the deploy tools' data at all (the uploaded bundle on
+> the server's disk for minutes, the record of each deploy on that disk for a
+> day, the canister identifiers of an interrupted deploy for seven days), and
+> section 4 still says that requests and results are not retained after a call.
+> That baseline needs wording of its own before these additions can stand.
 
 ---
 
@@ -189,6 +216,27 @@ expiry, and, only if an inactivity limit is configured, approximate last
 activity), one-way values that make each authorization code single-use,
 and which of our servers stored it. Because the sessions live there, they
 survive restarts of the Service. Purpose and legal basis: as above.
+
+<!-- NEEDS LEGAL/PRODUCT SIGN-OFF: deploy records. Proposed paragraph; the facts are in docs/scoping-shared-sessions.md 4.11 and 9.1, and docs/scoping-shared-deploys.md §7.10. This text does not yet describe the deploy tools' own data: see the note at the top. -->
+**[NEEDS LEGAL/PRODUCT SIGN-OFF: deploy records]** Where the Service shares
+sign-ins through a canister and is set to share deploys through it too, each
+deploy you run through the Service is also recorded in that canister: the
+identifiers of the canisters the deploy was given and created, the last lines
+of its log, its result, and which of our servers ran it, encrypted with the
+same key that only we hold. The record does not contain your Internet Identity
+anchor, your session's identifier or the project you uploaded; it is found by
+a one-way value derived from your session and from what you asked to deploy.
+The log and the result can contain the identity (principal) the deploy acted
+as where it deployed, for instance in a message asking you to fund it, and
+they contain the canister identifiers, which are public on the Internet
+Computer. Alongside it the canister keeps unencrypted
+technical data: that record identifier, timestamps (created, last written,
+expiry), the record's size, and which of our servers stored it. We keep it so
+that any of our servers can tell your assistant what became of a deploy, and
+so that a deploy is not run twice. In the same mode the project bundle you
+upload for a deploy stays on our server's disk across a restart of the
+Service, for the rest of the few minutes it is kept. Purpose and legal basis:
+performance of the service you requested.
 
 <!-- NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions. Proposed sentence on what the cookie carries in that mode. -->
 **[NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions]** With shared sessions the
@@ -357,6 +405,8 @@ canister or its subnet's nodes.
 |---|---|
 | Session and authorization data (signing key, access level, duration) | In volatile memory only, never written to disk. Discarded when the duration you chose elapses (at most 30 days) or when the Service restarts, whichever comes first. **[NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions]** With shared sessions, see the next row instead: a restart no longer discards a session. |
 | **[NEEDS LEGAL/PRODUCT SIGN-OFF]** Encrypted session records (shared sessions only; section 1) <!-- NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions. Proposed row; facts in docs/scoping-shared-sessions.md 4.6, 6.2, 13 item 16. --> | In our session canister on the Internet Computer, encrypted. Due for deletion when the duration you chose elapses (at most 30 days), or earlier if an inactivity limit is configured and the session goes unused for that long plus a margin, because activity is recorded coarsely: about 2% of the limit, but at least five and at most 360 minutes, and five minutes more (a one-hour limit falls due after 70 minutes). A sign-in that is never completed is due after six minutes. The canister deletes what is due at its next cleanup, normally within minutes, later while a backlog or an outage of the canister holds cleanup up. A session deleted before its expiry leaves a marker without its encrypted content (record identifier, timestamps, reason) until ten minutes after that expiry. A copy of the canister's state, taken before each attempt to upgrade its software (whether or not the upgrade then succeeds), is kept until the next such attempt replaces it, and includes the records present then. A copy an operator takes by hand for maintenance is kept until it is deleted, by the next upgrade at the latest. Each of our servers also keeps a copy of the records in memory, encrypted. A server decrypts each record it copies, to check it, then erases the decrypted signing key at once and keeps only the session's identifier, its expiry, its access level and a one-way value derived from the key; it keeps the signing key itself, in memory, only for a session used there. The copy and that key go at the session's expiry, when the server restarts, or, for a session deleted earlier, once that server learns of the deletion from the canister: normally within minutes, but a server that cannot reach the canister keeps them until the session's expiry. One exception: when you approve a connection but your assistant never completes it, the canister deletes the incomplete sign-in after six minutes without telling the servers, and the server that handled your approval keeps the signing key in memory until the duration you chose elapses or it restarts. |
+| **[NEEDS LEGAL/PRODUCT SIGN-OFF]** Encrypted deploy records (only where deploys are shared through the canister; section 1) <!-- NEEDS LEGAL/PRODUCT SIGN-OFF: deploy records. Proposed row; facts in docs/scoping-shared-sessions.md 4.11 and 13 item 20. --> | In our session canister on the Internet Computer, encrypted. Due for deletion one day after the deploy ends (26 hours after it was last written at the most); the canister deletes what is due at its next cleanup, normally within minutes. A record cannot be deleted earlier. The canister's pre-upgrade snapshot keeps a copy of the records present when it was taken, as for session records. |
+| **[NEEDS LEGAL/PRODUCT SIGN-OFF]** Uploaded project bundles (same mode) <!-- NEEDS LEGAL/PRODUCT SIGN-OFF: deploy records. Proposed row; facts in docs/scoping-shared-deploys.md §7.10. The policy has no row yet for bundles outside this mode. --> | On our server's disk until five minutes after the upload, and five minutes more after each deploy that did not succeed (five deploys at the most); deleted when a deploy succeeds. In this mode a restart of the Service no longer deletes a bundle sooner. |
 | Requests and results | Processed transiently; not retained after the call completes. |
 | Per-application connection material (application domain, account number, per-application key, signed authorization) | In memory, per session; an entry is replaced when refreshed and all are discarded when the session ends or the Service restarts. The signed authorization itself expires at most five minutes after issue. |
 | Authorization codes and access tokens | In memory only; codes expire after two minutes, tokens no later than the session duration you chose. **[NEEDS LEGAL/PRODUCT SIGN-OFF: shared sessions]** With shared sessions neither is stored durably. A code is kept only in the memory of the server that ran the sign-in, within the redirect that carried it (with the redirect address and the assistant's state value), for about ten minutes after the sign-in step; an access token only in the memory of the server that issued it, still encrypted, for about seven minutes after issue (somewhat longer if that server is slow to clean up, for instance while it rebuilds its copy of the session records). Both so that a repeated step gets the same answer, and both go sooner if that server restarts; the same expiries apply. |

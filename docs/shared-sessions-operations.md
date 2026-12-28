@@ -95,6 +95,7 @@ or an owner can settle: a measurement, an ownership decision, a threshold.
 | `IMCP2_DEPLOY_SELF` | This node's name in that list. | with the peers |
 | `IMCP2_DEPLOY_PEER_LISTEN` | The address this node's peer listener binds, such as `0.0.0.0:8443`. | with the peers |
 | `IMCP2_DEPLOY_UPLOAD_COPIES` | How many nodes hold each upload, the home included, 1 to 255; 1 keeps no copies. | 3 |
+| `IMCP2_DEPLOY_SHARED_RECORDS` | Deploy records ([6.6](#66-deploy-records)): share each deploy's record, and a lease per session, through the session canister, and keep uploads across a restart. With a fleet or without. Exactly `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`. Set it on every node or on none. | off |
 
 **At startup:**
 
@@ -105,7 +106,8 @@ or an owner can settle: a measurement, an ownership decision, a threshold.
 - **`imcp2 shared-config-check` runs the same checks without starting.** It reads the same
   variables and both files through the very code a start uses, then stops, with no network call.
   It prints the canister id, the node's principal (the one the allow-list must hold), the
-  keyring's kids and fingerprints, and, with a deploy fleet configured (`IMCP2_DEPLOY_*`), the
+  keyring's kids and fingerprints, whether deploy records are shared through the canister or
+  kept on this node alone (6.6), and, with a deploy fleet configured (`IMCP2_DEPLOY_*`), the
   peers and this node's peer-key fingerprint per kid, and exits 0; or it exits 1 with the
   `Error:` line a start would print. With `IMCP2_SHARED_CANISTER_ID` unset it says so and exits
   0; any argument but `--help` (or `-h`) exits 2.
@@ -689,6 +691,11 @@ nothing.
    - Clients sign in again, under kid n.
    - The deploy peer channel ([6.5](#65-deploy-fleet)) refuses kid k's keys in the same time,
      on new connections and on each request of an open one: it re-keys with no further step.
+   - Deploy records sealed under kid k ([6.6](#66-deploy-records)) stop opening too. A call for
+     such a deploy is answered only by the node that ran it; from another node the client is
+     told to call again. Each node stores its own results again, under kid n, when it restarts
+     in step 5. No purge removes the kid-k copies: they lapse within 26 h. They hold canister
+     ids and log tails of the last day, no credential.
    <!-- TODO(reconcile): staging measurement. The ~35 s is derived from the sync loop's timings; measure it on staging. -->
 4. **Purge kid k's records:** `admin_purge_sessions` with this argument (every filter field is
    required, Appendix B):
@@ -848,6 +855,9 @@ the node as well:
 - **Never roll back below 0.20.0 once sharing has been on.** Those binaries do not know
   `imcp2_dcr1.` client ids.
 - **`imcp2_dcr1.` ids keep working** on any 0.20.0 or later binary, with sharing on or off.
+- **Below the release that has `IMCP2_DEPLOY_SHARED_RECORDS`:** turn deploy records off on every
+  node first (6.6, *Turning it off*). An older binary does not know the variable and ignores it
+  without a warning, so a fleet rolled back with it set is a mixed fleet.
 
 ## 6. Configuration changes
 
@@ -871,6 +881,8 @@ Every change is an `admin_update_config` run of the workflow (admin mode).
 | `max_sessions_per_namespace` | 1 000 000 | 1 to `max_sessions` |
 | `purge_interval_secs` | 60 | 10 to 3 600 |
 | `purge_batch` | 2 000 | 100 to 20 000 |
+| `max_deploy_records` | 50 000 | at least 1 (6.6) |
+| `max_deploy_bytes` | 1 073 741 824 (1 GiB) | at least 131 072 (6.6) |
 
 ### 6.1 Idle timeout
 
@@ -1001,6 +1013,8 @@ request reaches and outlives its home (design: `docs/scoping-shared-deploys.md`)
   loses no upload, but a roll of every node loses the uploads made before it that are still
   waiting when their last holder restarts; their clients are told to upload again. Before a
   full roll, let the deploys in progress finish if a new upload would cost their clients much.
+  With deploy records on (6.6) a node holds its uploads again after its restart, for what is
+  left of their five minutes, so a roll loses none that is still within its time.
 - **Room.** Each node holds copies of other nodes' uploads: size `MCP_DEPLOY_MAX_STORED_BYTES`
   for about `IMCP2_DEPLOY_UPLOAD_COPIES` times one node's own. A full node is passed over for
   copies (`imcp2_deploy_replica_total{outcome="refused"}`); an upload is never refused for want
@@ -1016,6 +1030,89 @@ request reaches and outlives its home (design: `docs/scoping-shared-deploys.md`)
   counts the deploys run from a copy. `unusable` counts refusals because a node answered with
   something other than a state (the client's message names the status): that is no outage to
   wait out, but a node to look at (a version that answers otherwise, a retired kid it presents).
+
+### 6.6 Deploy records
+
+With `IMCP2_DEPLOY_SHARED_RECORDS` on, the nodes share each deploy's record and a lease per
+session through the session canister, and keep their uploaded bundles across a restart (design:
+`docs/scoping-shared-deploys.md` §7.10). It works with a deploy fleet (6.5) or without one.
+
+**What it changes for clients:**
+
+- **Any node answers for any deploy.** The same `icp_deploy` call made again is answered with
+  the deploy's result, or with how far it has got, whichever node it reaches and whichever ran
+  the deploy. That holds with no fleet, with `IMCP2_DEPLOY_UPLOAD_COPIES=1`, and while the node
+  that ran it is down.
+- **A deploy begins once, and a session has one at a time,** on whichever nodes its calls land.
+- **A restart costs no new upload,** if the node is back within the upload's five minutes.
+- **No deploy begins while the canister cannot be reached**
+  ([8.1](#81-canister-stopped-or-unreachable)).
+
+**Enable it in this order.** A node with the setting off neither claims a deploy nor honours a
+lease, so a fleet that is half on is no safer than one that is off.
+
+1. **Upgrade the canister** to a release whose module has the deploy-record methods (7.1).
+   `get_status` then shows `deploy_records = opt (0 : nat64)`; an older module's answer has no
+   such field. That release adds to the interface, so the workflow cannot roll it back (7.2):
+   roll forward with a fix instead.
+2. **Run a release that knows the setting on every node,** with the setting still off.
+3. **Set `IMCP2_DEPLOY_SHARED_RECORDS=1` on every node,** in a drop-in beside the others
+   (`deploy/native/README.md`), and restart the nodes one at a time. Add the variable to the
+   `shared-config-check` command (2.1) first: it then prints `deploy records: shared through the
+   session canister, with a lease per session …`.
+4. **Verify:**
+   - each node logs `deploy records are shared through the session canister: …` (info) at its
+     start, with its `node` name: its name in the fleet, or its principal without one;
+   - run a deploy, then make the same `icp_deploy` call through another node: it is answered
+     with the first node's result, and `imcp2_deploy_claims_total{outcome="claimed"}` grew on
+     the node that ran it;
+   - `max(imcp2_shared_canister_deploy_records)` is above 0 at the nodes' next status read
+     (every 15 minutes).
+
+**Each node needs an identity of its own** (3.2). A record is its owner's to replace, by the
+principal that stored it, so two nodes on one identity could store over each other's.
+
+**A canister without the methods.** A node with the setting on logs, right after its first sync
+and every 15 minutes after, `this node shares its deploys through the session canister
+(IMCP2_DEPLOY_SHARED_RECORDS), and the canister has no deploy-record methods: …` (error). Every
+deploy is refused meanwhile, after 12 s, with "it could not record the deploy with the servers
+it shares deploys with". Upgrade the canister (step 1), or turn the setting off on every node.
+
+**The caps.** The canister holds at most `max_deploy_records` (50 000) deploy records and
+`max_deploy_bytes` (1 GiB) of them. A deploy stores three for a day: its record, a few KiB to
+128 KiB, and two small ones.
+
+- **At a cap** `put_deploy_records` answers `CapacityExceeded`. No deploy begins, and one that
+  runs is interrupted after 75 s in which its record could not be stored.
+- **Nothing is evicted, and nothing can be purged.** A result given up early would let the same
+  call deploy again. Records lapse by themselves, within 26 h.
+- **Alert** on `max(imcp2_shared_canister_deploy_records)` and
+  `max(imcp2_shared_canister_deploy_bytes)` against the caps, and on
+  `increase(imcp2_shared_canister_events_total{event="deploy_refused"}[15m]) > 0`.
+- **Raise a cap** with `admin_update_config` ([Appendix B](#appendix-b-candid-arguments)), if
+  stable memory allows.
+
+<!-- TODO(reconcile): staging measurement. The size of a deploy's record, the cycles a deploy costs (design record 4.10) and a warning level for the caps have not been measured. -->
+
+**Rolling restarts** go as in 6.5, with two differences:
+
+- **A node comes back holding the uploads it had,** for what is left of their five minutes. Its
+  log says `read the uploads an earlier run left` (info), with how many it holds again (`held`)
+  and how many it removed (`left`).
+- **A deploy its stop cut short is published as `interrupted` before the process exits,** if
+  the canister answers within 5 s, and otherwise at the node's next start. Either way the same
+  call through any node is answered with it, and the next call with the returned `canister_ids`
+  deploys again with no new upload.
+
+**A node that crashed and stays down.** The other nodes answer `in_progress` for a deploy it was
+running for two minutes, then `interrupted` with the canisters it had reported, and a warning
+that it may have created more. When the node is back it publishes what the deploy came to, and
+that is the answer from then on. Nothing needs doing; bring the node back.
+
+**Turning it off.** Set the variable to `0`, or remove it, on every node, and restart them one
+at a time. Until the last one has restarted the fleet is mixed (above). The records in the
+canister lapse by themselves within 26 h. A node started with the setting off removes the
+uploads it finds, as before.
 
 ## 7. Canister upgrades and rollback
 
@@ -1139,7 +1236,11 @@ unavailable…" before anything was spent, "We couldn't save your sign-in just n
 - `imcp2_shared_up` is 0 on every node;
 - `imcp2_shared_canister_calls_total` shows outcomes `reject`, `timeout` or `transport`;
 - `imcp2_shared_unavailable_total` climbs at redeem and token;
-- mirrored sessions keep working.
+- mirrored sessions keep working;
+- with deploy records on (6.6), no deploy begins: `imcp2_deploy_claims_total{outcome="unavailable"}`
+  climbs, and the client is told to call again in a few minutes. A deploy that was running is
+  interrupted after 75 s (`imcp2_deploy_lease_lost_total`) and answers `interrupted`, with the
+  canisters it created. Its node publishes that result once the canister answers again.
 
 **Check:**
 
@@ -1313,7 +1414,9 @@ small positive value is normal.
   that key ever leaks;
 - report activity for any consumed record (`touch_sessions` does not check who opened it), which
   keeps sessions from the idle purge and from eviction, up to their grants' expiry;
-- spend the canister's cycles on update calls.
+- spend the canister's cycles on update calls;
+- store deploy records up to their caps (6.6). No node then begins a deploy until they lapse,
+  within 26 h, or the caps are raised. It cannot replace or release another node's records.
 
 It cannot consume other users' codes (it lacks their code proof), and it cannot read any session
 key (it lacks the keyring).
@@ -1349,7 +1452,9 @@ this one as it is.
      Purging those is a judgement call (by namespace and creation time, Appendix B); left alone,
      they go at their idle deadline or their grant's expiry.
 3. **Check the cycle balance** (`icp canister status <CANISTER_ID> -n ic`, *Cycles*), and top it
-   up if the flood drained it (8.2).
+   up if the flood drained it (8.2). Check the deploy records too: if `get_status` shows
+   `counters.deploy_refused` growing, or `deploy_records` near its cap, raise the deploy caps
+   (6.6). The records that identity stored cannot be purged, and lapse within 26 h.
 4. **Give the node a new identity** (3.2): install the PEM (4.2), restart, and check `ready`.
    After a host compromise, that is a host rebuilt from a clean image, with the rotated keyring.
 5. **If the keyring may leak later,** treat the records as copied. The emergency rotation (4.6)
@@ -1433,6 +1538,13 @@ use it to roll back code (7.2).
   cap (6.2) waits for a probe too: a put at a cap evicts only within two purge intervals and a
   minute of one, and the load brings back the snapshot's, so puts at a cap refuse until the first
   probe after the start (unless the snapshot was taken just minutes before the load).
+- **Deploy records are as of the snapshot** (6.6). Results stored since are missing until each
+  node stores its own again, which it does when it sees the new epoch (step 7). The recovery
+  keeps the canister stopped for longer than a lease stands, so every deploy that was running
+  through it has been interrupted by its own node (75 s without a renewal), and is published as
+  `interrupted` once the canister runs. Until a node has stored its results again, the same
+  `icp_deploy` call reaching another node finds no record of that deploy and could begin it
+  again: one more reason to lift the block on the MCP paths only after step 7.
 - **The timer is not restored.** A load restores the canister's memory but not its system timer,
   so the next purge run would come whenever the timer set before the load fires, up to a pre-load
   purge interval (an hour at most) away. Step 3 re-arms it.
@@ -1631,7 +1743,11 @@ Steps:
      it), and `shared.synced` is `true` again once the rebuild is done. A fenced canister keeps
      every node not ready until step 5 restores the list; then they come back with no restart
      (8.3). After a fence, lift the load balancer's block on the shared paths only once every
-     serving node shows the new epoch and `shared.synced = true`.
+     serving node shows the new epoch and `shared.synced = true`;
+   - with deploy records on (6.6), the log says `published the deploy results kept here` (info),
+     with how many (`results`) and how many could not be stored (`failed`, to be 0), a few
+     seconds after the node saw the new epoch. A node that held no result of its own logs
+     nothing.
 8. **Replay the rest** of step 2's entries (the rest of the configuration, other purges), oldest
    first, with the same method and argument (an `admin_update_config` entry without its `authorized`
    field, which step 3 or 5 restored; one that set nothing else is done), and `tag` = the release
@@ -1657,7 +1773,7 @@ restart, and step 2, which counts only apply jobs started after `T_snap`, would 
 out of the replay. Before you stop the canister, let the running run end, approve no waiting one
 and dispatch or re-run none until the canister runs again. Delete such snapshots before the next
 deploy, which refuses to run with more than one snapshot. Each snapshot is about the size of
-stable memory: about 106 MiB for an empty canister.
+stable memory: about 128 MiB for an empty canister.
 
 ## 9. Monitoring
 
@@ -1669,7 +1785,7 @@ Each node serves these at `/metrics` on its own port. Caddy answers 404 on the p
 |---|---|
 | `imcp2_shared_up` | 1 while an update-path call succeeded within 360 s, a query within 30 s, and a verified sealing kid exists. Catches a frozen canister. (With a longer `replicated_interval` or poll interval than the defaults, the windows stretch to the interval + 60 s and two polls.) |
 | `imcp2_shared_ready` | Node-local readiness (8.3). It stays 1 through canister-wide outages and resyncs, so the load balancer never drains every node at once. The exception is a snapshot load older than a key rotation: the restored key checks leave no verified sealing kid, and it drops to 0 on every node until they are replayed (8.10, step 5). |
-| `imcp2_shared_canister_calls_total{method,mode,outcome}`, `…_call_duration_seconds{method,mode}` | Every canister call, under the name of the method called: `mode` is `query` (the hint twins `get_sessions_non_replicated` and `list_changes_non_replicated`), `replicated` (a read sent as an update: `get_sessions`, `list_changes`, `get_key_checks`, `get_status`) or `update` (a write); `outcome` is `ok`, `unauthorized`, `canister_error`, `timeout`, `transport`, `reject` or `decode`. |
+| `imcp2_shared_canister_calls_total{method,mode,outcome}`, `…_call_duration_seconds{method,mode}` | Every canister call, under the name of the method called: `mode` is `query` (the hint twins `get_sessions_non_replicated`, `list_changes_non_replicated` and `get_deploy_records_non_replicated`), `replicated` (a read sent as an update: `get_sessions`, `list_changes`, `get_key_checks`, `get_status`) or `update` (a write, `put_deploy_records` among them); `outcome` is `ok`, `unauthorized`, `canister_error`, `timeout`, `transport`, `reject` or `decode`. |
 | `imcp2_shared_cursor`, `imcp2_shared_head`, `imcp2_shared_epoch` | Feed position applied by replicated reads, the canister's latest position, its epoch. A lasting gap between `head` and `cursor` means the node is not applying replicated pages. |
 | `imcp2_shared_mirrored_records`, `imcp2_shared_adopted_sessions` | Mirror size; sessions opened on this node. |
 | `imcp2_shared_resolve_total{result}` | Token resolutions: `ready`, `invalid` (401: garbage, forged, or a retired kid), `gone` (401: purged or absent, authoritatively), `unavailable` (503). |
@@ -1679,7 +1795,9 @@ Each node serves these at `/metrics` on its own port. Caddy answers 404 on the p
 | `imcp2_shared_clock_skew_seconds` | 8.5. |
 | `imcp2_shared_touch_backlog` | Activity reports pending (only with a lowered idle timeout). |
 | `imcp2_shared_resyncs_total{reason}` | Mirror rebuilds. `epoch`: the canister's epoch changed, after a snapshot load. `first_page`: at a node's first replicated page since its start, the mirror already held what requests had read through or exchanged before the node knew the epoch, and it was dropped and fetched again (logged at info). That happens on a start under traffic, not a restore, so no alert watches it. A node (re)started during a restore whose first page already carried the new epoch counts no `epoch` resync, at most this (8.10, step 7). |
-| `imcp2_shared_canister_sessions{ii_instance}`, `…_canister_tombstones`, `…_canister_events_total{event}`, `…_canister_cycles`, `…_canister_stable_memory_bytes`, `…_canister_purge_backlog_seconds` | The canister's `get_status`, read by every node as an update. Every node reports the same values: **aggregate with `max()`**. `event` is one of `opened`, `consumed`, `abandoned`, `expired`, `idle_purged`, `evicted`, `admin_purged`, `tombstones_collected`, `restores_detected`. |
+| `imcp2_shared_canister_sessions{ii_instance}`, `…_canister_tombstones`, `…_canister_events_total{event}`, `…_canister_cycles`, `…_canister_stable_memory_bytes`, `…_canister_purge_backlog_seconds`, `…_canister_deploy_records`, `…_canister_deploy_bytes` | The canister's `get_status`, read by every node as an update. Every node reports the same values: **aggregate with `max()`**. `event` is one of `opened`, `consumed`, `abandoned`, `expired`, `idle_purged`, `evicted`, `admin_purged`, `tombstones_collected`, `restores_detected`, and, from a canister that has deploy records (6.6), `deploy_stored`, `deploy_removed` (lapsed or released) and `deploy_refused` (calls refused at a cap). The two deploy gauges read 0 from a canister without them. |
+| `imcp2_deploy_claims_total{outcome}` | With deploy records on (6.6), each deploy's claim: `claimed` (this node runs it), `begun` (another node had begun it: nothing ran here), `session_busy` (another deploy of the session holds the lease), `unavailable` (no deploy began for want of the canister: 8.1, or a canister without the methods, or its cap). |
+| `imcp2_deploy_lease_lost_total` | Deploys this node stopped because it could not keep its session's lease: no renewal for 75 s, or the canister said the lease is another node's. One node alone: its reach to the canister, or a process that stood still. Every node: 8.1. |
 
 In shared mode, `imcp2_live_sessions` and `imcp2_active_sessions` count the sessions adopted **on
 this node**: summed over nodes, a client served by several counts several times. There is no
@@ -1707,6 +1825,9 @@ failed read), so they lag the canister by up to that much.
 | Puts refused | `rate(imcp2_shared_canister_calls_total{method="put_session",outcome="canister_error"}[5m]) > 0`, or `rate(imcp2_shared_unavailable_total{endpoint="redeem",reason="capacity_exceeded"}[5m]) > 0` | 6.2 |
 | Purge falling behind | `max(imcp2_shared_canister_purge_backlog_seconds)` growing over a few purge intervals | 8.9 |
 | Restore detected (informational) | `increase(imcp2_shared_resyncs_total{reason="epoch"}[15m]) > 0` | 8.10, steps 2 and 5 to 8 |
+| Deploys refused for want of the canister | `sum(rate(imcp2_deploy_claims_total{outcome="unavailable"}[5m])) > 0` | 8.1; 6.6 (a canister without the methods, the caps) |
+| A deploy stopped for its lease | `increase(imcp2_deploy_lease_lost_total[15m]) > 0` | 8.1 if on every node; else that node |
+| Deploy records near a cap, or refused | `max(imcp2_shared_canister_deploy_records)` or `max(imcp2_shared_canister_deploy_bytes)` above your warning level, or `increase(imcp2_shared_canister_events_total{event="deploy_refused"}[15m]) > 0` | 6.6 |
 
 <!-- TODO(reconcile): staging tuning. Hold durations, the 503 and sign-out baselines and the capacity warning level are not specified by the design; tune them on staging. The 60 s skew and 3 T cycles thresholds are the design's. -->
 
@@ -1784,6 +1905,14 @@ What a node logs about shared sessions (unit `imcp2`; never a key, a cookie, a c
 | info | `shared sessions: the first page of the feed; dropping what was mirrored before the epoch was known` | A start under traffic: `resyncs_total{reason="first_page"}` (9.1). |
 | warn | `storing the session record failed` | A redeem's `put_session` failed, with its `reason` (6.2, 8.1). |
 | warn | `the shared-session activity reports were not sent within 5s; dropped` | Shutdown: the flush timed out (it only keeps sessions from the idle purge). |
+| info | `deploy records are shared through the session canister: a deploy is claimed there before it begins, with its session's lease` | Startup, with deploy records on (6.6), and the `node` name records carry. |
+| error | `this node shares its deploys through the session canister (IMCP2_DEPLOY_SHARED_RECORDS), and the canister has no deploy-record methods: …` | At each status read: every deploy is refused until the canister is upgraded (6.6). |
+| error | `deploy not begun: it could not be claimed` | A deploy was refused because its claim got no usable answer, with the reason (8.1, 6.6). |
+| warn | `a deploy's lease could not be renewed` | A renewal failed; it is tried again every 5 s. |
+| error | `a deploy's lease could not be renewed in time: the deploy is interrupted`, or `a deploy's lease is no longer this node's: the deploy is interrupted` | The node stopped its own deploy (`imcp2_deploy_lease_lost_total`). |
+| warn | `a running deploy's shared record is behind`, `a deploy's result is not shared yet` | A publish failed; the next one, or a retry, carries it. |
+| info | `published the deploy results kept here` | At a start and after a snapshot load: this node's own results, stored again (8.10, step 7). |
+| info | `read the uploads an earlier run left` | Startup: the uploads held again (`held`) and removed (`left`). |
 
 The `session opened` and `session closed` lines are `info` only on the nodes that ran the
 sign-in's redeem and token steps (one node, or two when those steps landed on different nodes);
@@ -1795,7 +1924,7 @@ nodes that adopt the session later, to serve `/mcp`, log them at `debug`.
 |---|---|---|
 | `icp canister status <CANISTER_ID> -n ic --public` | anyone | controllers, module hash |
 | `icp canister status <CANISTER_ID> -n ic` | controller | running status, balance, freezing threshold, idle burn, memory |
-| `icp canister call <CANISTER_ID> get_status '(record {})' -n ic` | controller, or an allow-listed node | version, commit, config, sessions and tombstones per namespace, head, epoch, idle floor, key checks, per-caller statistics, purge job, counters, purge backlog, cycles, stable memory |
+| `icp canister call <CANISTER_ID> get_status '(record {})' -n ic` | controller, or an allow-listed node | version, commit, config, sessions and tombstones per namespace, head, epoch, idle floor, key checks, per-caller statistics, purge job, counters, purge backlog, cycles, stable memory, deploy records and their bytes |
 | `icp canister call <CANISTER_ID> get_key_checks '(record {})' -n ic` | controller, or an allow-listed node | published checks, retired kids, version |
 | `icp canister logs <CANISTER_ID> -n ic` | controller | install and upgrade lines, purge runs, restore probes and detections |
 
@@ -1816,10 +1945,10 @@ Its log lines:
 
 An update call refused by `inspect_message` fails with the trap message `inspect_message: <caller>
 may not call <method>` (error code `IC0503`): that is what icp shows when, say, a non-controller
-calls an `admin_*` method or a stranger calls `get_status`. Only the two query methods
-(`get_sessions_non_replicated`, `list_changes_non_replicated`) reach the method from a caller not
-on the allow-list, and answer `Err = record { err_code = 1; err_case = opt variant { Unauthorized
-}; … }`.
+calls an `admin_*` method or a stranger calls `get_status`. Only the three query methods
+(`get_sessions_non_replicated`, `list_changes_non_replicated`,
+`get_deploy_records_non_replicated`) reach the method from a caller not on the allow-list, and
+answer `Err = record { err_code = 1; err_case = opt variant { Unauthorized }; … }`.
 
 Every error is such a record: `err_case` names the case, and `err_code` is a code that keeps its
 meaning across releases (listed at the top of the `.did`), which a reader older than the canister
@@ -1872,6 +2001,7 @@ correctly when nothing types it against the `.did`.
 | Allow-list | `admin_update_config` | `(record { authorized = opt vec { principal "<NODE_1_PRINCIPAL>"; principal "<NODE_2_PRINCIPAL>" } })` |
 | Capacity caps | `admin_update_config` | `(record { max_sessions = opt (<TOTAL> : nat64); max_sessions_per_namespace = opt (<PER_NAMESPACE> : nat64) })` |
 | Purge batch | `admin_update_config` | `(record { purge_batch = opt (<N> : nat32) })` |
+| Deploy record caps (6.6) | `admin_update_config` | `(record { max_deploy_records = opt (<RECORDS> : nat64); max_deploy_bytes = opt (<BYTES> : nat64) })` |
 | Read the status | `get_status` | `(record {})` |
 | Read the key checks | `get_key_checks` | `(record {})` |
 | Publish a key check (what `shared-key-check` prints) | `admin_set_key_check` | `(record { kid = <KID> : nat8; check = blob "<16 bytes as \hh escapes>" })` |

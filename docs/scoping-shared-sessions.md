@@ -34,7 +34,9 @@ Several imcp2 processes, behind a load balancer that is not sticky, serve one us
 tool calls interchangeably; the hosted deploy tools are the exception, their tickets, bundles and
 running deploys staying in one process, unless a deploy fleet routes them
 (`docs/scoping-shared-deploys.md`; the runbook's 5.2 says how to route them without one). They share
-Internet Identity (II) sessions through **one ICP canister**:
+Internet Identity (II) sessions through **one ICP canister**. The same canister can also hold
+what the nodes share of their deploys, each deploy's record and a lease per session, for the
+nodes told to use it (4.11):
 
 - **The canister stores each granted session sealed.** The record holds the session key S under a
   deployment keyring that only the imcp2 nodes have. The canister never sees inside it. Records
@@ -196,6 +198,7 @@ knows, so a value sealed for one session or instance cannot be replayed into ano
 | `Connect` (`mcp_connect` cookie) | 2 | `connect` | `imcp2_cx1.` | `ns ‖ sid_uuid` | random |
 | `Code` | 3 | `code` | `imcp2_ac1.` | `ns` | random |
 | `AccessToken` | 4 | `access-token` | `imcp2_at1.` | `ns` | **synthetic** |
+| `DeployRecord` | 5 | `deploy-record` | none, raw bytes in the canister | the deploy record's key (4.11) | random |
 
 **Synthetic IV** (`Nonce::Synthetic`): `nonce = HMAC-SHA256(nonce_subkey, header ‖ ctx ‖
 plaintext)[..24]`. The same exchange therefore yields the identical token on any node, and two
@@ -203,7 +206,8 @@ different plaintexts never share a nonce. `ctx` has a fixed length per purpose, 
 concatenation is unambiguous.
 
 The canister reads exactly one byte of the envelope: byte 2, the kid, which
-`admin_purge_sessions{kid}` matches (`SEALED_KID_OFFSET` in the canister's `state.rs`).
+`admin_purge_sessions{kid}` matches (`SEALED_KID_OFFSET` in the canister's `state.rs`). Of a
+deploy record's envelope it reads none: it checks the length alone.
 
 ### 3.4 Text forms
 
@@ -342,6 +346,9 @@ hints have a **query twin** named `*_non_replicated` (D4).
 | `admin_set_key_check` | update | controllers | Publishes a kid's check (`SetKeyCheckArg`); `replace = opt true` is needed to change one. |
 | `admin_retire_kid` | update | controllers | Retires a kid for good (`RetireKidArg`). |
 | `admin_purge_sessions` | update | controllers | Starts a resumable purge by namespace, kid, opener and creation time (`PurgeFilter`). Not idempotent: once a job is done, the same filter starts a new one. |
+| `put_deploy_records` | update | authorized nodes | Stores, replaces or releases at most 4 deploy records, all or none (`DeployPutMode`: `Create`, `Keep`, `Update`, `Release`). A put in conflict is answered `Ok`, unapplied, with the record in its way (4.11). |
+| `get_deploy_records` | update | authorized nodes | Looks up at most 8 deploy records by key, agreed by consensus: each one within its time, or `null`. |
+| `get_deploy_records_non_replicated` | query | authorized nodes | The same lookup from one replica: a hint. |
 
 `get_key_checks` and `get_status` have no query twin: a node acts on both answers (its kid states,
 its gauges), and an operator reads them rarely. The sequence diagrams in 8.5 show which call each
@@ -365,6 +372,11 @@ step of a sign-in, the sync loop and the activity reports makes.
 | `max_sessions_per_namespace` | 1 000 000 | 1 to `max_sessions` |
 | `purge_interval_secs` | 60 | 10 to 3600 |
 | `purge_batch` | 2000 | 100 to 20 000 |
+| `max_deploy_records` | 50 000 (a memory tripwire) | at least 1 |
+| `max_deploy_bytes` | 1 073 741 824 (1 GiB) | at least 131 072 (one record) |
+
+The last two are `opt` fields, added after the others: a reader from before them still decodes
+the configuration, and a canister that was never given them uses the defaults.
 
 **Errors** are records, not variants (`errors.rs`):
 
@@ -372,8 +384,9 @@ step of a sign-in, the sync loop and the activity reports makes.
 type PutSessionError = record { err_code : nat64; err_case : opt PutSessionErrorCase; err_str : text };
 ```
 
-- `err_case` names the case (`PutSessionErrorCase`, `ConsumeCodeErrorCase`, or `CommonErrorCase`
-  for every other method). It sits inside an `opt` so that cases can be added: Candid decodes a
+- `err_case` names the case (`PutSessionErrorCase`, `ConsumeCodeErrorCase`,
+  `PutDeployRecordsErrorCase`, or `CommonErrorCase` for every other method). It sits inside an
+  `opt` so that cases can be added: Candid decodes a
   variant case the reader does not know, inside an `opt`, as `null`.
 - `err_code` is one code space shared by every error type, documented in the `.did` and never
   reused: 1 `Unauthorized`, 2 `InvalidArgument`, 10 `AlreadyExists`, 11 `Deleted`, 12
@@ -696,6 +709,10 @@ budget units, in this order:
    take every unit, run after run, and keep an emergency purge waiting
    (`a_routine_backlog_does_not_starve_an_admin_purge`).
 
+**Deploy records** past their expiry (4.11) are removed between phases 4 and 5, the longest past
+first, one budget unit each. They wait on no history probe: an expiry is IC time, which a
+snapshot load does not falsify.
+
 When the budget runs out with removals still due (`PurgeStep::more`), another run follows at once,
 so a backlog drains in back-to-back messages. Each step that did something logs one line, with its
 instruction count (`purge: <n> processed, more due: <bool>, <i> instructions`).
@@ -839,7 +856,10 @@ is **no `pre_upgrade`** and upgrade cost does not grow with the number of sessio
 | 10 | map | retired kids |
 | 11 | map | caller → index and statistics |
 | 12 | cell | the purge job |
-| 13–31 | | reserved |
+| 13 | map | deploy record key → `DeployRec{owner, rev, created, updated, expires, sealed}` (4.11) |
+| 14 | map | `expires ‖ key` of every deploy record |
+| 15 | cell | `DeployStats`: how many deploy records there are, their bytes, and the counters |
+| 16–31 | | reserved |
 
 Index membership per record kind (the canister's tests check it after every operation of a
 randomized model run):
@@ -849,6 +869,11 @@ randomized model run):
 | live, unconsumed | | yes | | yes | |
 | live, consumed | yes | yes | yes | | |
 | tombstone | yes | | | | yes |
+
+The deploy records keep their counts in a cell of their own, not in `Header`. A module from
+before them, installed over this state by a rollback, rewrites `Header` as it knows it and would
+drop fields appended to it. It leaves memories 13 to 15 alone, so the counts still match the
+records when a newer module is installed again.
 
 **Rules:**
 
@@ -869,19 +894,22 @@ randomized model run):
 `Access` is one table for both the methods' own checks and `inspect_message`:
 
 - **`Authorized`** (`put_session`, `consume_code`, `touch_sessions`, `get_sessions`,
-  `get_sessions_non_replicated`, `list_changes`, `list_changes_non_replicated`): the caller is in
-  `Config.authorized` and is not anonymous. **Use one identity per
-  node.**
+  `get_sessions_non_replicated`, `list_changes`, `list_changes_non_replicated`,
+  `put_deploy_records`, `get_deploy_records`, `get_deploy_records_non_replicated`): the caller
+  is in `Config.authorized` and is not anonymous. **Use one identity per node.** A deploy record
+  is its owner's to replace, by the principal that stored it, so nodes that shared an identity
+  could store over each other's (4.11).
 - **`AuthorizedOrController`** (`get_key_checks`, `get_status`).
-- **`Controller`** (every `admin_*`). Nodes cannot delete anything.
+- **`Controller`** (every `admin_*`). Nodes cannot delete a session. A node can release a deploy
+  record it stored itself, and no other.
 
 The checks are in `State`, not in `#[update(guard = ..)]` guards. Callers get a typed `Unauthorized`
 rather than a reject, and the in-process double enforces the same rules.
 
 `inspect_message` is **a cost filter only** (`ingress_allowed`). It refuses unknown methods, and
-callers the method would refuse anyway, before the canister pays for the message. The two query
-twins are in the table too: a query call never passes through `inspect_message`, but an ingress
-update call to a query method does.
+callers the method would refuse anyway, before the canister pays for the message. The three
+query twins are in the table too: a query call never passes through `inspect_message`, but an
+ingress update call to a query method does.
 
 A refusal there is a trap (error code `IC0503`, `CanisterCalledTrap`) with the message
 `inspect_message: <caller> may not call <method>`, not `IC0406`. ic-agent reports it as a reject,
@@ -891,9 +919,13 @@ every update (`backend.rs`, "Unauthorized callers"; the node's `Health::refused`
 ### 4.10 Limits, memory and cycles
 
 - **Per call:** `get_sessions` 100 keys, a `list_changes` page 1000 entries, `touch_sessions` 2000
-  touches. The wire tests check that each fits the 2 MiB message limit.
+  touches, `put_deploy_records` 4 puts of at most 128 KiB each, `get_deploy_records` 8 keys. The
+  wire tests check that each fits the 2 MiB message limit.
 - **Memory:** a session with its indexes takes about 450 B, so 1 M sessions take about 450 MB. The
-  default caps (2 M total, 1 M per namespace) are tripwires, not operating points.
+  default caps (2 M total, 1 M per namespace) are tripwires, not operating points. Deploy records
+  are capped apart, at 50 000 records and 1 GiB of sealed bytes by default. A deploy stores
+  three (4.11): its record, a few to a few tens of KiB (128 KiB at the most), and two of about a
+  hundred bytes. An empty canister's stable memory is 128 MiB: 16 memories of 8 MiB each.
 - **Cycles,** estimated for 8 nodes, 2000 sign-ins a day, on a 13-node subnet (multiply by about
   2.6 on a 34-node subnet):
 
@@ -907,12 +939,81 @@ every update (`backend.rs`, "Unauthorized callers"; the node's `Health::refused`
 
   The history probe adds one management-canister call per timer run, about 43 000 a month at the
   60 s default. The estimate above predates the probe (13).
+
+  Deploy records are not in the table. Where the nodes share their deploys (4.11), each deploy
+  makes one update to claim it, one per canister it creates, one every 30 s while it runs and one
+  at its end, and each carries the deploy's record. At 2000 cycles per ingress byte that is
+  about 0.6 B cycles for a ten-minute deploy with a 10 KiB record (some 30 updates), and five
+  times that with a 50 KiB one: between 1 T and 5 T a month at 50 such deploys a day. An
+  estimate, like the table. Lookups are queries, and free.
 - **Provisioning:** 20 T to start, a 90-day freezing threshold, an alert below 3 T.
 
 <!-- TODO(reconcile): staging measurement. The cycles estimate is the plan's, made before any node ran against a canister; re-measure on the staging canister, including the canister_info probe, and replace the table. -->
 
 Instruction counts per purge run were measured in PocketIC (4.6). The cycle cost of the rest has
 not been measured anywhere yet.
+
+### 4.11 Deploy records
+
+A second store beside the sessions, for what the nodes share of their deploys
+(`docs/scoping-shared-deploys.md` §7.10). It is generic: the canister keeps sealed blobs under
+keys, and cannot tell a deploy's record from a pointer to one or from a session's lease. It is
+additive under the evolution rules (4.2): three methods, new types, and `opt` fields in `Config`,
+`ConfigPatch`, `Counters` and `Status`. A node uses it only when told to
+(`IMCP2_DEPLOY_SHARED_RECORDS`, 6.10), so a canister that has it changes nothing by itself.
+
+**A record** (`DeployRecord`) is a key of 32 bytes, the principal that stored it (`owner`), a
+revision (`rev`), three times (`created_at`, `updated_at`, `expires_at`) and a sealed blob of 3
+bytes to 128 KiB whose third byte is the kid, as in a session's envelope. Deploy records are not
+in the change feed, leave no tombstone, and are never mirrored: a node reads one when a call
+needs it.
+
+**`put_deploy_records`** takes 1 to 4 puts with distinct keys and applies all of them or none.
+Each put has a key, a `rev`, a `ttl_secs` (1 to 93 600, 26 h; the canister sets `expires_at` from
+its own clock) and a mode:
+
+| Mode | Where no record stands | Where one stands |
+|---|---|---|
+| `Create` | stored | a conflict, unless it is the caller's own with this `rev` and these bytes (a retry) |
+| `Keep` | stored | left as it is. Never a conflict |
+| `Update` | stored (which also covers a record a snapshot load dropped) | replaced, if it is the caller's own and `rev` is greater; the same `rev` and bytes are a retry; anything else is a conflict |
+| `Release` | nothing | removed, if it is the caller's own; a conflict otherwise |
+
+- **A record past `expires_at` counts as absent,** for every mode and every read, purged or not.
+  That is what makes a lease: a short `ttl_secs`, renewed by `Update`, and anyone's to `Create`
+  once it has lapsed.
+- **A conflict is an answer, not an error.** The call returns `Ok` with `applied = false`, and
+  for each put whether it was the one in conflict and the record that stands under its key. A
+  node acts on that: it learns in one call that another node began the deploy, and what that
+  node stored. `now_ns` comes with every answer, so a node can tell how long ago a record was
+  last written by the canister's own clock.
+- **Consensus orders the calls.** Of two nodes that `Create` under one key, one stores, and the
+  other is answered with what the first stored. That is the whole of the claim.
+- **The caps refuse, and evict nothing.** A call that would add records or bytes past
+  `max_deploy_records` or `max_deploy_bytes` is refused (`CapacityExceeded`, code 13), after the
+  records past their expiry have been removed within one purge batch. A call that only releases
+  or shrinks goes through, also on a store that a lowered cap left over it. Nothing is evicted
+  to make room: a deploy's record given up before its time would let the same call deploy again.
+- **Errors** (`PutDeployRecordsErrorCase`): `Unauthorized`, `InvalidArgument` (the number of
+  puts, a key's length, the same key twice, the blob's length, `ttl_secs`), `CapacityExceeded`.
+
+**`get_deploy_records`** and its query twin take at most 8 keys and return, for each, the record
+within its time or `null`, with the epoch and `now_ns`. Nodes look up by the query, as a hint:
+what they act on is the answer to a put.
+
+**What is not there:**
+
+- **No admin purge.** A controller cannot remove deploy records. They lapse by themselves, within
+  26 h at the most. Records stored by an identity taken off the allow-list stay until then (13).
+- **No count per caller or namespace.** `get_status` reports the records and their bytes
+  (`deploy_records`, `deploy_bytes`) and three counters: `deploy_stored`, `deploy_removed` (at
+  expiry or by release) and `deploy_refused` (calls refused at a cap). All five are `opt`, and
+  `null` from a canister that predates them, which is how a node tells.
+
+**A snapshot load** brings back the deploy records of the snapshot. Leases among them have
+lapsed unless the snapshot is under two minutes old. The nodes store their own results again
+when they see the new epoch (6.3), and a deploy that runs stores its record and its lease again
+with its next renewal: an `Update` stores where nothing stands.
 
 ## 5. imcp2-core: `Identities` as a cache
 
@@ -1417,7 +1518,7 @@ can matter:
 
 ### 6.9 Readiness, health and metrics
 
-- **`up`** (`Inner::up`) means an update-path call (any call but the two query twins) was answered
+- **`up`** (`Inner::up`) means an update-path call (any call but the query twins) was answered
   within 360 s (`UP_UPDATE_WINDOW`, or `replicated_interval` + 60 s if that is longer), a query
   within 30 s (`UP_QUERY_WINDOW`, or two `poll_interval`s if that is longer), and a sealing kid
   exists. A frozen canister rejects queries too (`CanisterOutOfCycles`), so the query window drops
@@ -1499,6 +1600,7 @@ value counts as unset everywhere.
 | `IMCP2_SHARED_MIRROR_CAP` | `mirror_cap`, 1000 to 5 000 000. | 500 000 |
 | `IMCP2_SHARED_ADOPTED_CAP` | `adopted_cap`, per server, 100 to 500 000. | 50 000 |
 | `IMCP2_SHARED_POLL_MS` | `poll_interval` in ms, 100 to 30 000. | 1000 |
+| `IMCP2_DEPLOY_SHARED_RECORDS` | Share each deploy's record, and a lease per session, through the canister (4.11; `docs/scoping-shared-deploys.md` §7.10), and keep uploads across a restart. Strictly `1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`. With a deploy fleet (`IMCP2_DEPLOY_PEERS` and the rest, that document's §4.1) or without. | off |
 
 - **Startup.** Every setting is checked, and the keyring and the PEM are read, before the listener
   binds. A bad one exits with status 1 and `Error: <message>`, naming the variable and never
@@ -1947,8 +2049,17 @@ sequenceDiagram
   - `opened_by` (a callers-table index), per-caller statistics, the authorized principals;
   - key checks (PRF outputs) and retired kids;
   - tombstone reasons;
-  - byte 2 of each envelope, the kid.
+  - byte 2 of each envelope, the kid;
+  - of each deploy record (4.11): its key, a digest that names neither session nor user; the
+    node principal that stored it; a revision; when it was created, last written and when it
+    lapses; its size. So the canister can tell that some node began a deploy, when, for how
+    long it ran and roughly how much it logged, and not for whom or of what.
 - **Sealed:** S, the sid, the grant expiry in nanoseconds, the access level, the creation time.
+  In a deploy record: the canister ids a deploy was given and created, the end of its log, its
+  result, the name of the node that ran it and the path of its working directory there, the
+  upload's key, and digests of the session and of the principal it signed as. A result can
+  name that principal itself: the message of a deploy that ran out of cycles carries a link
+  to fund it. A session's lease holds the key of the deploy that holds it.
 - **Never stored:** user principals, anchors, client ids, redirect URIs, PKCE values, II
   delegations, or anything from the connect cookie.
 
@@ -1957,7 +2068,7 @@ sequenceDiagram
 | Attacker holds | Gains |
 |---|---|
 | Nothing (an internet client) | Without an MCP consent of its own at II, at most a free query: no paid call to the canister, and no write. Register and authorize make no call. Redeem reads the canister only after a locally verified II chain, rooted at a canister signature of the server's II canister (a chain rooted at any other key is refused before any call: X is public, so a hop to it proves nothing). That root shows only that some II anchor signed the chain, not consent to this connect: anyone with an ordinary II login for any dapp can root a chain there, and it costs at most one free `get_sessions_non_replicated` query and one `mcp_register_v2` update before II, the consent judge, refuses it (7, redeem step 4). `put_session` follows only II's yes. Token calls it only with a code that opens under the keyring and a matching PKCE verifier. `/mcp` calls it only for a token that opens under the keyring. |
-| A node identity (stolen PEM) | Cannot consume other users' codes (it lacks `code_proof`) or read S (it lacks the keyring). It can: flood `put_session` up to the caps, and at a cap under a lowered idle timeout make each put evict an idle session (those users sign in again, and purging its own records does not bring them back); read every record with its metadata (`get_sessions`, `list_changes`), sealed, so useless without the key but kept, and readable if that key ever leaks; report activity for any consumed record (`touch_sessions` does not check who opened it), which keeps sessions from the idle purge and from eviction until their grants expire; and spend the canister's cycles on updates. **Response:** remove it from `authorized`, then `admin_purge_sessions{opened_by}`, check the cycle balance; treat the records as copied (the leaked-key row) if the key may leak later. |
+| A node identity (stolen PEM) | Cannot consume other users' codes (it lacks `code_proof`) or read S (it lacks the keyring). It can: flood `put_session` up to the caps, and at a cap under a lowered idle timeout make each put evict an idle session (those users sign in again, and purging its own records does not bring them back); read every record with its metadata (`get_sessions`, `list_changes`), sealed, so useless without the key but kept, and readable if that key ever leaks; report activity for any consumed record (`touch_sessions` does not check who opened it), which keeps sessions from the idle purge and from eviction until their grants expire; spend the canister's cycles on updates; and store deploy records up to their caps, after which no node begins a deploy until they lapse (4.11: within 26 h, there being no purge of them) or the caps are raised. It cannot replace or release another node's deploy record, nor aim at one session: a deploy's keys are digests of values it does not hold. **Response:** remove it from `authorized`, then `admin_purge_sessions{opened_by}`, check the cycle balance, and raise the deploy caps if `deploy_refused` counts; treat the records as copied (the leaked-key row) if the key may leak later. |
 | A lying query replica | Cannot remove anything (D4). It can delay removals by at most one replicated interval (5 min). It cannot inject a session: a positive answer must open under AEAD, be consumed, and match the token's `at_bind`. **Except after a snapshot load:** a resync forgets the node's final tombstones (6.3), and the restored feed holds nothing for a record created and removed between the snapshot and the load, so a replica that kept such a record can replay it under the new epoch, and no replicated read removes it. A token for it then works until its grant expires or II reports the grant gone; a record under a kid retired since is refused once the retirements are replayed (8.4, step 2). |
 | The key only | Nothing usable. A token needs `at_bind` and a code needs `code_proof`, both from S, and the canister checks the proof. It can still make a node pay: each forged code that passes its own PKCE costs one `consume_code` update (cached per code id, not rate-limited), and each forged token one replicated `get_sessions` (at most one per key per 30 s, and at most 10 000 keys per 30 s per node). |
 | The key + canister state (node operators of a standard subnet, controllers through a snapshot download, a leaked controller key) | Every S. This is the same trust model as the custom-domains certificates. The controller PEM lives in a protected GitHub environment with required reviewers. |
@@ -2021,7 +2132,11 @@ replica, `a_stopped_canister_leaves_a_node_unavailable_not_broken` checks the fi
   - compatibility (`payloads_without_later_opt_fields_still_decode`,
     `unknown_record_fields_are_ignored`, `an_unknown_error_case_decodes_as_none`,
     `unknown_variant_cases_are_rejected`);
-  - size limits (`a_full_change_page_fits_in_a_reply` and siblings).
+  - size limits (`a_full_change_page_fits_in_a_reply` and siblings,
+    `a_full_batch_of_deploy_puts_fits_in_a_message_and_its_reply`,
+    `a_full_deploy_lookup_fits_in_a_reply`);
+  - a status from before the deploy records decodes on a newer reader, and the reverse
+    (`a_status_from_before_the_deploy_records_still_decodes_and_the_reverse`).
 - **Canister** (`state/tests.rs`, native, `State` over `VectorMemory`):
   - access for every method and caller class, and that refused callers change nothing;
   - put (idempotency, conflicts, tombstones, validation) and capacity (nothing evicted at the
@@ -2041,7 +2156,12 @@ replica, `a_stopped_canister_leaves_a_node_unavailable_not_broken` checks the fi
   - key-check administration and admin purges;
   - a seeded model check: mirrors fed only by replicated pages converge across compactions and
     restores, with the index invariants checked after every operation
-    (`mirrors_fed_only_by_pages_converge`).
+    (`mirrors_fed_only_by_pages_converge`);
+  - deploy records (`mod deploy_records`, 4.11): each mode where a record stands and where none
+    does, the owner rule, all or none, expiry as absence before the purge, the purge within its
+    budget, validation, the caps with nothing evicted, an upgrade and a snapshot load, and a
+    seeded run against a model (`deploy_records_follow_the_put_rules_through_a_seeded_run`);
+    `storage.rs` checks that a configuration stored before the deploy caps reads without them.
 
   `history.rs` tests decoding of the history, including a future change kind. `lib.rs` checks the
   exported interface against the `.did`.
@@ -2315,6 +2435,19 @@ principal icp reports.
     its consent screen without connector branding. Nothing wrong is ever shown. Branding there
     needs the connector, as the server validated it, to reach II from something the server sealed,
     such as a sealed `state`: a change to the connect format (3.5).
+20. **Deploy records cannot be purged by hand** (4.11). They lapse within 26 h. Until then the
+    records of an identity taken off the allow-list count against the caps, and those sealed
+    under a leaked kid stay readable to whoever holds that key and a node identity: canister
+    ids and log tails of the last day, no credential. An `admin_purge_deploy_records` by owner
+    or kid would close both, as a new method.
+21. **Deploy records are not in the cycles estimate, nor measured** (4.10). Each running deploy
+    sends its whole record every 30 s. Renewing the lease alone, and the record only when it
+    changed, would cost less, but a record's last write is what tells a deploy that runs from
+    one whose node has gone (`docs/scoping-shared-deploys.md` §7.10).
+22. **Legal and product sign-off for the deploy records.** With `IMCP2_DEPLOY_SHARED_RECORDS`
+    on, sealed canister ids and log tails are stored in the canister for a day, and an uploaded
+    bundle stays on a node's disk across a restart, until its five minutes run out. The drafts
+    carry the proposed wording, marked as the passages of item 13 are.
 
 ## 14. ic-gateway follow-up
 
@@ -2340,16 +2473,20 @@ Not part of this work; recorded so the wiring stays additive.
   - `rules.rs`: `touch_granularity`, `idle_deadline`, `idle_purge_enabled`, `idle_purge_cutoff`,
     `should_report_session_activity`, `touches_effective`, `eviction_idle`,
     `should_report_session_activity_promptly`, `evictable`, `namespace_of`;
-  - `config.rs`: `Config`, `ConfigPatch`, `InstallArg`, `Config::apply`;
-  - `types.rs`; `errors.rs` (`error_code`, the error records and their cases);
+  - `config.rs`: `Config`, `ConfigPatch`, `InstallArg`, `Config::apply`, and the deploy caps
+    (`deploy_records_cap`, `deploy_bytes_cap`);
+  - `types.rs` (with `DeployRecord`, `DeployPut`, `DeployPutMode` and the two calls' arguments
+    and answers); `errors.rs` (`error_code`, the error records and their cases);
   - `src/tests/{contract,wire}.rs`.
 - **`crates/imcp2-session-canister`:**
   - `lib.rs`: entry points, `arm_purge_timer`, `run_soon`, `purge_run`, `probe_history`,
     `inspect_message`;
   - `state.rs`: `State`, `Env`, `Access`, `ingress_allowed`, `State::observe_history`,
-    `State::check_restore`, `State::purge_step`, `State::make_room`;
+    `State::check_restore`, `State::purge_step`, `State::make_room`,
+    `State::put_deploy_records`, `State::get_deploy_records`;
   - `history.rs`: `History`, `HISTORY_WINDOW`;
-  - `storage.rs`: memory ids, `Header`, `Rec`, `Live`, `Tomb`, `SCHEMA`;
+  - `storage.rs`: memory ids, `Header`, `Rec`, `Live`, `Tomb`, `DeployRec`, `DeployStats`,
+    `SCHEMA`;
   - `state/tests.rs`.
 - **`scripts/`:** `build-session-canister.sh` (the build), `session-canister.Dockerfile` (the
   pinned image), `build-session-canister-docker.sh` (the build in that image, `--twice` for the
@@ -2379,6 +2516,8 @@ Not part of this work; recorded so the wiring stays additive.
   - `sync.rs`: `run`, `Inner::{round, poll_once, replicated_fetch, resync, housekeeping, up,
     ready}`, `Health`, `UP_UPDATE_WINDOW`, `UP_QUERY_WINDOW`;
   - `resolve.rs`: `Resolution`, `ResolvedSession`, `QUERY_RETRY_PAUSES`;
+  - `deploy_records.rs`: `DeployShare`, the canister as the store the deploys are shared
+    through (`SharedSessions::deploy_share`), `record_key`;
   - `memory_canister.rs`: `MemoryCanister`, the test-only in-process canister;
   - test builds only: `test_vectors.rs`, `test_support.rs` (`TestCluster`, `exchange_token`),
     `failure_matrix.rs`, `multi_instance_tests.rs`.

@@ -740,7 +740,9 @@ What the hosted composition adds to the local one:
   alone, and removed when the deploy returns unless it is kept as a record
   (above). What an interruption or a
   killed process leaves there is bounded too: a start removes the uploads of
-  the run before and cuts each cut-off deploy's directory down to its ids
+  the run before (unless the server keeps them, `DeployConfig::keep_uploads`:
+  see [Deploys across several processes](#deploys-across-several-processes))
+  and cuts each cut-off deploy's directory down to its ids
   (having first locked the directory, `deploys/.lock`: a second server
   started over a state directory in use is refused, since it would clear the
   first one's uploads and deploys as leftovers),
@@ -808,6 +810,8 @@ What the hosted composition adds to the local one:
   | `imcp2_deploy_upload_bytes`, `imcp2_deploy_bundle_extracted_bytes` | The size of each accepted archive, and what it extracted to: where the two limits should sit is read off these. |
   | `imcp2_deploy_upload_store_bytes`, `imcp2_deploy_upload_store_capacity_bytes` | What the deploy tools keep under the state directory, in extracted bytes, against the budget. |
   | `imcp2_deploy_uploads_held`, `imcp2_deploy_uploads_arriving` | Uploads waiting for their deploy, and arriving. |
+  | `imcp2_deploy_claims_total{outcome}` | Where deploys are shared through the session canister ([below](#deploys-across-several-processes)), each deploy's claim there: `claimed`, `begun` (another process had begun it, so nothing ran here), `session_busy`, `unavailable` (no deploy began for want of the canister). |
+  | `imcp2_deploy_lease_lost_total` | In the same mode, deploys this process stopped because it could not keep its session's lease. |
 
   Every label value is one of those listed; nothing a client sends becomes
   one. An embedder gets them by building `Metrics` over its servers as it
@@ -1699,6 +1703,7 @@ The bundled binary turns it on, with sharing on, with these variables (`imcp2 --
 | `IMCP2_DEPLOY_SELF` | This process's name in that list. | with the peers |
 | `IMCP2_DEPLOY_PEER_LISTEN` | The address the peer listener binds, such as `0.0.0.0:8443`. | with the peers |
 | `IMCP2_DEPLOY_UPLOAD_COPIES` | How many processes hold each upload, the home included; 1 keeps no copies. | 3 |
+| `IMCP2_DEPLOY_SHARED_RECORDS` | Share each deploy's record, and a lease per session, through the session canister, and keep uploads across a restart (below). With a fleet or without; on every process or on none. | off |
 
 The first three are set together. `imcp2 shared-config-check` checks them with the rest and
 prints the fleet and this process's peer-key fingerprint under each kid, the one the
@@ -1708,6 +1713,44 @@ one process holds alone. `/metrics` gains `imcp2_deploy_forwarded_total`,
 `imcp2_deploy_peer_failures_total`, `imcp2_deploy_peers_up`, `imcp2_deploy_upload_copies`,
 `imcp2_deploy_replica_total` and `imcp2_deploy_failover_total`. The design, with its
 failure cases, is [`docs/scoping-shared-deploys.md`](docs/scoping-shared-deploys.md).
+
+**Deploy records in the session canister.** A fleet tells only the holders of an upload's
+copies what became of its deploys, and settles by messages and a fence whether a second
+process may begin one. With `IMCP2_DEPLOY_SHARED_RECORDS` on, the processes also share their
+deploys through the session canister, with a fleet or without one:
+
+- **Any process answers for any deploy.** Each deploy's record (its mapping, the end of its
+  log, its result) is stored there at each canister created and at its end, sealed under
+  the keyring as a session is, and kept for a day. The same call made again is answered
+  from it by whichever process the call reaches, also while the one that ran the deploy
+  is down.
+- **A deploy begins once, and a session has one at a time.** Before a deploy creates
+  anything, its process claims it in the canister together with the session's lease, in
+  one update that consensus orders. A second process asked for the same deploy is given
+  the first one's record, and another deploy of the session is refused while the lease
+  stands. The lease stands 120 s and is renewed every 30 s; a process that cannot renew it
+  for 75 s stops its own deploy before it lapses.
+- **A process that goes down mid-deploy is answered for.** Once its record has not been
+  written for two minutes, the others answer `interrupted`, with the canisters it had
+  reported, and say that it may have created more. Back up, it publishes what the deploy
+  came to.
+- **Uploads outlive a restart.** A process keeps its bundles on disk, each with a small
+  record beside it, and holds them again at its next start for what is left of their five
+  minutes. After a restart or an update, `icp_deploy` with the same `bundle_upload` and the
+  `canister_ids` the interrupted deploy returned runs with no new upload, on one process
+  as in a fleet.
+
+The price: every deploy waits on one canister update before it begins (about 2 s), and
+none begins while the canister cannot be reached. Bundles never go to the canister. Turn
+it on once the canister has the deploy-record methods and every process runs a release
+that knows the setting (runbook, 6.6). `/metrics` gains `imcp2_deploy_claims_total` and
+`imcp2_deploy_lease_lost_total`, and the canister's `imcp2_shared_canister_deploy_records`
+and `imcp2_shared_canister_deploy_bytes`. The design is §7.10 of the same document.
+
+**In a library,** set `keep_uploads` in `McpConfig::deploy`, and once the server is built,
+before it serves, call `server.deploys().share_through(&shared, node)` with this
+process's name among the others: its name in the fleet, or
+`shared.status().node_principal` without one.
 
 ## Domain identities (on demand)
 
