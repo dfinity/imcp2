@@ -346,7 +346,7 @@ hints have a **query twin** named `*_non_replicated` (D4).
 | `admin_set_key_check` | update | controllers | Publishes a kid's check (`SetKeyCheckArg`); `replace = opt true` is needed to change one. |
 | `admin_retire_kid` | update | controllers | Retires a kid for good (`RetireKidArg`). |
 | `admin_purge_sessions` | update | controllers | Starts a resumable purge by namespace, kid, opener and creation time (`PurgeFilter`). Not idempotent: once a job is done, the same filter starts a new one. |
-| `put_deploy_records` | update | authorized nodes | Stores, replaces or releases at most 4 deploy records, all or none (`DeployPutMode`: `Create`, `Keep`, `Update`, `Release`). A put in conflict is answered `Ok`, unapplied, with the record in its way (4.11). |
+| `put_deploy_records` | update | authorized nodes | Stores, replaces or releases at most 4 deploy records, all or none (`DeployPutMode`: `Create`, `Keep`, `Update`, `Release`). A put in conflict is answered `Ok`, unapplied, with the record in its way; a release removes only the state its `rev` names, and is never in conflict (4.11). |
 | `get_deploy_records` | update | authorized nodes | Looks up at most 8 deploy records by key, agreed by consensus: each one within its time, or `null`. |
 | `get_deploy_records_non_replicated` | query | authorized nodes | The same lookup from one replica: a hint. |
 
@@ -976,12 +976,20 @@ its own clock) and a mode:
 |---|---|---|
 | `Create` | stored | a conflict, unless it is the caller's own with this `rev` and these bytes (a retry) |
 | `Keep` | stored | left as it is. Never a conflict |
-| `Update` | stored (which also covers a record a snapshot load dropped) | replaced, if it is the caller's own and `rev` is greater; the same `rev` and bytes are a retry; anything else is a conflict |
-| `Release` | nothing | removed, if it is the caller's own; a conflict otherwise |
+| `Update` | stored (which also covers a record a snapshot load dropped) | replaced, if it is the caller's own and `rev` is not lower. The same `rev` stores it again and moves its expiry. Another backend's record, or a lower `rev`, is a conflict |
+| `Release` | nothing | removed, if it is the caller's own at exactly this `rev`. Anything else is left as it is. Never a conflict |
 
 - **A record past `expires_at` counts as absent,** for every mode and every read, purged or not.
   That is what makes a lease: a short `ttl_secs`, renewed by `Update`, and anyone's to `Create`
   once it has lapsed.
+- **A `rev` names a state, and a release names the state it gives up.** A lease is renewed under
+  the `rev` it was claimed with, so that number stands for the claim. A release that lands late,
+  after its owner has stored the record anew for a later claim, finds another `rev` and removes
+  nothing. Neither does a release of another backend's record, and neither is a conflict: what
+  a release asks for, that its caller hold the record no more, is so either way, and the puts
+  that come with it are not held back. The answer shows what stood under the key.
+- **An `Update` at the `rev` that was read is a compare-and-set.** It stores only if nothing
+  newer was stored meanwhile, since every later state of the record carries a greater `rev`.
 - **A conflict is an answer, not an error.** The call returns `Ok` with `applied = false`, and
   for each put whether it was the one in conflict and the record that stands under its key. A
   node acts on that: it learns in one call that another node began the deploy, and what that
@@ -2158,9 +2166,10 @@ replica, `a_stopped_canister_leaves_a_node_unavailable_not_broken` checks the fi
     restores, with the index invariants checked after every operation
     (`mirrors_fed_only_by_pages_converge`);
   - deploy records (`mod deploy_records`, 4.11): each mode where a record stands and where none
-    does, the owner rule, all or none, expiry as absence before the purge, the purge within its
-    budget, validation, the caps with nothing evicted, an upgrade and a snapshot load, and a
-    seeded run against a model (`deploy_records_follow_the_put_rules_through_a_seeded_run`);
+    does, the owner rule, an update at the same `rev`, a release at the `rev` it names and at
+    any other, all or none, expiry as absence before the purge, the purge within its budget,
+    validation, the caps with nothing evicted, an upgrade and a snapshot load, and a seeded
+    run against a model (`deploy_records_follow_the_put_rules_through_a_seeded_run`);
     `storage.rs` checks that a configuration stored before the deploy caps reads without them.
 
   `history.rs` tests decoding of the history, including a future change kind. `lib.rs` checks the

@@ -1745,9 +1745,10 @@ Steps:
      (8.3). After a fence, lift the load balancer's block on the shared paths only once every
      serving node shows the new epoch and `shared.synced = true`;
    - with deploy records on (6.6), the log says `published the deploy results kept here` (info),
-     with how many (`results`) and how many could not be stored (`failed`, to be 0), a few
-     seconds after the node saw the new epoch. A node that held no result of its own logs
-     nothing.
+     with how many (`results`) and how many got no answer (`failed`), a few seconds after the
+     node saw the new epoch. Those are tried again, after 1 s and then with growing pauses up
+     to a minute, and the line comes again each time until `failed` is 0. A node that held no
+     result of its own logs nothing.
 8. **Replay the rest** of step 2's entries (the rest of the configuration, other purges), oldest
    first, with the same method and argument (an `admin_update_config` entry without its `authorized`
    field, which step 3 or 5 restored; one that set nothing else is done), and `tag` = the release
@@ -1911,7 +1912,9 @@ What a node logs about shared sessions (unit `imcp2`; never a key, a cookie, a c
 | warn | `a deploy's lease could not be renewed` | A renewal failed; it is tried again every 5 s. |
 | error | `a deploy's lease could not be renewed in time: the deploy is interrupted`, or `a deploy's lease is no longer this node's: the deploy is interrupted` | The node stopped its own deploy (`imcp2_deploy_lease_lost_total`). |
 | warn | `a running deploy's shared record is behind`, `a deploy's result is not shared yet` | A publish failed; the next one, or a retry, carries it. |
-| info | `published the deploy results kept here` | At a start and after a snapshot load: this node's own results, stored again (8.10, step 7). |
+| info | `published the deploy results kept here` | At a start and after a snapshot load: this node's own results, stored again (8.10, step 7). With `failed` above 0, those are tried again and the line repeats. |
+| warn | `a deploy result kept here was not taken again`, `a deploy's result was not taken by the other nodes` | The canister answered and stored nothing: a newer state of that record stands there. Not tried again. |
+| warn | `a refused deploy is still on record` | The withdrawal of a deploy refused after its claim got no answer; tried again for ten minutes. |
 | info | `read the uploads an earlier run left` | Startup: the uploads held again (`held`) and removed (`left`). |
 
 The `session opened` and `session closed` lines are `info` only on the nodes that ran the
