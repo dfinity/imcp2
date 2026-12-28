@@ -699,10 +699,14 @@ impl TakenUpload {
     /// two would otherwise hold again a bundle its own records call used
     /// up. The bundle itself goes when this is dropped, as ever; found
     /// without a record by the next start, it is removed there.
-    pub fn used_up(&self) {
-        if self.store.keep {
-            remove_kept(&self.dir);
-        }
+    ///
+    /// `false` where the record could not be removed (a disk that takes no
+    /// write): the deploy has succeeded all the same, and a start may hold
+    /// the bundle again. What keeps it from being deployed then is the
+    /// deploy's own result, which says the upload is used up
+    /// ([`super::Jobs::used_up`]).
+    pub fn used_up(&self) -> bool {
+        !self.store.keep || remove_kept(&self.dir)
     }
 
     /// Whether this is the last deploy the upload is taken for: it is used
@@ -2079,11 +2083,26 @@ fn kept_path(dir: &Path) -> PathBuf {
     dir.with_extension("json")
 }
 
-/// Remove the record of the bundle in `dir`, if it has one.
-fn remove_kept(dir: &Path) {
+/// Remove the record of the bundle in `dir`, if it has one. Whether there
+/// is none now: `false` is a record that stands though the bundle is done
+/// with, which the next start would hold the bundle again by.
+fn remove_kept(dir: &Path) -> bool {
     // A path with no name is no bundle's: nothing is beside it.
-    if dir.file_name().is_some() {
-        let _ = std::fs::remove_file(kept_path(dir));
+    if dir.file_name().is_none() {
+        return true;
+    }
+    match std::fs::remove_file(kept_path(dir)) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => {
+            tracing::error!(
+                record = %kept_path(dir).display(),
+                %e,
+                "the record of an upload that is done with could not be removed: a start that \
+                 finds it holds the bundle again"
+            );
+            false
+        }
     }
 }
 
@@ -3861,6 +3880,38 @@ pub(crate) mod tests {
         assert_eq!(on_record()["deploys"], 1, "the deploy not begun was none of its five");
         assert_eq!(on_record()["taken"], true);
         drop(taken);
+    }
+
+    // A deploy that used its upload up says so on the store's record, and
+    // is told when that could not be done: the record stands, a start would
+    // hold the bundle again by it, and it is the deploy's result that then
+    // keeps the upload from another deploy.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_used_up_upload_whose_record_cannot_be_removed_is_said_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("uploads");
+        let uploads = keeping(dir.path());
+        let id = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
+        let taken = uploads.take(&id, "s").await.unwrap();
+        let mode = |mode: u32| {
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o500);
+        // Whoever may write anywhere is not kept out by that, and has
+        // nothing to see here.
+        if std::fs::write(root.join("probe"), b"").is_ok() {
+            mode(0o700);
+            return;
+        }
+        let gone = taken.used_up();
+        mode(0o700);
+        assert!(!gone, "the record could not be removed");
+        assert!(record_of(dir.path(), &id).exists());
+        // Once it can be, it is.
+        assert!(taken.used_up());
+        assert!(!record_of(dir.path(), &id).exists());
     }
 
     // A store that does not keep its bundles removes them at its start, with

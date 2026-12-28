@@ -251,6 +251,12 @@ struct JobState {
     /// deploy an earlier process left running and this one ends
     /// ([`Jobs::recovered`]).
     rev_pinned: bool,
+    /// Its end is what a start made of a deploy an earlier process left
+    /// running on this disk ([`Jobs::kept_in`]), and has not been set
+    /// against what the nodes share yet: the result that process published
+    /// may be there, where its write of it here failed. Not published
+    /// before it has been ([`Jobs::republish`]).
+    presumed: bool,
     /// Until when something this job sent to be stored may yet be stored,
     /// unknown to this node: its claim, or a publish of it, that got no
     /// answer or was given up on, for as long as the call that carried it
@@ -391,6 +397,7 @@ impl Job {
             boot: state.boot.clone(),
             rev: state.rev,
             pinned: state.rev_pinned,
+            presumed: state.presumed,
             partial: false,
         }
     }
@@ -428,6 +435,7 @@ impl Job {
                 rev: record.rev,
                 first_rev: 0,
                 rev_pinned: record.pinned,
+                presumed: record.presumed,
                 may_land_until: None,
                 lease: None,
             }),
@@ -478,6 +486,12 @@ struct Record {
     /// and never over a newer state of the record.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pinned: bool,
+    /// Its end is a start's reading of a deploy an earlier process left
+    /// running here, not yet set against what the nodes share
+    /// ([`JobState::presumed`]). Written with it, so that a process that
+    /// starts before that was done does it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    presumed: bool,
     /// Cut down to fit what is shared: it says that the deploy began, where,
     /// and how it ended, and holds neither its mapping nor its log. Nothing
     /// is answered from it but that ([`SHARED_RECORD_BYTES`]).
@@ -628,6 +642,10 @@ impl Jobs {
             };
             if record.ended_at.is_none() {
                 cut_off(&mut record);
+                // This disk's last word of it, which may not be its last:
+                // the nodes' shared record is asked before this end goes
+                // there.
+                record.presumed = true;
                 if let Err(e) = write_record(dir, &record) {
                     tracing::warn!(%e, "the record of a deploy cut off could not be rewritten");
                 }
@@ -792,6 +810,16 @@ impl Jobs {
         aliases.insert(alias.clone(), job.key.clone());
         job.state().alias = Some(alias);
         None
+    }
+
+    /// Whether a deploy of `bundle` is known to have succeeded: an upload
+    /// is used up by that, wherever it ran and whatever a store still holds
+    /// under its name.
+    pub fn used_up(&self, bundle: &str) -> bool {
+        self.jobs().values().any(|job| {
+            job.bundle == bundle
+                && matches!(job.state().end, Some(JobEnd::Ran { is_error: false, .. }))
+        })
     }
 
     /// Whether another job than `job` asks for the same deploy: one that may
@@ -1110,6 +1138,9 @@ fn handed_log(log: Vec<String>) -> Vec<String> {
 /// `record` as it is handed to another node: the end of its log, in the
 /// record and in the result it carries.
 fn handed(mut record: Record) -> Record {
+    // What a start made of it is this node's to set against the shared
+    // record: to another node it is a result like any other.
+    record.presumed = false;
     record.log = handed_log(std::mem::take(&mut record.log));
     if let Some(JobEnd::Ran { output, .. }) = &mut record.end {
         let log = output.get("log").cloned().and_then(|log| serde_json::from_value(log).ok());

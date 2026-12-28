@@ -1835,6 +1835,17 @@ impl IcDeployTools {
                 // Handed back to its other holders by this server's own stop,
                 // or (below) by its losing contact with them: no call's stop
                 // is the deploy's.
+                // An upload a deploy has used up is gone, whatever the store
+                // holds under its name: the record beside a bundle can
+                // outlast the deploy that used it up (a disk that took no
+                // write as it succeeded), and the next start then holds the
+                // bundle again. What that deploy came to says so, known
+                // here or taken in from the other nodes, and the bundle
+                // goes now: the call is told what a call for any upload
+                // used up is.
+                if self.jobs.used_up(&bundle) {
+                    uploads.discard(&bundle);
+                }
                 let taken = match uploads.take_for(&bundle, &sid, hand_back.clone()).await {
                     Ok(taken) => taken,
                     Err(TakeError::NoSuchUpload) => {
@@ -2221,7 +2232,9 @@ impl IcDeployTools {
                 // went between the two would otherwise find the bundle
                 // again, with a result that says it is used up.
                 if let (false, Some(upload)) = (unfinished, &upload) {
-                    upload.used_up();
+                    // Should its record stand all the same, the result says
+                    // the upload is used up, and no deploy takes it again.
+                    let _ = upload.used_up();
                 }
                 // No renewal from here on: the end gives the lease up.
                 drop(lease);
@@ -4111,6 +4124,62 @@ mod tests {
         let (output, _) = ended(&view);
         assert_eq!(output["status"], "failed", "{output}");
         assert!(output["next"].as_str().unwrap().contains("needs no new upload"), "{output}");
+    }
+
+    // An upload a deploy has used up is not deployed again, though the
+    // store holds it. The record beside a bundle can outlast the deploy that
+    // used it up (a disk that took no write as it succeeded), and the next
+    // start then holds the bundle again. What that deploy came to says the
+    // upload is used up: the bundle goes, and the call is told so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_upload_a_deploy_used_up_is_not_deployed_again_though_it_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tools, tally) = deploying(dir.path());
+        let uploads = Uploads::new(dir.path().join("uploads"), BundleLimits::new(1 << 20, 1 << 20));
+        let tools = tools.with_uploads(uploads.clone(), "https://mcp.example/deploy/upload".into());
+        let bundle = app_bundle();
+        let ticket = uploads.mint("s").await.ticket;
+        let id = uploads
+            .receive(&ticket, Some(bundle.len() as u64), std::io::Cursor::new(bundle))
+            .await
+            .unwrap()
+            .upload_id;
+        let call = |attempt: u8| {
+            serde_json::json!({
+                "bundle_upload": id, "environment": "ic", "no_create": true, "attempt": attempt,
+            })
+        };
+        // A deploy of it that did not succeed leaves it to be deployed again.
+        let failed = deployed(&tools, "s", call(1)).await;
+        assert_eq!(ended(&failed).0["status"], "failed");
+        assert!(!tools.jobs.used_up(upload_key(&id)));
+        assert_eq!(uploads.held().uploads, 1);
+
+        // One that succeeded, as this server knows of it: its own result, or
+        // one taken in from the node that ran it.
+        let now =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let succeeded = serde_json::json!({
+            "key": "a".repeat(64), "asked": "asked before", "bundle": upload_key(&id),
+            "environment": "ic", "attempt": 2, "began_at": now - 3, "ended_at": now,
+            "given": {}, "ids": { "backend": "aaaaa-aa" }, "log": [],
+            "end": { "Ran": { "output": { "status": "deployed" }, "is_error": false } },
+        });
+        assert_eq!(tools.jobs.adopt(vec![succeeded]).await, 1);
+        assert!(tools.jobs.used_up(upload_key(&id)));
+        assert_eq!(uploads.held().uploads, 1, "held still, as a start would hold it again");
+
+        let before = tally.0.lock().unwrap().len();
+        let refused = deployed(&tools, "s", call(3)).await;
+        match &refused.end {
+            Some(JobEnd::Refused(why)) => {
+                assert!(why.contains("no upload") && why.contains("used up"), "{why}");
+            }
+            other => panic!("an upload that was used up was deployed again: {other:?}"),
+        }
+        assert_eq!(uploads.held().uploads, 0, "and the bundle is gone");
+        let told = tally.0.lock().unwrap()[before..].to_vec();
+        assert!(!told.iter().any(|told| told.starts_with("ended:failed")), "{told:?}");
     }
 
     // A deploy refused before it ran uses its upload up, as it always did,

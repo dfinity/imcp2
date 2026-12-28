@@ -515,6 +515,20 @@ impl Jobs {
                     if !jobs.keeps(&job) {
                         continue;
                     }
+                    // An end this start made of a deploy an earlier process
+                    // left running is set against the record first: what
+                    // that process published may be newer than this disk.
+                    let presumed = job.state().presumed;
+                    if let (true, Some(shared)) = (presumed, jobs.shared().cloned()) {
+                        match jobs.settle(&shared, &job).await {
+                            Settled::Publish => {}
+                            Settled::Kept => continue,
+                            Settled::Unanswered => {
+                                unanswered.push(job);
+                                continue;
+                            }
+                        }
+                    }
                     job.claimed.store(true, SeqCst);
                     match jobs.publish(&job, With::Nothing).await {
                         Ok(()) => {}
@@ -534,6 +548,65 @@ impl Jobs {
                 pause = (pause * 2).min(Duration::from_secs(60));
             }
         });
+    }
+
+    /// Set the end a start gave `job` (a deploy an earlier process left
+    /// running on this disk, [`Jobs::kept_in`]) against what all of the
+    /// store holds, before it is published. The disk can be behind the
+    /// store: that process may have published what the deploy came to and
+    /// failed to write it here, and an end made up from the checkpoint
+    /// before it, numbered anew, would be stored over the real one.
+    ///
+    /// - A result on record, this node's own, is what the deploy came to:
+    ///   the job takes it, and nothing is published. A stub says how the
+    ///   deploy ended and no more, so the mapping this disk has is kept.
+    /// - A record that says the deploy runs is stored over, at the number it
+    ///   was read at ([`Self::recovered`]): the earlier process's own last
+    ///   word, should it still be on its way, is then neither kept out nor
+    ///   written over.
+    /// - With nothing on record, the end is published like any result.
+    /// - Another node's record is left, as a publish over it would be
+    ///   refused.
+    async fn settle(&self, shared: &Arc<dyn Shared>, job: &Arc<Job>) -> Settled {
+        let stored = match shared.read(job.key.as_str(), None).await {
+            Ok(found) => found.job,
+            Err(e) => {
+                tracing::warn!(%e, "what a deploy cut off came to on record is not known yet");
+                return Settled::Unanswered;
+            }
+        };
+        let mut publish = true;
+        match stored {
+            None => {}
+            Some(stored) if !stored.own => publish = false,
+            Some(stored) => match serde_json::from_slice::<Record>(&stored.bytes) {
+                Ok(record) if matches!(record.end, Some(JobEnd::Ran { .. })) => {
+                    publish = false;
+                    if !record.partial {
+                        tracing::warn!(
+                            job = job.key.as_str(),
+                            "a deploy's result was on record and not on this disk: taken from \
+                             the record"
+                        );
+                        let mut state = job.state();
+                        state.ended_at = record.ended_at.or(state.ended_at);
+                        (state.end, state.ids, state.log) = (record.end, record.ids, record.log);
+                        state.rev = stored.rev;
+                    }
+                }
+                _ => self.recovered(job, stored.rev),
+            },
+        }
+        job.state().presumed = false;
+        self.retain(job, record_bytes(&job.record()));
+        if let Err(e) = self.save(job).await {
+            tracing::warn!(%e, "a deploy cut off is settled in memory alone");
+        }
+        job.bump();
+        match publish {
+            true => Settled::Publish,
+            false => Settled::Kept,
+        }
     }
 
     /// Whether `job` is the one this registry keeps under its key.
@@ -1178,6 +1251,17 @@ impl WeakJobs {
     pub fn upgrade(&self) -> Option<Jobs> {
         self.0.upgrade().map(|inner| Jobs { inner })
     }
+}
+
+/// What came of setting a start's reading of a deploy against the shared
+/// record ([`Jobs::settle`]).
+enum Settled {
+    /// To be published: nothing on record is newer than it.
+    Publish,
+    /// Not published: what stands on record is kept.
+    Kept,
+    /// The store gave no answer: to be tried again.
+    Unanswered,
 }
 
 /// What a publish does with the lease of the job it publishes.
@@ -2464,6 +2548,97 @@ mod tests {
         })
         .await;
         assert_eq!(store.job(&ended).unwrap()["end"]["Ran"]["output"]["status"], "deployed");
+    }
+
+    // This disk can be behind the record: a deploy's result is published
+    // though its write here failed. The process that starts over the
+    // checkpoint before it takes the deploy for cut off, and asks the record
+    // before it says so there: the result on record is what the deploy came
+    // to, the job takes it, and nothing is written over it.
+    #[tokio::test]
+    async fn a_start_asks_the_record_before_it_says_a_deploy_was_cut_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::default());
+        let key = {
+            let jobs = Jobs::kept_in(dir.path()).unwrap();
+            jobs.shared_through(store.node("a", quick()));
+            let job = begun(&jobs, "s", "1");
+            jobs.save(&job).await.unwrap();
+            let path = dir.path().join(format!("{}.json", job.key().as_str()));
+            let checkpoint = std::fs::read(&path).unwrap();
+            jobs.end(&store_claimed(&jobs, job.clone(), "s").await, ran("deployed")).await;
+            // The result did not reach the disk: what is there is the
+            // deploy as it ran.
+            std::fs::write(&path, checkpoint).unwrap();
+            job.key().clone()
+        };
+        let stored = format!("job:{}", key.as_str());
+        let rev = store.rev_of(&stored).unwrap();
+        assert_eq!(store.job(&key).unwrap()["end"]["Ran"]["output"]["status"], "deployed");
+
+        let status = |jobs: &Jobs| status_of(&jobs.get(&key).unwrap().view().end.unwrap());
+        let later = Jobs::kept_in(dir.path()).unwrap();
+        assert_eq!(status(&later), "interrupted", "by this disk alone");
+        let writes = store.writes.load(SeqCst);
+        later.shared_through(store.node("a", quick()));
+        settled("the result on record is what the deploy came to", || status(&later) == "deployed")
+            .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(store.writes.load(SeqCst), writes, "nothing was written over it");
+        assert_eq!(store.rev_of(&stored), Some(rev));
+        assert_eq!(store.job(&key).unwrap()["end"]["Ran"]["output"]["status"], "deployed");
+        // And it is on this disk now: the next start reads it, and has
+        // nothing to ask.
+        drop(later);
+        let reads = store.reads.load(SeqCst);
+        let again = Jobs::kept_in(dir.path()).unwrap();
+        assert_eq!(status(&again), "deployed");
+        again.shared_through(store.node("a", quick()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(store.reads.load(SeqCst), reads);
+    }
+
+    // A deploy that was cut off with its process is said so on record at
+    // the number its record was read at, not under a new one: what the
+    // earlier process sent last, should it land after, is the newer word
+    // and stands. And a start that cannot ask the record says nothing there
+    // until it can.
+    #[tokio::test]
+    async fn a_deploy_cut_off_is_said_so_over_the_state_that_was_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::default());
+        let key = {
+            let jobs = Jobs::kept_in(dir.path()).unwrap();
+            jobs.shared_through(store.node("a", quick()));
+            let job = begun(&jobs, "s", "1");
+            jobs.save(&store_claimed(&jobs, job.clone(), "s").await).await.unwrap();
+            job.key().clone()
+        };
+        let stored = format!("job:{}", key.as_str());
+        let read_at = store.rev_of(&stored).unwrap();
+
+        store.down.store(true, SeqCst);
+        let later = Jobs::kept_in(dir.path()).unwrap();
+        later.shared_through(store.node("a", quick()));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        store.down.store(false, SeqCst);
+        assert!(store.job(&key).unwrap()["end"].is_null(), "not said before it could be asked");
+        settled("the deploy cut off is said so on record", || {
+            store
+                .job(&key)
+                .is_some_and(|record| record["end"]["Ran"]["output"]["status"] == "interrupted")
+        })
+        .await;
+        assert_eq!(store.rev_of(&stored), Some(read_at), "over the state read, under its number");
+
+        // The earlier process's own last word lands: it is the newer one.
+        let mut genuine = store.job(&key).unwrap();
+        genuine["end"]["Ran"]["output"]["status"] = "deployed".into();
+        store.put(&stored, "a", read_at + 1, &serde_json::to_vec(&genuine).unwrap());
+        later.republish();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(store.rev_of(&stored), Some(read_at + 1));
+        assert_eq!(store.job(&key).unwrap()["end"]["Ran"]["output"]["status"], "deployed");
     }
 
     // What is shared is bounded: a record too large loses its log, and one
