@@ -318,6 +318,18 @@ impl imcp2_core::deploy::DeployObserver for Reporting {
             metrics.ended(how, lasted);
         }
     }
+
+    fn claimed(&self, how: imcp2_core::deploy::Claiming) {
+        if let Some(metrics) = self.0.get() {
+            metrics.claimed(how);
+        }
+    }
+
+    fn lease_lost(&self) {
+        if let Some(metrics) = self.0.get() {
+            metrics.lease_lost();
+        }
+    }
 }
 
 /// The file in the deploy directory whose lock says a process owns it.
@@ -448,8 +460,15 @@ impl Deploys {
         timing: imcp2_core::deploy::ShareTiming,
     ) {
         self.jobs.shared_through(shared.deploy_share_timed(node, timing));
-        let jobs = self.jobs.clone();
-        shared.on_new_epoch(move || jobs.republish());
+        // A weak hold: the engine keeps this callback, and the registry
+        // keeps the engine (through what it shares by), so a strong one
+        // would keep both for ever, with the lock on the jobs' directory.
+        let jobs = self.jobs.downgrade();
+        shared.on_new_epoch(move || {
+            if let Some(jobs) = jobs.upgrade() {
+                jobs.republish();
+            }
+        });
     }
 
     /// The deploys this process has begun, each by what was asked, with
@@ -2613,6 +2632,55 @@ mod tests {
         let left: Vec<_> =
             std::fs::read_dir(dir.path().join("deploys/uploads")).unwrap().flatten().collect();
         assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// What the deploy tools tell their observer of a claim, and of a lease
+    /// lost, reaches the collectors: the tools report through this state,
+    /// which passes on every event and not only the two it began with.
+    #[test]
+    fn a_deploys_claim_and_a_lost_lease_are_counted() {
+        use imcp2_core::deploy::{Claiming, DeployObserver};
+        use prometheus::{Encoder, Registry, TextEncoder};
+        let dir = tempfile::tempdir().unwrap();
+        let deploys = Deploys::new(&config(), dir.path()).unwrap();
+        let registry = Registry::new();
+        deploys.report_to(DeployMetrics::register(&registry).unwrap());
+        deploys.metrics.claimed(Claiming::Claimed);
+        deploys.metrics.claimed(Claiming::Claimed);
+        deploys.metrics.claimed(Claiming::Unavailable);
+        deploys.metrics.lease_lost();
+        let mut out = Vec::new();
+        TextEncoder::new().encode(&registry.gather(), &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        for series in [
+            r#"imcp2_deploy_claims_total{outcome="claimed"} 2"#,
+            r#"imcp2_deploy_claims_total{outcome="unavailable"} 1"#,
+            r#"imcp2_deploy_claims_total{outcome="begun"} 0"#,
+            "imcp2_deploy_lease_lost_total 1",
+        ] {
+            assert!(out.lines().any(|line| line == series), "no {series} in:\n{out}");
+        }
+    }
+
+    /// A deploy state that shares its deploys through an engine goes when
+    /// its last handle does, and its directory is free for the next: what
+    /// the engine holds of it (to be told of a snapshot load) does not keep
+    /// it, though it keeps the engine in turn.
+    #[tokio::test]
+    async fn a_state_that_shares_its_deploys_lets_go_of_its_directory() {
+        use crate::shared::test_support::TestCluster;
+        let dir = tempfile::tempdir().unwrap();
+        let cluster = TestCluster::new(1);
+        cluster.start().await;
+        let deploys = Deploys::new(&config(), dir.path()).unwrap();
+        deploys.share_through(&cluster.node(0).shared, "node-0");
+        assert!(Deploys::new(&config(), dir.path()).is_err(), "in use");
+        drop(deploys);
+        let started = std::time::Instant::now();
+        while Deploys::new(&config(), dir.path()).is_err() {
+            assert!(started.elapsed() < Duration::from_secs(5), "the directory was never let go");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// A second server over a state directory in use is refused before it
