@@ -694,8 +694,10 @@ nothing.
    - Deploy records sealed under kid k ([6.6](#66-deploy-records)) stop opening too. A call for
      such a deploy is answered only by the node that ran it; from another node the client is
      told to call again. Each node stores its own results again, under kid n, when it restarts
-     in step 5. No purge removes the kid-k copies: they lapse within 26 h. They hold canister
-     ids and log tails of the last day, no credential.
+     in step 5, and seals the pointers to them again, so that a user who signs in anew finds
+     them from any node. No purge removes the kid-k copies that are left (another node's
+     results it took in, leases): they lapse within 26 h. They hold canister ids and log tails
+     of the last day, no credential.
    <!-- TODO(reconcile): staging measurement. The ~35 s is derived from the sync loop's timings; measure it on staging. -->
 4. **Purge kid k's records:** `admin_purge_sessions` with this argument (every filter field is
    required, Appendix B):
