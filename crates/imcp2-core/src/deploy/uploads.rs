@@ -201,6 +201,7 @@ impl Inner {
             generation: upload.generation,
             holders: upload.holders.clone(),
             deploys: upload.deploys,
+            spared: upload.spared,
             expires_at: unix_now().saturating_add(left.as_secs()),
             taken,
         };
@@ -316,9 +317,20 @@ struct Upload {
     begun: u8,
     /// The holder that said it began that deploy.
     begun_by: Option<String>,
+    /// How many of the deploys counted in `deploys` took it and never began
+    /// ([`TakenUpload::not_begun`]): numbered like the others, so that what
+    /// the holders tell each other of a deploy's number stays in order, and
+    /// not held against the upload's [`MAX_DEPLOYS_PER_UPLOAD`].
+    spared: u8,
 }
 
 impl Upload {
+    /// How many deploys have run from it: what it gets
+    /// [`MAX_DEPLOYS_PER_UPLOAD`] of.
+    fn ran(&self) -> u8 {
+        self.deploys.saturating_sub(self.spared)
+    }
+
     fn new(session: String, dir: PathBuf, bytes: u64, expires: Instant, generation: u64) -> Self {
         Self {
             session,
@@ -334,6 +346,7 @@ impl Upload {
             deploys: 0,
             begun: 0,
             begun_by: None,
+            spared: 0,
         }
     }
 }
@@ -620,8 +633,15 @@ pub struct TakenUpload {
     gone: BTreeSet<String>,
     /// How many deploys have taken it, this one included.
     deploys: u8,
+    /// How many of those never began, this one included once it says so
+    /// ([`Self::not_begun`]).
+    spared: u8,
+    /// Until when it was waiting when this deploy took it.
+    waited_until: Instant,
     /// The deploy's word that it did not use the upload up.
     keep: bool,
+    /// The deploy's word that it never began.
+    never_began: bool,
 }
 
 impl TakenUpload {
@@ -645,6 +665,21 @@ impl TakenUpload {
         self.keep = true;
     }
 
+    /// The deploy this was taken for never began: something of the server's
+    /// stood in its way before it created anything (it could not be claimed
+    /// with the other nodes, say). The upload is left as it was, as by
+    /// [`Self::keep`], and more: this deploy is not one of the
+    /// [`MAX_DEPLOYS_PER_UPLOAD`] it gets, and it waits no longer than it
+    /// would have had the call never come. A caller told to ask again in a
+    /// few minutes would otherwise find, the fifth time, that asking had
+    /// used the upload up.
+    pub fn not_begun(&mut self) {
+        if !self.never_began {
+            self.spared = self.spared.saturating_add(1);
+        }
+        (self.keep, self.never_began) = (true, true);
+    }
+
     /// The deploy has used the upload up, and is about to say so: its record
     /// in a store that keeps bundles across restarts goes now, before the
     /// deploy's result is written anywhere. A process that went between the
@@ -660,7 +695,7 @@ impl TakenUpload {
     /// Whether this is the last deploy the upload is taken for: it is used
     /// up when this drops, whatever [`Self::keep`] said.
     pub fn is_last(&self) -> bool {
-        self.deploys >= MAX_DEPLOYS_PER_UPLOAD
+        self.deploys.saturating_sub(self.spared) >= MAX_DEPLOYS_PER_UPLOAD
     }
 
     /// What the bundle extracted to, in bytes.
@@ -714,11 +749,17 @@ impl Drop for TakenUpload {
             // time is the lease's to keep.
             stays = by_stop && self.store.keep && still_the_sessions;
             if kept || stays {
+                // A deploy that ran leaves it for its time from now; one
+                // that never began, for what was left of its wait.
+                let until = match self.never_began {
+                    true => self.waited_until,
+                    false => Instant::now() + UPLOAD_TTL,
+                };
                 let mut upload = Upload::new(
                     self.session.clone(),
                     self.dir.clone(),
                     self.bytes,
-                    Instant::now() + UPLOAD_TTL,
+                    until,
                     self.generation,
                 );
                 upload.holders = self.holders.clone();
@@ -727,6 +768,7 @@ impl Drop for TakenUpload {
                 let left = state.left_meanwhile.remove(&self.key).unwrap_or_default();
                 upload.gone.extend(left.into_iter().filter(|h| self.holders.contains(h)));
                 upload.deploys = self.deploys;
+                upload.spared = self.spared;
                 upload.handed_back = stays && upload.holders.len() > 1;
                 self.store.record(&self.key, &upload, false);
                 state.uploads.insert(self.key.clone(), upload);
@@ -1489,7 +1531,7 @@ impl Uploads {
                 .uploads
                 .get(upload_id)
                 .filter(|u| u.session == owner && !u.pending)
-                .filter(|u| u.deploys < MAX_DEPLOYS_PER_UPLOAD)
+                .filter(|u| u.ran() < MAX_DEPLOYS_PER_UPLOAD)
                 .map(|u| u.bytes)
             else {
                 tracing::info!(session, upload_id, "no such upload for the session");
@@ -1538,7 +1580,10 @@ impl Uploads {
                 generation: upload.generation,
                 gone: upload.gone,
                 deploys,
+                spared: upload.spared,
+                waited_until: upload.expires,
                 keep: false,
+                never_began: false,
             };
             Ok((taken, std::mem::take(lapsed)))
         })?;
@@ -1975,6 +2020,9 @@ struct KeptUpload {
     /// How many deploys have taken it.
     #[serde(default)]
     deploys: u8,
+    /// How many of those never began ([`TakenUpload::not_begun`]).
+    #[serde(default)]
+    spared: u8,
     /// When it lapses, in Unix seconds: for one a deploy had taken, the
     /// latest it could still have been waiting had that deploy run its time
     /// ([`TAKEN_FOR`]).
@@ -2053,7 +2101,8 @@ fn restore_kept(dir: &Path, max_total_bytes: u64) -> (Vec<(String, Upload)>, usi
     found.retain(|(_, _, kept)| owners.insert(kept.owner.clone()));
     // Within its time, and with a deploy left to it.
     found.retain(|(_, _, kept)| {
-        kept.expires_at > now && !(kept.taken && kept.deploys >= MAX_DEPLOYS_PER_UPLOAD)
+        let ran = kept.deploys.saturating_sub(kept.spared);
+        kept.expires_at > now && !(kept.taken && ran >= MAX_DEPLOYS_PER_UPLOAD)
     });
     let mut held: Vec<(String, Upload)> = Vec::new();
     let mut bytes = 0u64;
@@ -2068,7 +2117,7 @@ fn restore_kept(dir: &Path, max_total_bytes: u64) -> (Vec<(String, Upload)>, usi
         let mut upload =
             Upload::new(kept.owner, path, kept.bytes, Instant::now() + life, kept.generation);
         upload.holders = kept.holders;
-        upload.deploys = kept.deploys;
+        (upload.deploys, upload.spared) = (kept.deploys, kept.spared);
         // No longer taken, on record too.
         let _ = write_kept(
             dir,
@@ -2079,6 +2128,7 @@ fn restore_kept(dir: &Path, max_total_bytes: u64) -> (Vec<(String, Upload)>, usi
                 generation: upload.generation,
                 holders: upload.holders.clone(),
                 deploys: upload.deploys,
+                spared: upload.spared,
                 expires_at: now + life.as_secs(),
                 taken: false,
             },
@@ -3903,6 +3953,45 @@ pub(crate) mod tests {
         let uploads = keeping(dir.path());
         assert_eq!(uploads.held().uploads, 0);
         assert!(matches!(uploads.take(&newer, "s").await, Err(TakeError::NoSuchUpload)));
+    }
+
+    // A deploy that took the upload and never began is none of the five it
+    // gets, and gives it no more time either: the upload is left as it was.
+    // Asked again as often as it takes, it is still there for five deploys
+    // that run, here and after a restart.
+    #[tokio::test]
+    async fn a_deploy_that_never_began_is_none_of_the_uploads_five() {
+        let dir = tempfile::tempdir().unwrap();
+        let uploads = keeping(dir.path());
+        let id = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
+        let until = || {
+            let bytes = std::fs::read(record_of(dir.path(), &id)).unwrap();
+            serde_json::from_slice::<KeptUpload>(&bytes).unwrap().expires_at
+        };
+        let arrived_until = until();
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        for _ in 0..MAX_DEPLOYS_PER_UPLOAD + 2 {
+            let mut taken = uploads.take(&id, "s").await.expect("still there");
+            assert!(!taken.is_last());
+            taken.not_begun();
+            drop(taken);
+        }
+        assert!(until() <= arrived_until, "and waits no longer for having been asked for");
+        // A deploy that ran and left it has it wait its time anew.
+        let mut taken = uploads.take(&id, "s").await.unwrap();
+        taken.keep();
+        drop(taken);
+        assert!(until() > arrived_until);
+        drop(uploads);
+        // Four more that run, after a restart: the fifth is its last.
+        let uploads = keeping(dir.path());
+        for deploy in 2..=MAX_DEPLOYS_PER_UPLOAD {
+            let mut taken = uploads.take(&id, "s").await.expect("held for a deploy that runs");
+            assert_eq!(taken.is_last(), deploy == MAX_DEPLOYS_PER_UPLOAD, "deploy {deploy}");
+            taken.keep();
+            drop(taken);
+        }
+        assert!(matches!(uploads.take(&id, "s").await, Err(TakeError::NoSuchUpload)));
     }
 
     // Should the budget be smaller than what was left, the newest bundles
