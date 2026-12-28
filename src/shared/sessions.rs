@@ -249,6 +249,10 @@ pub(super) struct Inner {
     /// Called at each new epoch the canister shows (a snapshot load), after
     /// the mirror has been told to rebuild ([`SharedSessions::on_new_epoch`]).
     pub(super) epoch_watchers: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
+    /// Whether this node shares its deploys through the canister
+    /// ([`SharedSessions::deploy_share`]): what the status read checks the
+    /// canister's interface for.
+    pub(super) deploys_shared: AtomicBool,
     /// Cancelled when the engine is dropped; each loop runs under a child.
     root: CancellationToken,
     running: Mutex<Option<Running>>,
@@ -347,6 +351,7 @@ impl SharedSessions {
             flush_lock: tokio::sync::Mutex::new(()),
             attachments: Mutex::new(Attachments::default()),
             epoch_watchers: Mutex::new(Vec::new()),
+            deploys_shared: AtomicBool::new(false),
             root: CancellationToken::new(),
             running: Mutex::new(None),
             #[cfg(test)]

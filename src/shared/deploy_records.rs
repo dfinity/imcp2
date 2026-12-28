@@ -112,6 +112,9 @@ impl SharedSessions {
 
     /// [`Self::deploy_share`], working by `timing`: tests shorten it.
     pub(crate) fn deploy_share_timed(&self, node: &str, timing: ShareTiming) -> Arc<dyn Shared> {
+        // From here on the status read says so if the canister has no such
+        // methods (`Inner::lacks_deploy_records`).
+        self.inner().deploys_shared.store(true, std::sync::atomic::Ordering::Relaxed);
         Arc::new(DeployShare { shared: self.clone(), node: node.to_string(), timing })
     }
 }

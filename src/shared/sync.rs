@@ -77,7 +77,7 @@ use std::time::Duration;
 
 use imcp2_session_api::{
     Change, ChangesPage, CommonError, CommonErrorCase, GetSessionsOk, ListChangesArg, Lookup,
-    SessionRecord, Tombstone, MAX_PAGE_LIMIT,
+    SessionRecord, Status, Tombstone, MAX_PAGE_LIMIT,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -900,7 +900,26 @@ impl Inner {
         let named: Vec<([u8; 16], &str)> =
             instances.iter().map(|(ns, label)| (*ns, label.as_str())).collect();
         self.metrics.set_canister_status(&status, &named);
+        if self.lacks_deploy_records(&status) {
+            // Said at every read, the first of which follows the first sync:
+            // until the canister is upgraded no deploy begins here.
+            tracing::error!(
+                canister_version = %status.version,
+                "this node shares its deploys through the session canister \
+                 (IMCP2_DEPLOY_SHARED_RECORDS), and the canister has no deploy-record methods: \
+                 every deploy is refused until the canister is upgraded, or the setting is \
+                 turned off on every node"
+            );
+        }
         Ok(())
+    }
+
+    /// Whether this node shares its deploys through a canister that cannot
+    /// hold them: one from before the deploy-record methods, whose `status`
+    /// counts no deploy records. Every claim is rejected there, so every
+    /// deploy is refused.
+    pub(super) fn lacks_deploy_records(&self, status: &Status) -> bool {
+        self.deploys_shared.load(Ordering::Relaxed) && status.deploy_records.is_none()
     }
 
     /// Drop what time made useless, prune the adopted index against the
@@ -2069,6 +2088,34 @@ mod tests {
             a.shared.inner().fetch_status().await,
             Err(StepError::Call(CallError::Transport(_)))
         ));
+    }
+
+    // A node that shares its deploys through the canister says so when the
+    // canister is one from before the deploy records, which counts none: a
+    // node that shares none has nothing to say of it, nor has one whose
+    // canister holds them.
+    #[tokio::test]
+    async fn a_canister_without_deploy_records_is_told_from_one_with() {
+        let cluster = TestCluster::new(2);
+        cluster.start().await;
+        let (sharing, alone) = (cluster.node(0), cluster.node(1));
+        let _share = sharing.shared.deploy_share("node-0");
+        let current = cluster.canister.status();
+        assert_eq!(current.deploy_records, Some(0), "this canister holds them");
+        let older = Status { deploy_records: None, deploy_bytes: None, ..current.clone() };
+        assert!(sharing.shared.inner().lacks_deploy_records(&older));
+        assert!(!sharing.shared.inner().lacks_deploy_records(&current));
+        assert!(!alone.shared.inner().lacks_deploy_records(&older));
+        // And the gauges follow what the canister holds.
+        let registry = Registry::new();
+        sharing.shared.register_metrics(&registry).unwrap();
+        sharing.shared.inner().fetch_status().await.unwrap();
+        let text = gather(&registry);
+        assert_eq!(metric_value(&text, "imcp2_shared_canister_deploy_records"), Some(0.0));
+        assert_eq!(
+            metric_value(&text, "imcp2_shared_canister_events_total{event=\"deploy_stored\"}"),
+            Some(0.0)
+        );
     }
 
     // Housekeeping drops from the adopted index the sessions the server's
