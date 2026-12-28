@@ -1623,8 +1623,11 @@ impl Uploads {
         let key = upload_key(key);
         self.locked(|state, _| {
             if let Some(upload) = state.uploads.get_mut(key) {
-                if upload.begun_by.as_deref() == Some(from) {
-                    upload.deploys = upload.deploys.max(upload.begun);
+                if upload.begun_by.as_deref() == Some(from) && upload.begun > upload.deploys {
+                    upload.deploys = upload.begun;
+                    // On record too: a start that holds the copy again
+                    // counts what it had heard.
+                    self.inner.record(key, upload, false);
                 }
             }
         });
@@ -1668,7 +1671,10 @@ impl Uploads {
         let key = upload_key(key);
         self.locked(|state, _| {
             if let Some(upload) = state.uploads.get_mut(key) {
-                upload.deploys = upload.deploys.max(deploys);
+                if deploys > upload.deploys {
+                    upload.deploys = deploys;
+                    self.inner.record(key, upload, false);
+                }
             }
         });
     }
@@ -1734,12 +1740,18 @@ impl Uploads {
                     upload.pinned_by = Some(from.to_string());
                     if !upload.pending {
                         upload.expires = later;
+                        // The copy lives by what its holders say, so its
+                        // record follows: a start that read the time the
+                        // copy arrived with would remove one a deploy still
+                        // pins, or one handed to this node.
+                        self.inner.record(key, upload, false);
                     }
                 }
                 HolderMessage::HandedBack => {
                     upload.gone.insert(from.to_string());
                     if !upload.pending {
                         upload.expires = upload.expires.max(later);
+                        self.inner.record(key, upload, false);
                     }
                 }
                 HolderMessage::Done => {
@@ -3755,6 +3767,49 @@ pub(crate) mod tests {
         taken.keep();
         drop(taken);
         holds(&plain, 0).await;
+    }
+
+    // A copy lives by what its holders say: a `taken` and a hand-back move
+    // its time, and what a holder says its deploys came to moves its count.
+    // Its record follows each, so the next process holds the copy again for
+    // the time and with the count it had heard, not those it arrived with:
+    // a start that read the older ones would remove a copy a deploy still
+    // pins, and give an upload its five deploys over again.
+    #[tokio::test]
+    async fn what_a_copys_holders_say_is_on_its_record_for_the_next_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = Uploads::new_key();
+        let on_record = || {
+            let bytes = std::fs::read(record_of(dir.path(), &key)).unwrap();
+            let kept: KeptUpload = serde_json::from_slice(&bytes).unwrap();
+            (kept.expires_at, kept.deploys)
+        };
+        {
+            let uploads = keeping(dir.path());
+            copy(&uploads, &key).await;
+            uploads.commit(&key, holders());
+            let (arrived_until, deploys) = on_record();
+            assert_eq!(deploys, 0);
+
+            // Its home deploys it: each `taken` pins the copy from then.
+            tokio::time::sleep(Duration::from_millis(1_100)).await;
+            uploads.note(&key, "a", HolderMessage::Taken);
+            let (pinned_until, _) = on_record();
+            assert!(pinned_until > arrived_until, "{pinned_until} > {arrived_until}");
+            // The deploy ends, and its holder says how many the upload has had.
+            uploads.note_begun(&key, "a", 2);
+            uploads.note_deploys(&key, 1);
+            assert_eq!(on_record().1, 1);
+            uploads.note_settled(&key, "a");
+            assert_eq!(on_record().1, 2, "every deploy the holder began has ended");
+            // Handed to this node: its time runs from the hand-back.
+            tokio::time::sleep(Duration::from_millis(1_100)).await;
+            uploads.note(&key, "a", HolderMessage::HandedBack);
+            assert!(on_record().0 > pinned_until);
+        }
+        let uploads = keeping(dir.path());
+        assert_eq!(uploads.held().uploads, 1);
+        assert_eq!(uploads.deploys_of(&key), 2, "counted as it had heard");
     }
 
     // Should the budget be smaller than what was left, the newest bundles
