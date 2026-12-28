@@ -732,6 +732,12 @@ impl Inner {
             to,
             "the session canister's epoch changed (a snapshot load); rebuilding the mirror"
         );
+        // Outside every lock of the engine: a watcher is another part of the
+        // process, with locks of its own.
+        let watchers = lock(&self.epoch_watchers).clone();
+        for watcher in watchers {
+            watcher();
+        }
     }
 
     /// Before the first replicated page is applied (`epoch` is its epoch, the

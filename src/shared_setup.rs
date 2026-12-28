@@ -28,10 +28,14 @@
 //! | `IMCP2_DEPLOY_SELF` | This node's name in that list | with the peers |
 //! | `IMCP2_DEPLOY_PEER_LISTEN` | The address this node's peer listener binds | with the peers |
 //! | `IMCP2_DEPLOY_UPLOAD_COPIES` | How many nodes hold each upload, the home included | 3 |
+//! | `IMCP2_DEPLOY_SHARED_RECORDS` | Share each deploy's record, and a lease per session, through the session canister | off |
 //!
 //! The `IMCP2_DEPLOY_*` settings make a deploy fleet
 //! ([`imcp2::deploy_fleet`], `docs/scoping-shared-deploys.md`): given with
-//! sharing on, the first three together. A blank value counts as unset
+//! sharing on, the first three together. `IMCP2_DEPLOY_SHARED_RECORDS` needs
+//! sharing on, with a fleet or without: with it every node answers for every
+//! deploy, one node begins each, and a session has one at a time
+//! (`docs/scoping-shared-deploys.md` §7.10). A blank value counts as unset
 //! everywhere.
 
 use std::ffi::OsString;
@@ -79,10 +83,13 @@ pub(crate) const DEPLOY_SELF: &str = "IMCP2_DEPLOY_SELF";
 pub(crate) const DEPLOY_PEER_LISTEN: &str = "IMCP2_DEPLOY_PEER_LISTEN";
 /// How many nodes hold each upload, the home included.
 pub(crate) const DEPLOY_UPLOAD_COPIES: &str = "IMCP2_DEPLOY_UPLOAD_COPIES";
+/// Whether the node shares its deploys' records, and a lease per session,
+/// through the session canister.
+pub(crate) const DEPLOY_SHARED_RECORDS: &str = "IMCP2_DEPLOY_SHARED_RECORDS";
 
 /// Every shared-sessions variable, to say which are ignored while sharing is
 /// off (a canister id forgotten in a drop-in is easier to spot that way).
-const ALL_VARS: [&str; 13] = [
+const ALL_VARS: [&str; 14] = [
     CANISTER_ID,
     IDENTITY_PEM_FILE,
     KEYS_FILE,
@@ -96,6 +103,7 @@ const ALL_VARS: [&str; 13] = [
     DEPLOY_SELF,
     DEPLOY_PEER_LISTEN,
     DEPLOY_UPLOAD_COPIES,
+    DEPLOY_SHARED_RECORDS,
 ];
 
 /// The accepted [`MIRROR_CAP`]: at about 300 B a record, 1000 records is a
@@ -256,6 +264,9 @@ pub(crate) struct Settings {
     pub(crate) poll_interval: Option<Duration>,
     /// The deploy fleet this node is part of, `None` when it is not.
     pub(crate) fleet: Option<FleetConfig>,
+    /// Whether deploys are shared through the session canister
+    /// ([`DEPLOY_SHARED_RECORDS`]).
+    pub(crate) share_deploys: bool,
 }
 
 impl Settings {
@@ -291,6 +302,7 @@ impl Settings {
             adopted_cap: bounded(env, ADOPTED_CAP, ADOPTED_CAP_RANGE)?,
             poll_interval: bounded(env, POLL_MS, POLL_MS_RANGE)?.map(Duration::from_millis),
             fleet: fleet_from_env(env)?,
+            share_deploys: switch(env, DEPLOY_SHARED_RECORDS)?,
         }))
     }
 }
@@ -859,6 +871,7 @@ pub(crate) fn shared_config_check(env: Env, out: &mut dyn Write) -> anyhow::Resu
     writeln!(out, "ic_url: {}", settings.ic_url)?;
     writeln!(out, "fetch_root_key: {}", if settings.fetch_root_key { "on" } else { "off" })?;
     writeln!(out, "keyring: {}", describe_keyring(&keys))?;
+    writeln!(out, "{}", describe_deploy_records(settings.share_deploys))?;
     let Some(fleet) = &settings.fleet else {
         writeln!(out, "deploy fleet: off ({DEPLOY_PEERS} is unset)")?;
         return Ok(());
@@ -867,6 +880,17 @@ pub(crate) fn shared_config_check(env: Env, out: &mut dyn Write) -> anyhow::Resu
         writeln!(out, "{line}")?;
     }
     Ok(())
+}
+
+/// What `imcp2 shared-config-check` says of the deploys' records.
+fn describe_deploy_records(shared: bool) -> String {
+    match shared {
+        true => "deploy records: shared through the session canister, with a lease per session \
+                 (every node must have this on, and the canister must have the deploy-record \
+                 methods)"
+            .into(),
+        false => format!("deploy records: on this node alone ({DEPLOY_SHARED_RECORDS} is off)"),
+    }
 }
 
 /// What `imcp2 shared-config-check` says of a fleet: its nodes, the listener,
@@ -1577,6 +1601,7 @@ mod tests {
                  ic_url: https://icp-api.io/\n\
                  fetch_root_key: off\n\
                  {keyring}\
+                 deploy records: on this node alone (IMCP2_DEPLOY_SHARED_RECORDS is off)\n\
                  deploy fleet: off (IMCP2_DEPLOY_PEERS is unset)\n"
             )
         );
@@ -1733,6 +1758,40 @@ mod tests {
         assert!(output.ends_with(expected), "{output}");
         let output = config_check(&fleet("1")).unwrap();
         assert!(output.contains("upload copies: 1 (the home and 0 more)\n"), "{output}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The deploys' records are on the node alone unless it is told to share
+    /// them, with a fleet or without; the check says which, and a value that
+    /// is no switch is refused by name.
+    #[test]
+    fn shared_config_check_says_whether_deploy_records_are_shared() {
+        let dir = scratch("config-check-records");
+        let (keys, identity) = (dir.join("keys"), dir.join("identity.pem"));
+        std::fs::write(&keys, format!("1:{K1}\n")).unwrap();
+        std::fs::write(&identity, pem("PRIVATE KEY", &rfc8410_pkcs8(0x70, &random::<32>())))
+            .unwrap();
+        let with = |value: &'static str| {
+            on_with(&[
+                (KEYS_FILE, keys.to_str().unwrap()),
+                (IDENTITY_PEM_FILE, identity.to_str().unwrap()),
+                (DEPLOY_SHARED_RECORDS, value),
+            ])
+        };
+        let on = config_check(&with("on")).unwrap();
+        assert!(on.contains("deploy records: shared through the session canister"), "{on}");
+        assert!(on.ends_with("deploy fleet: off (IMCP2_DEPLOY_PEERS is unset)\n"), "{on}");
+        assert!(load_config(&env_of(&with("1"))).unwrap().unwrap().settings.share_deploys);
+        for off in ["", "0", "off"] {
+            let output = config_check(&with(off)).unwrap();
+            assert!(output.contains("deploy records: on this node alone"), "{off:?}: {output}");
+            assert!(!load_config(&env_of(&with(off))).unwrap().unwrap().settings.share_deploys);
+        }
+        let refused = config_check(&with("maybe")).unwrap_err().to_string();
+        assert!(refused.starts_with("IMCP2_DEPLOY_SHARED_RECORDS must be"), "{refused}");
+        // With sharing off it is one more setting a start would ignore.
+        let ignored = config_check(&[(DEPLOY_SHARED_RECORDS, "1")]).unwrap();
+        assert!(ignored.contains("IMCP2_DEPLOY_SHARED_RECORDS"), "{ignored}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

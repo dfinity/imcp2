@@ -487,6 +487,7 @@ fn purpose_label(purpose: Purpose) -> &'static str {
         Purpose::Connect => "connect",
         Purpose::Code => "code",
         Purpose::AccessToken => "access_token",
+        Purpose::DeployRecord => "deploy_record",
     }
 }
 
@@ -765,6 +766,7 @@ mod tests {
         assert_eq!(purpose_label(Purpose::Connect), "connect");
         assert_eq!(purpose_label(Purpose::Code), "code");
         assert_eq!(purpose_label(Purpose::AccessToken), "access_token");
+        assert_eq!(purpose_label(Purpose::DeployRecord), "deploy_record");
         for (state, label) in [
             (KidState::Verified, "verified"),
             (KidState::Mismatch, "mismatch"),

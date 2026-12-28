@@ -415,6 +415,30 @@ impl Deploys {
         }));
     }
 
+    /// Share this process's deploys with the other nodes of the deployment
+    /// through `shared`'s session canister, as the node `node`
+    /// (`docs/scoping-shared-deploys.md` §7.10): each deploy is claimed there
+    /// before it begins, with its session's lease, and published as it goes,
+    /// so every node answers for it and none begins it twice. What the
+    /// process already holds of its own is published now, and again whenever
+    /// the canister is rewound to a snapshot. Call it once, before the
+    /// process serves; with a fleet, `node` is this node's name in it.
+    pub fn share_through(&self, shared: &crate::shared::SharedSessions, node: &str) {
+        self.share_through_timed(shared, node, imcp2_core::deploy::ShareTiming::default());
+    }
+
+    /// [`Self::share_through`], working by `timing`: tests shorten it.
+    pub(crate) fn share_through_timed(
+        &self,
+        shared: &crate::shared::SharedSessions,
+        node: &str,
+        timing: imcp2_core::deploy::ShareTiming,
+    ) {
+        self.jobs.shared_through(shared.deploy_share_timed(node, timing));
+        let jobs = self.jobs.clone();
+        shared.on_new_epoch(move || jobs.republish());
+    }
+
     /// The deploys this process has begun, each by what was asked, with
     /// their results.
     #[cfg(test)]
@@ -915,12 +939,46 @@ async fn deploy_at_holder(
     if follows(mcp, sid, &bytes) {
         return serve_call(mcp, parts, bytes, call).await;
     }
+    // A deploy this node does not know may be one another node began. Where
+    // the nodes share their deploys, their records say (a look that takes a
+    // result in, which this node then answers with like any it knows), and
+    // say where a deploy that has not ended runs.
+    let runner = shared_runner(mcp, sid, &bytes).await;
+    if follows(mcp, sid, &bytes) {
+        return serve_call(mcp, parts, bytes, call).await;
+    }
     // Once this server is stopping, it starts no holder's attempt, and the
     // one under way has until a deploy stopped here would have ended to
     // answer and to stream its answer back: one deadline, for the routing
     // and the relaying, so that holders which never answer cannot hold the
     // drain past it.
     let mut cut = drain_deadline(mcp, fleet.timing.drain);
+    // The node that runs the deploy is asked first, past the holders and the
+    // fence: the call begins nothing, and only that node can follow the
+    // deploy as it goes. A node that cannot be reached, or no longer knows
+    // the deploy, leaves the call to be answered here, from the record.
+    if let Some(name) = runner.filter(|name| name != fleet.own() && fleet.is_node(name)) {
+        let watch = watch_relayed(mcp, fleet, &name, &bytes, sid, &call.stop);
+        let body = Body::from(bytes.clone());
+        let forwarded = tokio::select! {
+            forwarded = fleet.forward(&name, Route::Deploy, &parts, &mcp.mcp_path, body) => {
+                forwarded
+            }
+            () = &mut cut => return stopping_before_it_answered(&bytes, &name),
+        };
+        return match forwarded {
+            Ok(response)
+                if response.status() != StatusCode::MISDIRECTED_REQUEST
+                    && response.status() != StatusCode::GONE =>
+            {
+                relayed(response, watch, call.registered, cut)
+            }
+            _ => {
+                drop(watch);
+                serve_call(mcp, parts, bytes, call).await
+            }
+        };
+    }
     let mut refusal: Option<String> = None;
     let mut unreachable: Option<String> = None;
     for (i, name) in holders.iter().enumerate() {
@@ -1015,6 +1073,16 @@ async fn deploy_at_holder(
         ),
     };
     tool_error(&bytes, &text)
+}
+
+/// The node that runs the deploy the `icp_deploy` call in `body` asks for
+/// when the session `sid` makes it, by the records the nodes share
+/// ([`IcDeployTools::runs_on`]): `None` where deploys are not shared, the
+/// node knows the deploy itself, or the records show none running. A result
+/// found there is taken in by the look.
+async fn shared_runner(mcp: &DeployMcp, sid: &str, body: &[u8]) -> Option<String> {
+    let message = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    mcp.deploy.runs_on(sid, &message["params"]["arguments"]).await
 }
 
 /// Whether the `icp_deploy` call in `body`, made by the session `sid`, asks

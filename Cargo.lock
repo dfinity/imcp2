@@ -2476,6 +2476,7 @@ name = "imcp2"
 version = "0.20.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "candid",

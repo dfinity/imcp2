@@ -111,13 +111,10 @@ pub(crate) mod method {
     /// Query: a page of the feed from one replica, a hint.
     pub(crate) const LIST_CHANGES_NON_REPLICATED: &str = "list_changes_non_replicated";
     /// Update: store, replace or release deploy records.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) const PUT_DEPLOY_RECORDS: &str = "put_deploy_records";
     /// Update: a lookup of deploy records agreed by consensus.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) const GET_DEPLOY_RECORDS: &str = "get_deploy_records";
     /// Query: a lookup of deploy records from one replica, a hint.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) const GET_DEPLOY_RECORDS_NON_REPLICATED: &str = "get_deploy_records_non_replicated";
     /// Update: the published key checks and retired kids.
     pub(crate) const GET_KEY_CHECKS: &str = "get_key_checks";
@@ -412,7 +409,6 @@ impl Backend {
     /// `put_deploy_records` (update): store, replace or release deploy
     /// records, all of `puts` or none. A put in conflict is an `Ok` answer
     /// with `applied` false and the record in its way.
-    #[cfg_attr(not(test), allow(dead_code))] // Called once deploys share their records.
     pub(crate) async fn put_deploy_records(
         &self,
         metrics: &SharedMetrics,
@@ -424,7 +420,6 @@ impl Backend {
 
     /// Look deploy records up: `get_deploy_records` (replicated) or its query
     /// twin.
-    #[cfg_attr(not(test), allow(dead_code))] // Called once deploys share their records.
     pub(crate) async fn get_deploy_records(
         &self,
         metrics: &SharedMetrics,

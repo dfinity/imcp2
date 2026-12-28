@@ -1,0 +1,732 @@
+//! Deploys shared between the nodes through the session canister: the
+//! canister as the store `imcp2_core::deploy::Jobs` shares its deploys
+//! through (`docs/scoping-shared-deploys.md` §7.10).
+//!
+//! Three kinds of record go there, each a sealed blob under a key that is a
+//! digest, so the canister learns nothing of a session, a principal or a
+//! bundle from either:
+//!
+//! | Kind | Named by | Holds |
+//! |---|---|---|
+//! | job | the job's key | the job's record, as nodes hand it to each other |
+//! | asked | what was asked, whoever asked | the job's key |
+//! | lease | the session | the key of the job whose deploy holds it |
+//!
+//! Each is sealed under the deployment keyring for [`Purpose::DeployRecord`]
+//! and bound to its own canister key, so a record cannot be read back under
+//! another key, and one that opens is one a node of this deployment stored.
+//!
+//! **What decides and what hints.** A claim is one `put_deploy_records` call,
+//! agreed by consensus: the job's record and the session's lease are stored
+//! where there is none, together or not at all, and a put in conflict is
+//! answered with the record in its way. That alone begins a deploy. A lookup
+//! is a query, one replica's word: a record it returns is checked under the
+//! keyring, so it was stored once, though a replica may hold an older state
+//! of it or withhold it. That is enough to answer a call with a result (a
+//! result does not change) or to say where a deploy runs, and never to begin
+//! one.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use candid::Principal;
+use imcp2_core::deploy::{
+    Claimed, FoundRecord, FoundRecords, Lease, LeaseOp, ShareTiming, Shared, SharedRecord,
+    Takeover, SHARED_RECORD_BYTES,
+};
+use imcp2_session_api::{
+    DeployPut, DeployPutMode, DeployRecord, PutDeployRecordsErrorCase, PutDeployRecordsOk,
+    DEPLOY_KEY_LEN, MAX_DEPLOY_SEALED_LEN, MAX_DEPLOY_TTL,
+};
+use sha2::{Digest, Sha256};
+
+use super::backend::{CallError, ReadMode};
+use super::metrics::CallMode;
+use super::seal::{Nonce, Purpose};
+use super::sessions::SharedSessions;
+use super::sync::Heard;
+
+/// Domain separation of a deploy record's canister key.
+const KEY_LABEL: &[u8] = b"imcp2/deploy-record/v1\0";
+
+/// What an envelope adds to its plaintext: the header, the nonce and the tag.
+const ENVELOPE_OVERHEAD: usize = 3 + 24 + 16;
+
+// The largest record the deploy tools share fits one sealed blob.
+const _: () = assert!(SHARED_RECORD_BYTES + ENVELOPE_OVERHEAD <= MAX_DEPLOY_SEALED_LEN);
+
+/// How long a claim is tried for while the canister gives no definite answer,
+/// before the deploy is refused: the call that asked has about half a minute
+/// in all.
+const CLAIM_WINDOW: Duration = Duration::from_secs(12);
+const CLAIM_FIRST_PAUSE: Duration = Duration::from_secs(1);
+const CLAIM_MAX_PAUSE: Duration = Duration::from_secs(4);
+
+/// What a record is: part of its key, so that no two kinds share one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Job,
+    Asked,
+    Lease,
+}
+
+impl Kind {
+    const fn label(self) -> &'static [u8] {
+        match self {
+            Self::Job => b"job",
+            Self::Asked => b"asked",
+            Self::Lease => b"lease",
+        }
+    }
+}
+
+/// The canister key of the `kind` record that `name` names:
+/// `SHA-256("imcp2/deploy-record/v1\0" ‖ kind ‖ "\0" ‖ name)`. Unkeyed, as a
+/// session's record key is: what is hashed is a digest already (a job's key,
+/// what was asked) or a session id, each of which nobody can guess.
+pub(crate) fn record_key(kind: Kind, name: &str) -> [u8; DEPLOY_KEY_LEN] {
+    let mut hasher = Sha256::new();
+    hasher.update(KEY_LABEL);
+    hasher.update(kind.label());
+    hasher.update(b"\0");
+    hasher.update(name.as_bytes());
+    hasher.finalize().into()
+}
+
+/// The session canister as where a node shares its deploys.
+pub(crate) struct DeployShare {
+    shared: SharedSessions,
+    /// This node's name among the others.
+    node: String,
+    timing: ShareTiming,
+}
+
+impl SharedSessions {
+    /// Where the node `node` shares its deploys with the others of this
+    /// deployment: this session canister. For
+    /// `imcp2_core::deploy::Jobs::shared_through`.
+    pub fn deploy_share(&self, node: &str) -> Arc<dyn Shared> {
+        self.deploy_share_timed(node, ShareTiming::default())
+    }
+
+    /// [`Self::deploy_share`], working by `timing`: tests shorten it.
+    pub(crate) fn deploy_share_timed(&self, node: &str, timing: ShareTiming) -> Arc<dyn Shared> {
+        Arc::new(DeployShare { shared: self.clone(), node: node.to_string(), timing })
+    }
+}
+
+/// A put that got no usable answer.
+#[derive(Debug)]
+enum PutFailed {
+    /// The canister refused the call: at a cap, an argument it does not
+    /// take, or this node's identity.
+    Refused(String),
+    /// No answer.
+    Unanswered(&'static str),
+    /// Nothing could be sealed: no verified key, or a refused identity.
+    Unsealable,
+}
+
+impl std::fmt::Display for PutFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(why) => write!(f, "the session canister refused the record: {why}"),
+            Self::Unanswered(why) => write!(f, "the session canister did not answer ({why})"),
+            Self::Unsealable => f.write_str("this node has no key to seal a record under now"),
+        }
+    }
+}
+
+impl DeployShare {
+    fn own(&self, record: &DeployRecord) -> bool {
+        record.owner == self.principal()
+    }
+
+    fn principal(&self) -> Principal {
+        self.shared.inner().backend.caller()
+    }
+
+    /// `plaintext` sealed for the record under `key`.
+    fn seal(&self, key: &[u8; DEPLOY_KEY_LEN], plaintext: &[u8]) -> Result<Vec<u8>, PutFailed> {
+        self.shared
+            .seal(Purpose::DeployRecord, key, plaintext, Nonce::Random)
+            .map_err(|_| PutFailed::Unsealable)
+    }
+
+    /// What the record `stored` under `key` holds, if it opens here.
+    fn open(&self, key: &[u8; DEPLOY_KEY_LEN], stored: &DeployRecord) -> Option<Vec<u8>> {
+        let opened = self.shared.inner().open(Purpose::DeployRecord, key, &stored.sealed).ok()?;
+        Some(opened.plaintext.to_vec())
+    }
+
+    /// One put: for `ttl`, clamped to what the canister keeps.
+    fn put(
+        &self,
+        kind: Kind,
+        name: &str,
+        mode: DeployPutMode,
+        rev: u64,
+        ttl: Duration,
+        plaintext: &[u8],
+    ) -> Result<DeployPut, PutFailed> {
+        let key = record_key(kind, name);
+        Ok(DeployPut {
+            key: key.to_vec(),
+            mode,
+            rev,
+            ttl_secs: ttl.as_secs().clamp(1, MAX_DEPLOY_TTL),
+            sealed: self.seal(&key, plaintext)?,
+        })
+    }
+
+    /// A release of the record of `kind` that `name` names.
+    fn release(kind: Kind, name: &str) -> DeployPut {
+        DeployPut {
+            key: record_key(kind, name).to_vec(),
+            mode: DeployPutMode::Release,
+            rev: 0,
+            ttl_secs: 0,
+            sealed: Vec::new(),
+        }
+    }
+
+    /// One `put_deploy_records` call.
+    async fn send(&self, puts: Vec<DeployPut>) -> Result<PutDeployRecordsOk, PutFailed> {
+        let inner = self.shared.inner();
+        let result = inner.backend.put_deploy_records(&inner.metrics, puts).await;
+        let refuses = |err: &imcp2_session_api::PutDeployRecordsError| {
+            err.is(PutDeployRecordsErrorCase::Unauthorized)
+        };
+        inner.heard(CallMode::Update, Heard::of(&result, refuses));
+        match result {
+            Ok(Ok(ok)) => Ok(ok),
+            Ok(Err(err)) => Err(PutFailed::Refused(err.err_str)),
+            Err(CallError::Reject(_)) => Err(PutFailed::Unanswered("reject")),
+            Err(err) => Err(PutFailed::Unanswered(err.label())),
+        }
+    }
+
+    /// [`Self::send`], sent again while the canister gives no definite
+    /// answer, for [`CLAIM_WINDOW`]: the same puts, which the canister takes
+    /// for a retry if the first did land (the same owner, revision and
+    /// bytes).
+    async fn send_retrying(&self, puts: Vec<DeployPut>) -> Result<PutDeployRecordsOk, PutFailed> {
+        let pacer = &self.shared.inner().pacer;
+        let deadline = pacer.elapsed().saturating_add(CLAIM_WINDOW);
+        let mut pause = CLAIM_FIRST_PAUSE;
+        loop {
+            let remaining = deadline.saturating_sub(pacer.elapsed());
+            let sent = tokio::time::timeout(remaining, self.send(puts.clone())).await;
+            let failed = match sent {
+                Ok(Ok(ok)) => return Ok(ok),
+                Ok(Err(refused @ (PutFailed::Refused(_) | PutFailed::Unsealable))) => {
+                    return Err(refused)
+                }
+                Ok(Err(unanswered)) => unanswered,
+                Err(_) => PutFailed::Unanswered("timeout"),
+            };
+            let next = pacer.elapsed().saturating_add(pause);
+            if next >= deadline {
+                return Err(failed);
+            }
+            pacer.sleep_until(next).await;
+            pause = pause.saturating_mul(2).min(CLAIM_MAX_PAUSE);
+        }
+    }
+
+    /// The records under `keys`, each as one replica has it.
+    async fn read(&self, keys: Vec<[u8; DEPLOY_KEY_LEN]>) -> Vec<Option<DeployRecord>> {
+        let inner = self.shared.inner();
+        let wanted = keys.iter().map(|key| key.to_vec()).collect();
+        let read = inner.backend.get_deploy_records(&inner.metrics, wanted, ReadMode::Query).await;
+        match read {
+            // Each under the key it was asked for: a record a replica puts in
+            // another's place does not open, bound as it is to its own key.
+            Ok(Ok(ok)) if ok.items.len() == keys.len() => ok.items,
+            _ => vec![None; keys.len()],
+        }
+    }
+
+    /// The job record under `key` as one replica has it.
+    fn found(&self, key: &[u8; DEPLOY_KEY_LEN], stored: Option<&DeployRecord>) -> FoundRecord {
+        let stored = stored?;
+        Some((self.open(key, stored)?, self.own(stored)))
+    }
+}
+
+#[async_trait]
+impl Shared for DeployShare {
+    fn node(&self) -> String {
+        self.node.clone()
+    }
+
+    fn timing(&self) -> ShareTiming {
+        self.timing
+    }
+
+    async fn claim(&self, record: &SharedRecord, lease: &Lease, takeover: Takeover) -> Claimed {
+        use DeployPutMode::{Create, Keep, Update};
+        let mode = |own: bool| if own { Update } else { Create };
+        let (job, leased) =
+            (record_key(Kind::Job, &record.key), record_key(Kind::Lease, &lease.session));
+        let puts = (|| {
+            Ok::<_, PutFailed>(vec![
+                self.put(
+                    Kind::Job,
+                    &record.key,
+                    mode(takeover.job),
+                    record.rev,
+                    record.ttl,
+                    &record.bytes,
+                )?,
+                self.put(
+                    Kind::Asked,
+                    &record.asked,
+                    Keep,
+                    record.rev,
+                    record.ttl,
+                    record.key.as_bytes(),
+                )?,
+                self.put(
+                    Kind::Lease,
+                    &lease.session,
+                    mode(takeover.lease),
+                    lease.rev,
+                    lease.ttl,
+                    lease.job.as_bytes(),
+                )?,
+            ])
+        })();
+        let answered = match puts {
+            Ok(puts) => self.send_retrying(puts).await,
+            Err(failed) => Err(failed),
+        };
+        let ok = match answered {
+            Ok(ok) => ok,
+            Err(failed) => return Claimed::Unavailable(failed.to_string()),
+        };
+        if ok.applied {
+            return Claimed::Ours;
+        }
+        // The job's record first: a deploy that began is said before a
+        // session that is busy, since it may be the very deploy that holds
+        // the lease.
+        let in_the_way = |at: usize| ok.outcomes.get(at).filter(|o| o.conflict)?.existing.as_ref();
+        if let Some(stored) = in_the_way(0) {
+            // One that does not open here (another keyring, a retired key)
+            // still says that the deploy began.
+            let record = self.open(&job, stored).unwrap_or_default();
+            return Claimed::Began { record, own: self.own(stored) };
+        }
+        if let Some(stored) = in_the_way(2) {
+            let job = self.open(&leased, stored).and_then(|key| String::from_utf8(key).ok());
+            return Claimed::SessionBusy { job, own: self.own(stored) };
+        }
+        Claimed::Unavailable(
+            "the session canister left the claim unapplied and named no record".into(),
+        )
+    }
+
+    async fn publish(&self, record: &SharedRecord, lease: LeaseOp) -> Result<(), String> {
+        use DeployPutMode::{Keep, Update};
+        let mut puts = vec![
+            self.put(Kind::Job, &record.key, Update, record.rev, record.ttl, &record.bytes),
+            // Stored again where a snapshot load dropped it; left alone
+            // otherwise.
+            self.put(
+                Kind::Asked,
+                &record.asked,
+                Keep,
+                record.rev,
+                record.ttl,
+                record.key.as_bytes(),
+            ),
+        ];
+        match &lease {
+            LeaseOp::Keep => {}
+            LeaseOp::Renew(lease) => puts.push(self.put(
+                Kind::Lease,
+                &lease.session,
+                Update,
+                lease.rev,
+                lease.ttl,
+                lease.job.as_bytes(),
+            )),
+            LeaseOp::Release(session) => puts.push(Ok(Self::release(Kind::Lease, session))),
+        }
+        let puts = puts.into_iter().collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        let ok = self.send(puts).await.map_err(|e| e.to_string())?;
+        match ok.applied {
+            true => Ok(()),
+            false => Err("a record stood in the way: another node's, or a newer one".into()),
+        }
+    }
+
+    async fn withdraw(&self, key: &str, session: Option<&str>) -> Result<(), String> {
+        let mut puts = vec![Self::release(Kind::Job, key)];
+        puts.extend(session.map(|session| Self::release(Kind::Lease, session)));
+        let ok = self.send(puts).await.map_err(|e| e.to_string())?;
+        match ok.applied {
+            true => Ok(()),
+            false => Err("the record is another node's".into()),
+        }
+    }
+
+    async fn find(&self, key: &str, asked: Option<&str>) -> FoundRecords {
+        let job_key = record_key(Kind::Job, key);
+        let mut keys = vec![job_key];
+        keys.extend(asked.map(|asked| record_key(Kind::Asked, asked)));
+        let read = self.read(keys.clone()).await;
+        let job = self.found(&job_key, read.first().and_then(Option::as_ref));
+        if job.is_some() || asked.is_none() {
+            return FoundRecords { job, asked: None };
+        }
+        // What was asked points to a job, under whatever session it began.
+        let pointed = read
+            .get(1)
+            .and_then(Option::as_ref)
+            .and_then(|stored| self.open(&keys[1], stored))
+            .and_then(|key| String::from_utf8(key).ok());
+        let Some(pointed) = pointed.filter(|pointed| pointed != key) else {
+            return FoundRecords::default();
+        };
+        let their_key = record_key(Kind::Job, &pointed);
+        let read = self.read(vec![their_key]).await;
+        FoundRecords {
+            job: None,
+            asked: self.found(&their_key, read.first().and_then(Option::as_ref)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::backend::method;
+    use super::super::keys::SealingKeys;
+    use super::super::memory_canister::QueryReply;
+    use super::super::test_support::{ClusterSpec, TestCluster};
+    use super::*;
+
+    const HOUR: Duration = Duration::from_secs(3_600);
+
+    fn record(job: &str, rev: u64, bytes: &[u8]) -> SharedRecord {
+        SharedRecord {
+            key: job.to_string(),
+            asked: format!("asked for {job}"),
+            rev,
+            ttl: HOUR,
+            bytes: bytes.to_vec(),
+        }
+    }
+
+    fn lease(session: &str, job: &str, rev: u64) -> Lease {
+        Lease {
+            session: session.to_string(),
+            job: job.to_string(),
+            rev,
+            ttl: Duration::from_secs(120),
+        }
+    }
+
+    /// A started cluster of `n` nodes, and each one's share.
+    async fn sharing(n: usize) -> (TestCluster, Vec<Arc<dyn Shared>>) {
+        let cluster = TestCluster::new(n);
+        cluster.start().await;
+        let shares =
+            (0..n).map(|i| cluster.node(i).shared.deploy_share(&format!("node-{i}"))).collect();
+        (cluster, shares)
+    }
+
+    async fn claimed(share: &Arc<dyn Shared>, session: &str, job: &str, rev: u64) -> Claimed {
+        share
+            .claim(
+                &record(job, rev, job.as_bytes()),
+                &lease(session, job, rev),
+                Takeover::default(),
+            )
+            .await
+    }
+
+    // The kinds do not share keys, and a key says nothing of what it names.
+    #[test]
+    fn a_record_key_is_a_digest_of_its_kind_and_name() {
+        let job = record_key(Kind::Job, "abc");
+        assert_eq!(
+            hex::encode(job),
+            hex::encode(Sha256::digest(b"imcp2/deploy-record/v1\0job\0abc"))
+        );
+        assert_ne!(job, record_key(Kind::Asked, "abc"));
+        assert_ne!(job, record_key(Kind::Lease, "abc"));
+        assert_ne!(job, record_key(Kind::Job, "abd"));
+    }
+
+    // A claim is one node's: the record, the pointer and the lease are
+    // stored together, and whoever claims next is told what stands in the
+    // way, in the words it was stored with. Every node reads the record, and
+    // only the node that stored it replaces it.
+    #[tokio::test]
+    async fn a_claim_is_one_nodes_and_every_node_reads_it() {
+        let (cluster, shares) = sharing(2).await;
+        let (a, b) = (&shares[0], &shares[1]);
+        assert!(matches!(claimed(a, "s", "j1", 1).await, Claimed::Ours));
+        assert_eq!(cluster.canister.status().deploy_records, Some(3), "record, pointer, lease");
+
+        match claimed(b, "s", "j1", 2).await {
+            Claimed::Began { record, own } => assert_eq!((record, own), (b"j1".to_vec(), false)),
+            other => panic!("the second node claimed the same deploy: {other:?}"),
+        }
+        // Another deploy of the session: the lease stands in its way, and
+        // says whose it is; nothing of the claim is stored.
+        match claimed(b, "s", "j2", 2).await {
+            Claimed::SessionBusy { job, own } => {
+                assert_eq!((job.as_deref(), own), (Some("j1"), false))
+            }
+            other => panic!("a second deploy of the session was claimed: {other:?}"),
+        }
+        match claimed(a, "s", "j2", 2).await {
+            Claimed::SessionBusy { own, .. } => assert!(own, "the node's own lease"),
+            other => panic!("{other:?}"),
+        }
+        assert!(b.find("j2", None).await.job.is_none());
+        assert!(matches!(claimed(b, "t", "j3", 1).await, Claimed::Ours), "another session's");
+
+        // Read by both, each told whether it is its own.
+        assert_eq!(a.find("j1", None).await.job, Some((b"j1".to_vec(), true)));
+        assert_eq!(b.find("j1", None).await.job, Some((b"j1".to_vec(), false)));
+        // And by what was asked, under any other key.
+        let by_asked = b.find("another session's key", Some("asked for j1")).await;
+        assert_eq!((by_asked.job, by_asked.asked), (None, Some((b"j1".to_vec(), false))));
+        assert!(b.find("unknown", Some("asked for nothing")).await.asked.is_none());
+
+        // Published again by its node, with the lease given up: the newer
+        // state is read, and the session is free for the other node.
+        let ended = record("j1", 5, b"the result");
+        b.publish(&ended, LeaseOp::Keep).await.expect_err("not the node that stored it");
+        a.publish(&ended, LeaseOp::Release("s".into())).await.unwrap();
+        assert_eq!(b.find("j1", None).await.job, Some((b"the result".to_vec(), false)));
+        a.publish(&record("j1", 4, b"older"), LeaseOp::Keep).await.expect_err("an older state");
+        assert!(matches!(claimed(b, "s", "j2", 6).await, Claimed::Ours));
+
+        // Taken off the record by its node alone.
+        a.withdraw("j2", Some("s")).await.expect_err("another node's record");
+        b.withdraw("j2", Some("s")).await.unwrap();
+        assert!(a.find("j2", None).await.job.is_none());
+        assert!(matches!(claimed(a, "s", "j4", 7).await, Claimed::Ours), "its lease went too");
+    }
+
+    // A lease stands for its time by the canister's clock, from its last
+    // renewal, and is then anyone's, purged or not.
+    #[tokio::test]
+    async fn a_lease_lapses_unless_it_is_renewed() {
+        let (cluster, shares) = sharing(2).await;
+        let (a, b) = (&shares[0], &shares[1]);
+        assert!(matches!(claimed(a, "s", "j1", 1).await, Claimed::Ours));
+        cluster.clock.advance(Duration::from_secs(100));
+        a.publish(&record("j1", 2, b"so far"), LeaseOp::Renew(lease("s", "j1", 2))).await.unwrap();
+        cluster.clock.advance(Duration::from_secs(100));
+        assert!(matches!(claimed(b, "s", "j2", 3).await, Claimed::SessionBusy { .. }), "renewed");
+        // Not renewed by another node's word.
+        b.publish(&record("j9", 3, b"x"), LeaseOp::Renew(lease("s", "j9", 4))).await.unwrap_err();
+
+        cluster.clock.advance(Duration::from_secs(21));
+        assert!(matches!(claimed(b, "s", "j2", 5).await, Claimed::Ours), "lapsed, and taken");
+        // The node that lost it cannot renew it back.
+        let renewal = LeaseOp::Renew(lease("s", "j1", 9));
+        a.publish(&record("j1", 9, b"late"), renewal).await.expect_err("the lease is b's now");
+        assert_eq!(
+            b.find("j1", None).await.job,
+            Some((b"so far".to_vec(), false)),
+            "nor half of it"
+        );
+    }
+
+    // A node stores over its own record or lease only when it says so: left
+    // over from a deploy it gave up, they are its to replace, and never
+    // another node's.
+    #[tokio::test]
+    async fn a_nodes_own_leftovers_are_stored_over_when_it_says_so() {
+        let (_cluster, shares) = sharing(2).await;
+        let (a, b) = (&shares[0], &shares[1]);
+        assert!(matches!(claimed(a, "s", "j1", 1).await, Claimed::Ours));
+        let over = |job: bool, lease: bool| Takeover { job, lease };
+        let again = |share: &Arc<dyn Shared>, job: &'static str, rev, takeover| {
+            let share = share.clone();
+            async move {
+                share.claim(&record(job, rev, b"again"), &lease("s", job, rev), takeover).await
+            }
+        };
+        assert!(matches!(
+            again(a, "j1", 2, over(false, true)).await,
+            Claimed::Began { own: true, .. }
+        ));
+        assert!(matches!(
+            again(a, "j1", 2, over(true, false)).await,
+            Claimed::SessionBusy { own: true, .. }
+        ));
+        assert!(matches!(again(a, "j1", 2, over(true, true)).await, Claimed::Ours));
+        assert_eq!(b.find("j1", None).await.job, Some((b"again".to_vec(), false)));
+        // Another node's stand, whatever it says.
+        assert!(matches!(
+            again(b, "j1", 3, over(true, true)).await,
+            Claimed::Began { own: false, .. }
+        ));
+        assert!(matches!(
+            again(b, "j2", 3, over(true, true)).await,
+            Claimed::SessionBusy { own: false, .. }
+        ));
+    }
+
+    // A claim is sent again while the canister gives no answer, the same
+    // puts, which it takes for a retry if the first did land; past the
+    // window nothing is claimed, and the node says so. A refusal is not
+    // retried.
+    #[tokio::test]
+    async fn a_claim_is_retried_within_its_window_and_then_given_up() {
+        let (cluster, shares) = sharing(2).await;
+        let a = &shares[0];
+        // The reply lost twice: stored by the first try, confirmed by the third.
+        cluster.canister.drop_next_response(method::PUT_DEPLOY_RECORDS, 2);
+        assert!(matches!(claimed(a, "s", "j1", 1).await, Claimed::Ours));
+        assert_eq!(cluster.canister.calls(method::PUT_DEPLOY_RECORDS, CallMode::Update), 3);
+
+        cluster.canister.fail_next(method::PUT_DEPLOY_RECORDS, None, 100, CallError::Timeout);
+        match claimed(a, "t", "j2", 1).await {
+            Claimed::Unavailable(why) => assert!(why.contains("did not answer"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        cluster.canister.clear_faults();
+        assert!(a.find("j2", None).await.job.is_none(), "nothing was stored");
+
+        // At a cap: the canister's own answer, at once.
+        cluster
+            .canister
+            .admin_update_config(imcp2_session_api::ConfigPatch {
+                max_deploy_records: Some(3),
+                ..Default::default()
+            })
+            .unwrap();
+        let before = cluster.canister.calls(method::PUT_DEPLOY_RECORDS, CallMode::Update);
+        match claimed(a, "t", "j2", 1).await {
+            Claimed::Unavailable(why) => assert!(why.contains("capacity"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            cluster.canister.calls(method::PUT_DEPLOY_RECORDS, CallMode::Update),
+            before + 1
+        );
+    }
+
+    // What is read back is one replica's word. A record it makes up, moves
+    // under another key, or cuts short does not open, and reads as none: a
+    // node acts only on what a node of the deployment sealed for that key.
+    #[tokio::test]
+    async fn a_replica_cannot_forge_or_move_a_record() {
+        let (cluster, shares) = sharing(2).await;
+        let (a, b) = (&shares[0], &shares[1]);
+        assert!(matches!(claimed(a, "s", "j1", 1).await, Claimed::Ours));
+        assert!(matches!(claimed(a, "t", "j2", 1).await, Claimed::Ours));
+        // The record of j2, served for j1.
+        let inner = cluster.node(0).shared.inner();
+        let key = record_key(Kind::Job, "j2").to_vec();
+        let read =
+            inner.backend.get_deploy_records(&inner.metrics, vec![key], ReadMode::Replicated);
+        let other = read.await.unwrap().unwrap().items.remove(0).expect("stored");
+        cluster.canister.set_query_hook(move |_, reply| {
+            if let QueryReply::GetDeployRecords { reply: Ok(ok), .. } = reply {
+                for item in ok.items.iter_mut().flatten() {
+                    item.sealed = other.sealed.clone();
+                }
+            }
+        });
+        assert!(b.find("j1", None).await.job.is_none(), "another key's record does not open here");
+        cluster.canister.set_query_hook(|_, reply| {
+            if let QueryReply::GetDeployRecords { reply: Ok(ok), .. } = reply {
+                for item in ok.items.iter_mut().flatten() {
+                    let last = item.sealed.len() - 1;
+                    item.sealed[last] ^= 1;
+                }
+            }
+        });
+        assert!(b.find("j1", None).await.job.is_none(), "nor one changed");
+        // A replica that withholds it says only that: nothing is decided.
+        cluster.canister.set_query_hook(|_, reply| {
+            if let QueryReply::GetDeployRecords { reply: Ok(ok), .. } = reply {
+                ok.items.iter_mut().for_each(|item| *item = None);
+            }
+        });
+        assert!(b.find("j1", None).await.job.is_none());
+        match claimed(b, "u", "j1", 2).await {
+            Claimed::Began { record, .. } => assert_eq!(record, b"j1", "the claim still finds it"),
+            other => panic!("a withheld record let a deploy be claimed twice: {other:?}"),
+        }
+        cluster.canister.clear_query_hook();
+        assert_eq!(b.find("j1", None).await.job, Some((b"j1".to_vec(), false)));
+    }
+
+    // A node with another keyring reads none of the records and can seal
+    // none: it claims nothing, rather than store what no other node opens.
+    #[tokio::test]
+    async fn a_node_on_another_keyring_shares_nothing() {
+        let other = SealingKeys::parse(&format!("1:{}", "A".repeat(43))).unwrap();
+        let cluster = TestCluster::with_spec(ClusterSpec {
+            nodes: 2,
+            node_keys: vec![(1, other)],
+            ..ClusterSpec::default()
+        });
+        cluster.start_node(0).await;
+        let _ = cluster.node(1).shared.inner().fetch_key_checks().await;
+        let a = cluster.node(0).shared.deploy_share("a");
+        let b = cluster.node(1).shared.deploy_share("b");
+        assert!(matches!(claimed(&a, "s", "j1", 1).await, Claimed::Ours));
+        assert!(b.find("j1", None).await.job.is_none());
+        match claimed(&b, "t", "j2", 1).await {
+            Claimed::Unavailable(why) => assert!(why.contains("no key to seal"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // A snapshot load rewinds the deploy records with the rest. A node that
+    // sees the new epoch tells whoever watches for it, which is how a node
+    // comes to store its own records again; stored again, a record is there
+    // for every node as before.
+    #[tokio::test]
+    async fn a_new_epoch_is_told_and_a_record_is_stored_again() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let (cluster, shares) = sharing(2).await;
+        let seen = Arc::new(AtomicUsize::new(0));
+        let count = seen.clone();
+        cluster.node(0).shared.on_new_epoch(move || {
+            count.fetch_add(1, SeqCst);
+        });
+        let snapshot = cluster.canister.snapshot();
+        assert!(matches!(claimed(&shares[0], "s", "j1", 1).await, Claimed::Ours));
+
+        cluster.canister.load_snapshot(snapshot);
+        cluster.canister.tick();
+        assert!(shares[1].find("j1", None).await.job.is_none(), "gone with the load");
+        cluster.node(0).shared.inner().replicated_fetch().await.unwrap();
+        assert_eq!(seen.load(SeqCst), 1, "told once, at the new epoch");
+        cluster.node(0).shared.inner().replicated_fetch().await.unwrap();
+        assert_eq!(seen.load(SeqCst), 1);
+
+        shares[0].publish(&record("j1", 2, b"again"), LeaseOp::Keep).await.unwrap();
+        assert_eq!(shares[1].find("j1", None).await.job, Some((b"again".to_vec(), false)));
+        let by_asked = shares[1].find("another key", Some("asked for j1")).await;
+        assert!(by_asked.asked.is_some(), "the pointer is stored again with it");
+    }
+
+    // A time to live past what the canister keeps is cut to it, not refused.
+    #[tokio::test]
+    async fn a_long_time_to_live_is_cut_to_what_the_canister_keeps() {
+        let (cluster, shares) = sharing(1).await;
+        let long =
+            SharedRecord { ttl: Duration::from_secs(30 * 24 * 3_600), ..record("j1", 1, b"x") };
+        let claimed = shares[0].claim(&long, &lease("s", "j1", 1), Takeover::default()).await;
+        assert!(matches!(claimed, Claimed::Ours), "{claimed:?}");
+        cluster.clock.advance(Duration::from_secs(MAX_DEPLOY_TTL - 1));
+        assert!(shares[0].find("j1", None).await.job.is_some());
+        cluster.clock.advance(Duration::from_secs(2));
+        assert!(shares[0].find("j1", None).await.job.is_none());
+    }
+}

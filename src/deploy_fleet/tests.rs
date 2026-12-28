@@ -41,6 +41,17 @@ fn timing() -> Timing {
     }
 }
 
+/// How the nodes share their deploys in these tests: as in production, but a
+/// call following a deploy that runs elsewhere looks again five times a
+/// second.
+fn share_timing() -> imcp2_core::deploy::ShareTiming {
+    imcp2_core::deploy::ShareTiming {
+        wait: Duration::from_secs(2),
+        poll: Duration::from_millis(200),
+        ..Default::default()
+    }
+}
+
 /// The harness's nodes, every one a node of one fleet.
 struct Fleets {
     d: Deployment,
@@ -51,6 +62,8 @@ struct Fleets {
     peers: String,
     timing: Timing,
     copies: String,
+    /// Whether the nodes share their deploys through the session canister.
+    sharing: bool,
 }
 
 impl Fleets {
@@ -66,7 +79,23 @@ impl Fleets {
 
     /// [`Self::calling`], every fleet working by `timing`.
     async fn with(copies: &str, ic_url: Option<String>, timing: Timing) -> Self {
-        let d = Deployment::started(Spec { ic_url, ..Spec::default() }).await;
+        Self::of(Spec { ic_url, ..Spec::default() }, copies, timing, false).await
+    }
+
+    /// Every node started and sharing its deploys through the session
+    /// canister, in a fleet holding `copies` of each upload; a call follows
+    /// its deploy for two seconds.
+    async fn sharing(copies: &str) -> Self {
+        let deploy = crate::deploy::DeployConfig {
+            answer_within: Duration::from_secs(2),
+            ..Default::default()
+        };
+        Self::of(Spec { deploy, ..Spec::default() }, copies, timing(), true).await
+    }
+
+    /// The deployment `spec` describes, its nodes in one fleet.
+    async fn of(spec: Spec, copies: &str, timing: Timing, sharing: bool) -> Self {
+        let d = Deployment::started(spec).await;
         let mut listeners = Vec::new();
         for _ in 0..NODES {
             listeners.push(TcpListener::bind("127.0.0.1:0").await.expect("a port"));
@@ -79,8 +108,8 @@ impl Fleets {
             })
             .collect::<Vec<_>>()
             .join(",");
-        let mut f =
-            Self { d, fleets: Vec::new(), stops: Vec::new(), peers, timing, copies: copies.into() };
+        let (fleets, stops, copies) = (Vec::new(), Vec::new(), copies.to_string());
+        let mut f = Self { d, fleets, stops, peers, timing, copies, sharing };
         for (i, listener) in listeners.into_iter().enumerate() {
             let (fleet, stop) = f.join(i, listener);
             f.fleets.push(fleet);
@@ -98,6 +127,9 @@ impl Fleets {
         let keys = node.shared.peer_keys(&config.own, &config.names()).unwrap();
         let fleet = Fleet::with_keys(config, keys, PUBLIC_URL, self.timing.clone()).unwrap();
         node.server.deploys().join_fleet(fleet.clone());
+        if self.sharing {
+            node.server.deploys().share_through_timed(&node.shared, &name(i), share_timing());
+        }
         // The routers read the fleet as they are made.
         node.app = app(&[&node.server]);
         let peer_app =
@@ -2808,4 +2840,175 @@ async fn a_relayed_call_for_another_deploy_is_told_of_the_one_that_runs() {
     assert!(!answer.contains("upload the bundle again"), "{answer}");
     assert_eq!(f.running()[rank[0]], 1, "the first deploy runs on");
     running.abort();
+}
+
+// ---- Deploys shared through the session canister ---------------------------
+
+impl Fleets {
+    /// What node `i` shares its deploys through.
+    fn share(&self, i: usize) -> Arc<dyn imcp2_core::deploy::Shared> {
+        self.d.nodes[i].shared.deploy_share_timed(&name(i), share_timing())
+    }
+
+    /// The record of the deploy of `upload_id` that `session` asks for, as
+    /// node `i` shares it: begun three seconds ago by an earlier process,
+    /// with one canister created, and ended as `status` says or still
+    /// running.
+    fn shared_record(
+        &self,
+        i: usize,
+        session: &Session,
+        upload_id: &str,
+        status: Option<&str>,
+        rev: u64,
+    ) -> imcp2_core::deploy::SharedRecord {
+        let arguments = json!({ "bundle_upload": upload_id, "environment": "ic" });
+        let server = &self.d.nodes[i].server;
+        let key = server.deploy_tools(server.deploys()).names(&session.sid, &arguments).unwrap();
+        let now =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let end = status.map(|status| {
+            let output = json!({
+                "status": status, "environment": "ic", "network": "ic",
+                "canisters": ["backend"],
+                "created": [{ "name": "backend", "canister_id": "aaaaa-aa" }],
+                "canister_ids": { "backend": "aaaaa-aa" },
+                "log": ["  create backend: ok"], "attempt": 1, "elapsed_secs": 3,
+            });
+            json!({ "Ran": { "output": output, "is_error": status != "deployed" } })
+        });
+        let record = json!({
+            "key": key, "asked": "what was asked", "bundle": upload_key(upload_id),
+            "environment": "ic", "attempt": 1,
+            "began_at": now - 3, "ended_at": status.map(|_| now),
+            "given": {}, "ids": { "backend": "aaaaa-aa" }, "log": ["  create backend: ok"],
+            "end": end, "node": name(i), "boot": "an earlier process", "rev": rev,
+        });
+        imcp2_core::deploy::SharedRecord {
+            key,
+            asked: "what was asked".into(),
+            rev,
+            ttl: Duration::from_secs(3_600),
+            bytes: serde_json::to_vec(&record).unwrap(),
+        }
+    }
+
+    /// Node `i` claims the deploy of `upload_id` for `session`, as its run
+    /// would before it created anything: the record it shares from then on.
+    async fn claimed(
+        &self,
+        i: usize,
+        session: &Session,
+        upload_id: &str,
+    ) -> imcp2_core::deploy::SharedRecord {
+        use imcp2_core::deploy::{Claimed, Lease, Takeover};
+        let record = self.shared_record(i, session, upload_id, None, 1);
+        let lease = Lease {
+            session: session.sid.clone(),
+            job: record.key.clone(),
+            rev: 1,
+            ttl: Duration::from_secs(120),
+        };
+        let claimed = self.share(i).claim(&record, &lease, Takeover::default()).await;
+        assert!(matches!(claimed, Claimed::Ours), "{claimed:?}");
+        record
+    }
+}
+
+// A result reaches every node through the canister, not only the holders of
+// the upload's copies. Here the upload has no copy at all and the node that
+// ran its deploy is gone: the same call, through any other node, is answered
+// with that deploy's result, where it could only be told to call again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_the_nodes_share_is_answered_where_no_copy_went() {
+    use imcp2_core::deploy::LeaseOp;
+    let f = Fleets::sharing("1").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let upload_id = f.uploaded(others[0], &session).await;
+    let key = upload_key(&upload_id).to_string();
+
+    // Its deploy ran at the home and was interrupted, as the home shared it.
+    f.claimed(home, &session, &upload_id).await;
+    let ended = f.shared_record(home, &session, &upload_id, Some("interrupted"), 2);
+    f.share(home).publish(&ended, LeaseOp::Release(session.sid.clone())).await.unwrap();
+    f.cut_off(home).await;
+
+    let answer = f.deploy(others[1], &session, &upload_id).await;
+    assert!(answer.contains("interrupted") && answer.contains("aaaaa-aa"), "{answer}");
+    assert_eq!(f.results_on(others[1], &key), 1, "taken in: it answers for it from now on");
+    assert_eq!(f.results_on(others[2], &key), 0, "a node nobody asked has not looked");
+    assert_eq!(f.running(), [0; NODES], "nothing ran");
+    // The same from a node that has it by now, with no look at the canister.
+    let again = f.deploy(others[1], &session, &upload_id).await;
+    assert!(again.contains("interrupted") && again.contains("aaaaa-aa"), "{again}");
+}
+
+// A deploy that runs on a node the call cannot be sent to is followed from
+// what that node last shared of it: how far it has got, for as long as the
+// call has, and its result once the node has shared that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deploy_whose_node_cannot_be_reached_is_followed_from_its_record() {
+    use imcp2_core::deploy::LeaseOp;
+    let f = Fleets::sharing("1").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let upload_id = f.uploaded(others[0], &session).await;
+    f.claimed(home, &session, &upload_id).await;
+    f.cut_off(home).await;
+
+    let asked = std::time::Instant::now();
+    let answer = f.deploy(others[1], &session, &upload_id).await;
+    assert!(answer.contains("in_progress") && answer.contains("aaaaa-aa"), "{answer}");
+    assert!(answer.contains("EXACTLY the same arguments"), "told to follow it: {answer}");
+    assert!(asked.elapsed() >= Duration::from_secs(1), "followed for the call's time");
+    assert_eq!(f.running(), [0; NODES], "and nothing was begun for it");
+
+    // Its node shares the end while a call follows: answered with it at once.
+    let ended = f.shared_record(home, &session, &upload_id, Some("deployed"), 2);
+    let share = f.share(home);
+    let sid = session.sid.clone();
+    let ending = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        share.publish(&ended, LeaseOp::Release(sid)).await.unwrap();
+    });
+    let asked = std::time::Instant::now();
+    let answer = f.deploy(others[2], &session, &upload_id).await;
+    ending.await.unwrap();
+    assert!(answer.contains("deployed") && !answer.contains("in_progress"), "{answer}");
+    assert!(asked.elapsed() < Duration::from_millis(1_900), "before the call's time was up");
+}
+
+// A call for a deploy that runs elsewhere goes to the node that runs it,
+// past the holders and the fence. Here that node is back from a restart
+// with none of its records: the deploy is its own by the record, begun by a
+// process that is gone, so it answers as for any deploy cut off, with what
+// had been shared, and shares that end. Nothing runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_back_without_its_records_answers_its_deploy_as_cut_off() {
+    let f = Fleets::sharing("1").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let upload_id = f.uploaded(others[0], &session).await;
+    let record = f.claimed(home, &session, &upload_id).await;
+    let key = upload_key(&upload_id).to_string();
+    assert_eq!(f.results_on(home, &key), 0, "the home knows nothing of it");
+
+    let answer = f.deploy(others[1], &session, &upload_id).await;
+    assert!(answer.contains("interrupted") && answer.contains("aaaaa-aa"), "{answer}");
+    assert!(answer.contains("this server was stopped while the deploy ran"), "{answer}");
+    assert_eq!(f.results_on(home, &key), 1, "the home answers for it from now on");
+    assert_eq!(f.running(), [0; NODES], "nothing ran");
+    // Shared as ended, for every node to read.
+    let started = std::time::Instant::now();
+    loop {
+        let found = f.share(others[2]).find(&record.key, None).await.job;
+        let shared: Value =
+            found.map(|(bytes, _)| serde_json::from_slice(&bytes).unwrap()).unwrap();
+        if shared["end"]["Ran"]["output"]["status"] == "interrupted" {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(5), "{shared}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }

@@ -99,6 +99,7 @@ pub(crate) mod backend;
 pub(crate) mod clock;
 pub(crate) mod codec;
 pub(crate) mod dcr;
+pub(crate) mod deploy_records;
 pub(crate) mod exchange;
 #[cfg(test)]
 mod failure_matrix;

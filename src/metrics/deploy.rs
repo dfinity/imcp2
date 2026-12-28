@@ -117,6 +117,8 @@ pub(crate) struct DeployMetrics {
     store_capacity: IntGauge,
     uploads_held: IntGauge,
     uploads_arriving: IntGauge,
+    claims: IntCounterVec,
+    leases_lost: prometheus::IntCounter,
 }
 
 impl DeployMetrics {
@@ -217,7 +219,31 @@ impl DeployMetrics {
                 metric!("deploy_uploads_arriving"),
                 "Bundle uploads being received now.",
             )?,
+            claims: counters(
+                metric!("deploy_claims_total"),
+                "Where deploys are shared through the session canister: what became of each \
+                 deploy's claim there, made before it created anything. claimed (it ran \
+                 here), begun (another node had begun it, or this one under an earlier \
+                 process: nothing ran, and the call was answered from that deploy), \
+                 session_busy (the session's lease was another deploy's), unavailable (the \
+                 canister did not answer or refused: nothing was begun; a sustained rate is \
+                 deploys lost to the canister).",
+                "outcome",
+            )?,
+            leases_lost: {
+                let lost = prometheus::IntCounter::new(
+                    metric!("deploy_lease_lost_total"),
+                    "Deploys this node interrupted because it could not renew the session's \
+                     lease in the session canister: any is worth a look at the canister and \
+                     at this node's way to it.",
+                )?;
+                registry.register(Box::new(lost.clone()))?;
+                lost
+            },
         };
+        for how in imcp2_core::deploy::Claiming::ALL {
+            this.claims.with_label_values(&[how.as_str()]).inc_by(0);
+        }
         for how in Ended::ALL {
             this.deploys.with_label_values(&[how.as_str()]).inc_by(0);
         }
@@ -260,5 +286,13 @@ impl DeployObserver for DeployMetrics {
     fn ended(&self, how: Ended, lasted: Duration) {
         self.deploys.with_label_values(&[how.as_str()]).inc();
         self.duration.observe(lasted.as_secs_f64());
+    }
+
+    fn claimed(&self, how: imcp2_core::deploy::Claiming) {
+        self.claims.with_label_values(&[how.as_str()]).inc();
+    }
+
+    fn lease_lost(&self) {
+        self.leases_lost.inc();
     }
 }

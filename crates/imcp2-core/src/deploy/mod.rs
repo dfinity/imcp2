@@ -122,7 +122,7 @@ pub use jobs::{
     SHARED_RECORD_BYTES,
 };
 use jobs::{Found, Job, JobEnd, JobKey, JobView, MAX_JOBS_PER_OWNER};
-pub use observe::{DeployObserver, Ended, Refused};
+pub use observe::{Claiming, DeployObserver, Ended, Refused};
 pub use run::{
     deploy_bundle, may_have_created_unlisted, prune_abandoned_deploys, remove_old_deploy_records,
     BundleSource, DeployOutcome, DeployRequest, RequestError, Status, Watch, STOP_GRACE,
@@ -1831,7 +1831,16 @@ impl IcDeployTools {
         // came to and whatever the nodes have managed to tell each other. A
         // claim that cannot be made begins nothing: what was created would
         // be known to this node alone.
-        match self.jobs.claim(&job, &session).await {
+        let claimed = self.jobs.claim(&job, &session).await;
+        if let (true, Some(observer)) = (self.jobs.is_shared(), &self.observer) {
+            observer.claimed(match &claimed {
+                Claim::Ours => Claiming::Claimed,
+                Claim::Began(_) => Claiming::Begun,
+                Claim::SessionBusy => Claiming::SessionBusy,
+                Claim::Unavailable(_) => Claiming::Unavailable,
+            });
+        }
+        match claimed {
             Claim::Ours => {}
             Claim::Began(began) => {
                 keep(&mut upload);
@@ -1988,6 +1997,9 @@ impl IcDeployTools {
                     if job.lost_lease() && status == Status::Interrupted && !gave_way {
                         output.error =
                             Some(format!("{LEASE_LOST} {}", output.error.unwrap_or_default()));
+                        if let Some(observer) = &self.observer {
+                            observer.lease_lost();
+                        }
                     }
                     // A server that is stopping does not keep the upload: it
                     // hands it to the nodes that hold copies, or, alone, it
@@ -2805,6 +2817,12 @@ mod tests {
         fn ended(&self, how: Ended, _lasted: std::time::Duration) {
             self.0.lock().unwrap().push(format!("ended:{}", how.as_str()));
         }
+        fn claimed(&self, how: Claiming) {
+            self.0.lock().unwrap().push(format!("claim:{}", how.as_str()));
+        }
+        fn lease_lost(&self) {
+            self.0.lock().unwrap().push("lease_lost".into());
+        }
     }
 
     #[tokio::test]
@@ -3284,8 +3302,8 @@ mod tests {
         // to have run already.
         let again = begun_and_run(&b, "s", call(1)).await;
         assert_eq!(ended(&again).0, output, "the first server's result");
-        assert!(tally_b.0.lock().unwrap().is_empty(), "nothing ran on the second");
-        assert_eq!(*tally_a.0.lock().unwrap(), ["ended:failed"]);
+        assert_eq!(*tally_b.0.lock().unwrap(), ["claim:begun"], "nothing ran on the second");
+        assert_eq!(*tally_a.0.lock().unwrap(), ["claim:claimed", "ended:failed"]);
         assert!(b.follows("s", &call(1)), "and it answers for it from now on");
         assert_eq!(b.jobs.get(&key).unwrap().node().as_deref(), Some("a"));
         assert_eq!(store.job(&key).unwrap()["node"], "a", "which stays the first server's");
@@ -3293,7 +3311,7 @@ mod tests {
         // Another attempt is another deploy, and the second server's to run.
         let next = begun_and_run(&b, "s", call(2)).await;
         assert_eq!(ended(&next).0["attempt"], 2);
-        assert_eq!(*tally_b.0.lock().unwrap(), ["ended:failed"]);
+        assert_eq!(*tally_b.0.lock().unwrap(), ["claim:begun", "claim:claimed", "ended:failed"]);
         assert_eq!(store.job(&key_of("s", call(2))).unwrap()["node"], "b");
     }
 
@@ -3333,7 +3351,7 @@ mod tests {
             Some(JobEnd::Refused(why)) => assert_eq!(why, SESSION_BUSY),
             other => panic!("a second deploy of the session ran: {other:?}"),
         }
-        assert_eq!(*tally_b.0.lock().unwrap(), ["refused:session_busy"]);
+        assert_eq!(*tally_b.0.lock().unwrap(), ["claim:session_busy", "refused:session_busy"]);
         assert!(b.jobs.get(&key_of("s", call(2))).is_none(), "forgotten");
         assert!(store.job(&key_of("s", call(2))).is_none(), "and nowhere on record");
 
@@ -3347,6 +3365,7 @@ mod tests {
             }
             other => panic!("a deploy ran unclaimed: {other:?}"),
         }
+        assert!(tally_b.0.lock().unwrap().contains(&"claim:unavailable".to_string()));
         assert!(b.jobs.get(&key_of("t", call(1))).is_none());
         store.down.store(false, std::sync::atomic::Ordering::SeqCst);
         // Back in reach, the same call runs.

@@ -229,11 +229,19 @@ pub(crate) struct Spec {
     /// Where the servers call the IC (Internet Identity, and a deploy's
     /// calls), when not at the default address nothing listens on.
     pub(crate) ic_url: Option<String>,
+    /// What every server is told of its deploy tools.
+    pub(crate) deploy: crate::deploy::DeployConfig,
 }
 
 impl Default for Spec {
     fn default() -> Self {
-        Self { adopted_cap: 1_000, node_keys: Vec::new(), beta: false, ic_url: None }
+        Self {
+            adopted_cap: 1_000,
+            node_keys: Vec::new(),
+            beta: false,
+            ic_url: None,
+            deploy: Default::default(),
+        }
     }
 }
 
@@ -312,6 +320,7 @@ pub(crate) struct Deployment {
     adopted_cap: usize,
     beta: bool,
     ic_url: Option<String>,
+    deploy: crate::deploy::DeployConfig,
     pub(crate) nodes: Vec<Node>,
 }
 
@@ -335,6 +344,7 @@ impl Deployment {
             adopted_cap: spec.adopted_cap,
             beta: spec.beta,
             ic_url: spec.ic_url,
+            deploy: spec.deploy,
             nodes: Vec::new(),
         };
         for i in 0..NODES {
@@ -374,8 +384,10 @@ impl Deployment {
         // Built as the binary builds them: production on the engine, and
         // beta, when served, as its sibling.
         let state = tempfile::tempdir().expect("a state directory");
+        let mut config = PROD.config_at(state.path(), self.ic_url.as_deref());
+        config.deploy = self.deploy.clone();
         let server = McpServer::with_shared_sessions_and_registrar(
-            PROD.config_at(state.path(), self.ic_url.as_deref()),
+            config,
             &shared,
             Registrar::Stub(self.ii.clone()),
         )

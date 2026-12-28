@@ -112,6 +112,9 @@ imcp2-core = { workspace = true }
 # The session canister's Candid contract, for the shared-sessions client
 # (src/shared). Types only; the client itself lives here.
 imcp2-session-api = { workspace = true }
+# For the deploy-sharing trait of imcp2-core, implemented over the session
+# canister (src/shared/deploy_records.rs).
+async-trait = "0.1"
 rmcp = { workspace = true, features = [
     "server",
     "macros",
