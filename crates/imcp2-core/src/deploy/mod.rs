@@ -2414,6 +2414,9 @@ mod tests {
             "**Otherwise, ask, and default to no.**",
             "Do you still want to accept the terms",
             "deploy this app without accepting them (N)?",
+            // A "yes" from someone who is not the operator accepts nothing:
+            // only the operator can accept the terms.
+            "a plain \"yes\" to the terms is not enough",
         ] {
             assert!(folded.contains(needle), "the skill must say `{needle}`");
         }

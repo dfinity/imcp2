@@ -160,6 +160,13 @@ operate, building the app for someone else who operates it, or anything
 else. If the user answers no, or does not answer, deploy without the
 manifest. Then say in the result that the canisters are not reachable here.
 
+When the concern is authority (the user may not operate the app, or one of
+the listed canisters), a plain "yes" to the terms is not enough. Only the
+operator can accept them. Ask the user to confirm that the operator
+authorizes publishing the manifest for the app and for every canister it
+lists. Without that confirmation, deploy without the manifest, or leave
+the canisters they cannot vouch for out of it.
+
 Either way, mention that registering is optional. The terms describe it,
 by email to `mcp@dfinity.org`, so that DFINITY can reach the operator.
 Registration is the operator's step, not yours.
