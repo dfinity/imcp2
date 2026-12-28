@@ -41,6 +41,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
+pub(super) mod shared;
+
+pub use shared::{
+    Began, Claim, Claimed, FoundRecord, FoundRecords, Lease, LeaseOp, ShareTiming, Shared,
+    SharedRecord, Takeover, SHARED_RECORD_BYTES,
+};
+
 /// How many attempts the same deploy gets: `attempt` is 1 to this. A deploy
 /// asked for again with nothing changed is told from the first by its
 /// `attempt`, and a bundle that has failed this many times is not tried
@@ -184,6 +191,18 @@ pub struct Job {
     /// the nodes it shares the upload with that the deploy ran
     /// ([`Jobs::interrupt`]).
     lost_contact: std::sync::atomic::AtomicBool,
+    /// Its deploy was interrupted because its server could no longer renew
+    /// the session's lease ([`Jobs::hold_lease`]).
+    lost_lease: std::sync::atomic::AtomicBool,
+    /// It is on record with the other nodes as this node's
+    /// ([`Jobs::claim`]): its checkpoints and its end are published.
+    claimed: std::sync::atomic::AtomicBool,
+    /// A publish is waiting for its turn, and takes the job as it stands
+    /// when the turn comes: no other need be queued behind it.
+    share_pending: std::sync::atomic::AtomicBool,
+    /// Held while the job is published: one at a time, each numbered after
+    /// the one before.
+    sharing: tokio::sync::Mutex<()>,
     /// The bundle it deploys, as its server names it: an upload's key, or a
     /// path. What a server that holds copies of uploads finds the deploys of
     /// one by ([`Jobs::results_of`]).
@@ -214,6 +233,19 @@ struct JobState {
     /// The deploy's working directory, once it has one: where the id store
     /// records each canister as it is created.
     workdir: Option<String>,
+    /// The node that runs it, or ran it, where deploys are shared between
+    /// nodes ([`Jobs::shared_through`]): this one's name for a job begun
+    /// here, another's for a result taken in from it.
+    node: Option<String>,
+    /// The process that began it, where deploys are shared: by it a node
+    /// tells a deploy of its own that an earlier process ran, and left
+    /// running on record, from one it has itself just given up.
+    boot: Option<String>,
+    /// What the last publish of it was numbered ([`Jobs::claim`]).
+    rev: u64,
+    /// The session whose lease its deploy holds, from its claim to its end.
+    /// In memory alone: nothing of a session is written.
+    lease: Option<String>,
 }
 
 impl Job {
@@ -242,6 +274,17 @@ impl Job {
     /// with the nodes it shares the upload with ([`Jobs::interrupt`]).
     pub fn lost_contact(&self) -> bool {
         self.lost_contact.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether the deploy was interrupted for its server being unable to
+    /// renew the session's lease ([`Jobs::hold_lease`]).
+    pub fn lost_lease(&self) -> bool {
+        self.lost_lease.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The node that runs it, or ran it, where deploys are shared.
+    pub fn node(&self) -> Option<String> {
+        self.state().node.clone()
     }
 
     /// Note the deploy's working directory.
@@ -330,6 +373,10 @@ impl Job {
             ids: state.ids.clone(),
             log: state.log.clone(),
             end: state.end.clone(),
+            node: state.node.clone(),
+            boot: state.boot.clone(),
+            rev: state.rev,
+            partial: false,
         }
     }
 
@@ -343,6 +390,10 @@ impl Job {
             saving: tokio::sync::Mutex::new(()),
             bytes: Default::default(),
             lost_contact: Default::default(),
+            lost_lease: Default::default(),
+            claimed: Default::default(),
+            share_pending: Default::default(),
+            sharing: tokio::sync::Mutex::new(()),
             bundle: record.bundle,
             environment: record.environment,
             attempt: record.attempt,
@@ -357,6 +408,10 @@ impl Job {
                 ended_at: record.ended_at,
                 alias: record.alias.map(JobKey),
                 workdir: record.workdir,
+                node: record.node,
+                boot: record.boot,
+                rev: record.rev,
+                lease: None,
             }),
             changed,
         }
@@ -389,6 +444,20 @@ struct Record {
     ids: BTreeMap<String, String>,
     log: Vec<String>,
     end: Option<JobEnd>,
+    /// The node that runs the deploy, or ran it, where deploys are shared.
+    #[serde(default)]
+    node: Option<String>,
+    /// The process that began it ([`JobState::boot`]).
+    #[serde(default)]
+    boot: Option<String>,
+    /// What this state of it was numbered as it was shared; 0 on disk.
+    #[serde(default)]
+    rev: u64,
+    /// Cut down to fit what is shared: it says that the deploy began, where,
+    /// and how it ended, and holds neither its mapping nor its log. Nothing
+    /// is answered from it but that ([`SHARED_RECORD_BYTES`]).
+    #[serde(default)]
+    partial: bool,
 }
 
 fn now() -> u64 {
@@ -423,6 +492,28 @@ struct Inner {
     /// Held while results from another node are taken in, one hand-over at
     /// a time ([`Jobs::adopt`]).
     adopting: tokio::sync::Mutex<()>,
+    /// Through what the deploys are shared with the other nodes, when they
+    /// are ([`Jobs::shared_through`]).
+    shared: std::sync::OnceLock<Arc<dyn Shared>>,
+    /// What names this registry among those a node has had, one per process.
+    boot: Boot,
+}
+
+/// A name of its own for each registry: random, so that two processes of one
+/// node never share it.
+struct Boot(String);
+
+impl Default for Boot {
+    fn default() -> Self {
+        let mut bytes = [0u8; 8];
+        // Without randomness the time does: two starts of one node are never
+        // in the same nanosecond.
+        if getrandom::fill(&mut bytes).is_err() {
+            let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos());
+            bytes = (nanos.unwrap_or_default() as u64).to_be_bytes();
+        }
+        Self(hex::encode(bytes))
+    }
 }
 
 /// What [`Jobs::find_or_begin`] found.
@@ -540,6 +631,8 @@ impl Jobs {
                 _owned: Some(owned),
                 retained: retained.into(),
                 adopting: Default::default(),
+                shared: Default::default(),
+                boot: Boot::default(),
             }),
         })
     }
@@ -629,10 +722,19 @@ impl Jobs {
             saving: tokio::sync::Mutex::new(()),
             bytes: Default::default(),
             lost_contact: Default::default(),
+            lost_lease: Default::default(),
+            claimed: Default::default(),
+            share_pending: Default::default(),
+            sharing: tokio::sync::Mutex::new(()),
             bundle: bundle.to_string(),
             environment: environment.to_string(),
             attempt,
-            state: Mutex::new(JobState { ids: given.clone(), ..Default::default() }),
+            state: Mutex::new(JobState {
+                ids: given.clone(),
+                node: self.inner.shared.get().map(|shared| shared.node()),
+                boot: Some(self.inner.boot.0.clone()),
+                ..Default::default()
+            }),
             given,
             began: Instant::now(),
             began_at: now(),
@@ -741,12 +843,21 @@ impl Jobs {
         } else {
             self.forget(job);
         }
+        let ran = matches!(end, JobEnd::Ran { .. });
         {
             let mut state = job.state();
             state.end = Some(end);
             state.ended_at = Some(ended_at);
         }
         tidy();
+        // Where deploys are shared, the other nodes are told before anyone
+        // following is: the result, with the session's lease given up, or
+        // that a deploy refused before it ran is off the record. Whoever
+        // hears the end next can then deploy again through any node.
+        match ran {
+            true => self.share_end(job).await,
+            false => self.withdraw(job).await,
+        }
         job.bump();
     }
 

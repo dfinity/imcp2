@@ -1,0 +1,1303 @@
+//! Deploys shared between the nodes of one server.
+//!
+//! A registry keeps its jobs to itself and its own disk. Where several nodes
+//! serve the same sessions, that leaves each of them blind to what the others
+//! have begun: the same call reaching another node finds no job, and whether
+//! that node may run the deploy rests on what the nodes managed to tell each
+//! other meanwhile. So a registry can be given a place every node reads and
+//! writes ([`Jobs::shared_through`]), which the embedder provides as a
+//! [`Shared`]: a store that orders its writes, so that of two nodes that
+//! claim one key, one is told it has it and the other is given what the first
+//! stored.
+//!
+//! Three things go there, each named by a digest:
+//!
+//! * **The job's record**, as it is handed between nodes ([`handed`]: the
+//!   mapping whole, the end of the log), claimed before the deploy creates
+//!   anything ([`Jobs::claim`]), published again at each canister created and
+//!   at the end. A deploy is begun once: a node that finds the record there
+//!   answers from it, or sends its caller to the node that runs it.
+//! * **A pointer to it under what was asked**, whoever asked: by it the same
+//!   user under a later session finds the deploy from any node.
+//! * **The session's lease**: a short-lived claim that a deploy of the
+//!   session runs, renewed while it does. Another deploy of the session,
+//!   asked of any node, is refused while it stands. A node that cannot renew
+//!   it interrupts its own deploy before the lease lapses, so that the node
+//!   that takes it next is the only one deploying.
+//!
+//! What is read back by a call is a hint: one replica's word, checked by the
+//! embedder to be a record that was stored, though perhaps not the latest. A
+//! hint may answer a call or send it elsewhere. It never begins a deploy:
+//! that is the claim's alone.
+//!
+//! The node's own disk stays what it answers for its own deploys from. The
+//! shared record follows it by a write, so after a crash it can miss the last
+//! canister a deploy created until the node is back and publishes what its id
+//! store holds.
+
+use async_trait::async_trait;
+
+use super::*;
+
+/// The most a job's record comes to as it is shared, in bytes of JSON: what
+/// the store takes in one value, with room for its envelope. A record past
+/// it loses its log; one still past it (a mapping of thousands of canisters)
+/// is shared as a stub that says only that the deploy began, where, and how
+/// it ended ([`Record::partial`]).
+pub const SHARED_RECORD_BYTES: usize = 96 * 1024;
+
+/// The times sharing works by. An embedder gives its own in tests.
+#[derive(Clone, Copy, Debug)]
+pub struct ShareTiming {
+    /// How long a lease stands from its last renewal.
+    pub lease_ttl: Duration,
+    /// How often a running deploy renews its lease, and publishes how far it
+    /// has got with it.
+    pub renew_every: Duration,
+    /// How soon a renewal that failed is tried again.
+    pub retry_every: Duration,
+    /// How long after the last renewal that succeeded, counted from when it
+    /// was sent, a node interrupts its own deploy: early enough for the
+    /// deploy to have ended before the lease lapses.
+    pub give_up_after: Duration,
+    /// How long a deploy's end, or a refusal, waits for its publish before
+    /// it is told: past it the publish goes on in the background.
+    pub wait: Duration,
+    /// How often a call following a deploy that runs on another node looks
+    /// at its record again.
+    pub poll: Duration,
+}
+
+impl Default for ShareTiming {
+    fn default() -> Self {
+        Self {
+            lease_ttl: Duration::from_secs(120),
+            renew_every: Duration::from_secs(30),
+            retry_every: Duration::from_secs(5),
+            give_up_after: Duration::from_secs(75),
+            wait: Duration::from_secs(5),
+            poll: Duration::from_secs(5),
+        }
+    }
+}
+
+/// A job's record as it goes to the store.
+#[derive(Clone, Debug)]
+pub struct SharedRecord {
+    /// The job's key.
+    pub key: String,
+    /// What was asked, whoever asked: what the pointer is stored under.
+    pub asked: String,
+    /// Greater than every earlier publish of the job.
+    pub rev: u64,
+    /// How long the store is to keep it from now.
+    pub ttl: Duration,
+    /// The record, at most [`SHARED_RECORD_BYTES`]: opaque to the store.
+    pub bytes: Vec<u8>,
+}
+
+/// A session's lease: that a deploy of it runs, and which.
+#[derive(Clone, Debug)]
+pub struct Lease {
+    pub session: String,
+    /// The key of the job whose deploy holds it.
+    pub job: String,
+    pub rev: u64,
+    pub ttl: Duration,
+}
+
+/// What a publish does with the session's lease.
+#[derive(Clone, Debug)]
+pub enum LeaseOp {
+    /// Nothing.
+    Keep,
+    /// Renew it, in one step with the record.
+    Renew(Lease),
+    /// Give it up, in one step with the record: the deploy has ended.
+    Release(String),
+}
+
+/// What a claim found in the store.
+#[derive(Debug)]
+pub enum Claimed {
+    /// Nothing in the way: the record, the pointer and the lease are stored,
+    /// and the deploy is this node's to run.
+    Ours,
+    /// The job is on record: its record, and whether this node stored it.
+    Began { record: Vec<u8>, own: bool },
+    /// The session's lease is held: by which job, if that can be read, and
+    /// whether this node holds it.
+    SessionBusy { job: Option<String>, own: bool },
+    /// No answer: the store could not be reached, or refused.
+    Unavailable(String),
+}
+
+/// What a claim may store over: this node's own record or lease, found to
+/// be left over from something it has given up.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Takeover {
+    pub job: bool,
+    pub lease: bool,
+}
+
+/// Where the nodes of a server share their deploys. Every write is ordered by
+/// the store, and a record is replaced or removed by the node that stored it
+/// alone.
+#[async_trait]
+pub trait Shared: Send + Sync + 'static {
+    /// This node's name among those that share: what a record says ran its
+    /// deploy.
+    fn node(&self) -> String;
+
+    /// The times to work by.
+    fn timing(&self) -> ShareTiming {
+        ShareTiming::default()
+    }
+
+    /// Store `record` under its key, a pointer to it under what was asked,
+    /// and `lease`, all three or none: the record and the lease only where
+    /// there is none (or, with `takeover`, where this node's own stands), the
+    /// pointer unless there is one.
+    async fn claim(&self, record: &SharedRecord, lease: &Lease, takeover: Takeover) -> Claimed;
+
+    /// Replace this node's record of the job with `record`, and do to the
+    /// lease what `lease` says, both or neither.
+    async fn publish(&self, record: &SharedRecord, lease: LeaseOp) -> Result<(), String>;
+
+    /// Remove this node's record of the job `key`, and the lease of `session`
+    /// if it holds one: the deploy was refused before it ran, and the same
+    /// call is to ask afresh.
+    async fn withdraw(&self, key: &str, session: Option<&str>) -> Result<(), String>;
+
+    /// The record of the job `key` as one replica has it; and, where there
+    /// is none and `asked` is given, the record of the job the pointer under
+    /// `asked` names. A hint.
+    async fn find(&self, key: &str, asked: Option<&str>) -> FoundRecords;
+}
+
+/// A record as [`Shared::find`] read it, and whether this node stored it.
+pub type FoundRecord = Option<(Vec<u8>, bool)>;
+
+/// What [`Shared::find`] read.
+#[derive(Debug, Default)]
+pub struct FoundRecords {
+    /// The record under the job's own key.
+    pub job: FoundRecord,
+    /// The record of the job that what was asked points to, where the job's
+    /// own key holds none.
+    pub asked: FoundRecord,
+}
+
+/// What [`Jobs::find_shared`] found of a deploy this registry did not know.
+#[derive(Default)]
+pub struct FoundShared {
+    /// The deploy the caller's own session began.
+    pub own: Option<Began>,
+    /// A deploy asked for with the same arguments under another session has
+    /// ended, and its result was taken in: whether it is the caller's is
+    /// theirs to establish ([`Jobs::by_alias`]).
+    pub asked: bool,
+}
+
+/// What became of a claim ([`Jobs::claim`]).
+pub enum Claim {
+    /// The deploy is this node's to run. Also where nothing is shared.
+    Ours,
+    /// It was begun before: nothing runs.
+    Began(Began),
+    /// Another deploy of the session runs, on this node or another.
+    SessionBusy,
+    /// The claim could not be made: nothing runs.
+    Unavailable(String),
+}
+
+/// A deploy that was begun before, as its shared record shows it.
+pub enum Began {
+    /// It has ended: its result.
+    Ended(JobEnd),
+    /// It ran on this node under an earlier process, which left no record of
+    /// it here: its result is what that process had published, interrupted.
+    CutOff(JobEnd),
+    /// It runs on another node: which, and how far it has got.
+    Running { node: Option<String>, view: JobView },
+    /// Its record says only that it began, and where: the node that ran it
+    /// has the rest.
+    Elsewhere { node: Option<String>, ended: bool },
+}
+
+/// Holds a session's lease renewed for as long as it lives.
+pub struct LeaseHold(#[allow(dead_code)] Option<tokio_util::sync::DropGuard>);
+
+fn now_ns() -> u64 {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos());
+    u64::try_from(nanos.unwrap_or_default()).unwrap_or(u64::MAX)
+}
+
+/// `record` as it is shared: as it is handed between nodes, and cut down
+/// further if that does not fit.
+fn shared_form(record: Record) -> Vec<u8> {
+    let fits = |record: &Record| {
+        serde_json::to_vec(record).ok().filter(|bytes| bytes.len() <= SHARED_RECORD_BYTES)
+    };
+    let mut record = handed(record);
+    if let Some(bytes) = fits(&record) {
+        return bytes;
+    }
+    // The log goes first: it is the server's to keep whole, and nothing is
+    // decided by it.
+    let elsewhere = "(the log is on the server that ran the deploy)";
+    record.log = vec![elsewhere.to_string()];
+    if let Some(JobEnd::Ran { output, .. }) = &mut record.end {
+        if output.get("log").is_some() {
+            output["log"] = serde_json::json!([elsewhere]);
+        }
+    }
+    if let Some(bytes) = fits(&record) {
+        return bytes;
+    }
+    // A mapping is whole or it is not one: what is left says that the deploy
+    // began, where, and how it ended.
+    record.partial = true;
+    record.given.clear();
+    record.ids.clear();
+    if let Some(JobEnd::Ran { output, .. }) = &mut record.end {
+        let kept = ["status", "environment", "attempt", "elapsed_secs"];
+        if let Some(fields) = output.as_object_mut() {
+            fields.retain(|name, _| kept.contains(&name.as_str()));
+        }
+    }
+    serde_json::to_vec(&record).unwrap_or_default()
+}
+
+/// How a job stands by its `record`.
+fn view_of(record: &Record) -> JobView {
+    JobView {
+        environment: record.environment.clone(),
+        attempt: record.attempt,
+        elapsed: Duration::from_secs(now().saturating_sub(record.began_at)),
+        log: record.log.clone(),
+        given: record.given.clone(),
+        ids: record.ids.clone(),
+        end: record.end.clone(),
+    }
+}
+
+impl Jobs {
+    /// Share the deploys through `shared` from now on, with the other nodes
+    /// that are given the same: each deploy is claimed there before it
+    /// begins, and published there as it goes. Once, before the registry is
+    /// used: a second one is ignored.
+    ///
+    /// What the registry already holds (read from its directory) is
+    /// published now, on a task of its own: a deploy an earlier process was
+    /// stopped in shows as interrupted, with the mapping its id store had.
+    pub fn shared_through(&self, shared: Arc<dyn Shared>) {
+        if self.inner.shared.set(shared).is_ok() {
+            self.republish();
+        }
+    }
+
+    /// Whether deploys are shared with other nodes.
+    pub fn is_shared(&self) -> bool {
+        self.inner.shared.get().is_some()
+    }
+
+    fn shared(&self) -> Option<&Arc<dyn Shared>> {
+        self.inner.shared.get()
+    }
+
+    /// Publish every result this registry holds of its own again: at the
+    /// start, and when the store was rewound to an earlier state (a new
+    /// epoch), which brings back what it held then and not what was stored
+    /// since. A result taken in from another node is that node's to publish.
+    pub fn republish(&self) {
+        let Some(shared) = self.shared() else { return };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        let own = shared.node();
+        let ours: Vec<Arc<Job>> = self
+            .jobs()
+            .values()
+            .filter(|job| job.has_ended() && job.node().is_none_or(|node| node == own))
+            .cloned()
+            .collect();
+        if ours.is_empty() {
+            return;
+        }
+        let jobs = self.clone();
+        runtime.spawn(async move {
+            let mut failed = 0;
+            for job in &ours {
+                job.claimed.store(true, std::sync::atomic::Ordering::SeqCst);
+                if jobs.publish(job, LeaseOp::Keep).await.is_err() {
+                    failed += 1;
+                }
+            }
+            tracing::info!(results = ours.len(), failed, "published the deploy results kept here");
+        });
+    }
+
+    /// The record of `job` to share, numbered after its last.
+    fn shared_record(&self, job: &Job) -> SharedRecord {
+        let record = {
+            let mut state = job.state();
+            state.rev = state.rev.saturating_add(1).max(now_ns());
+            drop(state);
+            job.record()
+        };
+        // A result is kept for the rest of its day; a deploy that runs, for
+        // a day and the time it may still take.
+        let ttl = match record.ended_at {
+            Some(at) => {
+                let left = JOB_RECORD_TTL.as_secs().saturating_sub(now().saturating_sub(at));
+                Duration::from_secs(left.max(60))
+            }
+            None => JOB_RECORD_TTL + DEFAULT_MAX_DURATION,
+        };
+        SharedRecord {
+            key: record.key.clone(),
+            asked: record.asked.clone(),
+            rev: record.rev,
+            ttl,
+            bytes: shared_form(record),
+        }
+    }
+
+    /// What a record found in the store says of a deploy begun before, to a
+    /// node that `own`s the record or does not.
+    fn began(&self, shared: &Arc<dyn Shared>, record: Record, own: bool) -> Option<Began> {
+        let ended = matches!(record.end, Some(JobEnd::Ran { .. }));
+        if record.partial {
+            return Some(Began::Elsewhere { node: record.node, ended });
+        }
+        if ended {
+            return record.end.map(Began::Ended);
+        }
+        let here = own && record.node.as_deref() == Some(shared.node().as_str());
+        if !here {
+            return Some(Began::Running { node: record.node.clone(), view: view_of(&record) });
+        }
+        // This node's own, running by its record, and not known here: a
+        // deploy this process has itself just given up, whose record is on
+        // its way out, is nothing in the way. One an earlier process began
+        // went with that process.
+        if record.boot.as_deref() == Some(self.inner.boot.0.as_str()) {
+            return None;
+        }
+        let mut record = record;
+        cut_off(&mut record);
+        record.end.map(Began::CutOff)
+    }
+
+    /// Claim `job` for this node before its deploy creates anything, with
+    /// the lease of `session`: stored, the deploy is this node's alone to
+    /// run, on whichever node the same call or another of the session lands.
+    pub async fn claim(&self, job: &Arc<Job>, session: &str) -> Claim {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some(shared) = self.shared().cloned() else { return Claim::Ours };
+        let timing = shared.timing();
+        let mut takeover = Takeover::default();
+        // Twice more at the most: once for a record of its own that is in
+        // the way, once for a lease.
+        for _ in 0..3 {
+            let _sharing = job.sharing.lock().await;
+            let record = self.shared_record(job);
+            let lease = Lease {
+                session: session.to_string(),
+                job: job.key.0.clone(),
+                rev: record.rev,
+                ttl: timing.lease_ttl,
+            };
+            match shared.claim(&record, &lease, takeover).await {
+                Claimed::Ours => {
+                    job.claimed.store(true, SeqCst);
+                    job.state().lease = Some(session.to_string());
+                    return Claim::Ours;
+                }
+                Claimed::Unavailable(why) => return Claim::Unavailable(why),
+                Claimed::Began { record, own } => {
+                    let Ok(record) = serde_json::from_slice::<Record>(&record) else {
+                        return Claim::Began(Began::Elsewhere { node: None, ended: false });
+                    };
+                    // Whoever ran it is who its result is: this job stands
+                    // for theirs from here on.
+                    let ran_by = record.node.clone();
+                    match self.began(&shared, record.clone(), own) {
+                        // Left by this process, which knows no such deploy:
+                        // stored over.
+                        None if !takeover.job => takeover.job = true,
+                        None => {
+                            return Claim::Unavailable("its own record stood in the way".into())
+                        }
+                        Some(Began::CutOff(end)) => {
+                            // This node's to answer for from now on, with
+                            // what the record held.
+                            job.claimed.store(true, SeqCst);
+                            let mut state = job.state();
+                            state.ids = record.ids;
+                            state.log = record.log;
+                            drop(state);
+                            return Claim::Began(Began::CutOff(end));
+                        }
+                        Some(began) => {
+                            job.state().node = ran_by;
+                            return Claim::Began(began);
+                        }
+                    }
+                }
+                Claimed::SessionBusy { job: holder, own } => {
+                    // A lease of this node's own whose deploy is not running
+                    // here is one it failed to give up.
+                    let running = holder
+                        .as_deref()
+                        .and_then(|key| self.get(&JobKey(key.to_string())))
+                        .is_some_and(|held| !held.has_ended() && !Arc::ptr_eq(&held, job));
+                    if own && !running && !takeover.lease {
+                        takeover.lease = true;
+                    } else {
+                        return Claim::SessionBusy;
+                    }
+                }
+            }
+        }
+        Claim::Unavailable("the claim could not be settled".into())
+    }
+
+    /// Keep the lease `job` claimed renewed, and with it the record of how
+    /// far its deploy has got, until what this returns is dropped. A node
+    /// that cannot renew it interrupts the deploy ([`Job::lost_lease`]): the
+    /// lease then lapses, and whichever node takes it next must be the only
+    /// one deploying for the session.
+    pub fn hold_lease(&self, job: &Arc<Job>) -> LeaseHold {
+        let (Some(shared), Some(session)) = (self.shared().cloned(), job.state().lease.clone())
+        else {
+            return LeaseHold(None);
+        };
+        let timing = shared.timing();
+        let done = CancellationToken::new();
+        let (jobs, job, over) = (self.clone(), job.clone(), done.clone());
+        tokio::spawn(async move {
+            // The claim has just been taken.
+            let mut renewed = Instant::now();
+            let mut pause = timing.renew_every;
+            loop {
+                tokio::select! {
+                    _ = over.cancelled() => return,
+                    () = tokio::time::sleep(pause) => {}
+                }
+                // Counted from when it is sent: the store counts the lease
+                // from when the renewal reached it, which is no earlier.
+                let sent = Instant::now();
+                let lease = Lease {
+                    session: session.clone(),
+                    job: job.key.0.clone(),
+                    rev: now_ns(),
+                    ttl: timing.lease_ttl,
+                };
+                let left = timing.give_up_after.saturating_sub(renewed.elapsed());
+                let renewing = jobs.publish(&job, LeaseOp::Renew(lease));
+                pause = match tokio::time::timeout(left, renewing).await {
+                    Ok(Ok(())) => {
+                        renewed = sent;
+                        timing.renew_every
+                    }
+                    Ok(Err(e)) => {
+                        tracing::warn!(%e, "a deploy's lease could not be renewed");
+                        timing.retry_every
+                    }
+                    Err(_) => Duration::ZERO,
+                };
+                if over.is_cancelled() {
+                    return;
+                }
+                if renewed.elapsed() >= timing.give_up_after {
+                    tracing::error!(
+                        job = job.key.as_str(),
+                        "a deploy's lease could not be renewed in time: the deploy is interrupted"
+                    );
+                    job.lost_lease.store(true, std::sync::atomic::Ordering::SeqCst);
+                    job.stop.cancel();
+                    return;
+                }
+            }
+        });
+        LeaseHold(Some(done.drop_guard()))
+    }
+
+    /// Publish `job` as it stands, with `lease`: one publish of a job at a
+    /// time, each numbered after the last. Nothing where nothing is shared,
+    /// or for a job that is not this node's on record.
+    async fn publish(&self, job: &Arc<Job>, lease: LeaseOp) -> Result<(), String> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some(shared) = self.shared().cloned() else { return Ok(()) };
+        if !job.claimed.load(SeqCst) {
+            return Ok(());
+        }
+        let _sharing = job.sharing.lock().await;
+        // Whatever asked for a publish before this turn came is served by
+        // it.
+        job.share_pending.store(false, SeqCst);
+        let lease = match lease {
+            // Only while the deploy holds it: one that has ended gave it up,
+            // and a renewal after that would take it again.
+            LeaseOp::Renew(_) if job.state().lease.is_none() => return Ok(()),
+            LeaseOp::Release(_) => match job.state().lease.take() {
+                Some(session) => LeaseOp::Release(session),
+                None => LeaseOp::Keep,
+            },
+            other => other,
+        };
+        let record = self.shared_record(job);
+        shared.publish(&record, lease).await
+    }
+
+    /// Publish `job` as it stands, soon: at a checkpoint of its deploy. On a
+    /// task of its own, which the deploy does not wait for, and one at a
+    /// time: a publish that is waiting takes whatever the job has come to by
+    /// its turn, so no second one is queued behind it.
+    pub fn publish_soon(&self, job: &Arc<Job>) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.shared().is_none() || !job.claimed.load(SeqCst) {
+            return;
+        }
+        if job.share_pending.swap(true, SeqCst) {
+            return;
+        }
+        let (jobs, job) = (self.clone(), job.clone());
+        tokio::spawn(async move {
+            if let Err(e) = jobs.publish(&job, LeaseOp::Keep).await {
+                // The next checkpoint, or the end, carries what this one
+                // would have.
+                tracing::warn!(%e, "a running deploy's shared record is behind");
+            }
+        });
+    }
+
+    /// Publish the end of `job` and give up its session's lease, waiting a
+    /// bounded while for it ([`ShareTiming::wait`]): whoever is told the end
+    /// next can then deploy again from any node. Past that the publish goes
+    /// on by itself, with growing pauses, for as long as the job is kept.
+    pub(super) async fn share_end(&self, job: &Arc<Job>) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some(shared) = self.shared().cloned() else { return };
+        if !job.claimed.load(SeqCst) {
+            return;
+        }
+        let wait = shared.timing().wait;
+        let (jobs, job) = (self.clone(), job.clone());
+        let publishing = tokio::spawn(async move {
+            let mut pause = Duration::from_secs(1);
+            loop {
+                // The session is taken from the job at the first try, and
+                // given back to it if that fails: released once.
+                let session = job.state().lease.clone();
+                let lease = session.clone().map_or(LeaseOp::Keep, LeaseOp::Release);
+                match jobs.publish(&job, lease).await {
+                    Ok(()) => return,
+                    Err(e) => {
+                        job.state().lease = session;
+                        tracing::warn!(%e, "a deploy's result is not shared yet");
+                    }
+                }
+                let kept = jobs.jobs().get(&job.key).is_some_and(|held| Arc::ptr_eq(held, &job));
+                if !kept {
+                    return;
+                }
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(Duration::from_secs(60));
+            }
+        });
+        // Left to go on when the wait runs out: a handle let go of does not
+        // end its task.
+        let _ = tokio::time::timeout(wait, publishing).await;
+    }
+
+    /// Take `job` off the record: it was refused before its deploy ran, and
+    /// is forgotten here, so the same call asks afresh. Waited for a bounded
+    /// while, then left to go on by itself for a few tries: a record left
+    /// there is this node's own to store over ([`Self::claim`]).
+    pub(super) async fn withdraw(&self, job: &Arc<Job>) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some(shared) = self.shared().cloned() else { return };
+        if !job.claimed.swap(false, SeqCst) {
+            return;
+        }
+        let wait = shared.timing().wait;
+        let job = job.clone();
+        let withdrawing = tokio::spawn(async move {
+            let _sharing = job.sharing.lock().await;
+            let session = job.state().lease.take();
+            let mut pause = Duration::from_secs(1);
+            for _ in 0..5 {
+                match shared.withdraw(job.key.as_str(), session.as_deref()).await {
+                    Ok(()) => return,
+                    Err(e) => tracing::warn!(%e, "a refused deploy is still on record"),
+                }
+                tokio::time::sleep(pause).await;
+                pause *= 2;
+            }
+        });
+        let _ = tokio::time::timeout(wait, withdrawing).await;
+    }
+
+    /// The times sharing works by ([`Shared::timing`]).
+    pub fn share_timing(&self) -> ShareTiming {
+        self.shared().map(|shared| shared.timing()).unwrap_or_default()
+    }
+
+    /// What the other nodes have on record of the deploy `key` names (a call
+    /// that asks for `asked`), which this registry does not know: a hint,
+    /// read from one replica. A result is taken in first ([`Self::adopt`]),
+    /// so the caller finds the job here and answers from it as from any it
+    /// knows; so is the result of a deploy the same arguments began under
+    /// another session. Nothing where there is no record, none that can be
+    /// read, or nothing shared: the call then goes on as it would have, and
+    /// whether a deploy begins is the claim's to say.
+    pub async fn find_shared(&self, key: &JobKey, asked: Option<&str>) -> FoundShared {
+        let Some(shared) = self.shared().cloned() else { return FoundShared::default() };
+        let found = shared.find(key.as_str(), asked).await;
+        let own = self.took_in(&shared, found.job, Some(key)).await;
+        // Only a result can be another session's to read: a deploy that runs
+        // is followed by the session that began it.
+        let theirs = match own {
+            Some(_) => None,
+            None => self.took_in(&shared, found.asked, None).await,
+        };
+        let asked = matches!(theirs, Some(Began::Ended(_) | Began::CutOff(_)));
+        FoundShared { own, asked }
+    }
+
+    async fn took_in(
+        &self,
+        shared: &Arc<dyn Shared>,
+        found: Option<(Vec<u8>, bool)>,
+        key: Option<&JobKey>,
+    ) -> Option<Began> {
+        let (bytes, own) = found?;
+        let mut record = serde_json::from_slice::<Record>(&bytes).ok()?;
+        // Under the key asked for, and no other: a record is taken for the
+        // deploy it names.
+        if key.is_some_and(|key| key.0 != record.key) {
+            return None;
+        }
+        let began = self.began(shared, record.clone(), own)?;
+        let cut_off_here = matches!(began, Began::CutOff(_));
+        if let Began::Ended(end) | Began::CutOff(end) = &began {
+            record.end = Some(end.clone());
+            record.ended_at.get_or_insert_with(now);
+            let key = JobKey(record.key.clone());
+            let value = serde_json::to_value(&record).ok()?;
+            self.adopt(vec![value]).await;
+            // A deploy cut off with an earlier process of this node is this
+            // node's to answer for, here and on record.
+            if let Some(job) = self.get(&key).filter(|_| cut_off_here) {
+                job.claimed.store(true, std::sync::atomic::Ordering::SeqCst);
+                self.publish_soon(&job);
+            }
+        }
+        Some(began)
+    }
+}
+
+/// A store to share deploys through in tests: in memory, ordered by its
+/// lock, with the rules the real one keeps (a record is its owner's to
+/// replace or remove, and counts as absent past its expiry).
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+
+    use super::*;
+
+    struct Entry {
+        owner: String,
+        rev: u64,
+        bytes: Vec<u8>,
+        expires: Instant,
+    }
+
+    /// What every node of a test shares.
+    #[derive(Default)]
+    pub(crate) struct Store {
+        entries: Mutex<HashMap<String, Entry>>,
+        /// No call is answered while set.
+        pub(crate) down: AtomicBool,
+        /// How many writes were taken.
+        pub(crate) writes: AtomicUsize,
+    }
+
+    impl Store {
+        fn entries(&self) -> MutexGuard<'_, HashMap<String, Entry>> {
+            self.entries.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        /// The live entry under `key`: who stored it, and what.
+        pub(crate) fn held(&self, key: &str) -> Option<(String, Vec<u8>)> {
+            let entries = self.entries();
+            let entry = entries.get(key).filter(|entry| entry.expires > Instant::now())?;
+            Some((entry.owner.clone(), entry.bytes.clone()))
+        }
+
+        /// The record of the job `key`, as it was shared.
+        pub(crate) fn job(&self, key: &JobKey) -> Option<serde_json::Value> {
+            let (_, bytes) = self.held(&format!("job:{}", key.as_str()))?;
+            serde_json::from_slice(&bytes).ok()
+        }
+
+        /// Who holds the lease of `session`.
+        pub(crate) fn lease_of(&self, session: &str) -> Option<String> {
+            self.held(&format!("lease:{session}")).map(|(owner, _)| owner)
+        }
+
+        pub(crate) fn node(self: &Arc<Self>, name: &str, timing: ShareTiming) -> Arc<dyn Shared> {
+            Arc::new(Node { name: name.to_string(), store: self.clone(), timing })
+        }
+    }
+
+    /// Times short enough for a test to wait out.
+    pub(crate) fn quick() -> ShareTiming {
+        ShareTiming {
+            lease_ttl: Duration::from_millis(600),
+            renew_every: Duration::from_millis(100),
+            retry_every: Duration::from_millis(50),
+            give_up_after: Duration::from_millis(300),
+            wait: Duration::from_millis(500),
+            poll: Duration::from_millis(50),
+        }
+    }
+
+    struct Node {
+        name: String,
+        store: Arc<Store>,
+        timing: ShareTiming,
+    }
+
+    impl Node {
+        fn up(&self) -> Result<(), String> {
+            match self.store.down.load(SeqCst) {
+                true => Err("the store cannot be reached".into()),
+                false => Ok(()),
+            }
+        }
+
+        fn entry(&self, rev: u64, bytes: &[u8], ttl: Duration) -> Entry {
+            Entry {
+                owner: self.name.clone(),
+                rev,
+                bytes: bytes.to_vec(),
+                expires: Instant::now() + ttl,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Shared for Node {
+        fn node(&self) -> String {
+            self.name.clone()
+        }
+
+        fn timing(&self) -> ShareTiming {
+            self.timing
+        }
+
+        async fn claim(&self, record: &SharedRecord, lease: &Lease, takeover: Takeover) -> Claimed {
+            if let Err(why) = self.up() {
+                return Claimed::Unavailable(why);
+            }
+            let now = Instant::now();
+            let mut entries = self.store.entries();
+            let (job, asked) = (format!("job:{}", record.key), format!("asked:{}", record.asked));
+            let leased = format!("lease:{}", lease.session);
+            let live = |entries: &HashMap<String, Entry>, key: &str| {
+                entries
+                    .get(key)
+                    .filter(|e| e.expires > now)
+                    .map(|e| (e.owner.clone(), e.bytes.clone()))
+            };
+            if let Some((owner, bytes)) = live(&entries, &job) {
+                let own = owner == self.name;
+                if !(own && takeover.job) {
+                    return Claimed::Began { record: bytes, own };
+                }
+            }
+            if let Some((owner, bytes)) = live(&entries, &leased) {
+                let own = owner == self.name;
+                if !(own && takeover.lease) {
+                    let job = String::from_utf8(bytes).ok();
+                    return Claimed::SessionBusy { job, own };
+                }
+            }
+            entries.insert(job, self.entry(record.rev, &record.bytes, record.ttl));
+            if live(&entries, &asked).is_none() {
+                entries.insert(asked, self.entry(record.rev, record.key.as_bytes(), record.ttl));
+            }
+            entries.insert(leased, self.entry(lease.rev, lease.job.as_bytes(), lease.ttl));
+            self.store.writes.fetch_add(1, SeqCst);
+            Claimed::Ours
+        }
+
+        async fn publish(&self, record: &SharedRecord, lease: LeaseOp) -> Result<(), String> {
+            self.up()?;
+            let now = Instant::now();
+            let mut entries = self.store.entries();
+            let job = format!("job:{}", record.key);
+            let mine = |entries: &HashMap<String, Entry>, key: &str, rev: u64| match entries
+                .get(key)
+                .filter(|e| e.expires > now)
+            {
+                Some(e) => e.owner == self.name && rev > e.rev,
+                None => true,
+            };
+            if !mine(&entries, &job, record.rev) {
+                return Err("the record is another node's, or newer".into());
+            }
+            match &lease {
+                LeaseOp::Renew(lease) => {
+                    let key = format!("lease:{}", lease.session);
+                    if !mine(&entries, &key, lease.rev) {
+                        return Err("the lease is another node's".into());
+                    }
+                    entries.insert(key, self.entry(lease.rev, lease.job.as_bytes(), lease.ttl));
+                }
+                LeaseOp::Release(session) => {
+                    let key = format!("lease:{session}");
+                    if entries.get(&key).is_some_and(|e| e.owner == self.name) {
+                        entries.remove(&key);
+                    }
+                }
+                LeaseOp::Keep => {}
+            }
+            entries.insert(job, self.entry(record.rev, &record.bytes, record.ttl));
+            self.store.writes.fetch_add(1, SeqCst);
+            Ok(())
+        }
+
+        async fn withdraw(&self, key: &str, session: Option<&str>) -> Result<(), String> {
+            self.up()?;
+            let mut entries = self.store.entries();
+            let keys = [Some(format!("job:{key}")), session.map(|s| format!("lease:{s}"))];
+            for key in keys.into_iter().flatten() {
+                if entries.get(&key).is_some_and(|e| e.owner == self.name) {
+                    entries.remove(&key);
+                }
+            }
+            self.store.writes.fetch_add(1, SeqCst);
+            Ok(())
+        }
+
+        async fn find(&self, key: &str, asked: Option<&str>) -> FoundRecords {
+            if self.up().is_err() {
+                return FoundRecords::default();
+            }
+            let read = |key: &str| {
+                self.store
+                    .held(&format!("job:{key}"))
+                    .map(|(owner, bytes)| (bytes, owner == self.name))
+            };
+            let job = read(key);
+            let asked = match (&job, asked) {
+                (None, Some(asked)) => self
+                    .store
+                    .held(&format!("asked:{asked}"))
+                    .and_then(|(_, pointed)| String::from_utf8(pointed).ok())
+                    .and_then(|pointed| read(&pointed)),
+                _ => None,
+            };
+            FoundRecords { job, asked }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    use super::testing::{quick, Store};
+    use super::*;
+
+    fn key(session: &str, attempt: &str) -> JobKey {
+        JobKey::new(session, &wanted(attempt))
+    }
+
+    fn wanted(attempt: &str) -> String {
+        asked(&[("bundle", "/b.tar.gz"), ("attempt", attempt)])
+    }
+
+    /// A registry of the node `name`, sharing through `store`.
+    fn node(store: &Arc<Store>, name: &str) -> Jobs {
+        let jobs = Jobs::new();
+        jobs.shared_through(store.node(name, quick()));
+        jobs
+    }
+
+    fn begun(jobs: &Jobs, session: &str, attempt: &str) -> Arc<Job> {
+        let key = key(session, attempt);
+        let given = BTreeMap::from([("given".to_string(), "aaaaa-aa".to_string())]);
+        match jobs.find_or_begin(key, session, &wanted(attempt), "/b.tar.gz", "ic", 1, given) {
+            Found::Begun(job) => job,
+            _ => panic!("the job was known, or the registry full"),
+        }
+    }
+
+    fn ran(status: &str) -> JobEnd {
+        JobEnd::Ran {
+            output: serde_json::json!({ "status": status, "log": ["a line"] }),
+            is_error: false,
+        }
+    }
+
+    fn status_of(end: &JobEnd) -> String {
+        match end {
+            JobEnd::Ran { output, .. } => output["status"].as_str().unwrap_or_default().to_string(),
+            JobEnd::Refused(why) => format!("refused: {why}"),
+        }
+    }
+
+    async fn settled(what: &str, mut is: impl FnMut() -> bool) {
+        let started = Instant::now();
+        while !is() {
+            assert!(started.elapsed() < Duration::from_secs(5), "{what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    // Of two nodes asked for the same deploy, one claims it and runs it. The
+    // other is told that it began, by whom, and how far it has got; once it
+    // has ended, any node answers with its result, from a record it has
+    // taken in like any handed to it.
+    #[tokio::test]
+    async fn a_deploy_is_claimed_by_one_node_and_answered_by_all() {
+        let store = Arc::new(Store::default());
+        let (a, b) = (node(&store, "a"), node(&store, "b"));
+        let first = begun(&a, "s", "1");
+        assert!(matches!(a.claim(&first, "s").await, Claim::Ours));
+        assert_eq!(store.lease_of("s").as_deref(), Some("a"));
+        assert_eq!(store.job(first.key()).unwrap()["node"], "a");
+
+        let second = begun(&b, "s", "1");
+        match b.claim(&second, "s").await {
+            Claim::Began(Began::Running { node, view }) => {
+                assert_eq!(node.as_deref(), Some("a"));
+                assert_eq!((view.attempt, view.ids.len(), view.end.is_none()), (1, 1, true));
+            }
+            _ => panic!("the second node claimed a deploy the first one runs"),
+        }
+        assert_eq!(second.node().as_deref(), Some("a"), "it stands for a's deploy");
+        // Nothing of b's is on record: refused, it leaves a's as it was.
+        b.end(&second, JobEnd::Refused("it runs on a".into())).await;
+        assert_eq!(store.job(first.key()).unwrap()["node"], "a");
+        assert_eq!(store.lease_of("s").as_deref(), Some("a"));
+
+        // A checkpoint: what a has created so far is what b reads.
+        let ids = BTreeMap::from([
+            ("given".to_string(), "aaaaa-aa".to_string()),
+            ("created".to_string(), "2vxsx-fae".to_string()),
+        ]);
+        assert!(first.set_ids(ids));
+        a.publish_soon(&first);
+        settled("the checkpoint is shared", || {
+            store.job(first.key()).is_some_and(|record| record["ids"]["created"] == "2vxsx-fae")
+        })
+        .await;
+        match b.find_shared(first.key(), None).await.own {
+            Some(Began::Running { view, .. }) => assert_eq!(view.ids.len(), 2),
+            _ => panic!("b did not read a's running deploy"),
+        }
+        assert!(b.get(first.key()).is_none(), "a deploy that runs elsewhere is not taken in");
+
+        // The end: shared with the lease given up before anyone is told.
+        a.end(&first, ran("deployed")).await;
+        assert_eq!(store.lease_of("s"), None);
+        match b.find_shared(first.key(), None).await.own {
+            Some(Began::Ended(end)) => assert_eq!(status_of(&end), "deployed"),
+            _ => panic!("b did not read a's result"),
+        }
+        let taken_in = b.get(first.key()).expect("the result is b's to answer with now");
+        assert_eq!(status_of(&taken_in.view().end.unwrap()), "deployed");
+        assert_eq!(taken_in.view().ids.len(), 2);
+        assert_eq!(taken_in.node().as_deref(), Some("a"));
+        // And b claims the same deploy no more than before: it has ended.
+        let writes = store.writes.load(SeqCst);
+        b.republish();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(store.writes.load(SeqCst), writes, "a's result is not b's to publish");
+    }
+
+    // One deploy per session, on whichever nodes its calls land: the lease a
+    // deploy holds refuses another of the session until it has ended.
+    #[tokio::test]
+    async fn a_sessions_second_deploy_is_refused_on_any_node_until_the_first_ends() {
+        let store = Arc::new(Store::default());
+        let (a, b) = (node(&store, "a"), node(&store, "b"));
+        let first = begun(&a, "s", "1");
+        assert!(matches!(a.claim(&first, "s").await, Claim::Ours));
+
+        let other = begun(&b, "s", "2");
+        assert!(matches!(b.claim(&other, "s").await, Claim::SessionBusy));
+        assert!(store.job(other.key()).is_none(), "nothing of the refused claim is stored");
+        // On its own node too.
+        let same_node = begun(&a, "s", "3");
+        assert!(matches!(a.claim(&same_node, "s").await, Claim::SessionBusy));
+        // Another session is nobody's business.
+        let theirs = begun(&b, "t", "1");
+        assert!(matches!(b.claim(&theirs, "t").await, Claim::Ours));
+
+        a.end(&first, ran("failed")).await;
+        assert!(matches!(b.claim(&other, "s").await, Claim::Ours));
+        assert_eq!(store.lease_of("s").as_deref(), Some("b"));
+    }
+
+    // A claim the store does not answer begins nothing.
+    #[tokio::test]
+    async fn a_claim_that_cannot_be_made_is_said_so() {
+        let store = Arc::new(Store::default());
+        let a = node(&store, "a");
+        store.down.store(true, SeqCst);
+        let job = begun(&a, "s", "1");
+        assert!(matches!(a.claim(&job, "s").await, Claim::Unavailable(_)));
+        store.down.store(false, SeqCst);
+        assert!(store.job(job.key()).is_none() && store.lease_of("s").is_none());
+    }
+
+    // The lease is renewed for as long as its deploy runs, well past its
+    // time. A node that cannot renew it interrupts the deploy before the
+    // lease lapses, and only then can another node take it.
+    #[tokio::test]
+    async fn a_lease_is_renewed_while_its_deploy_runs_and_lost_with_the_store() {
+        let store = Arc::new(Store::default());
+        let (a, b) = (node(&store, "a"), node(&store, "b"));
+        let first = begun(&a, "s", "1");
+        assert!(matches!(a.claim(&first, "s").await, Claim::Ours));
+        let hold = a.hold_lease(&first);
+        tokio::time::sleep(quick().lease_ttl + Duration::from_millis(200)).await;
+        let other = begun(&b, "s", "2");
+        assert!(matches!(b.claim(&other, "s").await, Claim::SessionBusy), "still renewed");
+        assert!(!first.stop().is_cancelled() && !first.lost_lease());
+
+        let cut = Instant::now();
+        store.down.store(true, SeqCst);
+        settled("the deploy is interrupted", || first.stop().is_cancelled()).await;
+        assert!(first.lost_lease());
+        assert!(cut.elapsed() < quick().lease_ttl, "before the lease could lapse");
+        store.down.store(false, SeqCst);
+        // The lease stands until its time is up, then it is anyone's.
+        settled("the lease lapses", || store.lease_of("s").is_none()).await;
+        assert!(cut.elapsed() >= quick().give_up_after);
+        assert!(matches!(b.claim(&other, "s").await, Claim::Ours));
+        drop(hold);
+    }
+
+    // A deploy refused before it ran is forgotten, here and on record: the
+    // same call asks afresh, on this node or another.
+    #[tokio::test]
+    async fn a_deploy_refused_after_its_claim_is_taken_off_the_record() {
+        let store = Arc::new(Store::default());
+        let (a, b) = (node(&store, "a"), node(&store, "b"));
+        let job = begun(&a, "s", "1");
+        assert!(matches!(a.claim(&job, "s").await, Claim::Ours));
+        a.end(&job, JobEnd::Refused("the bundle is outside the rule".into())).await;
+        assert!(store.job(job.key()).is_none() && store.lease_of("s").is_none());
+        assert!(b.find_shared(job.key(), None).await.own.is_none());
+        let again = begun(&b, "s", "1");
+        assert!(matches!(b.claim(&again, "s").await, Claim::Ours));
+    }
+
+    // A record this process could not take off (the store was down) is its
+    // own to store over: the same call is not told that a deploy runs which
+    // this very node gave up.
+    #[tokio::test]
+    async fn a_record_this_process_left_behind_is_stored_over() {
+        let store = Arc::new(Store::default());
+        let a = node(&store, "a");
+        let job = begun(&a, "s", "1");
+        assert!(matches!(a.claim(&job, "s").await, Claim::Ours));
+        store.down.store(true, SeqCst);
+        a.end(&job, JobEnd::Refused("interrupted before it began".into())).await;
+        store.down.store(false, SeqCst);
+        assert!(store.job(job.key()).is_some(), "left on record, with its lease");
+        assert_eq!(store.lease_of("s").as_deref(), Some("a"));
+
+        assert!(a.find_shared(job.key(), None).await.own.is_none(), "nothing in the way");
+        let again = begun(&a, "s", "1");
+        assert!(matches!(a.claim(&again, "s").await, Claim::Ours));
+        // Another deploy of the session takes the lease over likewise, once
+        // that one is refused too.
+        store.down.store(true, SeqCst);
+        a.end(&again, JobEnd::Refused("interrupted before it began".into())).await;
+        store.down.store(false, SeqCst);
+        let other = begun(&a, "s", "2");
+        assert!(matches!(a.claim(&other, "s").await, Claim::Ours));
+    }
+
+    // A node that comes back with none of its records (its directory lost)
+    // finds its own deploy running on record, under a process that is gone:
+    // it answers as for any deploy cut off, with what had been published,
+    // and says so on record. Asked to begin it, it does not.
+    #[tokio::test]
+    async fn a_deploy_an_earlier_process_left_running_on_record_is_cut_off() {
+        let store = Arc::new(Store::default());
+        let before = node(&store, "a");
+        let job = begun(&before, "s", "1");
+        assert!(matches!(before.claim(&job, "s").await, Claim::Ours));
+        let ids = BTreeMap::from([("created".to_string(), "2vxsx-fae".to_string())]);
+        job.set_ids(ids);
+        before.publish_soon(&job);
+        settled("the checkpoint is shared", || {
+            store.job(job.key()).is_some_and(|record| record["ids"]["created"] == "2vxsx-fae")
+        })
+        .await;
+
+        // By a call that asks to begin it.
+        let after = node(&store, "a");
+        let again = begun(&after, "s", "1");
+        match after.claim(&again, "s").await {
+            Claim::Began(Began::CutOff(end)) => {
+                assert_eq!(status_of(&end), "interrupted");
+                after.end(&again, end).await;
+            }
+            _ => panic!("a deploy cut off was begun again, or taken for another node's"),
+        }
+        let shared = store.job(job.key()).unwrap();
+        assert_eq!(shared["end"]["Ran"]["output"]["status"], "interrupted");
+        assert_eq!(shared["ids"]["created"], "2vxsx-fae");
+
+        // And by a call that only looks, for a deploy of another session
+        // that the first process also left running.
+        let third = store_claimed(&before, begun(&before, "t", "3"), "t").await;
+        let later = node(&store, "a");
+        match later.find_shared(third.key(), None).await.own {
+            Some(Began::CutOff(end)) => assert_eq!(status_of(&end), "interrupted"),
+            _ => panic!("the deploy was not found cut off"),
+        }
+        assert!(later.get(third.key()).is_some_and(|job| job.has_ended()));
+        settled("the cut-off deploy is said so on record", || {
+            store.job(third.key()).is_some_and(|record| !record["end"].is_null())
+        })
+        .await;
+        // Another node reads the same record as a result.
+        let b = node(&store, "b");
+        assert!(matches!(b.find_shared(third.key(), None).await.own, Some(Began::Ended(_))));
+    }
+
+    /// `job`, claimed by `jobs` for `session`.
+    async fn store_claimed(jobs: &Jobs, job: Arc<Job>, session: &str) -> Arc<Job> {
+        assert!(matches!(jobs.claim(&job, session).await, Claim::Ours));
+        job
+    }
+
+    // The same user under a later session, on a node that has never heard of
+    // the deploy: found by what was asked, and theirs by the principal they
+    // deploy as.
+    #[tokio::test]
+    async fn a_result_is_found_from_any_node_by_what_was_asked() {
+        let store = Arc::new(Store::default());
+        let (a, b) = (node(&store, "a"), node(&store, "b"));
+        let job = begun(&a, "s1", "1");
+        let alias = JobKey::new("principal:p", &wanted("1"));
+        assert!(a.claim_alias(&job, alias.clone()).is_none());
+        store_claimed(&a, job.clone(), "s1").await;
+
+        // While it runs, it is its own session's to follow.
+        let later = key("s2", "1");
+        let found = b.find_shared(&later, Some(&wanted("1"))).await;
+        assert!(found.own.is_none() && !found.asked);
+
+        a.end(&job, ran("deployed")).await;
+        let found = b.find_shared(&later, Some(&wanted("1"))).await;
+        assert!(found.own.is_none() && found.asked);
+        assert!(b.knows_asked(&wanted("1")));
+        let theirs = b.by_alias(&alias).expect("found by the principal it signs as");
+        assert_eq!(status_of(&theirs.view().end.unwrap()), "deployed");
+        assert!(b.by_alias(&JobKey::new("principal:q", &wanted("1"))).is_none());
+    }
+
+    // What a registry already holds is published when it comes to share: a
+    // node back from a restart says what its deploys came to.
+    #[tokio::test]
+    async fn what_a_registry_kept_is_published_when_it_is_shared() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::default());
+        let (ended, cut) = {
+            let jobs = Jobs::kept_in(dir.path()).unwrap();
+            jobs.shared_through(store.node("a", quick()));
+            let ended = begun(&jobs, "s", "1");
+            jobs.save(&ended).await.unwrap();
+            jobs.end(&store_claimed(&jobs, ended.clone(), "s").await, ran("deployed")).await;
+            let cut = begun(&jobs, "s", "2");
+            jobs.save(&store_claimed(&jobs, cut.clone(), "s").await).await.unwrap();
+            (ended.key().clone(), cut.key().clone())
+        };
+        assert!(store.job(&cut).unwrap()["end"].is_null(), "running, by its record");
+
+        let jobs = Jobs::kept_in(dir.path()).unwrap();
+        jobs.shared_through(store.node("a", quick()));
+        settled("the deploy cut off is said so on record", || {
+            store
+                .job(&cut)
+                .is_some_and(|record| record["end"]["Ran"]["output"]["status"] == "interrupted")
+        })
+        .await;
+        assert_eq!(store.job(&ended).unwrap()["end"]["Ran"]["output"]["status"], "deployed");
+    }
+
+    // What is shared is bounded: a record too large loses its log, and one
+    // whose mapping alone is too large says only that the deploy began,
+    // where, and how it ended. Nothing is answered from that but that.
+    #[tokio::test]
+    async fn a_record_too_large_to_share_is_cut_down_and_said_so() {
+        let store = Arc::new(Store::default());
+        let (a, b) = (node(&store, "a"), node(&store, "b"));
+        let job = store_claimed(&a, begun(&a, "s", "1"), "s").await;
+        for _ in 0..HANDED_LOG_LINES {
+            job.line("x".repeat(2 * HANDED_LINE_CHARS));
+        }
+        let mapping = |canisters: usize| -> BTreeMap<String, String> {
+            (0..canisters).map(|i| (format!("canister-{i:06}"), "2vxsx-fae".into())).collect()
+        };
+        // A small mapping goes with the end of its log.
+        job.set_ids(mapping(100));
+        let shared: Record = serde_json::from_slice(&a.shared_record(&job).bytes).unwrap();
+        assert_eq!((shared.ids.len(), shared.log.len(), shared.partial), (100, 100, false));
+        // With a mapping of thousands of canisters beside it, the log goes
+        // and the mapping stays whole.
+        job.set_ids(mapping(2_500));
+        let record = a.shared_record(&job);
+        assert!(record.bytes.len() <= SHARED_RECORD_BYTES);
+        let shared: Record = serde_json::from_slice(&record.bytes).unwrap();
+        assert_eq!((shared.ids.len(), shared.log.len(), shared.partial), (2_500, 1, false));
+
+        // A mapping that does not fit by itself is not shared in part.
+        job.set_ids(mapping(4_000));
+        let output = serde_json::json!({
+            "status": "deployed", "environment": "ic", "attempt": 1, "elapsed_secs": 9,
+            "canister_ids": mapping(4_000), "log": ["a line"],
+        });
+        a.end(&job, JobEnd::Ran { output, is_error: false }).await;
+        let shared = store.job(job.key()).unwrap();
+        assert_eq!(shared["partial"], true);
+        assert!(shared["ids"].as_object().unwrap().is_empty());
+        assert_eq!(shared["end"]["Ran"]["output"]["status"], "deployed");
+        assert!(shared["end"]["Ran"]["output"].get("canister_ids").is_none());
+        match b.find_shared(job.key(), None).await.own {
+            Some(Began::Elsewhere { node, ended }) => {
+                assert_eq!((node.as_deref(), ended), (Some("a"), true))
+            }
+            _ => panic!("a stub was answered from"),
+        }
+        assert!(b.get(job.key()).is_none(), "and is not taken in as a result");
+        // The node that ran it has it whole.
+        assert_eq!(a.get(job.key()).unwrap().view().ids.len(), 4_000);
+    }
+
+    // Where nothing is shared, nothing changes: every claim is the node's
+    // own, and nothing is looked for.
+    #[tokio::test]
+    async fn a_registry_that_shares_nothing_claims_everything() {
+        let jobs = Jobs::new();
+        let job = begun(&jobs, "s", "1");
+        assert!(matches!(jobs.claim(&job, "s").await, Claim::Ours));
+        assert!(job.node().is_none() && !jobs.is_shared());
+        let _hold = jobs.hold_lease(&job);
+        jobs.publish_soon(&job);
+        assert!(jobs.find_shared(job.key(), Some(&wanted("1"))).await.own.is_none());
+        jobs.end(&job, ran("deployed")).await;
+    }
+}
