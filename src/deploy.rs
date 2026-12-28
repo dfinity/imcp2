@@ -197,6 +197,15 @@ pub struct DeployConfig {
     /// holds a deploy, so nothing else ends one that hangs, and it would
     /// hold one of [`Self::concurrent`] for ever.
     pub max_duration: Duration,
+    /// Whether uploaded bundles outlive the process: a start then holds
+    /// again what the run before left whole and within its time, where it
+    /// otherwise removes it all
+    /// (`imcp2_core::deploy::Uploads::kept_across_restarts`). Only for a
+    /// server whose sessions outlive it too and whose deploys are shared
+    /// with its other nodes ([`Deploys::share_through`]): a bundle is its
+    /// session's alone, and a bundle held again beside its copies is
+    /// deployed once at a time only because of the session's lease.
+    pub keep_uploads: bool,
 }
 
 impl Default for DeployConfig {
@@ -213,6 +222,7 @@ impl Default for DeployConfig {
             plugin_limits: PluginLimits::default(),
             answer_within: imcp2_core::deploy::DEFAULT_ANSWER_WITHIN,
             max_duration: imcp2_core::deploy::DEFAULT_MAX_DURATION,
+            keep_uploads: false,
         }
     }
 }
@@ -356,10 +366,13 @@ impl Deploys {
         // The store holds the lock too, for as long as it or a thread
         // extracting a bundle into it lives: an upload outlives the request
         // that started it, and so may outlive every handle on this.
-        let uploads =
-            Uploads::with_budget(dir.join("uploads"), config.limits(), config.stored_bytes())
-                .allowing(plugins)
-                .held_with(owned.clone());
+        let open = match config.keep_uploads {
+            true => Uploads::kept_across_restarts,
+            false => Uploads::with_budget,
+        };
+        let uploads = open(dir.join("uploads"), config.limits(), config.stored_bytes())
+            .allowing(plugins)
+            .held_with(owned.clone());
         // Read before anything runs: the deploys an earlier process had
         // begun, each with its result, and each one it was stopped in ended
         // now, with the canisters it had recorded.
@@ -2562,6 +2575,33 @@ mod tests {
         // A sweep leaves a recent record where it is.
         deploys.sweep();
         assert!(ids.is_file());
+    }
+
+    /// A server told to keep its uploads holds them again when it starts
+    /// over the same directory, for the session that uploaded them; one that
+    /// is not removes them, as a start always did.
+    #[tokio::test]
+    async fn a_server_told_to_keep_its_uploads_holds_them_again_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeping = DeployConfig { keep_uploads: true, ..config() };
+        let upload_id = {
+            let deploys = Deploys::new(&keeping, dir.path()).unwrap();
+            let ticket = deploys.uploads.mint("the session").await.ticket;
+            let body = std::io::Cursor::new(bundle());
+            deploys.uploads.receive(&ticket, None, body).await.unwrap().upload_id
+        };
+        let deploys = Deploys::new(&keeping, dir.path()).unwrap();
+        assert_eq!(deploys.gauges().2.uploads, 1, "held again");
+        assert!(deploys.uploads.take(&upload_id, "another session").await.is_err());
+        drop(deploys);
+
+        // Told otherwise, the next start removes it.
+        let deploys = Deploys::new(&config(), dir.path()).unwrap();
+        assert_eq!(deploys.gauges().2.uploads, 0);
+        assert!(deploys.uploads.take(&upload_id, "the session").await.is_err());
+        let left: Vec<_> =
+            std::fs::read_dir(dir.path().join("deploys/uploads")).unwrap().flatten().collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 
     /// A second server over a state directory in use is refused before it

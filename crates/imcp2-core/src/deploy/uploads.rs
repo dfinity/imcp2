@@ -174,9 +174,35 @@ struct Inner {
     /// Told when an upload with copies is taken for a deploy, and when that
     /// deploy ends. See [`Uploads::observed_by`].
     events: std::sync::OnceLock<Arc<dyn UploadEvents>>,
+    /// Whether the bundles outlive the process ([`Uploads::kept_across_restarts`]):
+    /// each then has a record beside it ([`KeptUpload`]), written as its
+    /// state changes.
+    keep: bool,
 }
 
 impl Inner {
+    /// Write the record beside the upload `key` as it stands, where bundles
+    /// are kept across restarts. A record that cannot be written costs only
+    /// that: the next start removes a bundle it cannot place.
+    fn record(&self, key: &str, upload: &Upload, taken: bool) {
+        if !self.keep || upload.pending {
+            return;
+        }
+        let left = upload.expires.saturating_duration_since(Instant::now());
+        let kept = KeptUpload {
+            owner: upload.session.clone(),
+            bytes: upload.bytes,
+            generation: upload.generation,
+            holders: upload.holders.clone(),
+            deploys: upload.deploys,
+            expires_at: unix_now().saturating_add(left.as_secs()),
+            taken,
+        };
+        if let Err(e) = write_kept(&self.dir, key, &kept) {
+            tracing::warn!(upload_id = key, %e, "an upload's record could not be written");
+        }
+    }
+
     /// The state, whatever a panic elsewhere left of the lock: every change
     /// to it is made whole before the lock is released.
     fn state(&self) -> MutexGuard<'_, State> {
@@ -253,6 +279,8 @@ struct Ticket {
 }
 
 struct Upload {
+    /// Whose it is: a digest of the session ([`owner_of`]), never the
+    /// session, so that what is written beside a bundle names none.
     session: String,
     dir: PathBuf,
     bytes: u64,
@@ -636,6 +664,8 @@ impl Drop for TakenUpload {
         let mut waited = Vec::new();
         let in_fleet = self.holders.len() > 1 || self.store.node.get().is_some();
         let has_tree = self.dir.symlink_metadata().is_ok();
+        // Whether the bundle stays in the store though a stop handed it back.
+        let mut stays = false;
         // Only a drop with something to record takes the lock: a bundle that
         // simply goes is removed without it (below).
         let (kept, by_stop) = if !(self.keep || in_fleet) {
@@ -655,13 +685,17 @@ impl Drop for TakenUpload {
             // not a stop's to hand back, and still the session's bundle (a
             // newer upload of the session, arrived or arriving, replaces it
             // as it would have had it been waiting).
-            let kept = self.keep
-                && !by_stop
-                && !self.is_last()
-                && has_tree
+            let still_the_sessions = has_tree
                 && !state.receiving.contains(&self.session)
                 && !state.uploads.values().any(|u| u.session == self.session);
-            if kept {
+            let kept = self.keep && !by_stop && !self.is_last() && still_the_sessions;
+            // Handed back by a stop, and held here all the same where the
+            // bundles outlive the process: the next process holds it again,
+            // so that a restart costs no new upload. Its copies may deploy
+            // it meanwhile, as they are told; one deploy of the session at a
+            // time is the lease's to keep.
+            stays = by_stop && self.store.keep && still_the_sessions;
+            if kept || stays {
                 let mut upload = Upload::new(
                     self.session.clone(),
                     self.dir.clone(),
@@ -675,6 +709,8 @@ impl Drop for TakenUpload {
                 let left = state.left_meanwhile.remove(&self.key).unwrap_or_default();
                 upload.gone.extend(left.into_iter().filter(|h| self.holders.contains(h)));
                 upload.deploys = self.deploys;
+                upload.handed_back = stays && upload.holders.len() > 1;
+                self.store.record(&self.key, &upload, false);
                 state.uploads.insert(self.key.clone(), upload);
                 // Charged as a waiting bundle again: what it extracted to.
                 state.bytes = state.bytes.saturating_sub(self.charged - self.bytes);
@@ -719,11 +755,12 @@ impl Drop for TakenUpload {
                 events.handed_back(key, holders);
             }
         }
-        if kept {
+        if kept || stays {
             return;
         }
         // Gone already: there is only the room to give back.
         if !has_tree {
+            remove_kept(&self.dir);
             let mut state = self.store.state();
             state.bytes = state.bytes.saturating_sub(self.charged);
             return;
@@ -747,7 +784,10 @@ impl Drop for TakenUpload {
 /// when its body does.
 struct Receiving {
     store: Arc<Inner>,
+    /// The session, for what is logged of the upload.
     session: String,
+    /// Whose the upload is, as the store keeps it ([`owner_of`]).
+    owner: String,
     dir: PathBuf,
     reserved: u64,
     finished: bool,
@@ -762,10 +802,10 @@ impl Receiving {
     /// deploy.
     fn finish(mut self, upload_id: &str, bytes: u64) {
         let mut state = self.store.state();
-        state.receiving.remove(&self.session);
+        state.receiving.remove(&self.owner);
         state.bytes = state.bytes.saturating_sub(self.reserved) + bytes;
         let mut upload = Upload::new(
-            self.session.clone(),
+            self.owner.clone(),
             self.dir.clone(),
             bytes,
             Instant::now(),
@@ -779,6 +819,8 @@ impl Receiving {
             }
             None => upload.expires += UPLOAD_TTL,
         }
+        // A copy is recorded once its home commits it.
+        self.store.record(upload_id, &upload, false);
         state.uploads.insert(upload_id.to_string(), upload);
         self.finished = true;
     }
@@ -791,7 +833,7 @@ impl Drop for Receiving {
         }
         let _ = std::fs::remove_dir_all(&self.dir);
         let mut state = self.store.state();
-        state.receiving.remove(&self.session);
+        state.receiving.remove(&self.owner);
         state.bytes = state.bytes.saturating_sub(self.reserved);
     }
 }
@@ -810,6 +852,7 @@ struct Leaving {
 
 impl Drop for Leaving {
     fn drop(&mut self) {
+        remove_kept(&self.dir);
         let _ = std::fs::remove_dir_all(&self.dir);
         let mut state = self.store.state();
         state.bytes = state.bytes.saturating_sub(self.bytes);
@@ -863,15 +906,52 @@ impl Uploads {
     /// already in it were received by a process that has gone, with the
     /// tickets and sessions they belonged to, so they are removed here.
     pub fn with_budget(dir: PathBuf, limits: BundleLimits, max_total_bytes: u64) -> Self {
+        Self::open(dir, limits, max_total_bytes, false)
+    }
+
+    /// [`Self::with_budget`], for a server whose sessions outlive it (they
+    /// are shared with other nodes, so a restart ends none): the bundles
+    /// outlive it too. Each has a record beside it, written once the bundle
+    /// has arrived whole and as its state changes, and a start holds again
+    /// every bundle it finds with a record it can read and time left, for
+    /// the session it belonged to, with the deploys it has had. One whose
+    /// deploy was running when the process went is held as that deploy's end
+    /// would have left it: waiting, that deploy counted, for [`UPLOAD_TTL`]
+    /// from now. Everything else in the directory is removed, as
+    /// [`Self::with_budget`] removes all of it: a bundle that never arrived
+    /// whole, a copy its home had not committed, one past its time or its
+    /// deploys.
+    ///
+    /// A record names no session: the store keeps a digest of each
+    /// ([`owner_of`]), and that is what is written.
+    pub fn kept_across_restarts(dir: PathBuf, limits: BundleLimits, max_total_bytes: u64) -> Self {
+        Self::open(dir, limits, max_total_bytes, true)
+    }
+
+    fn open(dir: PathBuf, limits: BundleLimits, max_total_bytes: u64, keep: bool) -> Self {
         let dir = make_private_dir(&dir)
             .and_then(|()| dir.canonicalize())
             .or_else(|_| std::path::absolute(&dir))
             .unwrap_or(dir);
-        let left = remove_leftovers(&dir);
-        if left > 0 {
-            tracing::info!(dir = %dir.display(), left, "removed uploads an earlier run left");
-        }
         let max_total_bytes = max_total_bytes.max(limits.extracted_bytes);
+        let mut state = State::default();
+        if keep {
+            let (held, left) = restore_kept(&dir, max_total_bytes);
+            if !held.is_empty() || left > 0 {
+                let held = held.len();
+                tracing::info!(dir = %dir.display(), held, left, "read the uploads an earlier run left");
+            }
+            for (key, upload) in held {
+                state.bytes += upload.bytes;
+                state.generation = state.generation.max(upload.generation);
+                state.uploads.insert(key, upload);
+            }
+        } else {
+            let left = remove_leftovers(&dir);
+            if left > 0 {
+                tracing::info!(dir = %dir.display(), left, "removed uploads an earlier run left");
+            }
+        }
         Self {
             inner: Arc::new(Inner {
                 dir,
@@ -879,7 +959,8 @@ impl Uploads {
                 plugins: std::sync::OnceLock::new(),
                 max_total_bytes,
                 patience: (UPLOAD_IDLE, UPLOAD_TIME),
-                state: Mutex::default(),
+                state: Mutex::new(state),
+                keep,
                 lease: std::sync::OnceLock::new(),
                 stopping: CancellationToken::new(),
                 node: std::sync::OnceLock::new(),
@@ -1108,11 +1189,12 @@ impl Uploads {
             if self.inner.stopping.is_cancelled() {
                 return Err(ReceiveError::Stopping);
             }
+            let session = &owner_of(session);
             if state.receiving.contains(session) {
                 return Err(ReceiveError::Busy);
             }
             let giving_way: u64 =
-                state.uploads.values().filter(|u| u.session == session).map(|u| u.bytes).sum();
+                state.uploads.values().filter(|u| u.session == *session).map(|u| u.bytes).sum();
             let lapsing: u64 = lapsed.iter().map(|l| l.bytes).sum();
             let held = state.bytes.saturating_sub(giving_way).saturating_sub(lapsing);
             if held + self.inner.limits.extracted_bytes > self.inner.max_total_bytes {
@@ -1163,9 +1245,10 @@ impl Uploads {
                     // newer bundle with an older one.
                     let own = self.inner.node.get().map(String::as_str);
                     let home = holders.first().map(String::as_str);
+                    let theirs = owner_of(session);
                     let newer = state.uploads.values().any(|u| {
                         let held_from = u.holders.first().map(String::as_str).or(own);
-                        u.session == *session && (held_from != home || u.generation > *generation)
+                        u.session == theirs && (held_from != home || u.generation > *generation)
                     });
                     if newer {
                         tracing::warn!(
@@ -1183,7 +1266,9 @@ impl Uploads {
                 tracing::warn!(session, ?declared_len, max, "upload refused: declared too large");
                 return Err(ReceiveError::TooLarge(max));
             }
-            if state.receiving.contains(&session) {
+            // Whose it is, as the store keeps it.
+            let owner = owner_of(&session);
+            if state.receiving.contains(&owner) {
                 tracing::warn!(session, "upload refused: another is arriving for the session");
                 return Err(ReceiveError::Busy);
             }
@@ -1193,7 +1278,7 @@ impl Uploads {
             let (replaced, giving_way): (Vec<String>, u64) = state
                 .uploads
                 .iter()
-                .filter(|(_, u)| u.session == session)
+                .filter(|(_, u)| u.session == owner)
                 .fold((Vec::new(), 0), |(mut ids, bytes), (id, u)| {
                     ids.push(id.clone());
                     (ids, bytes + u.bytes)
@@ -1230,11 +1315,12 @@ impl Uploads {
             making_way
                 .extend(replaced.iter().filter_map(|id| remove_upload(&self.inner, state, id)));
             state.bytes += reserved;
-            state.receiving.insert(session.clone());
+            state.receiving.insert(owner.clone());
             state.generation = state.generation.max(generation);
             let receiving = Receiving {
                 store: self.inner.clone(),
                 session,
+                owner,
                 dir: self.inner.dir.join(&upload_id),
                 reserved,
                 finished: false,
@@ -1379,11 +1465,12 @@ impl Uploads {
         hand_back: HandBack,
     ) -> Result<TakenUpload, TakeError> {
         let upload_id = upload_key(upload_id);
+        let owner = owner_of(session);
         let (taken, making_way) = self.locked(|state, lapsed| {
             let Some(bytes) = state
                 .uploads
                 .get(upload_id)
-                .filter(|u| u.session == session && !u.pending)
+                .filter(|u| u.session == owner && !u.pending)
                 .filter(|u| u.deploys < MAX_DEPLOYS_PER_UPLOAD)
                 .map(|u| u.bytes)
             else {
@@ -1401,8 +1488,14 @@ impl Uploads {
             }
             state.bytes += charged - bytes;
             tracing::info!(session, upload_id, "upload taken by a deploy");
-            let upload = state.uploads.remove(upload_id).expect("looked up above, under the lock");
+            let mut upload =
+                state.uploads.remove(upload_id).expect("looked up above, under the lock");
             let deploys = upload.deploys.saturating_add(1);
+            // On record as taken, with this deploy counted: a process that
+            // goes while it runs leaves the upload for the next one to hold
+            // again, as the deploy's own end would.
+            upload.deploys = deploys;
+            self.inner.record(upload_id, &upload, true);
             // Remembered for every upload of a node in a fleet, copies or not:
             // a copy whose commit went unconfirmed still holds a list naming
             // this node, and asks it what became of the upload.
@@ -1412,7 +1505,7 @@ impl Uploads {
             let holders = upload.holders.clone();
             let in_fleet = holders.len() > 1 || self.inner.node.get().is_some();
             if in_fleet {
-                *state.running.entry(session.to_string()).or_default() += 1;
+                *state.running.entry(owner.clone()).or_default() += 1;
             }
             let taken = TakenUpload {
                 dir: upload.dir,
@@ -1421,7 +1514,7 @@ impl Uploads {
                 store: self.inner.clone(),
                 key: upload_id.to_string(),
                 holders,
-                running_for: in_fleet.then(|| session.to_string()),
+                running_for: in_fleet.then(|| owner.clone()),
                 hand_back,
                 session: upload.session,
                 generation: upload.generation,
@@ -1463,10 +1556,12 @@ impl Uploads {
                 upload.pending = false;
                 upload.holders = holders;
                 upload.expires = Instant::now() + UPLOAD_TTL;
+                self.inner.record(key, upload, false);
                 true
             }
             Some(upload) if narrows(&upload.holders, &holders) => {
                 upload.holders = holders;
+                self.inner.record(key, upload, false);
                 true
             }
             _ => false,
@@ -1487,6 +1582,7 @@ impl Uploads {
                 return NamedHolders::Gone;
             };
             upload.holders = holders;
+            self.inner.record(upload_key(key), upload, false);
             if self.inner.stopping.is_cancelled()
                 && upload.holders.len() > 1
                 && !running.contains_key(&upload.session)
@@ -1503,7 +1599,7 @@ impl Uploads {
     pub fn copy_view(&self, key: &str, session: &str) -> Option<CopyView> {
         self.locked(|state, _| {
             let upload = state.uploads.get(upload_key(key))?;
-            (upload.session == session && upload.holders.len() > 1).then(|| CopyView {
+            (upload.session == owner_of(session) && upload.holders.len() > 1).then(|| CopyView {
                 holders: upload.holders.clone(),
                 pending: upload.pending,
                 pinned_by: upload.pinned_by.clone(),
@@ -1807,6 +1903,169 @@ fn remove_upload(store: &Arc<Inner>, state: &mut State, upload_id: &str) -> Opti
     Some(Leaving { store: store.clone(), dir: upload.dir, bytes: upload.bytes })
 }
 
+/// Whose an upload is, as the store keeps it and writes it: a digest of the
+/// session, from which the session cannot be read back.
+fn owner_of(session: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"imcp2/upload-owner/v1\0");
+    hasher.update(session.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// Now, in Unix seconds.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+/// What is written beside a bundle that outlives its process
+/// ([`Uploads::kept_across_restarts`]): enough to hold it again. Fields are
+/// added with defaults, never renamed: a start reads what an older version
+/// wrote.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct KeptUpload {
+    /// A digest of the session it belongs to ([`owner_of`]).
+    owner: String,
+    /// What it extracted to.
+    bytes: u64,
+    generation: u64,
+    /// Its holders, where it has copies.
+    #[serde(default)]
+    holders: Vec<String>,
+    /// How many deploys have taken it.
+    #[serde(default)]
+    deploys: u8,
+    /// When it lapses, in Unix seconds, unless a deploy of it was running.
+    expires_at: u64,
+    /// A deploy of it was running when this was written.
+    #[serde(default)]
+    taken: bool,
+}
+
+/// Where the record of the bundle in `dir` is: beside it, under its key.
+fn kept_path(dir: &Path) -> PathBuf {
+    dir.with_extension("json")
+}
+
+/// Remove the record of the bundle in `dir`, if it has one.
+fn remove_kept(dir: &Path) {
+    // A path with no name is no bundle's: nothing is beside it.
+    if dir.file_name().is_some() {
+        let _ = std::fs::remove_file(kept_path(dir));
+    }
+}
+
+/// Write `kept` beside the bundle `key` under `dir`, whole or not at all.
+fn write_kept(dir: &Path, key: &str, kept: &KeptUpload) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(kept).map_err(std::io::Error::other)?;
+    let path = kept_path(&dir.join(key));
+    let partial = dir.join(format!("{key}.partial"));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    {
+        use std::io::Write;
+        options.open(&partial)?.write_all(&bytes)?;
+    }
+    std::fs::rename(&partial, &path)
+}
+
+/// Read what an earlier process left under `dir`: the bundles to hold again,
+/// by key, and how many entries were removed. A bundle is held again when it
+/// is a directory named by a key, with a record beside it that reads, time
+/// left (or a deploy that was running, which had not used it up), and room
+/// within `max_total_bytes`; the newest first, should they not all fit.
+/// Whatever else is there is removed: links are never followed.
+fn restore_kept(dir: &Path, max_total_bytes: u64) -> (Vec<(String, Upload)>, usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return (Vec::new(), 0);
+    };
+    let now = unix_now();
+    let mut found = Vec::new();
+    let mut left = 0;
+    let entries: Vec<_> = entries.flatten().collect();
+    for entry in &entries {
+        let name = entry.file_name();
+        let Some(key) = name.to_str().filter(|name| is_key(name)) else { continue };
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let record = std::fs::read(kept_path(&entry.path()))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<KeptUpload>(&bytes).ok());
+        let Some(kept) = record else { continue };
+        let usable = match kept.taken {
+            true => kept.deploys < MAX_DEPLOYS_PER_UPLOAD,
+            false => kept.expires_at > now,
+        };
+        if usable {
+            found.push((key.to_string(), entry.path(), kept));
+        }
+    }
+    // The newest first: what does not fit, should the budget have shrunk, is
+    // the oldest.
+    found.sort_by_key(|(_, _, kept)| std::cmp::Reverse(kept.generation));
+    let mut held: Vec<(String, Upload)> = Vec::new();
+    let mut bytes = 0u64;
+    for (key, path, kept) in found {
+        if bytes.saturating_add(kept.bytes) > max_total_bytes {
+            continue;
+        }
+        bytes += kept.bytes;
+        let life = match kept.taken {
+            true => UPLOAD_TTL,
+            false => Duration::from_secs(kept.expires_at - now).min(UPLOAD_TTL),
+        };
+        let mut upload =
+            Upload::new(kept.owner, path, kept.bytes, Instant::now() + life, kept.generation);
+        upload.holders = kept.holders;
+        upload.deploys = kept.deploys;
+        // No longer taken, on record too.
+        let _ = write_kept(
+            dir,
+            &key,
+            &KeptUpload {
+                owner: upload.session.clone(),
+                bytes: upload.bytes,
+                generation: upload.generation,
+                holders: upload.holders.clone(),
+                deploys: upload.deploys,
+                expires_at: now + life.as_secs(),
+                taken: false,
+            },
+        );
+        held.push((key, upload));
+    }
+    // The rest of what a store names goes, and nothing else: bundles not held
+    // again, records with no bundle, writes cut short, and what an earlier
+    // version left.
+    for entry in entries {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let key = [".json", ".partial", ".tar.gz"]
+            .iter()
+            .find_map(|suffix| name.strip_suffix(suffix))
+            .unwrap_or(name);
+        if !is_key(key) || held.iter().any(|(held, _)| held == key) {
+            continue;
+        }
+        let path = entry.path();
+        // A link is removed, never followed.
+        let removed = match entry.file_type() {
+            Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(&path),
+            _ => std::fs::remove_file(&path),
+        };
+        left += usize::from(removed.is_ok());
+    }
+    (held, left)
+}
+
 /// Remove every upload directly under `dir` — what a store names its
 /// bundles (and what an earlier version named its archives), and nothing
 /// else — and say how many there were.
@@ -1824,7 +2083,13 @@ fn remove_leftovers(dir: &Path) -> usize {
             let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
             if is_dir && is_id(name) {
                 std::fs::remove_dir_all(entry.path()).is_ok()
-            } else if !is_dir && name.strip_suffix(".tar.gz").is_some_and(is_id) {
+            } else if !is_dir
+                // An archive of an earlier version's, or the record of a
+                // bundle a store that kept them across restarts left.
+                && [".tar.gz", ".json", ".partial"]
+                    .iter()
+                    .any(|suffix| name.strip_suffix(suffix).is_some_and(is_id))
+            {
                 std::fs::remove_file(entry.path()).is_ok()
             } else {
                 false
@@ -3001,6 +3266,7 @@ pub(crate) mod tests {
                 stopping: CancellationToken::new(),
                 node: std::sync::OnceLock::new(),
                 events: std::sync::OnceLock::new(),
+                keep: inner.keep,
             }),
         }
     }
@@ -3312,5 +3578,201 @@ pub(crate) mod tests {
         open();
         put(&uploads, "s", bundle(1)).await.unwrap();
         assert_eq!(mode(), 0o700);
+    }
+
+    // ---- Bundles that outlive the process -------------------------------
+
+    /// A store over `dir` whose bundles outlive it: made again over the same
+    /// directory, it is the next process of the same server.
+    fn keeping(dir: &Path) -> Uploads {
+        Uploads::kept_across_restarts(dir.join("uploads"), limits(1 << 20, 1 << 20), 8 << 20)
+    }
+
+    fn record_of(dir: &Path, id: &str) -> PathBuf {
+        dir.join("uploads").join(format!("{}.json", upload_key(id)))
+    }
+
+    // A bundle whole when its process went is held again by the next one:
+    // for its session alone, the tree as it was extracted, with the room it
+    // takes counted. What is written beside it names no session.
+    #[tokio::test]
+    async fn a_kept_bundle_is_held_again_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = "the-session-that-uploaded-it";
+        let (id, held) = {
+            let uploads = keeping(dir.path());
+            let id = put(&uploads, session, bundle(10)).await.unwrap().upload_id;
+            (id, uploads.held())
+        };
+        let record = std::fs::read_to_string(record_of(dir.path(), &id)).unwrap();
+        assert!(!record.contains(session), "the record names the session: {record}");
+        assert!(record.contains(&owner_of(session)), "{record}");
+
+        let uploads = keeping(dir.path());
+        assert_eq!(uploads.held(), held, "held again, and counted as before");
+        assert!(matches!(uploads.take(&id, "another").await, Err(TakeError::NoSuchUpload)));
+        let taken = uploads.take(&id, session).await.unwrap();
+        assert_eq!(std::fs::read(taken.dir().join("icp.yaml")).unwrap(), MANIFEST);
+        // Used up by its deploy, it leaves no record behind.
+        drop(taken);
+        holds(&uploads, 0).await;
+        assert!(!record_of(dir.path(), &id).exists());
+        assert_eq!(keeping(dir.path()).held().uploads, 0);
+    }
+
+    // A store that does not keep its bundles removes them at its start, with
+    // what a keeping one wrote beside them: the setting turned off leaves
+    // nothing behind.
+    #[tokio::test]
+    async fn a_store_that_keeps_nothing_clears_what_a_keeping_one_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = put(&keeping(dir.path()), "s", bundle(10)).await.unwrap().upload_id;
+        assert!(record_of(dir.path(), &id).exists());
+        let uploads = Uploads::new(dir.path().join("uploads"), limits(1 << 20, 1 << 20));
+        assert_eq!(uploads.held().uploads, 0);
+        let left: Vec<_> =
+            std::fs::read_dir(dir.path().join("uploads")).unwrap().flatten().collect();
+        assert!(left.is_empty(), "{left:?}");
+        // And writes nothing beside what it receives.
+        let id = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
+        assert!(!record_of(dir.path(), &id).exists());
+    }
+
+    // Only a bundle that can be deployed is held again. One that never
+    // arrived whole, one past its time, a copy its home had not committed,
+    // and one whose record does not read are removed, with their records;
+    // what the store did not name is left alone.
+    #[tokio::test]
+    async fn a_restart_holds_only_what_can_be_deployed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("uploads");
+        let (whole, lapsed, unread, pending, committed) = {
+            let uploads = keeping(dir.path());
+            let whole = put(&uploads, "a", bundle(10)).await.unwrap().upload_id;
+            let lapsed = put(&uploads, "b", bundle(10)).await.unwrap().upload_id;
+            let unread = put(&uploads, "c", bundle(10)).await.unwrap().upload_id;
+            let (pending, committed) = (Uploads::new_key(), Uploads::new_key());
+            copy_of(&uploads, &pending, "d", now_ns()).await.unwrap();
+            copy_of(&uploads, &committed, "e", now_ns()).await.unwrap();
+            assert!(uploads.commit(&committed, holders()));
+            (whole, lapsed, unread, pending, committed)
+        };
+        // Past its time, as its record says.
+        let path = record_of(dir.path(), &lapsed);
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        record["expires_at"] = (unix_now() - 1).into();
+        std::fs::write(&path, record.to_string()).unwrap();
+        std::fs::write(record_of(dir.path(), &unread), b"not a record").unwrap();
+        // A bundle cut short as it arrived, a record whose bundle is gone, a
+        // write cut short, and a file that is none of the store's.
+        let (partial, orphan) = ("a".repeat(64), "b".repeat(64));
+        std::fs::create_dir_all(root.join(&partial).join("assets")).unwrap();
+        std::fs::write(root.join(format!("{orphan}.json")), b"{}").unwrap();
+        std::fs::write(root.join(format!("{orphan}.partial")), b"{").unwrap();
+        std::fs::write(root.join("README"), b"not the store's").unwrap();
+
+        let uploads = keeping(dir.path());
+        assert_eq!(uploads.held().uploads, 2, "the upload and the committed copy");
+        assert!(uploads.take(&whole, "a").await.is_ok());
+        let copy = uploads.copy_view(&committed, "e").expect("the copy, with its holders");
+        assert_eq!((copy.holders, copy.pending), (holders(), false));
+        for gone in [upload_key(&lapsed), upload_key(&unread), &pending, &partial, &orphan] {
+            assert!(!root.join(gone).exists(), "{gone} is still there");
+            assert!(!root.join(format!("{gone}.json")).exists(), "the record of {gone}");
+        }
+        assert!(!root.join(format!("{orphan}.partial")).exists());
+        assert!(root.join("README").exists(), "what the store did not name is left alone");
+    }
+
+    // The deploys an upload has had are its own, across processes: a deploy
+    // that ran and left it, and one that was running when the process went,
+    // both count. The fifth uses it up wherever it ends.
+    #[tokio::test]
+    async fn the_deploys_of_a_kept_bundle_are_counted_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = put(&keeping(dir.path()), "s", bundle(10)).await.unwrap().upload_id;
+        // Four deploys, each in a process of its own: two that ended and
+        // left it, two cut off with the process.
+        for deploy in 1..MAX_DEPLOYS_PER_UPLOAD {
+            let uploads = keeping(dir.path());
+            let mut taken = uploads.take(&id, "s").await.expect("held again");
+            assert!(!taken.is_last(), "deploy {deploy}");
+            if deploy % 2 == 0 {
+                taken.keep();
+                drop(taken);
+            } else {
+                // The process goes with the deploy running: nothing of it
+                // is undone.
+                std::mem::forget(taken);
+            }
+        }
+        // The fifth, cut off: the upload has had them all.
+        let uploads = keeping(dir.path());
+        let taken = uploads.take(&id, "s").await.expect("held for its last deploy");
+        assert!(taken.is_last());
+        std::mem::forget(taken);
+        let uploads = keeping(dir.path());
+        assert_eq!(uploads.held().uploads, 0);
+        assert!(matches!(uploads.take(&id, "s").await, Err(TakeError::NoSuchUpload)));
+        assert!(
+            !record_of(dir.path(), &id).exists()
+                && !uploads.inner.dir.join(upload_key(&id)).exists()
+        );
+    }
+
+    // A deploy a stop interrupts leaves its bundle in a store that keeps
+    // them, where a store that does not removes it: the restart that
+    // interrupted the deploy costs no new upload. A bundle only waiting at
+    // the stop is held again likewise.
+    #[tokio::test]
+    async fn a_stop_leaves_the_bundles_of_a_keeping_store_for_the_next_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let (deploying, waiting) = {
+            let uploads = keeping(dir.path());
+            let deploying = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
+            let waiting = put(&uploads, "t", bundle(10)).await.unwrap().upload_id;
+            let mut taken = uploads.take(&deploying, "s").await.unwrap();
+            uploads.stop();
+            // Interrupted by the stop: its deploy says to keep it.
+            taken.keep();
+            drop(taken);
+            assert_eq!(uploads.held().uploads, 2, "left in the store as it stops");
+            (deploying, waiting)
+        };
+        let uploads = keeping(dir.path());
+        assert_eq!(uploads.held().uploads, 2);
+        assert!(uploads.take(&waiting, "t").await.is_ok());
+        let again =
+            uploads.take(&deploying, "s").await.expect("deployed again, not uploaded again");
+        assert!(again.dir().join("icp.yaml").exists());
+
+        // Without it, the same stop takes the bundle with it.
+        let (_dir, plain) = store(limits(1 << 20, 1 << 20));
+        let id = put(&plain, "s", bundle(10)).await.unwrap().upload_id;
+        let mut taken = plain.take(&id, "s").await.unwrap();
+        plain.stop();
+        taken.keep();
+        drop(taken);
+        holds(&plain, 0).await;
+    }
+
+    // Should the budget be smaller than what was left, the newest bundles
+    // are the ones held again.
+    #[tokio::test]
+    async fn a_restart_with_less_room_holds_the_newest_bundles() {
+        let dir = tempfile::tempdir().unwrap();
+        let (older, newer) = {
+            let uploads = keeping(dir.path());
+            let older = put(&uploads, "a", bundle(10)).await.unwrap().upload_id;
+            let newer = put(&uploads, "b", bundle(10)).await.unwrap().upload_id;
+            (older, newer)
+        };
+        let one = extracted(10);
+        let room = limits(1 << 20, one);
+        let uploads = Uploads::kept_across_restarts(dir.path().join("uploads"), room, one);
+        assert_eq!(uploads.held().uploads, 1);
+        assert!(uploads.take(&newer, "b").await.is_ok());
+        assert!(matches!(uploads.take(&older, "a").await, Err(TakeError::NoSuchUpload)));
     }
 }

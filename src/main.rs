@@ -755,7 +755,13 @@ async fn serve(started_at: u64) -> anyhow::Result<()> {
         state_dir: state_dir(),
         require_resource: require_resource(),
         cimd_enabled: cimd_on,
-        deploy: deploy_config()?,
+        // With the deploys shared, an upload outlives a restart of its node:
+        // its session does too, and the session's lease keeps it to one
+        // deploy at a time beside its copies.
+        deploy: imcp2::deploy::DeployConfig {
+            keep_uploads: share_deploys && shared.is_some(),
+            ..deploy_config()?
+        },
     })?
     .with_max_request_body(max_request_body);
     prod.spawn_session_reaper();
