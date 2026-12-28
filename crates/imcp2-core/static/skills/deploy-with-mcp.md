@@ -152,7 +152,10 @@ conditions alone, and add no others of your own:
 - **Participation rules (§9):** the app does not impersonate a person,
   organization or other app, or misrepresent its operator. It is not
   designed to deceive or defraud users or to facilitate unlawful activity,
-  and it does not interfere with the connector or with other apps.
+  and it does not interfere with the connector, with other apps, or with
+  how users authorize and revoke access. It does not use participation to
+  probe the connector for vulnerabilities outside the bug bounty's rules,
+  or to collect data about users beyond what their own requests carry.
 
 **Otherwise, ask, and default to no.** Summarize the specific concern and
 let the user choose. For example:

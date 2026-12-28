@@ -2425,6 +2425,7 @@ mod tests {
             "**Published interface (§6):**",
             "**Privacy policy (§8):**",
             "**Participation rules (§9):**",
+            "beyond what their own requests carry",
         ] {
             assert!(folded.contains(needle), "the skill must say `{needle}`");
         }
