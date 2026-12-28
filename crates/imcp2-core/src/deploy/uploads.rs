@@ -188,7 +188,13 @@ impl Inner {
         if !self.keep || upload.pending {
             return;
         }
-        let left = upload.expires.saturating_duration_since(Instant::now());
+        // One a deploy has taken waits on that deploy: for as long as a
+        // deploy may last, and the time its end would leave the upload. Not
+        // for ever: a start that comes later than that finds it lapsed.
+        let left = match taken {
+            true => TAKEN_FOR,
+            false => upload.expires.saturating_duration_since(Instant::now()),
+        };
         let kept = KeptUpload {
             owner: upload.session.clone(),
             bytes: upload.bytes,
@@ -637,6 +643,18 @@ impl TakenUpload {
     /// stopping, which hands it back to its other holders instead.
     pub fn keep(&mut self) {
         self.keep = true;
+    }
+
+    /// The deploy has used the upload up, and is about to say so: its record
+    /// in a store that keeps bundles across restarts goes now, before the
+    /// deploy's result is written anywhere. A process that went between the
+    /// two would otherwise hold again a bundle its own records call used
+    /// up. The bundle itself goes when this is dropped, as ever; found
+    /// without a record by the next start, it is removed there.
+    pub fn used_up(&self) {
+        if self.store.keep {
+            remove_kept(&self.dir);
+        }
     }
 
     /// Whether this is the last deploy the upload is taken for: it is used
@@ -1932,6 +1950,14 @@ fn unix_now() -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
+/// How long the record of an upload a deploy has taken is good for: the time
+/// a deploy may last before its server ends it, and what its end would then
+/// leave the upload ([`UPLOAD_TTL`]). A process that starts within it holds
+/// the bundle again; one that starts later finds it lapsed, as it would
+/// have been by then.
+const TAKEN_FOR: Duration =
+    Duration::from_secs(super::DEFAULT_MAX_DURATION.as_secs() + UPLOAD_TTL.as_secs());
+
 /// What is written beside a bundle that outlives its process
 /// ([`Uploads::kept_across_restarts`]): enough to hold it again. Fields are
 /// added with defaults, never renamed: a start reads what an older version
@@ -1949,7 +1975,9 @@ struct KeptUpload {
     /// How many deploys have taken it.
     #[serde(default)]
     deploys: u8,
-    /// When it lapses, in Unix seconds, unless a deploy of it was running.
+    /// When it lapses, in Unix seconds: for one a deploy had taken, the
+    /// latest it could still have been waiting had that deploy run its time
+    /// ([`TAKEN_FOR`]).
     expires_at: u64,
     /// A deploy of it was running when this was written.
     #[serde(default)]
@@ -2012,17 +2040,21 @@ fn restore_kept(dir: &Path, max_total_bytes: u64) -> (Vec<(String, Upload)>, usi
             .ok()
             .and_then(|bytes| serde_json::from_slice::<KeptUpload>(&bytes).ok());
         let Some(kept) = record else { continue };
-        let usable = match kept.taken {
-            true => kept.deploys < MAX_DEPLOYS_PER_UPLOAD,
-            false => kept.expires_at > now,
-        };
-        if usable {
-            found.push((key.to_string(), entry.path(), kept));
-        }
+        found.push((key.to_string(), entry.path(), kept));
     }
     // The newest first: what does not fit, should the budget have shrunk, is
     // the oldest.
     found.sort_by_key(|(_, _, kept)| std::cmp::Reverse(kept.generation));
+    // One bundle to a session, its newest: an upload replaces the one
+    // before it, which a process that went mid-deploy had not yet removed.
+    // Judged before time and room are, so that a newer upload that has
+    // lapsed, or does not fit, does not bring back the one it replaced.
+    let mut owners = HashSet::new();
+    found.retain(|(_, _, kept)| owners.insert(kept.owner.clone()));
+    // Within its time, and with a deploy left to it.
+    found.retain(|(_, _, kept)| {
+        kept.expires_at > now && !(kept.taken && kept.deploys >= MAX_DEPLOYS_PER_UPLOAD)
+    });
     let mut held: Vec<(String, Upload)> = Vec::new();
     let mut bytes = 0u64;
     for (key, path, kept) in found {
@@ -2030,10 +2062,9 @@ fn restore_kept(dir: &Path, max_total_bytes: u64) -> (Vec<(String, Upload)>, usi
             continue;
         }
         bytes += kept.bytes;
-        let life = match kept.taken {
-            true => UPLOAD_TTL,
-            false => Duration::from_secs(kept.expires_at - now).min(UPLOAD_TTL),
-        };
+        // What is left of its time: for one a deploy had taken, no more than
+        // that deploy's end would have left it.
+        let life = Duration::from_secs(kept.expires_at - now).min(UPLOAD_TTL);
         let mut upload =
             Upload::new(kept.owner, path, kept.bytes, Instant::now() + life, kept.generation);
         upload.holders = kept.holders;
@@ -3810,6 +3841,68 @@ pub(crate) mod tests {
         let uploads = keeping(dir.path());
         assert_eq!(uploads.held().uploads, 1);
         assert_eq!(uploads.deploys_of(&key), 2, "counted as it had heard");
+    }
+
+    // An upload a deploy had taken is held again only by a process that
+    // starts while that deploy could still have been running, or the upload
+    // waiting after it: its record says until when. One that starts later
+    // finds it lapsed, as any upload is after an outage that long.
+    #[tokio::test]
+    async fn a_taken_upload_is_not_held_again_past_its_deploys_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = {
+            let uploads = keeping(dir.path());
+            let id = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
+            std::mem::forget(uploads.take(&id, "s").await.unwrap());
+            id
+        };
+        let record = record_of(dir.path(), &id);
+        let mut kept: KeptUpload =
+            serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        assert!(kept.taken);
+        let left = kept.expires_at.saturating_sub(unix_now());
+        let whole = TAKEN_FOR.as_secs();
+        assert!((whole - 5..=whole).contains(&left), "a deploy's time and the wait after: {left}");
+        // The process is back an hour later.
+        kept.expires_at = unix_now() - 1;
+        std::fs::write(&record, serde_json::to_vec(&kept).unwrap()).unwrap();
+        let uploads = keeping(dir.path());
+        assert_eq!(uploads.held().uploads, 0);
+        assert!(matches!(uploads.take(&id, "s").await, Err(TakeError::NoSuchUpload)));
+        assert!(!record.exists(), "and its record went with it");
+    }
+
+    // One bundle to a session: an upload that came while the one before it
+    // was being deployed replaces it, though the process went before that
+    // deploy's end removed the older one. And an upload its deploy used up
+    // is off the record before the deploy says it succeeded: a process that
+    // went right then does not hold the bundle again.
+    #[tokio::test]
+    async fn a_start_holds_neither_a_replaced_upload_nor_one_used_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let (older, newer) = {
+            let uploads = keeping(dir.path());
+            let older = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
+            let deploying = uploads.take(&older, "s").await.unwrap();
+            let newer = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
+            std::mem::forget(deploying);
+            (older, newer)
+        };
+        let uploads = keeping(dir.path());
+        assert_eq!(uploads.held().uploads, 1, "the session's newest alone");
+        assert!(matches!(uploads.take(&older, "s").await, Err(TakeError::NoSuchUpload)));
+        assert!(!record_of(dir.path(), &older).exists());
+
+        // Its deploy succeeds: used up on record, then the process goes
+        // before the bundle itself is removed.
+        let deploying = uploads.take(&newer, "s").await.expect("held again");
+        deploying.used_up();
+        assert!(!record_of(dir.path(), &newer).exists());
+        std::mem::forget(deploying);
+        drop(uploads);
+        let uploads = keeping(dir.path());
+        assert_eq!(uploads.held().uploads, 0);
+        assert!(matches!(uploads.take(&newer, "s").await, Err(TakeError::NoSuchUpload)));
     }
 
     // Should the budget be smaller than what was left, the newest bundles
