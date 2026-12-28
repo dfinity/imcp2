@@ -571,6 +571,8 @@ mod tests {
             cycle_balance: Nat::from(20_000_000_000_000u64),
             stable_memory_bytes: 4_096,
             now_ns: 0,
+            deploy_records: None,
+            deploy_bytes: None,
         }
     }
 

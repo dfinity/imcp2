@@ -15,7 +15,7 @@ use candid::{CandidType, Nat, Principal};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
-use crate::errors::{CommonError, ConsumeCodeError, PutSessionError};
+use crate::errors::{CommonError, ConsumeCodeError, PutDeployRecordsError, PutSessionError};
 
 /// A record key (`Key`), [`KEY_LEN`](crate::KEY_LEN) bytes:
 /// `namespace ‖ SHA-256("imcp2/rk/v1\0" ‖ namespace ‖ sid_uuid)[..16]`. See
@@ -479,6 +479,13 @@ pub struct Counters {
     pub admin_purged: u64,
     pub tombstones_collected: u64,
     pub restores_detected: u64,
+    /// Deploy records stored: created, or replaced by their owner. `None`
+    /// from a canister that predates them, as with the two below.
+    pub deploy_stored: Option<u64>,
+    /// Deploy records removed at their expiry, or released by their owner.
+    pub deploy_removed: Option<u64>,
+    /// `put_deploy_records` calls refused at a cap.
+    pub deploy_refused: Option<u64>,
 }
 
 /// The canister's state for operators and the backends' gauges (`Status`).
@@ -505,6 +512,155 @@ pub struct Status {
     pub cycle_balance: Nat,
     pub stable_memory_bytes: u64,
     pub now_ns: u64,
+    /// How many deploy records are stored, those past their expiry and not
+    /// yet purged included. `None` from a canister that predates them.
+    pub deploy_records: Option<u64>,
+    /// What their sealed blobs come to together.
+    pub deploy_bytes: Option<u64>,
+}
+
+/// A deploy record's key (`DeployKey`),
+/// [`DEPLOY_KEY_LEN`](crate::DEPLOY_KEY_LEN) bytes.
+pub type DeployKey = Vec<u8>;
+
+/// A record the backends keep for their deploys (`DeployRecord`): what a
+/// deploy has come to, a pointer to one, or a session's lease. Which, only the
+/// backends can tell: the canister holds each as a sealed blob under a key,
+/// with who stored it, a revision and an expiry.
+///
+/// `Debug` leaves `sealed` out, as for a session.
+#[derive(CandidType, Deserialize, Serialize, Clone, PartialEq, Eq)]
+pub struct DeployRecord {
+    #[serde(with = "serde_bytes")]
+    pub key: DeployKey,
+    /// The backend that stored it. Only it may replace or release it.
+    pub owner: Principal,
+    /// What its owner numbered this state: a replacement carries a greater
+    /// one.
+    pub rev: u64,
+    pub created_at: Seconds,
+    pub updated_at: Seconds,
+    /// From then on the record counts as absent, for every put and every
+    /// read, whether or not the purge has removed it.
+    pub expires_at: Seconds,
+    /// [`MIN_SEALED_LEN`](crate::MIN_SEALED_LEN) to
+    /// [`MAX_DEPLOY_SEALED_LEN`](crate::MAX_DEPLOY_SEALED_LEN) bytes; the key
+    /// id is at [`SEALED_KID_OFFSET`](crate::SEALED_KID_OFFSET).
+    #[serde(with = "serde_bytes")]
+    pub sealed: Vec<u8>,
+}
+
+impl fmt::Debug for DeployRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { key, owner, rev, created_at, updated_at, expires_at, sealed } = self;
+        f.debug_struct("DeployRecord")
+            .field("key", key)
+            .field("owner", owner)
+            .field("rev", rev)
+            .field("created_at", created_at)
+            .field("updated_at", updated_at)
+            .field("expires_at", expires_at)
+            .field("sealed", &Redacted(sealed.len()))
+            .finish()
+    }
+}
+
+/// What a [`DeployPut`] does with the record under its key
+/// (`DeployPutMode`). A record past its expiry counts as absent in each.
+#[derive(CandidType, Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeployPutMode {
+    /// Store it if there is none. The same owner sending the same `rev` and
+    /// bytes again is a retry and succeeds; any other record in the way is a
+    /// conflict.
+    Create,
+    /// Store it if there is none, and leave the one there is as it is. Never
+    /// a conflict.
+    Keep,
+    /// Replace the caller's own record with a greater `rev` (the same `rev`
+    /// and bytes again is a retry), or store it if there is none. Another
+    /// owner's record, or a `rev` that is not greater, is a conflict.
+    Update,
+    /// Remove the caller's own record; `rev`, `ttl_secs` and `sealed` are not
+    /// read. None there is no conflict; another owner's is.
+    Release,
+}
+
+/// One put of a `put_deploy_records` call (`DeployPut`).
+#[derive(CandidType, Deserialize, Serialize, Clone, PartialEq, Eq)]
+pub struct DeployPut {
+    #[serde(with = "serde_bytes")]
+    pub key: DeployKey,
+    pub mode: DeployPutMode,
+    pub rev: u64,
+    /// How long the record lives from this put, by the canister's clock:
+    /// 1 to [`MAX_DEPLOY_TTL`](crate::MAX_DEPLOY_TTL).
+    pub ttl_secs: u64,
+    #[serde(with = "serde_bytes")]
+    pub sealed: Vec<u8>,
+}
+
+impl fmt::Debug for DeployPut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { key, mode, rev, ttl_secs, sealed } = self;
+        f.debug_struct("DeployPut")
+            .field("key", key)
+            .field("mode", mode)
+            .field("rev", rev)
+            .field("ttl_secs", ttl_secs)
+            .field("sealed", &Redacted(sealed.len()))
+            .finish()
+    }
+}
+
+/// The argument of `put_deploy_records` (`PutDeployRecordsArg`): at most
+/// [`MAX_DEPLOY_PUTS`](crate::MAX_DEPLOY_PUTS) puts, each under another key,
+/// applied together or not at all.
+#[derive(CandidType, Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct PutDeployRecordsArg {
+    pub puts: Vec<DeployPut>,
+}
+
+/// What became of one put (`DeployPutOutcome`). A record, not a variant, so
+/// that it can grow.
+#[derive(CandidType, Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct DeployPutOutcome {
+    /// The record under the key stood in this put's way, which is why no put
+    /// of the call was applied.
+    pub conflict: bool,
+    /// The record that was under the key before the call, if there was one
+    /// within its time: the one in the way of a conflict, the one a `Keep`
+    /// left, the one an `Update` replaced or a `Release` removed.
+    pub existing: Option<DeployRecord>,
+}
+
+/// The `Ok` payload of `put_deploy_records`.
+#[derive(CandidType, Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct PutDeployRecordsOk {
+    /// Whether the puts were applied: all of them, or, when any met a
+    /// conflict, none.
+    pub applied: bool,
+    /// One per put, in the order given.
+    pub outcomes: Vec<DeployPutOutcome>,
+    pub now_ns: u64,
+}
+
+/// The argument of `get_deploy_records` (`GetDeployRecordsArg`): at most
+/// [`MAX_DEPLOY_GET_KEYS`](crate::MAX_DEPLOY_GET_KEYS) keys.
+#[derive(CandidType, Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct GetDeployRecordsArg {
+    pub keys: Vec<DeployKey>,
+}
+
+/// The `Ok` payload of `get_deploy_records`.
+#[derive(CandidType, Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct GetDeployRecordsOk {
+    /// One per key, in the order given: the record within its time, or
+    /// `None`.
+    pub items: Vec<Option<DeployRecord>>,
+    /// See [`ChangesPage::epoch`]: a snapshot load brings back the records as
+    /// they were, so backends store their own again on a new epoch.
+    pub epoch: u64,
+    pub now_ns: u64,
 }
 
 /// The reply of `put_session` (`PutSessionResult`).
@@ -522,6 +678,11 @@ pub type ListChangesResult = Result<ChangesPage, CommonError>;
 pub type KeyChecksResult = Result<KeyChecks, CommonError>;
 /// The reply of `admin_purge_sessions` (`PurgeJobResult`).
 pub type PurgeJobResult = Result<PurgeJob, CommonError>;
+/// The reply of `put_deploy_records` (`PutDeployRecordsResult`).
+pub type PutDeployRecordsResult = Result<PutDeployRecordsOk, PutDeployRecordsError>;
+/// The reply of `get_deploy_records` and its query twin
+/// (`GetDeployRecordsResult`).
+pub type GetDeployRecordsResult = Result<GetDeployRecordsOk, CommonError>;
 /// The reply of `get_status` (`StatusResult`).
 pub type StatusResult = Result<Status, CommonError>;
 /// The reply of `admin_update_config` (`ConfigResult`).

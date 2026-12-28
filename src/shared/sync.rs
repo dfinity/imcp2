@@ -2142,6 +2142,7 @@ mod tests {
             match reply {
                 QueryReply::ListChanges { reply, .. } => *reply = Err(unauthorized()),
                 QueryReply::GetSessions { reply, .. } => *reply = Err(unauthorized()),
+                QueryReply::GetDeployRecords { reply, .. } => *reply = Err(unauthorized()),
             }
         });
         let inner = b.shared.inner();

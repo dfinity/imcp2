@@ -39,19 +39,19 @@ fn golden_wire_bytes() {
     golden(
         "InstallArg::Init",
         &InstallArg::Init(config_patch()),
-        "4449444c076b02fcb88b840301b0ced18403026e026c06e6d6f9bd04039bbdbff90504e8f7fd940703d2d087850b0698998bf60c06abd9a9ed0f066e796e056d686e7801000101e80300000102011d0101010101010101010101010101010101010101010101010101010101011d0202020202020202020202020202020202020202020202020202020202011e0000000190d00300000000000120a107000000000001803a090000000000",
+        "4449444c076b02fcb88b840301b0ced18403026e026c08cefdf9cb0303e6d6f9bd0404e5bbd9e104039bbdbff90505e8f7fd940704d2d087850b0398998bf60c03abd9a9ed0f036e786e796e066d6801000101000000100000000001e80300000110270000000000000102011d0101010101010101010101010101010101010101010101010101010101011d0202020202020202020202020202020202020202020202020202020202011e0000000190d00300000000000120a107000000000001803a090000000000",
         &mut m,
     );
     golden(
         "InstallArg::Upgrade(None)",
         &InstallArg::Upgrade(None),
-        "4449444c076b02fcb88b840301b0ced18403026e026c06e6d6f9bd04039bbdbff90504e8f7fd940703d2d087850b0698998bf60c06abd9a9ed0f066e796e056d686e7801000000",
+        "4449444c076b02fcb88b840301b0ced18403026e026c08cefdf9cb0303e6d6f9bd0404e5bbd9e104039bbdbff90505e8f7fd940704d2d087850b0398998bf60c03abd9a9ed0f036e786e796e066d6801000000",
         &mut m,
     );
     golden(
         "InstallArg::Upgrade(Some)",
         &InstallArg::Upgrade(Some(config_patch())),
-        "4449444c076b02fcb88b840301b0ced18403026e026c06e6d6f9bd04039bbdbff90504e8f7fd940703d2d087850b0698998bf60c06abd9a9ed0f066e796e056d686e780100000101e80300000102011d0101010101010101010101010101010101010101010101010101010101011d0202020202020202020202020202020202020202020202020202020202011e0000000190d00300000000000120a107000000000001803a090000000000",
+        "4449444c076b02fcb88b840301b0ced18403026e026c08cefdf9cb0303e6d6f9bd0404e5bbd9e104039bbdbff90505e8f7fd940704d2d087850b0398998bf60c03abd9a9ed0f036e786e796e066d680100000101000000100000000001e80300000110270000000000000102011d0101010101010101010101010101010101010101010101010101010101011d0202020202020202020202020202020202020202020202020202020202011e0000000190d00300000000000120a107000000000001803a090000000000",
         &mut m,
     );
 
@@ -207,13 +207,13 @@ fn golden_wire_bytes() {
     golden(
         "StatusResult::Ok",
         &StatusResult::Ok(status()),
-        "4449444c176b02bc8a0101c5fed201146c12c487ee1b71b1a9c55178989f8fc90178f9a2e5da01028edeb39d0378a0d2aca8047888cb86a30505c99ad48e077898cec7e70771a9a1c7bc0807f7dbfd88090edda8f18b0978c392f7c6097d919da2cb0b78c2adc9be0c0f8bc1f2cd0c119080f48a0d78fedbd4ea0e786d036c03dda8f18b09789bd5b7bf0e04fedbd4ea0e786d7b6d066c05a9c5d18c0278cedcfb9104789bbdbff9057ea896c0b20a788ba9a1b70b686e086c0582e1b793047ef0bd82b30678d9b78c8c0778b8bfd4a90809f1808f960f786c05869ac6020aedb1c9ce040bb2cdd9d0060ce1c492820e0c9bd5b7bf0e0d6b028a80017bcce5c6017f6b028a800168cce5c6017f6b028a800178cce5c6017f6b028a800104cce5c6017f6c09c981abc60178a9c5d18c0278a5bfa9ab0278a8a8bfe70478e4a1a9b80678d4d5c2eb0678dc85e4d70978c89fd6ee0978a896c0b20a786c06e6d6f9bd04799bbdbff90510e8f7fd940779d2d087850b7898998bf60c78abd9a9ed0f786d686c048edeb39d037898cec7e70778abadbcd00b12e9bccfb60f046d136c02869ac6027bc8b1daad04046c038a8ac1f7091587afebf709789797e0fb0d716e166b03d4b4c59a097ff4b895a40b7f9dada9e10b7f010000076630663039386300000020000000000f0000000000000001d20400000000000010a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a03800000000000000002858c2cf9d9717002858c2cf9d971701200300000000000052f4536500000000011603000000000000011d0101010101010101010101010101010101010101010101010101010101020000000000000005302e372e300100a00f0000000000000c00000000000000000100011d03030303030303030303030303030303030303030303030303030303030000f153650000000000805abb64000000000010a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a000f1536500000000070000000000000001000000000000000400000000000000060000000000000005000000000000000300000000000000090000000000000008000000000000000200000000000000d204000000000000f2dfb89ea7e702c0ae446500000000e803000002011d0101010101010101010101010101010101010101010101010101010101011d02020202020202020202020202020202020202020202020202020202021e00000090d003000000000020a1070000000000803a09000000000000002a36fe9c9717030000000000000002011031313131313131313131313131313131021032323232323232323232323232323232010170f45365000000003800000000000000",
+        "4449444c186b02bc8a0101c5fed201156c14c487ee1b71b1a9c55178989f8fc90178f9a2e5da0102ea8ece8a03058edeb39d0378a0d2aca8047888cb86a30506c99ad48e077898cec7e70771a9a1c7bc0808f7dbfd88090fdda8f18b0978c392f7c6097d919da2cb0b78c2adc9be0c108bc1f2cd0c129080f48a0d78939adf970d05fedbd4ea0e786d036c03dda8f18b09789bd5b7bf0e04fedbd4ea0e786d7b6e786d076c05a9c5d18c0278cedcfb9104789bbdbff9057ea896c0b20a788ba9a1b70b686e096c0582e1b793047ef0bd82b30678d9b78c8c0778b8bfd4a9080af1808f960f786c05869ac6020bedb1c9ce040cb2cdd9d0060de1c492820e0d9bd5b7bf0e0e6b028a80017bcce5c6017f6b028a800168cce5c6017f6b028a800178cce5c6017f6b028a800104cce5c6017f6c0cc981abc60178a9c5d18c0278a5bfa9ab0278a8a8bfe70478e4a1a9b80678d4d5c2eb0678dc85e4d70978c89fd6ee0978a896c0b20a78bbbf9eed0a05b89ffdfb0e05c8bce19a0f056c08cefdf9cb0305e6d6f9bd0479e5bbd9e104059bbdbff90511e8f7fd940779d2d087850b7898998bf60c78abd9a9ed0f786d686c048edeb39d037898cec7e70778abadbcd00b13e9bccfb60f046d146c02869ac6027bc8b1daad04046c038a8ac1f7091687afebf709789797e0fb0d716e176b03d4b4c59a097ff4b895a40b7f9dada9e10b7f010000076630663039386300000020000000000f0000000000000001d20400000000000010a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a03800000000000000012a00000000000000002858c2cf9d9717002858c2cf9d971701200300000000000052f4536500000000011603000000000000011d0101010101010101010101010101010101010101010101010101010101020000000000000005302e372e300100a00f0000000000000c00000000000000000100011d03030303030303030303030303030303030303030303030303030303030000f153650000000000805abb64000000000010a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a000f1536500000000070000000000000001000000000000000400000000000000060000000000000005000000000000000300000000000000090000000000000008000000000000000200000000000000010a00000000000000010c00000000000000010b00000000000000d204000000000000f2dfb89ea7e702c0ae446500000000010000001000000000e803000001102700000000000002011d0101010101010101010101010101010101010101010101010101010101011d02020202020202020202020202020202020202020202020202020202021e00000090d003000000000020a1070000000000803a09000000000000002a36fe9c9717030000000000000002011031313131313131313131313131313131021032323232323232323232323232323232010170f45365000000000100001000000000003800000000000000",
         &mut m,
     );
     golden(
         "StatusResult::Err",
         &StatusResult::Err(CommonError::of(CommonErrorCase::Unauthorized)),
-        "4449444c176b02bc8a0101c5fed201146c12c487ee1b71b1a9c55178989f8fc90178f9a2e5da01028edeb39d0378a0d2aca8047888cb86a30505c99ad48e077898cec7e70771a9a1c7bc0807f7dbfd88090edda8f18b0978c392f7c6097d919da2cb0b78c2adc9be0c0f8bc1f2cd0c119080f48a0d78fedbd4ea0e786d036c03dda8f18b09789bd5b7bf0e04fedbd4ea0e786d7b6d066c05a9c5d18c0278cedcfb9104789bbdbff9057ea896c0b20a788ba9a1b70b686e086c0582e1b793047ef0bd82b30678d9b78c8c0778b8bfd4a90809f1808f960f786c05869ac6020aedb1c9ce040bb2cdd9d0060ce1c492820e0c9bd5b7bf0e0d6b028a80017bcce5c6017f6b028a800168cce5c6017f6b028a800178cce5c6017f6b028a800104cce5c6017f6c09c981abc60178a9c5d18c0278a5bfa9ab0278a8a8bfe70478e4a1a9b80678d4d5c2eb0678dc85e4d70978c89fd6ee0978a896c0b20a786c06e6d6f9bd04799bbdbff90510e8f7fd940779d2d087850b7898998bf60c78abd9a9ed0f786d686c048edeb39d037898cec7e70778abadbcd00b12e9bccfb60f046d136c02869ac6027bc8b1daad04046c038a8ac1f7091587afebf709789797e0fb0d716e166b03d4b4c59a097ff4b895a40b7f9dada9e10b7f01000101000100000000000000307468652063616c6c6572206973206e6f7420617574686f72697a656420746f2063616c6c2074686973206d6574686f64",
+        "4449444c186b02bc8a0101c5fed201156c14c487ee1b71b1a9c55178989f8fc90178f9a2e5da0102ea8ece8a03058edeb39d0378a0d2aca8047888cb86a30506c99ad48e077898cec7e70771a9a1c7bc0808f7dbfd88090fdda8f18b0978c392f7c6097d919da2cb0b78c2adc9be0c108bc1f2cd0c129080f48a0d78939adf970d05fedbd4ea0e786d036c03dda8f18b09789bd5b7bf0e04fedbd4ea0e786d7b6e786d076c05a9c5d18c0278cedcfb9104789bbdbff9057ea896c0b20a788ba9a1b70b686e096c0582e1b793047ef0bd82b30678d9b78c8c0778b8bfd4a9080af1808f960f786c05869ac6020bedb1c9ce040cb2cdd9d0060de1c492820e0d9bd5b7bf0e0e6b028a80017bcce5c6017f6b028a800168cce5c6017f6b028a800178cce5c6017f6b028a800104cce5c6017f6c0cc981abc60178a9c5d18c0278a5bfa9ab0278a8a8bfe70478e4a1a9b80678d4d5c2eb0678dc85e4d70978c89fd6ee0978a896c0b20a78bbbf9eed0a05b89ffdfb0e05c8bce19a0f056c08cefdf9cb0305e6d6f9bd0479e5bbd9e104059bbdbff90511e8f7fd940779d2d087850b7898998bf60c78abd9a9ed0f786d686c048edeb39d037898cec7e70778abadbcd00b13e9bccfb60f046d146c02869ac6027bc8b1daad04046c038a8ac1f7091687afebf709789797e0fb0d716e176b03d4b4c59a097ff4b895a40b7f9dada9e10b7f01000101000100000000000000307468652063616c6c6572206973206e6f7420617574686f72697a656420746f2063616c6c2074686973206d6574686f64",
         &mut m,
     );
 
@@ -221,25 +221,25 @@ fn golden_wire_bytes() {
     golden(
         "ConfigPatch",
         &config_patch(),
-        "4449444c056c06e6d6f9bd04019bbdbff90502e8f7fd940701d2d087850b0498998bf60c04abd9a9ed0f046e796e036d686e78010001e80300000102011d0101010101010101010101010101010101010101010101010101010101011d0202020202020202020202020202020202020202020202020202020202011e0000000190d00300000000000120a107000000000001803a090000000000",
+        "4449444c056c08cefdf9cb0301e6d6f9bd0402e5bbd9e104019bbdbff90503e8f7fd940702d2d087850b0198998bf60c01abd9a9ed0f016e786e796e046d68010001000000100000000001e80300000110270000000000000102011d0101010101010101010101010101010101010101010101010101010101011d0202020202020202020202020202020202020202020202020202020202011e0000000190d00300000000000120a107000000000001803a090000000000",
         &mut m,
     );
     golden(
         "ConfigPatch (empty)",
         &ConfigPatch::default(),
-        "4449444c056c06e6d6f9bd04019bbdbff90502e8f7fd940701d2d087850b0498998bf60c04abd9a9ed0f046e796e036d686e780100000000000000",
+        "4449444c056c08cefdf9cb0301e6d6f9bd0402e5bbd9e104019bbdbff90503e8f7fd940702d2d087850b0198998bf60c01abd9a9ed0f016e786e796e046d6801000000000000000000",
         &mut m,
     );
     golden(
         "ConfigResult::Ok",
         &ConfigResult::Ok(config()),
-        "4449444c066b02bc8a0101c5fed201036c06e6d6f9bd04799bbdbff90502e8f7fd940779d2d087850b7898998bf60c78abd9a9ed0f786d686c038a8ac1f7090487afebf709789797e0fb0d716e056b03d4b4c59a097ff4b895a40b7f9dada9e10b7f010000e803000002011d0101010101010101010101010101010101010101010101010101010101011d02020202020202020202020202020202020202020202020202020202021e00000090d003000000000020a1070000000000803a090000000000",
+        "4449444c076b02bc8a0101c5fed201046c08cefdf9cb0302e6d6f9bd0479e5bbd9e104029bbdbff90503e8f7fd940779d2d087850b7898998bf60c78abd9a9ed0f786e786d686c038a8ac1f7090587afebf709789797e0fb0d716e066b03d4b4c59a097ff4b895a40b7f9dada9e10b7f010000010000001000000000e803000001102700000000000002011d0101010101010101010101010101010101010101010101010101010101011d02020202020202020202020202020202020202020202020202020202021e00000090d003000000000020a1070000000000803a090000000000",
         &mut m,
     );
     golden(
         "ConfigResult::Err",
         &ConfigResult::Err(CommonError::invalid_argument("purge_batch")),
-        "4449444c066b02bc8a0101c5fed201036c06e6d6f9bd04799bbdbff90502e8f7fd940779d2d087850b7898998bf60c78abd9a9ed0f786d686c038a8ac1f7090487afebf709789797e0fb0d716e056b03d4b4c59a097ff4b895a40b7f9dada9e10b7f010001010102000000000000001d696e76616c696420617267756d656e743a2070757267655f6261746368",
+        "4449444c076b02bc8a0101c5fed201046c08cefdf9cb0302e6d6f9bd0479e5bbd9e104029bbdbff90503e8f7fd940779d2d087850b7898998bf60c78abd9a9ed0f786e786d686c038a8ac1f7090587afebf709789797e0fb0d716e066b03d4b4c59a097ff4b895a40b7f9dada9e10b7f010001010102000000000000001d696e76616c696420617267756d656e743a2070757267655f6261746368",
         &mut m,
     );
 
@@ -266,6 +266,66 @@ fn golden_wire_bytes() {
         "PurgeJobResult::Err",
         &PurgeJobResult::Err(CommonError::of(CommonErrorCase::Unauthorized)),
         "4449444c0b6b02bc8a0101c5fed201086c0582e1b793047ef0bd82b30678d9b78c8c0778b8bfd4a90802f1808f960f786c05869ac60203edb1c9ce0404b2cdd9d00605e1c492820e059bd5b7bf0e066b028a80017bcce5c6017f6b028a800168cce5c6017f6b028a800178cce5c6017f6b028a800107cce5c6017f6d7b6c038a8ac1f7090987afebf709789797e0fb0d716e0a6b03d4b4c59a097ff4b895a40b7f9dada9e10b7f01000101000100000000000000307468652063616c6c6572206973206e6f7420617574686f72697a656420746f2063616c6c2074686973206d6574686f64",
+        &mut m,
+    );
+
+    // put_deploy_records and get_deploy_records
+    let puts = PutDeployRecordsArg {
+        puts: vec![
+            deploy_put(DeployPutMode::Create),
+            DeployPut { key: deploy_key(0xD2), ..deploy_put(DeployPutMode::Keep) },
+            DeployPut { key: deploy_key(0xD3), ..deploy_put(DeployPutMode::Update) },
+            DeployPut {
+                key: deploy_key(0xD4),
+                mode: DeployPutMode::Release,
+                rev: 0,
+                ttl_secs: 0,
+                sealed: Vec::new(),
+            },
+        ],
+    };
+    golden("PutDeployRecordsArg", &puts, "4449444c056c01c4a584d304016d026c059f93c60203e3b2db0278e3a683c304049ca7cc970603b5ba88840f786d7b6b04a7dbfab1027fa5f9ff8e037f9cb68f850b7fa9f4e7dc0b7f01000420d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d100e8a07e159d97170206010502c0ffee805101000000000020d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d200e8a07e159d97170106010502c0ffee805101000000000020d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d300e8a07e159d97170306010502c0ffee805101000000000020d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4000000000000000000000000000000000000", &mut m);
+    golden(
+        "PutDeployRecordsResult::Ok",
+        &PutDeployRecordsResult::Ok(PutDeployRecordsOk {
+            applied: false,
+            outcomes: vec![
+                DeployPutOutcome { conflict: true, existing: Some(deploy_record()) },
+                DeployPutOutcome { conflict: false, existing: None },
+            ],
+            now_ns: 1_700_000_900_000_000_000,
+        }),
+        "4449444c0a6b02bc8a0101c5fed201076c038edeb39d0378bde2b9f1047ea18fc7cf07026d036c02d29492a1027e8bad84f408046e056c079f93c60206e3b2db0278b7fff5810178b3b0dac303689ca7cc970606aaacd9d00678dea7f7da0d786d7b6c038a8ac1f7090887afebf709789797e0fb0d716e096b03cdd4d4aa037fd4b4c59a097ff4b895a40b7f010000002858c2cf9d97170002010120d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d100e8a07e159d971764f1536500000000011d010101010101010101010101010101010101010101010101010101010106010502c0ffee00f1536500000000e4425565000000000000",
+        &mut m,
+    );
+    golden(
+        "PutDeployRecordsResult::Err",
+        &PutDeployRecordsResult::Err(PutDeployRecordsError::of(
+            PutDeployRecordsErrorCase::CapacityExceeded,
+        )),
+        "4449444c0a6b02bc8a0101c5fed201076c038edeb39d0378bde2b9f1047ea18fc7cf07026d036c02d29492a1027e8bad84f408046e056c079f93c60206e3b2db0278b7fff5810178b3b0dac303689ca7cc970606aaacd9d00678dea7f7da0d786d7b6c038a8ac1f7090887afebf709789797e0fb0d716e096b03cdd4d4aa037fd4b4c59a097ff4b895a40b7f01000101000d0000000000000022746865206465706c6f79207265636f72647320617265206174206361706163697479",
+        &mut m,
+    );
+    golden(
+        "GetDeployRecordsArg",
+        &GetDeployRecordsArg { keys: vec![deploy_key(0xD1), deploy_key(0xD2)] },
+        "4449444c036c01f4c39bb804016d026d7b01000220d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d120d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2",
+        &mut m,
+    );
+    golden(
+        "GetDeployRecordsResult::Ok",
+        &GetDeployRecordsResult::Ok(GetDeployRecordsOk {
+            items: vec![Some(deploy_record()), None],
+            epoch: 2,
+            now_ns: 1_700_000_900_000_000_000,
+        }),
+        "4449444c096b02bc8a0101c5fed201066c038edeb39d0378c99ad48e077880d8b2900c026d036e046c079f93c60205e3b2db0278b7fff5810178b3b0dac303689ca7cc970605aaacd9d00678dea7f7da0d786d7b6c038a8ac1f7090787afebf709789797e0fb0d716e086b03d4b4c59a097ff4b895a40b7f9dada9e10b7f010000002858c2cf9d97170200000000000000020120d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d100e8a07e159d971764f1536500000000011d010101010101010101010101010101010101010101010101010101010106010502c0ffee00f1536500000000e44255650000000000",
+        &mut m,
+    );
+    golden(
+        "GetDeployRecordsResult::Err",
+        &GetDeployRecordsResult::Err(CommonError::of(CommonErrorCase::Unauthorized)),
+        "4449444c096b02bc8a0101c5fed201066c038edeb39d0378c99ad48e077880d8b2900c026d036e046c079f93c60205e3b2db0278b7fff5810178b3b0dac303689ca7cc970605aaacd9d00678dea7f7da0d786d7b6c038a8ac1f7090787afebf709789797e0fb0d716e086b03d4b4c59a097ff4b895a40b7f9dada9e10b7f01000101000100000000000000307468652063616c6c6572206973206e6f7420617574686f72697a656420746f2063616c6c2074686973206d6574686f64",
         &mut m,
     );
 
@@ -328,6 +388,122 @@ struct SessionRecordV2 {
     sealed: Vec<u8>,
     revoked_at: Option<u64>,
     labels: Option<Vec<String>>,
+}
+
+/// `Config` as a canister from before the deploy records sends it.
+#[derive(CandidType, Deserialize)]
+struct ConfigV0 {
+    authorized: Vec<candid::Principal>,
+    idle_timeout_secs: u64,
+    max_sessions: u64,
+    max_sessions_per_namespace: u64,
+    purge_interval_secs: u32,
+    purge_batch: u32,
+}
+
+/// `Counters` as that canister sends them.
+#[derive(CandidType, Deserialize)]
+struct CountersV0 {
+    opened: u64,
+    consumed: u64,
+    abandoned: u64,
+    expired: u64,
+    idle_purged: u64,
+    evicted: u64,
+    admin_purged: u64,
+    tombstones_collected: u64,
+    restores_detected: u64,
+}
+
+/// `Status` as that canister sends it.
+#[derive(CandidType, Deserialize)]
+struct StatusV0 {
+    version: String,
+    git_commit: String,
+    config: ConfigV0,
+    sessions: u64,
+    tombstones: u64,
+    per_namespace: Vec<NamespaceCount>,
+    head: u64,
+    epoch: u64,
+    idle_floor_at: u64,
+    key_checks: KeyChecks,
+    callers: Vec<CallerStats>,
+    purge_job: Option<PurgeJob>,
+    counters: CountersV0,
+    last_purge_at: u64,
+    purge_backlog_secs: u64,
+    cycle_balance: candid::Nat,
+    stable_memory_bytes: u64,
+    now_ns: u64,
+}
+
+// A node of this version reads the status and the configuration of a canister
+// from before the deploy records, and an operator's tool from before them
+// reads this canister's: the fields are `opt`, and so absent or skipped.
+#[test]
+fn a_status_from_before_the_deploy_records_still_decodes_and_the_reverse() {
+    let now = status();
+    let c = &now.config;
+    let old = StatusV0 {
+        version: now.version.clone(),
+        git_commit: now.git_commit.clone(),
+        config: ConfigV0 {
+            authorized: c.authorized.clone(),
+            idle_timeout_secs: c.idle_timeout_secs,
+            max_sessions: c.max_sessions,
+            max_sessions_per_namespace: c.max_sessions_per_namespace,
+            purge_interval_secs: c.purge_interval_secs,
+            purge_batch: c.purge_batch,
+        },
+        sessions: now.sessions,
+        tombstones: now.tombstones,
+        per_namespace: now.per_namespace.clone(),
+        head: now.head,
+        epoch: now.epoch,
+        idle_floor_at: now.idle_floor_at,
+        key_checks: now.key_checks.clone(),
+        callers: now.callers.clone(),
+        purge_job: now.purge_job.clone(),
+        counters: CountersV0 {
+            opened: 1,
+            consumed: 2,
+            abandoned: 3,
+            expired: 4,
+            idle_purged: 5,
+            evicted: 6,
+            admin_purged: 7,
+            tombstones_collected: 8,
+            restores_detected: 9,
+        },
+        last_purge_at: now.last_purge_at,
+        purge_backlog_secs: now.purge_backlog_secs,
+        cycle_balance: now.cycle_balance.clone(),
+        stable_memory_bytes: now.stable_memory_bytes,
+        now_ns: now.now_ns,
+    };
+    let bytes = Encode!(&Result::<StatusV0, CommonError>::Ok(old)).expect("encodes");
+    let decoded = Decode!(&bytes, StatusResult).expect("an older status decodes").unwrap();
+    let expected = Status {
+        config: Config { max_deploy_records: None, max_deploy_bytes: None, ..now.config.clone() },
+        counters: Counters {
+            deploy_stored: None,
+            deploy_removed: None,
+            deploy_refused: None,
+            ..now.counters.clone()
+        },
+        deploy_records: None,
+        deploy_bytes: None,
+        ..now.clone()
+    };
+    assert_eq!(decoded, expected);
+    assert_eq!(decoded.config.deploy_records_cap(), DEFAULT_MAX_DEPLOY_RECORDS);
+
+    let bytes = Encode!(&StatusResult::Ok(now.clone())).expect("encodes");
+    let read = Decode!(&bytes, Result<StatusV0, CommonError>).expect("an older reader decodes");
+    let read = read.unwrap();
+    assert_eq!((read.sessions, read.counters.restores_detected), (now.sessions, 9));
+    assert_eq!(read.config.purge_batch, now.config.purge_batch);
 }
 
 #[test]
@@ -517,6 +693,54 @@ fn a_full_lookup_fits_in_a_reply() {
     assert!(bound < MESSAGE_LIMIT, "{MAX_GET_KEYS} x {per_lookup} B = {bound} B");
     let reply = GetSessionsResult::Ok(GetSessionsOk {
         items: vec![Lookup::Live(largest_record()); MAX_GET_KEYS],
+        epoch: u64::MAX,
+        now_ns: u64::MAX,
+    });
+    let len = encoded_len(&reply);
+    assert!(len < MESSAGE_LIMIT, "a full reply is {len} B");
+}
+
+fn largest_deploy_record() -> DeployRecord {
+    DeployRecord {
+        key: vec![0xFF; DEPLOY_KEY_LEN],
+        owner: candid::Principal::from_slice(&[0xFF; 29]),
+        rev: u64::MAX,
+        created_at: u64::MAX,
+        updated_at: u64::MAX,
+        expires_at: u64::MAX,
+        sealed: vec![0xFF; MAX_DEPLOY_SEALED_LEN],
+    }
+}
+
+#[test]
+fn a_full_batch_of_deploy_puts_fits_in_a_message_and_its_reply() {
+    let put = DeployPut {
+        key: vec![0xFF; DEPLOY_KEY_LEN],
+        mode: DeployPutMode::Update,
+        rev: u64::MAX,
+        ttl_secs: u64::MAX,
+        sealed: vec![0xFF; MAX_DEPLOY_SEALED_LEN],
+    };
+    let len = encoded_len(&PutDeployRecordsArg { puts: vec![put; MAX_DEPLOY_PUTS] });
+    assert!(len < MESSAGE_LIMIT, "a full batch is {len} B");
+    // Every put in conflict, each answered with the record in its way.
+    let outcome = DeployPutOutcome { conflict: true, existing: Some(largest_deploy_record()) };
+    let reply = PutDeployRecordsResult::Ok(PutDeployRecordsOk {
+        applied: false,
+        outcomes: vec![outcome; MAX_DEPLOY_PUTS],
+        now_ns: u64::MAX,
+    });
+    let len = encoded_len(&reply);
+    assert!(len < MESSAGE_LIMIT, "its reply is {len} B");
+}
+
+#[test]
+fn a_full_deploy_lookup_fits_in_a_reply() {
+    let per_item = encoded_len(&Some(largest_deploy_record()));
+    let bound = MAX_DEPLOY_GET_KEYS * per_item;
+    assert!(bound < MESSAGE_LIMIT, "{MAX_DEPLOY_GET_KEYS} x {per_item} B = {bound} B");
+    let reply = GetDeployRecordsResult::Ok(GetDeployRecordsOk {
+        items: vec![Some(largest_deploy_record()); MAX_DEPLOY_GET_KEYS],
         epoch: u64::MAX,
         now_ns: u64::MAX,
     });

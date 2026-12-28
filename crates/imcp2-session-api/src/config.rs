@@ -6,8 +6,9 @@ use candid::{CandidType, Principal};
 use serde::{Deserialize, Serialize};
 
 use crate::constants::{
-    DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_SESSIONS, DEFAULT_MAX_SESSIONS_PER_NAMESPACE,
-    DEFAULT_PURGE_BATCH, DEFAULT_PURGE_INTERVAL_SECS, MAX_AUTHORIZED, MAX_IDLE_TIMEOUT,
+    DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_DEPLOY_BYTES, DEFAULT_MAX_DEPLOY_RECORDS,
+    DEFAULT_MAX_SESSIONS, DEFAULT_MAX_SESSIONS_PER_NAMESPACE, DEFAULT_PURGE_BATCH,
+    DEFAULT_PURGE_INTERVAL_SECS, MAX_AUTHORIZED, MAX_DEPLOY_SEALED_LEN, MAX_IDLE_TIMEOUT,
     MAX_PURGE_BATCH, MAX_PURGE_INTERVAL_SECS, MIN_IDLE_TIMEOUT, MIN_PURGE_BATCH,
     MIN_PURGE_INTERVAL_SECS,
 };
@@ -32,6 +33,14 @@ pub struct Config {
     /// Removals per purge firing, in
     /// [`MIN_PURGE_BATCH`]`..=`[`MAX_PURGE_BATCH`].
     pub purge_batch: u32,
+    /// Cap on deploy records, at least 1. `None` is
+    /// [`DEFAULT_MAX_DEPLOY_RECORDS`] ([`Config::deploy_records_cap`]): the
+    /// field came after the first release, so it is optional on the wire.
+    pub max_deploy_records: Option<u64>,
+    /// Cap on what the deploy records' sealed blobs come to together, at
+    /// least one record's worth ([`MAX_DEPLOY_SEALED_LEN`]). `None` is
+    /// [`DEFAULT_MAX_DEPLOY_BYTES`] ([`Config::deploy_bytes_cap`]).
+    pub max_deploy_bytes: Option<u64>,
 }
 
 impl Default for Config {
@@ -45,11 +54,23 @@ impl Default for Config {
             max_sessions_per_namespace: DEFAULT_MAX_SESSIONS_PER_NAMESPACE,
             purge_interval_secs: DEFAULT_PURGE_INTERVAL_SECS,
             purge_batch: DEFAULT_PURGE_BATCH,
+            max_deploy_records: None,
+            max_deploy_bytes: None,
         }
     }
 }
 
 impl Config {
+    /// The cap on deploy records in effect.
+    pub fn deploy_records_cap(&self) -> u64 {
+        self.max_deploy_records.unwrap_or(DEFAULT_MAX_DEPLOY_RECORDS)
+    }
+
+    /// The cap on the deploy records' sealed bytes in effect.
+    pub fn deploy_bytes_cap(&self) -> u64 {
+        self.max_deploy_bytes.unwrap_or(DEFAULT_MAX_DEPLOY_BYTES)
+    }
+
     /// Applies `patch` (each `Some` field replaces the current value), but only if
     /// the **resulting** configuration passes [`Config::validate`]. On error
     /// `self` is left unchanged.
@@ -77,6 +98,12 @@ impl Config {
         }
         if let Some(v) = patch.purge_batch {
             next.purge_batch = v;
+        }
+        if let Some(v) = patch.max_deploy_records {
+            next.max_deploy_records = Some(v);
+        }
+        if let Some(v) = patch.max_deploy_bytes {
+            next.max_deploy_bytes = Some(v);
         }
         next.validate()?;
         *self = next;
@@ -130,6 +157,16 @@ impl Config {
                 self.purge_batch
             ));
         }
+        if self.max_deploy_records == Some(0) {
+            return Err("max_deploy_records: must be at least 1".to_string());
+        }
+        let one_record = MAX_DEPLOY_SEALED_LEN as u64;
+        if self.max_deploy_bytes.is_some_and(|bytes| bytes < one_record) {
+            return Err(format!(
+                "max_deploy_bytes: must be at least one record's worth ({one_record}), got {}",
+                self.deploy_bytes_cap()
+            ));
+        }
         Ok(())
     }
 }
@@ -152,6 +189,8 @@ pub struct ConfigPatch {
     pub max_sessions_per_namespace: Option<u64>,
     pub purge_interval_secs: Option<u32>,
     pub purge_batch: Option<u32>,
+    pub max_deploy_records: Option<u64>,
+    pub max_deploy_bytes: Option<u64>,
 }
 
 impl ConfigPatch {
@@ -166,6 +205,8 @@ impl ConfigPatch {
             max_sessions_per_namespace,
             purge_interval_secs,
             purge_batch,
+            max_deploy_records,
+            max_deploy_bytes,
         } = self;
         // Destructured so that a new field cannot be forgotten here.
         authorized.is_none()
@@ -174,6 +215,8 @@ impl ConfigPatch {
             && max_sessions_per_namespace.is_none()
             && purge_interval_secs.is_none()
             && purge_batch.is_none()
+            && max_deploy_records.is_none()
+            && max_deploy_bytes.is_none()
     }
 }
 
@@ -249,6 +292,8 @@ mod tests {
             ConfigPatch { max_sessions_per_namespace: Some(1), ..ConfigPatch::default() },
             ConfigPatch { purge_interval_secs: Some(60), ..ConfigPatch::default() },
             ConfigPatch { purge_batch: Some(100), ..ConfigPatch::default() },
+            ConfigPatch { max_deploy_records: Some(1), ..ConfigPatch::default() },
+            ConfigPatch { max_deploy_bytes: Some(1 << 20), ..ConfigPatch::default() },
         ];
         for patch in set {
             assert!(!patch.is_empty(), "{patch:?}");
@@ -328,6 +373,34 @@ mod tests {
             ..ConfigPatch::default()
         });
         assert_eq!((config.max_sessions, config.max_sessions_per_namespace), (1, 1));
+    }
+
+    // The deploy caps are optional on the wire: unset, the defaults are in
+    // effect, and a patch sets each on its own.
+    #[test]
+    fn deploy_caps() {
+        let config = Config::default();
+        assert_eq!(config.deploy_records_cap(), DEFAULT_MAX_DEPLOY_RECORDS);
+        assert_eq!(config.deploy_bytes_cap(), DEFAULT_MAX_DEPLOY_BYTES);
+        let one = MAX_DEPLOY_SEALED_LEN as u64;
+        let config = assert_accepted(ConfigPatch {
+            max_deploy_records: Some(1),
+            max_deploy_bytes: Some(one),
+            ..ConfigPatch::default()
+        });
+        assert_eq!((config.deploy_records_cap(), config.deploy_bytes_cap()), (1, one));
+        // A later patch that names neither leaves both as they were set.
+        let mut config = config;
+        config.apply(&ConfigPatch { purge_batch: Some(100), ..ConfigPatch::default() }).unwrap();
+        assert_eq!((config.max_deploy_records, config.max_deploy_bytes), (Some(1), Some(one)));
+        assert_rejected(
+            ConfigPatch { max_deploy_records: Some(0), ..ConfigPatch::default() },
+            "max_deploy_records",
+        );
+        assert_rejected(
+            ConfigPatch { max_deploy_bytes: Some(one - 1), ..ConfigPatch::default() },
+            "max_deploy_bytes",
+        );
     }
 
     #[test]

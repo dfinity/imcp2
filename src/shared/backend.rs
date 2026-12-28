@@ -1,6 +1,6 @@
-//! The canister client: the seven calls a node makes to the session canister
-//! (nine methods, counting the query twins of the two hinted reads), each with
-//! a call timeout, Candid on the wire, and one metric sample per call.
+//! The canister client: the nine calls a node makes to the session canister
+//! (twelve methods, counting the query twins of the three hinted reads), each
+//! with a call timeout, Candid on the wire, and one metric sample per call.
 //!
 //! [`Backend::Canister`] talks to the real canister through an `ic_agent`
 //! [`Agent`] the embedder builds with the node's identity (one identity per
@@ -80,9 +80,11 @@ use candid::{CandidType, DecoderConfig, Principal};
 use ic_agent::{Agent, AgentError};
 use imcp2_session_api::{
     CommonError, CommonErrorCase, ConsumeCodeArg, ConsumeCodeErrorCase, ConsumeCodeResult,
-    GetKeyChecksArg, GetSessionsArg, GetSessionsResult, GetStatusArg, Key, KeyChecks,
-    KeyChecksResult, ListChangesArg, ListChangesResult, PutSessionArg, PutSessionErrorCase,
-    PutSessionResult, StatusResult, Touch, TouchResult, TouchSessionsArg, KEY_CHECK_LEN,
+    DeployKey, DeployPut, GetDeployRecordsArg, GetDeployRecordsResult, GetKeyChecksArg,
+    GetSessionsArg, GetSessionsResult, GetStatusArg, Key, KeyChecks, KeyChecksResult,
+    ListChangesArg, ListChangesResult, PutDeployRecordsArg, PutDeployRecordsErrorCase,
+    PutDeployRecordsResult, PutSessionArg, PutSessionErrorCase, PutSessionResult, StatusResult,
+    Touch, TouchResult, TouchSessionsArg, KEY_CHECK_LEN,
 };
 use serde::de::DeserializeOwned;
 
@@ -108,6 +110,15 @@ pub(crate) mod method {
     pub(crate) const LIST_CHANGES: &str = "list_changes";
     /// Query: a page of the feed from one replica, a hint.
     pub(crate) const LIST_CHANGES_NON_REPLICATED: &str = "list_changes_non_replicated";
+    /// Update: store, replace or release deploy records.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const PUT_DEPLOY_RECORDS: &str = "put_deploy_records";
+    /// Update: a lookup of deploy records agreed by consensus.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const GET_DEPLOY_RECORDS: &str = "get_deploy_records";
+    /// Query: a lookup of deploy records from one replica, a hint.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const GET_DEPLOY_RECORDS_NON_REPLICATED: &str = "get_deploy_records_non_replicated";
     /// Update: the published key checks and retired kids.
     pub(crate) const GET_KEY_CHECKS: &str = "get_key_checks";
     /// Update: the canister's state.
@@ -398,6 +409,32 @@ impl Backend {
         self.call(metrics, name, mode.into(), encode((arg,))).await
     }
 
+    /// `put_deploy_records` (update): store, replace or release deploy
+    /// records, all of `puts` or none. A put in conflict is an `Ok` answer
+    /// with `applied` false and the record in its way.
+    #[cfg_attr(not(test), allow(dead_code))] // Called once deploys share their records.
+    pub(crate) async fn put_deploy_records(
+        &self,
+        metrics: &SharedMetrics,
+        puts: Vec<DeployPut>,
+    ) -> Result<PutDeployRecordsResult, CallError> {
+        let arg = encode((PutDeployRecordsArg { puts },));
+        self.call(metrics, method::PUT_DEPLOY_RECORDS, CallMode::Update, arg).await
+    }
+
+    /// Look deploy records up: `get_deploy_records` (replicated) or its query
+    /// twin.
+    #[cfg_attr(not(test), allow(dead_code))] // Called once deploys share their records.
+    pub(crate) async fn get_deploy_records(
+        &self,
+        metrics: &SharedMetrics,
+        keys: Vec<DeployKey>,
+        mode: ReadMode,
+    ) -> Result<GetDeployRecordsResult, CallError> {
+        let name = mode.pick(method::GET_DEPLOY_RECORDS, method::GET_DEPLOY_RECORDS_NON_REPLICATED);
+        self.call(metrics, name, mode.into(), encode((GetDeployRecordsArg { keys },))).await
+    }
+
     /// `get_key_checks` (update): the published key checks and retired kids
     /// (convert them with [`key_check_list`]).
     pub(crate) async fn get_key_checks(
@@ -496,6 +533,16 @@ impl Reply for ConsumeCodeResult {
     }
 }
 
+impl Reply for PutDeployRecordsResult {
+    fn outcome(&self) -> &'static str {
+        match self {
+            Ok(_) => OUTCOME_OK,
+            Err(err) if err.is(PutDeployRecordsErrorCase::Unauthorized) => OUTCOME_UNAUTHORIZED,
+            Err(_) => OUTCOME_CANISTER_ERROR,
+        }
+    }
+}
+
 /// Every other method answers `Result<_, CommonError>`.
 impl<T: CandidType + DeserializeOwned> Reply for Result<T, CommonError> {
     fn outcome(&self) -> &'static str {
@@ -563,8 +610,8 @@ mod tests {
 
     use ic_agent::agent::{RejectCode, RejectResponse};
     use imcp2_session_api::{
-        Change, ChangesPage, ConsumeCodeError, KeyCheck, Lookup, PutSessionError, SessionRecord,
-        TouchOk, MAX_GRANT, MAX_PAGE_LIMIT, MAX_SEALED_LEN,
+        Change, ChangesPage, ConsumeCodeError, DeployPutMode, KeyCheck, Lookup, PutSessionError,
+        SessionRecord, TouchOk, MAX_GRANT, MAX_PAGE_LIMIT, MAX_SEALED_LEN,
     };
     use prometheus::{Registry, TextEncoder};
 
@@ -647,6 +694,9 @@ mod tests {
             (method::GET_SESSIONS_NON_REPLICATED, true),
             (method::LIST_CHANGES, false),
             (method::LIST_CHANGES_NON_REPLICATED, true),
+            (method::PUT_DEPLOY_RECORDS, false),
+            (method::GET_DEPLOY_RECORDS, false),
+            (method::GET_DEPLOY_RECORDS_NON_REPLICATED, true),
             (method::GET_KEY_CHECKS, false),
             (method::GET_STATUS, false),
             (method::ADMIN_UPDATE_CONFIG, false),
@@ -656,7 +706,7 @@ mod tests {
         ];
         let table: BTreeMap<String, bool> =
             table.iter().map(|(name, query)| (name.to_string(), *query)).collect();
-        assert_eq!(table.len(), 13, "a name is listed twice");
+        assert_eq!(table.len(), 16, "a name is listed twice");
 
         let (env, actor) = candid_parser::utils::CandidSource::Text(imcp2_session_api::CANDID)
             .load()
@@ -682,6 +732,11 @@ mod tests {
                 CallMode::from(mode),
             )
         };
+        let deploys = |mode: ReadMode| {
+            mode.pick(method::GET_DEPLOY_RECORDS, method::GET_DEPLOY_RECORDS_NON_REPLICATED)
+        };
+        assert_eq!(deploys(ReadMode::Query), "get_deploy_records_non_replicated");
+        assert_eq!(deploys(ReadMode::Replicated), "get_deploy_records");
         assert_eq!(
             names(ReadMode::Query),
             ("get_sessions_non_replicated", "list_changes_non_replicated", CallMode::Query)
@@ -748,6 +803,30 @@ mod tests {
         assert_eq!((status.sessions, status.head, status.epoch), (1, consumed.seq, 0));
         assert_eq!(status.config.authorized, vec![node]);
 
+        // Deploy records: stored once, read both ways, and a second create
+        // answered with the first.
+        let sealed = vec![0x01, 0x05, 1, 7];
+        let create = |rev| DeployPut {
+            key: vec![0xD1; 32],
+            mode: DeployPutMode::Create,
+            rev,
+            ttl_secs: 60,
+            sealed: sealed.clone(),
+        };
+        let stored = backend.put_deploy_records(&m, vec![create(1)]).await.unwrap().unwrap();
+        assert!(stored.applied && stored.outcomes[0].existing.is_none());
+        let again = backend.put_deploy_records(&m, vec![create(2)]).await.unwrap().unwrap();
+        let existing = again.outcomes[0].existing.clone().expect("the record in the way");
+        assert!(!again.applied && again.outcomes[0].conflict);
+        assert_eq!((existing.owner, existing.rev, existing.sealed.clone()), (node, 1, sealed));
+        for mode in [ReadMode::Query, ReadMode::Replicated] {
+            let keys = vec![vec![0xD1; 32], vec![0xD2; 32]];
+            let got = backend.get_deploy_records(&m, keys, mode).await.unwrap().unwrap();
+            assert_eq!(got.items, vec![Some(existing.clone()), None]);
+        }
+        let none = backend.put_deploy_records(&m, vec![]).await.unwrap();
+        assert!(matches!(none, Err(err) if err.is(PutDeployRecordsErrorCase::InvalidArgument)));
+
         // An invalid argument is the canister's typed answer too.
         let too_many = vec![key(1); 101];
         let invalid = backend.get_sessions(&m, too_many, ReadMode::Query).await.unwrap();
@@ -768,6 +847,10 @@ mod tests {
                 ("list_changes/replicated/ok", 1),
                 ("get_key_checks/replicated/ok", 1),
                 ("get_status/replicated/ok", 1),
+                ("put_deploy_records/update/ok", 2),
+                ("put_deploy_records/update/canister_error", 1),
+                ("get_deploy_records_non_replicated/query/ok", 1),
+                ("get_deploy_records/replicated/ok", 1),
             ],
         );
     }

@@ -23,6 +23,8 @@ type Config = record {
   max_sessions_per_namespace : nat64;    // default 1_000_000; <= max_sessions
   purge_interval_secs : nat32;           // default 60; 10 ..= 3_600
   purge_batch : nat32;                   // default 2_000; 100 ..= 20_000
+  max_deploy_records : opt nat64;        // null = 50_000 (memory tripwire); >= 1
+  max_deploy_bytes : opt nat64;          // null = 1_073_741_824; >= 131_072
 };
 type ConfigPatch = record {
   authorized : opt vec principal;
@@ -31,6 +33,8 @@ type ConfigPatch = record {
   max_sessions_per_namespace : opt nat64;
   purge_interval_secs : opt nat32;
   purge_batch : opt nat32;
+  max_deploy_records : opt nat64;
+  max_deploy_bytes : opt nat64;
 };
 type InstallArg = variant { Init : ConfigPatch; Upgrade : opt ConfigPatch };
 
@@ -165,6 +169,66 @@ type PurgeJob = record {
 };
 type PurgeJobResult = variant { Ok : PurgeJob; Err : CommonError };
 
+// --- Deploy records ------------------------------------------------------------
+// What the backends keep for their deploys, beside the sessions: what a deploy
+// has come to, a pointer to one, or a session's short-lived lease. Which, only
+// the backends can tell: the canister holds each as a sealed blob under a key,
+// with who stored it, a revision and an expiry. They are outside the change
+// feed and leave no tombstone.
+type DeployKey = blob;  // 32 bytes: SHA-256("imcp2/deploy-record/v1\00" ‖ kind ‖ "\00" ‖ value)
+type DeployRecord = record {
+  key : DeployKey;
+  owner : principal;            // the backend that stored it: only it may replace or release it
+  rev : nat64;                  // a replacement carries a greater one
+  created_at : Seconds;
+  updated_at : Seconds;
+  expires_at : Seconds;         // from then on absent to every put and read, purged or not
+  sealed : blob;                // 3 to 131_072 bytes; byte 2 is the key id
+};
+// A record past its expiry counts as absent in each mode.
+type DeployPutMode = variant {
+  Create;                       // store if none; the same owner, rev and bytes again is a retry;
+                                // any other record in the way is a conflict
+  Keep;                         // store if none, else leave the one there is; never a conflict
+  Update;                       // replace the caller's own with a greater rev (the same rev and
+                                // bytes again is a retry), or store if none; another owner's
+                                // record, or a rev that is not greater, is a conflict
+  Release;                      // remove the caller's own; none is no conflict, another
+                                // owner's is; rev, ttl_secs and sealed are not read
+};
+type DeployPut = record {
+  key : DeployKey;
+  mode : DeployPutMode;
+  rev : nat64;
+  ttl_secs : nat64;             // 1 ..= 93_600 (26 h), from the canister's clock
+  sealed : blob;
+};
+type PutDeployRecordsArg = record { puts : vec DeployPut };    // 1 to 4, each under another key
+type DeployPutOutcome = record {
+  conflict : bool;              // the record under the key stood in this put's way
+  existing : opt DeployRecord;  // the record under the key before the call, if any within its time
+};
+type PutDeployRecordsErrorCase = variant {
+  Unauthorized;
+  InvalidArgument;
+  CapacityExceeded;             // at a cap; no record is given up before its time to make room
+};
+type PutDeployRecordsError = record {
+  err_code : nat64;
+  err_case : opt PutDeployRecordsErrorCase;
+  err_str : text;
+};
+type PutDeployRecordsResult = variant {
+  // `applied`: all of the puts, or, when any met a conflict, none.
+  Ok : record { applied : bool; outcomes : vec DeployPutOutcome; now_ns : nat64 };
+  Err : PutDeployRecordsError;
+};
+type GetDeployRecordsArg = record { keys : vec DeployKey };    // at most 8
+type GetDeployRecordsResult = variant {
+  Ok : record { items : vec opt DeployRecord; epoch : nat64; now_ns : nat64 };
+  Err : CommonError;
+};
+
 type NamespaceCount = record { namespace : Namespace; sessions : nat64; tombstones : nat64 };
 type CallerStats = record {
   caller : principal;
@@ -183,6 +247,9 @@ type Counters = record {
   admin_purged : nat64;
   tombstones_collected : nat64;
   restores_detected : nat64;
+  deploy_stored : opt nat64;    // deploy records created, or replaced by their owner
+  deploy_removed : opt nat64;   // removed at their expiry, or released
+  deploy_refused : opt nat64;   // put_deploy_records calls refused at a cap
 };
 type Status = record {
   version : text;
@@ -203,6 +270,8 @@ type Status = record {
   cycle_balance : nat;
   stable_memory_bytes : nat64;
   now_ns : nat64;
+  deploy_records : opt nat64;   // stored, those past their expiry and not yet purged included
+  deploy_bytes : opt nat64;     // what their sealed blobs come to together
 };
 type GetStatusArg = record {};
 type StatusResult = variant { Ok : Status; Err : CommonError };
@@ -246,6 +315,18 @@ service : (InstallArg) -> {
   // backend's `list_changes` reads continue from, or a tombstone the hint
   // carried (which removes nothing) would never be read with authority.
   list_changes_non_replicated : (ListChangesArg) -> (ListChangesResult) query;
+  // Store, replace or release deploy records (see `DeployPutMode`), all of the
+  // puts or none. Consensus orders the calls, so of two backends that `Create`
+  // under one key, one stores and the other is answered with what the first
+  // stored: that is how a deploy is begun once, and how a session has one
+  // deploy at a time (a record with a short `ttl_secs`, replaced while it runs).
+  put_deploy_records : (PutDeployRecordsArg) -> (PutDeployRecordsResult);
+  // Look deploy records up by key, agreed by consensus.
+  get_deploy_records : (GetDeployRecordsArg) -> (GetDeployRecordsResult);
+  // The same answer from one replica: a hint. A record it returns is checked
+  // by the backend under its keyring, so it is one that was stored, though it
+  // may have been replaced since; an absence from it decides nothing.
+  get_deploy_records_non_replicated : (GetDeployRecordsArg) -> (GetDeployRecordsResult) query;
   // --- Authorized backends and controllers ------------------------------------
   // The published key checks and retired key ids.
   get_key_checks : (GetKeyChecksArg) -> (KeyChecksResult);

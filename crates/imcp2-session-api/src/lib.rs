@@ -59,7 +59,7 @@ pub use config::{Config, ConfigPatch, InstallArg};
 pub use constants::*;
 pub use errors::{
     error_code, CommonError, CommonErrorCase, ConsumeCodeError, ConsumeCodeErrorCase,
-    PutSessionError, PutSessionErrorCase,
+    PutDeployRecordsError, PutDeployRecordsErrorCase, PutSessionError, PutSessionErrorCase,
 };
 pub use rules::{
     evictable, eviction_idle, idle_deadline, idle_purge_cutoff, idle_purge_enabled, namespace_of,

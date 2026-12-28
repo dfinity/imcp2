@@ -219,6 +219,45 @@ pub const MAX_NAMESPACES: usize = 64;
 /// its cap, bounding the cost of a put.
 pub const EVICTION_SCAN: usize = 16;
 
+// --- Deploy records ---------------------------------------------------------------
+
+/// Length of a deploy record's key ([`DeployKey`](crate::DeployKey)):
+/// `SHA-256("imcp2/deploy-record/v1\0" ‖ kind ‖ "\0" ‖ value)`, where `kind`
+/// says what the record is (a deploy's result, a pointer to one, a session's
+/// lease) and `value` is what names it. The canister tells none of them apart.
+pub const DEPLOY_KEY_LEN: usize = 32;
+
+/// Longest `sealed` blob of a deploy record: room for a deploy's canister-id
+/// mapping and the end of its log, and small enough that
+/// [`MAX_DEPLOY_PUTS`] of them fit one message and [`MAX_DEPLOY_GET_KEYS`]
+/// one reply, under the 2 MiB limit. The shortest is [`MIN_SEALED_LEN`], as
+/// for a session record: the key id sits at [`SEALED_KID_OFFSET`] here too.
+pub const MAX_DEPLOY_SEALED_LEN: usize = 128 * 1024;
+
+/// The most puts one `put_deploy_records` call may carry. They are applied
+/// together or not at all: a deploy's record, the pointer to it and its
+/// session's lease are stored in one step.
+pub const MAX_DEPLOY_PUTS: usize = 4;
+
+/// The most keys one `get_deploy_records` call may look up.
+pub const MAX_DEPLOY_GET_KEYS: usize = 8;
+
+/// The longest a deploy record may be asked to live from a put (26 hours): a
+/// result is kept a day past its deploy's end, and a running deploy's record
+/// for the time a deploy is given besides. A longer `ttl_secs` is refused.
+pub const MAX_DEPLOY_TTL: u64 = 26 * 60 * 60;
+
+/// Default cap on deploy records. A memory tripwire, as
+/// [`DEFAULT_MAX_SESSIONS`] is: a deploy leaves two records for a day, and a
+/// running one a third.
+pub const DEFAULT_MAX_DEPLOY_RECORDS: u64 = 50_000;
+
+/// Default cap on what the deploy records' `sealed` blobs come to together
+/// (1 GiB). Past either cap a put that would add is refused and nothing is
+/// evicted: a result given up before its time would let the same call deploy
+/// again.
+pub const DEFAULT_MAX_DEPLOY_BYTES: u64 = 1 << 30;
+
 // --- Key checks -------------------------------------------------------------------
 
 /// HKDF `info` of a key check: `check = HKDF-SHA256(ikm = K[kid], info =

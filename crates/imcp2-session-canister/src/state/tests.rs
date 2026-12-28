@@ -8,8 +8,8 @@ use std::rc::Rc;
 
 use ic_stable_structures::VectorMemory;
 use imcp2_session_api::{
-    touch_granularity, Counters, Match, SessionRecord, Tombstone, DEFAULT_IDLE_TIMEOUT, IDLE_SLACK,
-    MAX_GRANT, MIN_IDLE_TIMEOUT, MIN_PURGE_BATCH,
+    touch_granularity, Counters, DeployPut, DeployRecord, Match, SessionRecord, Tombstone,
+    DEFAULT_IDLE_TIMEOUT, DEPLOY_KEY_LEN, IDLE_SLACK, MAX_GRANT, MIN_IDLE_TIMEOUT, MIN_PURGE_BATCH,
 };
 
 use super::*;
@@ -84,6 +84,24 @@ fn consume_arg(key: &[u8], exchange_id: Vec<u8>) -> ConsumeCodeArg {
 
 fn patch() -> ConfigPatch {
     ConfigPatch::default()
+}
+
+/// A deploy record's key, distinguished by `n`.
+fn dkey(n: u8) -> Vec<u8> {
+    vec![n; DEPLOY_KEY_LEN]
+}
+
+/// A deploy record's sealed blob: an envelope header and `fill`, `len` bytes
+/// in all.
+fn dsealed(fill: u8, len: usize) -> Vec<u8> {
+    let mut s = vec![0x01, 0x05, 0x01];
+    s.resize(len, fill);
+    s
+}
+
+/// A put of `mode` under key `n`, at `rev`, for a day, a short blob of `rev`.
+fn dput(mode: DeployPutMode, n: u8, rev: u64) -> DeployPut {
+    DeployPut { key: dkey(n), mode, rev, ttl_secs: DAY, sealed: dsealed(rev as u8, 40) }
 }
 
 /// A canister over a `VectorMemory` with its own clock and canister version.
@@ -223,6 +241,30 @@ impl Fx {
         self.state.get_status(&self.admin_env()).unwrap()
     }
 
+    /// `put_deploy_records` as `caller`, the invariants checked after.
+    fn dputs(&mut self, caller: Principal, puts: Vec<DeployPut>) -> PutDeployRecordsResult {
+        let env = self.env_as(caller, false);
+        let reply = self.state.put_deploy_records(&env, PutDeployRecordsArg { puts });
+        self.check_invariants();
+        reply
+    }
+
+    /// One put as `caller`: whether it was applied, and the record that was
+    /// under its key.
+    fn dput(&mut self, caller: Principal, put: DeployPut) -> (bool, Option<DeployRecord>) {
+        let mut ok = self.dputs(caller, vec![put]).expect("a valid put");
+        assert_eq!(ok.outcomes.len(), 1);
+        let outcome = ok.outcomes.remove(0);
+        assert_eq!(outcome.conflict, !ok.applied, "one put: in conflict or applied");
+        (ok.applied, outcome.existing)
+    }
+
+    /// The deploy record under key `n` within its time.
+    fn deploy(&self, n: u8) -> Option<DeployRecord> {
+        let mut ok = self.state.get_deploy_records(&self.node_env(), vec![dkey(n)]).unwrap();
+        ok.items.remove(0)
+    }
+
     fn update_config(&mut self, patch: ConfigPatch) -> ConfigResult {
         let env = self.admin_env();
         self.state.admin_update_config(&env, patch)
@@ -314,6 +356,20 @@ impl Fx {
         );
         let max_seq = by_seq.keys().next_back().copied().unwrap_or(0);
         assert!(self.header().head >= max_seq, "head below a feed position");
+
+        // Each deploy record has one entry in the expiry index, its own, and
+        // the counts are what is stored.
+        let mut by_expiry = BTreeSet::new();
+        let (mut records, mut bytes) = (0u64, 0u64);
+        for e in s.deploy_records.iter() {
+            let rec = e.value();
+            by_expiry.insert(TimeKey { at: rec.expires, key: *e.key() });
+            records += 1;
+            bytes += rec.sealed.len() as u64;
+        }
+        assert_eq!(set(&s.deploy_by_expiry), by_expiry, "deploy_by_expiry");
+        let stats = s.deploy_stats.get();
+        assert_eq!((stats.records, stats.bytes), (records, bytes), "the deploy counts");
     }
 }
 
@@ -468,6 +524,34 @@ fn every_method() -> Vec<(&'static str, Call)> {
             }),
         ),
         (
+            "put_deploy_records",
+            Box::new(|s, e| {
+                let arg = PutDeployRecordsArg { puts: vec![dput(DeployPutMode::Keep, 99, 1)] };
+                matches!(
+                    s.put_deploy_records(e, arg),
+                    Err(err) if err.is(PutDeployRecordsErrorCase::Unauthorized)
+                )
+            }),
+        ),
+        (
+            "get_deploy_records",
+            Box::new(|s, e| {
+                matches!(
+                    s.get_deploy_records(e, vec![]),
+                    Err(err) if err.is(CommonErrorCase::Unauthorized)
+                )
+            }),
+        ),
+        (
+            "get_deploy_records_non_replicated",
+            Box::new(|s, e| {
+                matches!(
+                    s.get_deploy_records(e, vec![]),
+                    Err(err) if err.is(CommonErrorCase::Unauthorized)
+                )
+            }),
+        ),
+        (
             "get_key_checks",
             Box::new(
                 |s, e| matches!(s.get_key_checks(e), Err(err) if err.is(CommonErrorCase::Unauthorized)),
@@ -568,6 +652,9 @@ fn the_ingress_filter_follows_the_access_table() {
         ("get_sessions_non_replicated", true, false),
         ("list_changes", true, false),
         ("list_changes_non_replicated", true, false),
+        ("put_deploy_records", true, false),
+        ("get_deploy_records", true, false),
+        ("get_deploy_records_non_replicated", true, false),
         ("get_key_checks", true, true),
         ("get_status", true, true),
         ("admin_update_config", false, true),
@@ -2544,4 +2631,435 @@ fn mirrors_fed_only_by_pages_converge() {
     }
     assert_eq!(total.0.len(), 8);
     assert!(total.0["consumed"] >= 500, "{:?}", total.0);
+}
+
+// --- Deploy records -------------------------------------------------------------------
+
+mod deploy_records {
+    use super::*;
+    use DeployPutMode::{Create, Keep, Release, Update};
+
+    // Of two backends that create under one key, the first stores and the second
+    // is answered with what the first stored. The first's own put, sent again as
+    // it was, is a retry; with anything changed it is a conflict too.
+    #[test]
+    fn a_deploy_record_is_created_once() {
+        let mut fx = Fx::new();
+        assert_eq!(fx.dput(node(1), dput(Create, 1, 7)), (true, None));
+        let stored = fx.deploy(1).expect("stored");
+        assert_eq!((stored.owner, stored.rev), (node(1), 7));
+        assert_eq!((stored.created_at, stored.updated_at, stored.expires_at), (T0, T0, T0 + DAY));
+        assert_eq!(stored.sealed, dsealed(7, 40));
+
+        fx.advance(5);
+        assert_eq!(fx.dput(node(2), dput(Create, 1, 9)), (false, Some(stored.clone())));
+        assert_eq!(fx.dput(node(1), dput(Create, 1, 7)), (true, Some(stored.clone())), "a retry");
+        assert_eq!(fx.dput(node(1), dput(Create, 1, 8)), (false, Some(stored.clone())));
+        let other_bytes = DeployPut { sealed: dsealed(0xEE, 40), ..dput(Create, 1, 7) };
+        assert_eq!(fx.dput(node(1), other_bytes), (false, Some(stored.clone())));
+        assert_eq!(fx.deploy(1), Some(stored), "nothing changed it, the retry included");
+    }
+
+    #[test]
+    fn keep_stores_only_where_nothing_is() {
+        let mut fx = Fx::new();
+        assert_eq!(fx.dput(node(1), dput(Keep, 1, 1)), (true, None));
+        let first = fx.deploy(1).unwrap();
+        assert_eq!(fx.dput(node(2), dput(Keep, 1, 2)), (true, Some(first.clone())), "no conflict");
+        assert_eq!(fx.dput(node(1), dput(Keep, 1, 3)), (true, Some(first.clone())));
+        assert_eq!(fx.deploy(1), Some(first));
+    }
+
+    // A record is its owner's to replace, and only forward: a greater revision
+    // replaces it and moves its expiry, the same one sent again as it was changes
+    // nothing, a lower one and another backend's are conflicts.
+    #[test]
+    fn only_its_owner_updates_a_deploy_record_and_only_forward() {
+        let mut fx = Fx::new();
+        assert_eq!(fx.dput(node(1), dput(Update, 1, 5)), (true, None), "none there: stored");
+        let first = fx.deploy(1).unwrap();
+
+        fx.advance(100);
+        assert_eq!(fx.dput(node(1), dput(Update, 1, 6)), (true, Some(first.clone())));
+        let second = fx.deploy(1).unwrap();
+        assert_eq!((second.rev, second.sealed.clone()), (6, dsealed(6, 40)));
+        assert_eq!((second.created_at, second.updated_at), (T0, T0 + 100), "created when first");
+        assert_eq!(second.expires_at, T0 + 100 + DAY);
+
+        fx.advance(100);
+        assert_eq!(fx.dput(node(1), dput(Update, 1, 6)), (true, Some(second.clone())), "a retry");
+        assert_eq!(fx.deploy(1), Some(second.clone()), "which moves nothing, the expiry included");
+        assert_eq!(fx.dput(node(1), dput(Update, 1, 5)), (false, Some(second.clone())));
+        let other_bytes = DeployPut { sealed: dsealed(0xEE, 40), ..dput(Update, 1, 6) };
+        assert_eq!(fx.dput(node(1), other_bytes), (false, Some(second.clone())));
+        assert_eq!(fx.dput(node(2), dput(Update, 1, 99)), (false, Some(second.clone())));
+        assert_eq!(fx.deploy(1), Some(second));
+    }
+
+    #[test]
+    fn release_removes_the_owners_record_and_no_other() {
+        let mut fx = Fx::new();
+        assert_eq!(fx.dput(node(1), dput(Release, 1, 0)), (true, None), "none there: no conflict");
+        fx.dput(node(1), dput(Create, 1, 1));
+        let stored = fx.deploy(1).unwrap();
+        assert_eq!(fx.dput(node(2), dput(Release, 1, 0)), (false, Some(stored.clone())));
+        assert!(fx.deploy(1).is_some());
+        // Nothing of a release is read but its key.
+        let bare = DeployPut { key: dkey(1), mode: Release, rev: 0, ttl_secs: 0, sealed: vec![] };
+        assert_eq!(fx.dput(node(1), bare), (true, Some(stored)));
+        assert_eq!(fx.deploy(1), None);
+        assert_eq!(fx.dput(node(2), dput(Create, 1, 1)), (true, None), "the key is free again");
+    }
+
+    // A deploy's record, the pointer to it and its session's lease go in one
+    // call: a conflict on any leaves all of them unstored.
+    #[test]
+    fn a_batch_of_deploy_puts_is_applied_whole_or_not_at_all() {
+        let mut fx = Fx::new();
+        fx.dput(node(2), dput(Create, 3, 1));
+        let lease = fx.deploy(3).unwrap();
+        let batch = vec![dput(Create, 1, 1), dput(Keep, 2, 1), dput(Create, 3, 1)];
+        let ok = fx.dputs(node(1), batch.clone()).unwrap();
+        assert!(!ok.applied);
+        assert_eq!(
+            ok.outcomes,
+            vec![
+                DeployPutOutcome { conflict: false, existing: None },
+                DeployPutOutcome { conflict: false, existing: None },
+                DeployPutOutcome { conflict: true, existing: Some(lease) },
+            ]
+        );
+        assert_eq!((fx.deploy(1), fx.deploy(2)), (None, None), "none of the batch was stored");
+        assert_eq!(fx.status().deploy_records, Some(1));
+
+        // Once the lease is released, the same batch goes through whole.
+        fx.dput(node(2), dput(Release, 3, 0));
+        assert!(fx.dputs(node(1), batch).unwrap().applied);
+        assert!(fx.deploy(1).is_some() && fx.deploy(2).is_some() && fx.deploy(3).is_some());
+    }
+
+    // What makes a lease: a record past its expiry is absent to every read and
+    // every put from that second on, whether or not the purge has removed it, so
+    // another backend's create stores over it. And the purge then leaves the new
+    // record alone, the old one's index entry being gone with it.
+    #[test]
+    fn a_deploy_record_past_its_expiry_is_absent_before_it_is_purged() {
+        let mut fx = Fx::new();
+        let lease = |mode, rev| DeployPut { ttl_secs: 120, ..dput(mode, 1, rev) };
+        fx.dput(node(1), lease(Create, 1));
+        fx.advance(119);
+        assert!(fx.deploy(1).is_some(), "within its time");
+        assert!(!fx.dput(node(2), lease(Create, 2)).0, "held");
+        // Renewed by its owner: another 120 s from now.
+        assert!(fx.dput(node(1), lease(Update, 2)).0);
+        fx.advance(119);
+        assert!(!fx.dput(node(2), lease(Create, 3)).0, "still held, by the renewal");
+
+        fx.advance(1);
+        assert_eq!(fx.deploy(1), None, "lapsed");
+        assert_eq!(fx.status().deploy_records, Some(1), "though not purged yet");
+        assert_eq!(
+            fx.dput(node(2), lease(Create, 3)),
+            (true, None),
+            "taken over, nothing in the way"
+        );
+        let taken = fx.deploy(1).unwrap();
+        assert_eq!((taken.owner, taken.created_at), (node(2), fx.now));
+        assert!(!fx.dput(node(1), lease(Update, 9)).0, "its first owner has lost it");
+
+        fx.purge_all();
+        assert_eq!(fx.deploy(1), Some(taken), "the purge left the new record");
+        let status = fx.status();
+        assert_eq!((status.deploy_records, status.counters.deploy_removed), (Some(1), Some(1)));
+    }
+
+    #[test]
+    fn the_purge_removes_deploy_records_past_their_expiry_within_its_budget() {
+        let mut fx = Fx::with(ConfigPatch { purge_batch: Some(MIN_PURGE_BATCH), ..patch() });
+        // Ten more due at once than one step removes, and ten not due.
+        let (short, long) = (MIN_PURGE_BATCH as u8 + 10, 10);
+        for n in 0..short + long {
+            let ttl_secs = if n < short { 60 } else { DAY };
+            fx.dput(node(1), DeployPut { ttl_secs, ..dput(Create, n, 1) });
+        }
+        fx.advance(59);
+        assert!(!fx.purge().more, "none due yet");
+        fx.advance(61);
+        assert_eq!(fx.status().purge_backlog_secs, 60);
+        let step = fx.purge();
+        assert_eq!((step.processed, step.more), (MIN_PURGE_BATCH, true), "more are due");
+        let step = fx.purge();
+        assert_eq!((step.processed, step.more), (10, false));
+        let status = fx.status();
+        assert_eq!(status.deploy_records, Some(u64::from(long)));
+        assert_eq!(status.deploy_bytes, Some(u64::from(long) * 40));
+        assert_eq!(status.counters.deploy_removed, Some(u64::from(short)));
+        assert_eq!(status.counters.deploy_stored, Some(u64::from(short + long)));
+        assert!(fx.deploy(short).is_some() && fx.deploy(0).is_none());
+    }
+
+    #[test]
+    fn deploy_puts_and_lookups_are_validated() {
+        let mut fx = Fx::new();
+        let refused = |fx: &mut Fx, puts: Vec<DeployPut>, what: &str| {
+            let err = fx.dputs(node(1), puts).expect_err(what);
+            assert!(err.is(PutDeployRecordsErrorCase::InvalidArgument), "{what}: {err:?}");
+            assert!(err.err_str.contains(what), "{what}: {}", err.err_str);
+        };
+        refused(&mut fx, vec![], "puts: 1 to");
+        refused(
+            &mut fx,
+            (0..=MAX_DEPLOY_PUTS as u8).map(|n| dput(Keep, n, 1)).collect(),
+            "puts: 1 to",
+        );
+        refused(&mut fx, vec![DeployPut { key: vec![1; 31], ..dput(Create, 1, 1) }], "puts[0].key");
+        refused(&mut fx, vec![dput(Create, 1, 1), dput(Release, 1, 1)], "the same key twice");
+        for len in [0, MIN_SEALED_LEN - 1, MAX_DEPLOY_SEALED_LEN + 1] {
+            let put = DeployPut { sealed: vec![1; len], ..dput(Create, 1, 1) };
+            refused(&mut fx, vec![dput(Keep, 2, 1), put], "puts[1].sealed");
+        }
+        for ttl_secs in [0, MAX_DEPLOY_TTL + 1] {
+            refused(
+                &mut fx,
+                vec![DeployPut { ttl_secs, ..dput(Create, 1, 1) }],
+                "puts[0].ttl_secs",
+            );
+        }
+        assert_eq!(fx.status().deploy_records, Some(0), "nothing of a refused call is stored");
+
+        // The bounds themselves are accepted.
+        let largest = DeployPut {
+            ttl_secs: MAX_DEPLOY_TTL,
+            sealed: dsealed(1, MAX_DEPLOY_SEALED_LEN),
+            ..dput(Create, 1, 1)
+        };
+        let smallest =
+            DeployPut { ttl_secs: 1, sealed: dsealed(1, MIN_SEALED_LEN), ..dput(Create, 2, 1) };
+        assert!(fx.dputs(node(1), vec![largest, smallest]).unwrap().applied);
+        assert_eq!(fx.deploy(1).unwrap().sealed.len(), MAX_DEPLOY_SEALED_LEN);
+
+        let env = fx.node_env();
+        let keys = vec![dkey(1); MAX_DEPLOY_GET_KEYS + 1];
+        assert!(fx.state.get_deploy_records(&env, keys).is_err());
+        assert!(fx.state.get_deploy_records(&env, vec![vec![1; 33]]).is_err());
+        let found = fx.state.get_deploy_records(&env, vec![dkey(1), dkey(9), dkey(2)]).unwrap();
+        assert_eq!(
+            found.items.iter().map(Option::is_some).collect::<Vec<_>>(),
+            [true, false, true]
+        );
+    }
+
+    // At a cap a call that would add is refused, and nothing is given up before
+    // its time to make room. What has lapsed is removed first; a call that
+    // releases, or replaces with no more than was there, goes through.
+    #[test]
+    fn at_a_cap_a_deploy_put_that_adds_is_refused_and_nothing_is_evicted() {
+        let mut fx = Fx::with(ConfigPatch { max_deploy_records: Some(2), ..patch() });
+        fx.dput(node(1), DeployPut { ttl_secs: 60, ..dput(Create, 1, 1) });
+        fx.dput(node(1), dput(Create, 2, 1));
+        let full = fx.dputs(node(1), vec![dput(Create, 3, 1)]).expect_err("at the cap");
+        assert!(full.is(PutDeployRecordsErrorCase::CapacityExceeded), "{full:?}");
+        assert!(fx.deploy(1).is_some() && fx.deploy(2).is_some() && fx.deploy(3).is_none());
+        assert_eq!(fx.status().counters.deploy_refused, Some(1));
+        // Its own records it still replaces, and releases.
+        assert!(fx.dput(node(1), dput(Update, 2, 2)).0);
+        // The first has lapsed: the put that needs the room removes it.
+        fx.advance(60);
+        assert!(fx.dput(node(1), dput(Create, 3, 1)).0);
+        assert_eq!(fx.status().deploy_records, Some(2));
+
+        // The cap on bytes: one record's worth and a little.
+        let cap = MAX_DEPLOY_SEALED_LEN as u64 + 60;
+        let mut fx = Fx::with(ConfigPatch { max_deploy_bytes: Some(cap), ..patch() });
+        let big = |mode, n, rev| DeployPut {
+            sealed: dsealed(rev as u8, MAX_DEPLOY_SEALED_LEN),
+            ..dput(mode, n, rev)
+        };
+        assert!(fx.dputs(node(1), vec![big(Create, 1, 1)]).unwrap().applied);
+        assert!(fx.dput(node(1), dput(Create, 2, 1)).0, "40 bytes more fit");
+        let full = fx.dputs(node(1), vec![dput(Create, 3, 1)]).expect_err("over the bytes");
+        assert!(full.is(PutDeployRecordsErrorCase::CapacityExceeded), "{full:?}");
+        assert!(fx.dputs(node(1), vec![big(Update, 1, 2)]).unwrap().applied, "no larger: replaced");
+        let grown = DeployPut { sealed: dsealed(2, 200), ..dput(Update, 2, 2) };
+        assert!(fx.dputs(node(1), vec![grown]).is_err(), "larger: refused");
+        assert_eq!(fx.deploy(2).unwrap().rev, 1);
+    }
+
+    // The records are in stable memory like the rest: an upgrade keeps them with
+    // their counts, and a snapshot load brings them back as they were, under a
+    // new epoch, which is how a backend knows to store its own again.
+    #[test]
+    fn deploy_records_outlive_an_upgrade_and_rewind_with_a_snapshot() {
+        let mut fx = Fx::new();
+        fx.dput(node(1), dput(Create, 1, 1));
+        let first = fx.deploy(1).unwrap();
+        let snapshot = fx.snapshot();
+        let epoch = fx.header().epoch;
+
+        fx.state = State::load(fx.memory.clone());
+        fx.version += 1;
+        let env = fx.admin_env();
+        fx.state.post_upgrade(InstallArg::Upgrade(None), &env).unwrap();
+        assert_eq!(fx.deploy(1), Some(first.clone()));
+        assert_eq!(fx.status().deploy_records, Some(1));
+
+        fx.advance(10);
+        fx.dput(node(1), dput(Update, 1, 2));
+        fx.dput(node(2), dput(Create, 2, 1));
+        fx.restore(&snapshot);
+        // The first update after the load detects it: here, a put.
+        assert_eq!(fx.dput(node(2), dput(Keep, 3, 1)), (true, None));
+        assert_eq!(fx.deploy(1), Some(first), "as the snapshot had it");
+        assert_eq!(fx.deploy(2), None, "stored after the snapshot: gone");
+        let env = fx.node_env();
+        let read = fx.state.get_deploy_records(&env, vec![dkey(1)]).unwrap();
+        assert!(read.epoch > epoch, "a new epoch");
+        // Its owner stores its own again over what came back.
+        assert!(fx.dput(node(1), dput(Update, 1, 2)).0);
+        assert!(fx.dput(node(2), dput(Create, 2, 1)).0);
+    }
+
+    /// Random puts of every mode by two backends over a few keys, with short and
+    /// long lives, clock jumps, purge steps and snapshot loads, against a model
+    /// that knows only the rules of [`DeployPutMode`]. After every operation the
+    /// canister holds what the model holds, and the index invariants hold.
+    fn run_deploy_model(seed: u64, ops: usize) -> StdMap<&'static str, u64> {
+        #[derive(Clone, PartialEq, Debug)]
+        struct Held {
+            owner: Principal,
+            rev: u64,
+            expires: u64,
+            sealed: Vec<u8>,
+        }
+        let mut rng = Rng(seed);
+        let mut fx = Fx::with(ConfigPatch { purge_batch: Some(MIN_PURGE_BATCH), ..patch() });
+        let mut model: StdMap<u8, Held> = StdMap::new();
+        let mut snapshot: Option<(Vec<u8>, StdMap<u8, Held>)> = None;
+        let mut seen: StdMap<&'static str, u64> = StdMap::new();
+        for op in 0..ops {
+            match rng.below(100) {
+                0..=59 => {
+                    let caller = node(1 + rng.below(2) as u8);
+                    let puts: Vec<DeployPut> = (0..1 + rng.below(3))
+                        .map(|i| {
+                            let mode = [Create, Keep, Update, Release][rng.below(4) as usize];
+                            let ttl_secs = if rng.chance(50) { 30 + rng.below(90) } else { DAY };
+                            let rev = rng.below(6);
+                            // Distinct keys within a call.
+                            let n = (rng.below(4) * 3 + i) as u8;
+                            DeployPut { ttl_secs, ..dput(mode, n, rev) }
+                        })
+                        .collect();
+                    // What the rules say of each put, against the model.
+                    let now = fx.now;
+                    let live = |model: &StdMap<u8, Held>, n: u8| {
+                        model.get(&n).filter(|held| held.expires > now).cloned()
+                    };
+                    let verdicts: Vec<bool> = puts
+                        .iter()
+                        .map(|put| {
+                            let held = live(&model, put.key[0]);
+                            let own = held.as_ref().is_some_and(|h| h.owner == caller);
+                            let same = held
+                                .as_ref()
+                                .is_some_and(|h| own && h.rev == put.rev && h.sealed == put.sealed);
+                            match (put.mode, &held) {
+                                (_, None) | (Keep, Some(_)) => true,
+                                (Create, Some(_)) => same,
+                                (Update, Some(h)) => (own && put.rev > h.rev) || same,
+                                (Release, Some(_)) => own,
+                            }
+                        })
+                        .collect();
+                    let ok = fx.dputs(caller, puts.clone()).expect("valid puts");
+                    let all = verdicts.iter().all(|v| *v);
+                    assert_eq!(ok.applied, all, "seed {seed}, op {op}: {puts:?}");
+                    for ((put, outcome), verdict) in puts.iter().zip(&ok.outcomes).zip(&verdicts) {
+                        assert_eq!(outcome.conflict, !verdict, "seed {seed}, op {op}: {put:?}");
+                        let n = put.key[0];
+                        let held = live(&model, n);
+                        assert_eq!(
+                            outcome.existing.as_ref().map(|r| (r.owner, r.rev, r.expires_at)),
+                            held.as_ref().map(|h| (h.owner, h.rev, h.expires)),
+                            "seed {seed}, op {op}: what was under {n}"
+                        );
+                        if !all {
+                            *seen.entry("conflicts").or_default() += u64::from(!verdict);
+                            continue;
+                        }
+                        let own = held.as_ref().is_some_and(|h| h.owner == caller);
+                        let stores = match (put.mode, &held) {
+                            (Release, _) => false,
+                            (_, None) => true,
+                            (Update, Some(h)) => own && put.rev > h.rev,
+                            _ => false,
+                        };
+                        if stores {
+                            let (rev, expires) = (put.rev, now + put.ttl_secs);
+                            *seen
+                                .entry(if held.is_some() { "replaced" } else { "stored" })
+                                .or_default() += 1;
+                            if model.get(&n).is_some_and(|h| h.expires <= now) {
+                                *seen.entry("taken_over").or_default() += 1;
+                            }
+                            model.insert(
+                                n,
+                                Held { owner: caller, rev, expires, sealed: put.sealed.clone() },
+                            );
+                        } else if put.mode == Release && held.is_some() {
+                            model.remove(&n);
+                            *seen.entry("released").or_default() += 1;
+                        }
+                    }
+                }
+                60..=79 => fx.advance(1 + rng.below(60)),
+                80..=83 => fx.advance(DAY),
+                84..=93 => {
+                    let before = fx.status().counters.deploy_removed.unwrap_or(0);
+                    fx.purge();
+                    let removed = fx.status().counters.deploy_removed.unwrap_or(0) - before;
+                    *seen.entry("purged").or_default() += removed;
+                    let now = fx.now;
+                    model.retain(|_, held| held.expires > now);
+                }
+                94..=95 => snapshot = Some((fx.snapshot(), model.clone())),
+                96..=97 => {
+                    if let Some((memory, held)) = &snapshot {
+                        fx.restore(memory);
+                        model = held.clone();
+                        *seen.entry("restored").or_default() += 1;
+                    }
+                }
+                _ => {}
+            }
+            fx.check_invariants();
+            let now = fx.now;
+            for n in 0..12u8 {
+                let held = model.get(&n).filter(|held| held.expires > now);
+                let stored = fx.deploy(n);
+                assert_eq!(
+                    stored.as_ref().map(|r| (r.owner, r.rev, r.expires_at, r.sealed.clone())),
+                    held.map(|h| (h.owner, h.rev, h.expires, h.sealed.clone())),
+                    "seed {seed}, op {op}: key {n}"
+                );
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn deploy_records_follow_the_put_rules_through_a_seeded_run() {
+        let mut total: StdMap<&'static str, u64> = StdMap::new();
+        for seed in 1..=6 {
+            for (name, n) in run_deploy_model(seed, 600) {
+                *total.entry(name).or_default() += n;
+            }
+        }
+        // The runs must have exercised what they claim to check.
+        for name in
+            ["stored", "replaced", "released", "conflicts", "taken_over", "purged", "restored"]
+        {
+            assert!(total.get(name).is_some_and(|n| *n > 0), "no {name} in any run: {total:?}");
+        }
+    }
 }

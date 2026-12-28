@@ -29,6 +29,7 @@ pub mod error_code {
     pub const GRANT_EXPIRED: u64 = 12;
     /// `put_session`: the store or the namespace is at its cap and nothing could
     /// safely be evicted, or the namespace would be one too many.
+    /// `put_deploy_records`: the deploy records are at a cap.
     pub const CAPACITY_EXCEEDED: u64 = 13;
     /// `consume_code`: the code was already exchanged under a different
     /// `exchange_id`.
@@ -186,6 +187,23 @@ error_type! {
         /// See [`error_code::CODE_EXPIRED`] and
         /// [`CONSUME_WINDOW`](crate::CONSUME_WINDOW).
         CodeExpired = CODE_EXPIRED, "the authorization code has expired";
+    }
+}
+
+error_type! {
+    /// Why `put_deploy_records` stored nothing (`PutDeployRecordsError`). A put
+    /// that finds another record in its way is no error: the reply says so
+    /// ([`DeployPutOutcome`](crate::DeployPutOutcome)), with that record.
+    PutDeployRecordsError,
+    /// The cases of a [`PutDeployRecordsError`] (`PutDeployRecordsErrorCase`).
+    PutDeployRecordsErrorCase {
+        /// See [`error_code::UNAUTHORIZED`].
+        Unauthorized = UNAUTHORIZED, "the caller is not authorized to store deploy records";
+        /// See [`error_code::INVALID_ARGUMENT`].
+        InvalidArgument = INVALID_ARGUMENT, "invalid argument";
+        /// See [`error_code::CAPACITY_EXCEEDED`]: the deploy records are at a
+        /// cap, and none is given up before its time to make room.
+        CapacityExceeded = CAPACITY_EXCEEDED, "the deploy records are at capacity";
     }
 }
 
