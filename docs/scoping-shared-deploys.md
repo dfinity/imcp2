@@ -365,8 +365,8 @@ Keys follow the keyring's kids:
     (`DeployConfig::answer_within`, 25 s from when it reached this node), where that is less
     than the 15 s above. A node that took the hop and has not begun its answer by then is given
     up on for this call: the call is told that the node did not answer, that the deploy may be
-    running there, and to make the same call again. That is not held against the node, which
-    only the 15 s wait marks down. A node asked when the call's time is already up is given the
+    running there, and to make the same call again, whatever a holder asked before it refused
+    the call for. That is not held against the node, which only the 15 s wait marks down. A node asked when the call's time is already up is given the
     connect timeout (2 s) to begin its answer: the hop tells it how much time is left, so a
     node that has the answer gives it at once.
   - Otherwise a forward runs as long as the request it carries: a deploy is bounded by its own
@@ -932,10 +932,11 @@ can be behind the canister: a result is published though its write to disk faile
 
 | The record holds | The node |
 |---|---|
-| the deploy's result, stored by this node | takes it as what the deploy came to, in memory and on disk, and publishes nothing. A stub says how the deploy ended and no more, so the mapping the disk has is kept |
+| the deploy's result, stored by this node | takes it as what the deploy came to, in memory and on disk, and publishes nothing |
+| a stub of that result (it was too large to share) | keeps the mapping its disk has, since the stub says how the deploy ended and no more, and leaves the stub. That end stays marked as the disk's reading: it is set against the record again at every later start and epoch, and never published over the stub |
 | the deploy, running | stores `interrupted` over that state at the revision read, as a node without its records does (above) |
 | nothing | publishes `interrupted` like any result |
-| another node's record | leaves it |
+| another node's record | gives up the place it kept: its earlier process recorded the call and went before it claimed the deploy, which the other node then claimed and ran. Calls are answered from the record, as for any deploy another node runs. If what the disk has records a canister as created, it is the one trace of that: it is kept, marked as above, and published nowhere |
 | no answer | publishes nothing until there is one. Calls that reach the node meanwhile are answered `interrupted`, from its disk |
 
 **Uploads kept across a restart.** Without this section every start removes the uploads it
@@ -1026,7 +1027,10 @@ bundles (`Uploads::kept_across_restarts`):
   pointer that names another job is left.
 - **A deploy that never began is still numbered** among an upload's deploys, so that what the
   holders tell each other of a deploy's number stays in order. Its holder does not hold it
-  against the upload's five; a copy that deploys the upload after a hand-back does.
+  against the upload's five; a copy that deploys the upload after a hand-back does. The number
+  is a byte, so an upload is handed to a deploy 255 times at the most
+  (`MAX_TAKES_PER_UPLOAD`), begun or not, and the last time uses it up: a count that stood
+  still there would take every later deploy for one that never began.
 - **The fleet's own refusals stand.** A copy that heard a deploy begin and never heard its end
   still refuses to deploy that upload (§7.9), though the canister may hold the result by now.
   The next deploy then takes a new upload. Letting the fence read the records is later work.
@@ -1281,7 +1285,8 @@ These are independent of routing, and needed for the sizes in question either wa
     down and said so; a renewal that lands after the withdrawal is taken off too; what is kept
     is published with the registry held for one record at a time; a deploy cut off stays the
     user's it was; a start asks the record before it says a deploy was cut off, and says so
-    over the state that was read;
+    over the state that was read; a place kept for a deploy another node ran is given up at
+    the start; a stub of a result is written over by no start;
   - *the tool* (`deploy/mod.rs`): a deploy another server ran is answered and not run again; one
     that cannot be claimed is refused and forgotten, and does not use its upload up; one whose
     server went silent is answered from its record; a result under another session is found
@@ -1296,7 +1301,7 @@ These are independent of routing, and needed for the sizes in question either wa
     saying so; a call whose time is up before the first look begins nothing, within that
     time; a forwarded call is given what is left of its time; a result only its node holds is
     said so at once; a holder that never answers, and a runner that never does, hold a call
-    for its own time;
+    for its own time; a holder out of time is said over an earlier holder's refusal;
   - *kept uploads* (`uploads.rs`, `src/deploy.rs`): a bundle whole at the stop is held again
     with its session, count and time left; a partial one, a lapsed one, a pending copy and one
     with an unreadable record are removed; a deploy cut off with the process leaves its bundle
@@ -1306,7 +1311,7 @@ These are independent of routing, and needed for the sizes in question either wa
     its record for the next process; an upload that leaves is off the record before its tree is
     removed; a record that cannot be written takes the one before it away; a deploy whose
     taking cannot be recorded is not begun; a used-up upload whose record cannot be removed is
-    said so; a store that keeps nothing clears what a keeping one
+    said so; an upload is handed out no more often than its count holds; a store that keeps nothing clears what a keeping one
     left; a state that shares its deploys lets go of its directory when it is dropped; a claim
     and a lost lease are counted through the state's own observer.
 - **Not covered by a test:** the keep-alive timing on a real partition. For §7.10: the place
