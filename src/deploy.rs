@@ -840,7 +840,7 @@ async fn dispatch(State(mcp): State<Arc<DeployMcp>>, request: Request) -> Respon
     {
         // Kept among the calls while the fence is asked, so a cancellation
         // that comes meanwhile stops it before it begins.
-        let call = Call::track(&mcp, Some(sid.clone()), &bytes);
+        let call = Call::track(&mcp, Some(sid.clone()), &bytes).forwarded(&parts);
         // A call for a deploy this node has begun is this node's to answer,
         // whatever the fence says of the upload by now.
         if follows(&mcp, sid, &bytes) {
@@ -955,7 +955,7 @@ async fn deploy_at_holder(
     fleet: &Arc<Fleet>,
     sid: &str,
     upload_id: &str,
-    parts: axum::http::request::Parts,
+    mut parts: axum::http::request::Parts,
     bytes: axum::body::Bytes,
 ) -> Response {
     let mut holders = fleet.in_order(&deploy_fleet::copies::holders_of(upload_id));
@@ -975,11 +975,14 @@ async fn deploy_at_holder(
     // the nodes share their deploys, their records say (a look that takes a
     // result in, which this node then answers with like any it knows), and
     // say where a deploy that has not ended runs.
-    // Under the call's own end, as its routing is: a canister slow to answer
-    // holds a cancelled call no longer.
+    // Under the call's own end and its own time, as everything it waits on
+    // is: a canister slow to answer holds neither a cancelled call nor one
+    // whose time is up. The call's time began when it reached this node, and
+    // what is spent here is not given to it again where it is served.
     let runner = tokio::select! {
         runner = shared_runner(mcp, sid, &bytes) => runner,
         _ = call.stop.cancelled() => return cancelled_before_it_began(&bytes),
+        () = tokio::time::sleep_until(call.answer_by) => None,
     };
     if follows(mcp, sid, &bytes) {
         return serve_call(mcp, parts, bytes, call).await;
@@ -1008,6 +1011,7 @@ async fn deploy_at_holder(
     if let Some(name) = name {
         let watch = watch_relayed(mcp, fleet, &name, &bytes, sid, &call.stop);
         let body = Body::from(bytes.clone());
+        call.stamp(&mut parts);
         let forwarded = tokio::select! {
             forwarded = fleet.forward(&name, Route::Deploy, &parts, &mcp.mcp_path, body) => {
                 forwarded
@@ -1065,6 +1069,7 @@ async fn deploy_at_holder(
         // A stop of the call while this node waits for `name`, or relays its
         // answer, goes on to `name`.
         let watch = watch_relayed(mcp, fleet, name, &bytes, sid, &call.stop);
+        call.stamp(&mut parts);
         let forwarded = tokio::select! {
             forwarded = fleet.forward(name, Route::Deploy, &parts, &mcp.mcp_path, body) => {
                 forwarded
@@ -1172,6 +1177,10 @@ struct Call {
     /// ends: a relaying node's stop of the call says so.
     hand_back: HandBack,
     registered: Option<Registered>,
+    /// By when it is to be answered: its time runs from when it reached this
+    /// node, or the node that forwarded it here, through whatever routing
+    /// spends finding where it goes.
+    answer_by: tokio::time::Instant,
 }
 
 impl Call {
@@ -1179,7 +1188,31 @@ impl Call {
         let (stop, hand_back) = (CancellationToken::new(), HandBack::default());
         let registered =
             session.and_then(|session| register(&mcp.in_flight, session, bytes, &stop, &hand_back));
-        Self { stop, hand_back, registered }
+        let answer_by = tokio::time::Instant::now() + mcp.deploy.answers_within();
+        Self { stop, hand_back, registered, answer_by }
+    }
+
+    /// As a call a peer forwarded here, which says how much of its time is
+    /// left (`parts` are a peer's: nothing a client sends is read for this).
+    /// Never more than a call gets here.
+    fn forwarded(mut self, parts: &axum::http::request::Parts) -> Self {
+        let left = parts
+            .headers
+            .get(deploy_fleet::ANSWER_IN)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|millis| millis.parse::<u64>().ok())
+            .map(Duration::from_millis);
+        if let Some(left) = left {
+            self.answer_by = self.answer_by.min(tokio::time::Instant::now() + left);
+        }
+        self
+    }
+
+    /// Say in `parts`, about to be forwarded to a peer, how much of the
+    /// call's time is left.
+    fn stamp(&self, parts: &mut axum::http::request::Parts) {
+        let left = self.answer_by.saturating_duration_since(tokio::time::Instant::now());
+        parts.headers.insert(deploy_fleet::ANSWER_IN, (left.as_millis() as u64).into());
     }
 }
 
@@ -1375,6 +1408,7 @@ async fn serve_call(
     let mut request = Request::from_parts(parts, Body::from(bytes));
     request.extensions_mut().insert(ClientGone(call.stop.clone()));
     request.extensions_mut().insert(call.hand_back.clone());
+    request.extensions_mut().insert(imcp2_core::deploy::AnswerBy(call.answer_by));
     let response = mcp.sse.handle(request).await;
     cancel_on_drop(response.into_response(), call.stop, call.registered)
 }

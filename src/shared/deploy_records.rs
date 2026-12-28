@@ -71,6 +71,12 @@ const CLAIM_WINDOW: Duration = Duration::from_secs(12);
 const CLAIM_FIRST_PAUSE: Duration = Duration::from_secs(1);
 const CLAIM_MAX_PAUSE: Duration = Duration::from_secs(4);
 
+/// How much sooner than the record it names a pointer may lapse before it is
+/// stored again. More than a deploy lasts unless it is given longer than the
+/// default: the pointer of a deploy that ran its course is stored once, with
+/// its claim, and costs no write after that.
+const POINTER_SLACK: Duration = Duration::from_secs(45 * 60);
+
 /// What a record is: part of its key, so that no two kinds share one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -443,19 +449,33 @@ impl Shared for DeployShare {
                 "a record stood in the way: another node's, or a newer one".into(),
             ));
         }
-        // The pointer was left as it stood (`Keep`). One of this node's own
-        // that no node can read any more (sealed under a key retired since)
-        // finds nothing by what was asked, for as long as it stands: it is
-        // sealed again, to this job. One that reads is left, whichever job
-        // it names, and so is another node's. Tried once: the next publish
-        // of the job tries again.
+        // The pointer was left as it stood (`Keep`). Two things that leaves
+        // wrong are put right here, for a pointer of this node's own:
+        // - one that no node can read any more (sealed under a key retired
+        //   since) finds nothing by what was asked for as long as it
+        //   stands, so it is sealed again, to this job;
+        // - one that names this job and would lapse before the job's record
+        //   does (the record of a deploy recovered long after it began is
+        //   kept a day from then, the pointer from the claim) is stored
+        //   again, to last as long.
+        // A pointer that reads and names another job is left, and so is
+        // another node's. Tried once: the next publish of the job tries
+        // again.
         let pointer_key = record_key(Kind::Asked, &record.asked);
-        let unread = ok
+        let lasts_until = (ok.now_ns / 1_000_000_000).saturating_add(record.ttl.as_secs());
+        let stale = ok
             .outcomes
             .get(1)
             .and_then(|outcome| outcome.existing.as_ref())
-            .filter(|stored| self.own(stored) && self.open(&pointer_key, stored).is_none());
-        if let Some(stored) = unread {
+            .filter(|stored| self.own(stored))
+            .filter(|stored| match self.open(&pointer_key, stored) {
+                None => true,
+                Some(names) => {
+                    names == record.key.as_bytes()
+                        && stored.expires_at.saturating_add(POINTER_SLACK.as_secs()) < lasts_until
+                }
+            });
+        if let Some(stored) = stale {
             // Numbered no lower than it was: an update never goes back.
             let rev = record.rev.max(stored.rev);
             let again = self.put(
@@ -468,7 +488,7 @@ impl Shared for DeployShare {
             );
             if let Ok(again) = again {
                 if let Err(e) = self.send(vec![again]).await {
-                    tracing::warn!(%e, "a deploy's pointer could not be sealed again");
+                    tracing::warn!(%e, "a deploy's pointer could not be stored again");
                 }
             }
         }
@@ -930,6 +950,51 @@ mod tests {
         assert!(matches!(claimed_as(a, "u", "j7", 5).await, Claimed::Ours));
         a.publish(&record("j7", 6, b"j7"), LeaseOp::Keep).await.unwrap();
         assert!(pointed(b, "asked for j7").await.is_none());
+    }
+
+    // A pointer is stored with its job's claim, to last as long as the
+    // record did then, and every publish after that leaves it as it stands.
+    // Where the record comes to outlast it by much (the end a node gives,
+    // hours later, to a deploy its earlier process left running is kept a
+    // day from then), the node's publish stores its own pointer again, to
+    // last as long: the same user under a later session finds the result
+    // for as long as it is kept. A pointer that names another job is left,
+    // and one that lasts about as long as its record costs no write.
+    #[tokio::test]
+    async fn a_pointer_that_would_lapse_long_before_its_record_is_stored_again() {
+        let (cluster, shares) = sharing(2).await;
+        let (a, b) = (&shares[0], &shares[1]);
+        let pointed = |share: &Arc<dyn Shared>, asked: &'static str| {
+            let share = share.clone();
+            async move { held(share.find("a later session's key", Some(asked)).await.asked) }
+        };
+        let puts = || cluster.canister.calls(method::PUT_DEPLOY_RECORDS, CallMode::Update);
+        // Both kept an hour from here, and the pointer with them: j1's.
+        assert!(matches!(claimed(a, "s", "j1", 1).await, Claimed::Ours));
+        let other = SharedRecord { asked: "asked for j1".into(), ..record("j2", 2, b"j2") };
+        let claimed = a.claim(&other, &lease("t", "j2", 2), Takeover::default()).await;
+        assert!(matches!(claimed, Claimed::Ours), "{claimed:?}");
+
+        // Half an hour on, a publish of j1 keeps it an hour from then: the
+        // pointer lapses half an hour before it, which is left to it.
+        cluster.clock.advance(Duration::from_secs(30 * 60));
+        let before = puts();
+        a.publish(&record("j1", 3, b"so far"), LeaseOp::Keep).await.unwrap();
+        assert_eq!(puts(), before + 1, "the record alone");
+
+        // Fifty minutes after the claims, the record is to outlast the
+        // pointer by as much. The other job's publish leaves the pointer:
+        // it is j1's.
+        cluster.clock.advance(Duration::from_secs(20 * 60));
+        a.publish(&SharedRecord { rev: 4, ..other }, LeaseOp::Keep).await.unwrap();
+        assert_eq!(pointed(b, "asked for j1").await, Some((b"so far".to_vec(), false)));
+        // And j1's own stores it again.
+        let before = puts();
+        a.publish(&record("j1", 5, b"the end"), released("s", 1)).await.unwrap();
+        assert_eq!(puts(), before + 2, "the record, then its pointer");
+        // Past the hour the pointer was stored for at first.
+        cluster.clock.advance(Duration::from_secs(15 * 60));
+        assert_eq!(pointed(b, "asked for j1").await, Some((b"the end".to_vec(), false)));
     }
 
     // A lease stands for its time by the canister's clock, from its last

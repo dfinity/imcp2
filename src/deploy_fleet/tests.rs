@@ -3065,12 +3065,76 @@ async fn a_call_whose_time_is_up_before_the_first_look_begins_nothing() {
     let (home, others) = f.home_of(&session);
     let upload_id = f.uploaded(others[0], &session).await;
     f.d.canister().set_delay(Duration::from_secs(8));
+    let asked = std::time::Instant::now();
     let answer = f.deploy(home, &session, &upload_id).await;
+    let took = asked.elapsed();
     f.d.canister().set_delay(Duration::ZERO);
     assert!(answer.contains("could not be established in time"), "{answer}");
     assert!(answer.contains("Nothing was begun"), "{answer}");
+    // Its time is one, from when it reached the node: what finding where it
+    // goes spends on the canister is under it, and is not given to it again
+    // where it is served.
+    assert!(took < Duration::from_millis(1_500), "answered after {took:?}");
     assert_eq!(f.running(), [0; NODES]);
     assert_eq!(f.held()[home], 1, "and the upload waits for the call that follows");
+}
+
+// A call's time is one across the nodes it passes through. The node it came
+// to says, with the hop, how much of that is left, and the node it is
+// forwarded to gives it no more: here the canister is slow to answer either,
+// the call comes to a node that holds no copy, and it is answered in its own
+// time, not in one for each node.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forwarded_call_is_given_what_is_left_of_its_time() {
+    let deploy =
+        crate::deploy::DeployConfig { answer_within: Duration::from_secs(2), ..Default::default() };
+    let f = Fleets::of(Spec { deploy, ..Spec::default() }, "1", timing(), true).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    // Through the node the deploy is then asked of, which knows the session
+    // by that and does not ask the canister whose it is.
+    let upload_id = f.uploaded(others[1], &session).await;
+    f.d.canister().set_delay(Duration::from_secs(8));
+    let asked = std::time::Instant::now();
+    let answer = f.deploy(others[1], &session, &upload_id).await;
+    let took = asked.elapsed();
+    f.d.canister().set_delay(Duration::ZERO);
+    assert!(answer.contains("could not be established in time"), "{answer}");
+    assert!(answer.contains("Nothing was begun"), "{answer}");
+    assert!(took < Duration::from_millis(3_200), "answered after {took:?}");
+    assert_eq!(f.running(), [0; NODES]);
+    assert_eq!(f.held()[home], 1, "and the upload waits for the call that follows");
+}
+
+// A deploy that has ended on a record too small to carry what it came to is
+// its node's alone to answer for. While that node cannot be asked, the call
+// is told so at once: looking at the record again brings nothing more, so
+// the call is not held for its whole time to be told the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_only_its_node_holds_is_said_so_at_once() {
+    use imcp2_core::deploy::LeaseOp;
+    let f = Fleets::sharing("1").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let upload_id = f.uploaded(others[0], &session).await;
+    f.claimed(home, &session, &upload_id).await;
+    let mut ended = f.shared_record(home, &session, &upload_id, Some("deployed"), 2);
+    let mut record: Value = serde_json::from_slice(&ended.bytes).unwrap();
+    record["partial"] = json!(true);
+    ended.bytes = serde_json::to_vec(&record).unwrap();
+    f.share(home)
+        .publish(&ended, LeaseOp::Release { session: session.sid.clone(), rev: 1 })
+        .await
+        .unwrap();
+    f.cut_off(home).await;
+
+    let asked = std::time::Instant::now();
+    let answer = f.deploy(others[1], &session, &upload_id).await;
+    let took = asked.elapsed();
+    assert!(answer.contains("which holds its result and cannot be asked for it"), "{answer}");
+    assert!(answer.contains("nothing new was begun"), "{answer}");
+    assert!(took < Duration::from_millis(1_500), "held for {took:?}");
+    assert_eq!(f.running(), [0; NODES], "and nothing was begun for it");
 }
 
 // A deploy whose node went down while it ran, and stays down, is not followed
