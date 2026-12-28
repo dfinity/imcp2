@@ -40,8 +40,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use candid::Principal;
 use imcp2_core::deploy::{
-    Claimed, FoundRecord, FoundRecords, Lease, LeaseOp, ShareTiming, Shared, SharedRecord,
-    StoredRecord, Takeover, SHARED_RECORD_BYTES,
+    Claimed, FoundRecord, FoundRecords, Lease, LeaseOp, NotPublished, ShareTiming, Shared,
+    SharedRecord, StoredRecord, Takeover, SHARED_RECORD_BYTES,
 };
 use imcp2_session_api::{
     DeployPut, DeployPutMode, DeployRecord, PutDeployRecordsErrorCase, PutDeployRecordsOk,
@@ -357,7 +357,10 @@ impl Shared for DeployShare {
         )
     }
 
-    async fn publish(&self, record: &SharedRecord, lease: LeaseOp) -> Result<(), String> {
+    async fn publish(&self, record: &SharedRecord, lease: LeaseOp) -> Result<(), NotPublished> {
+        // No answer, or the canister's refusal of the call itself (its cap,
+        // this node's identity): neither says whose the records are.
+        let unanswered = |failed: PutFailed| NotPublished::Unanswered(failed.to_string());
         use DeployPutMode::{Keep, Update};
         let mut puts = vec![
             self.put(Kind::Job, &record.key, Update, record.rev, record.ttl, &record.bytes),
@@ -384,9 +387,8 @@ impl Shared for DeployShare {
             )),
             LeaseOp::Release(session) => puts.push(Ok(Self::release(Kind::Lease, session))),
         }
-        let mut puts =
-            puts.into_iter().collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
-        let ok = self.send(puts.clone()).await.map_err(|e| e.to_string())?;
+        let mut puts = puts.into_iter().collect::<Result<Vec<_>, _>>().map_err(unanswered)?;
+        let ok = self.send(puts.clone()).await.map_err(unanswered)?;
         if ok.applied {
             return Ok(());
         }
@@ -401,11 +403,15 @@ impl Shared for DeployShare {
             && ok.outcomes.get(2).and_then(|o| o.existing.as_ref()).is_some_and(|l| !self.own(l));
         if others_lease {
             puts.truncate(2);
-            if self.send(puts).await.map_err(|e| e.to_string())?.applied {
+            if self.send(puts).await.map_err(unanswered)?.applied {
                 return Ok(());
             }
         }
-        Err("a record stood in the way: another node's, or a newer one".into())
+        // Answered, and not applied: the record or the lease is another
+        // node's, or a newer state of this node's stands.
+        Err(NotPublished::Refused(
+            "a record stood in the way: another node's, or a newer one".into(),
+        ))
     }
 
     async fn withdraw(&self, key: &str, session: Option<&str>) -> Result<(), String> {
@@ -593,7 +599,8 @@ mod tests {
         assert!(matches!(claimed(b, "s", "j2", 5).await, Claimed::Ours), "lapsed, and taken");
         // The node that lost it cannot renew it back.
         let renewal = LeaseOp::Renew(lease("s", "j1", 9));
-        a.publish(&record("j1", 9, b"late"), renewal).await.expect_err("the lease is b's now");
+        let late = a.publish(&record("j1", 9, b"late"), renewal).await;
+        assert!(matches!(late, Err(NotPublished::Refused(_))), "the lease is b's now: {late:?}");
         assert_eq!(found(b, "j1").await, Some((b"so far".to_vec(), false)), "nor half of it");
 
         // What its deploy came to it still says: a lease that is another
@@ -609,6 +616,12 @@ mod tests {
         let theirs = record("j2", 12, b"not a's");
         a.publish(&theirs, LeaseOp::Release("s".into())).await.expect_err("b's record");
         assert_eq!(found(a, "j2").await, Some((b"j2".to_vec(), false)));
+
+        // No answer is no refusal: it says nothing of whose the records are,
+        // and the node tries again.
+        cluster.canister.set_down(true);
+        let unheard = b.publish(&record("j2", 13, b"more"), LeaseOp::Keep).await;
+        assert!(matches!(unheard, Err(NotPublished::Unanswered(_))), "{unheard:?}");
     }
 
     // How old a record is, is the canister's to say, by its own clock: from

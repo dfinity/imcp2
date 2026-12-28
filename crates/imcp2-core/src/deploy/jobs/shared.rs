@@ -172,7 +172,7 @@ pub trait Shared: Send + Sync + 'static {
     /// lease what `lease` says, both or neither. A lease to give up that is
     /// no longer this node's (it lapsed, and another node took it) is given
     /// up already: the record is stored all the same.
-    async fn publish(&self, record: &SharedRecord, lease: LeaseOp) -> Result<(), String>;
+    async fn publish(&self, record: &SharedRecord, lease: LeaseOp) -> Result<(), NotPublished>;
 
     /// Remove this node's record of the job `key`, and the lease of `session`
     /// if it holds one: the deploy was refused before it ran, and the same
@@ -183,6 +183,26 @@ pub trait Shared: Send + Sync + 'static {
     /// is none and `asked` is given, the record of the job the pointer under
     /// `asked` names. A hint.
     async fn find(&self, key: &str, asked: Option<&str>) -> FoundRecords;
+}
+
+/// Why a publish stored nothing ([`Shared::publish`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotPublished {
+    /// The store answered, and something stood in the way: the record or
+    /// the lease is another node's by now. The same publish again would be
+    /// answered the same.
+    Refused(String),
+    /// No answer, or one that says nothing of what the store holds (it
+    /// could not be reached, or would not take the call): to try again.
+    Unanswered(String),
+}
+
+impl std::fmt::Display for NotPublished {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(why) | Self::Unanswered(why) => f.write_str(why),
+        }
+    }
 }
 
 /// A record as the store holds it.
@@ -554,7 +574,10 @@ impl Jobs {
     /// far its deploy has got, until what this returns is dropped. A node
     /// that cannot renew it interrupts the deploy ([`Job::lost_lease`]): the
     /// lease then lapses, and whichever node takes it next must be the only
-    /// one deploying for the session.
+    /// one deploying for the session. A node told that the lease is another
+    /// node's already (this process stood still for longer than a lease
+    /// stands, and found out on running again) interrupts the deploy at
+    /// once: that node may be deploying for the session by now.
     pub fn hold_lease(&self, job: &Arc<Job>) -> LeaseHold {
         let (Some(shared), Some(session)) = (self.shared().cloned(), job.state().lease.clone())
         else {
@@ -588,6 +611,16 @@ impl Jobs {
                         renewed = sent;
                         timing.renew_every
                     }
+                    Ok(Err(NotPublished::Refused(e))) if !over.is_cancelled() => {
+                        tracing::error!(
+                            job = job.key.as_str(),
+                            %e,
+                            "a deploy's lease is no longer this node's: the deploy is interrupted"
+                        );
+                        job.lost_lease.store(true, std::sync::atomic::Ordering::SeqCst);
+                        job.stop.cancel();
+                        return;
+                    }
                     Ok(Err(e)) => {
                         tracing::warn!(%e, "a deploy's lease could not be renewed");
                         timing.retry_every
@@ -614,7 +647,7 @@ impl Jobs {
     /// Publish `job` as it stands, with `lease`: one publish of a job at a
     /// time, each numbered after the last. Nothing where nothing is shared,
     /// or for a job that is not this node's on record.
-    async fn publish(&self, job: &Arc<Job>, lease: LeaseOp) -> Result<(), String> {
+    async fn publish(&self, job: &Arc<Job>, lease: LeaseOp) -> Result<(), NotPublished> {
         use std::sync::atomic::Ordering::SeqCst;
         let Some(shared) = self.shared().cloned() else { return Ok(()) };
         if !job.claimed.load(SeqCst) {
@@ -635,6 +668,12 @@ impl Jobs {
             other => other,
         };
         let record = self.shared_record(job);
+        // Numbered as the record it goes with: each greater than the last,
+        // whatever the clock does meanwhile.
+        let lease = match lease {
+            LeaseOp::Renew(lease) => LeaseOp::Renew(Lease { rev: record.rev, ..lease }),
+            other => other,
+        };
         shared.publish(&record, lease).await
     }
 
@@ -841,6 +880,14 @@ pub(crate) mod testing {
             self.held(&format!("lease:{session}")).map(|(owner, _)| owner)
         }
 
+        /// Make the lease of `session` the node `owner`'s, as if it had
+        /// lapsed and that node had taken it.
+        pub(crate) fn hand_lease(&self, session: &str, owner: &str) {
+            if let Some(lease) = self.entries().get_mut(&format!("lease:{session}")) {
+                lease.owner = owner.to_string();
+            }
+        }
+
         pub(crate) fn node(self: &Arc<Self>, name: &str, timing: ShareTiming) -> Arc<dyn Shared> {
             Arc::new(Node { name: name.to_string(), store: self.clone(), timing })
         }
@@ -929,8 +976,8 @@ pub(crate) mod testing {
             Claimed::Ours
         }
 
-        async fn publish(&self, record: &SharedRecord, lease: LeaseOp) -> Result<(), String> {
-            self.up()?;
+        async fn publish(&self, record: &SharedRecord, lease: LeaseOp) -> Result<(), NotPublished> {
+            self.up().map_err(NotPublished::Unanswered)?;
             let now = Instant::now();
             let mut entries = self.store.entries();
             let job = format!("job:{}", record.key);
@@ -942,13 +989,13 @@ pub(crate) mod testing {
                 None => true,
             };
             if !mine(&entries, &job, record.rev) {
-                return Err("the record is another node's, or newer".into());
+                return Err(NotPublished::Refused("the record is another node's, or newer".into()));
             }
             match &lease {
                 LeaseOp::Renew(lease) => {
                     let key = format!("lease:{}", lease.session);
                     if !mine(&entries, &key, lease.rev) {
-                        return Err("the lease is another node's".into());
+                        return Err(NotPublished::Refused("the lease is another node's".into()));
                     }
                     entries.insert(key, self.entry(lease.rev, lease.job.as_bytes(), lease.ttl));
                 }
@@ -1248,6 +1295,38 @@ mod tests {
         settled("the lease lapses", || store.lease_of("s").is_none()).await;
         assert!(cut.elapsed() >= quick().give_up_after);
         assert!(matches!(b.claim(&other, "s").await, Claim::Ours));
+        drop(hold);
+    }
+
+    // A node told that its lease is another node's interrupts its deploy at
+    // once, not after the time it gives a store that does not answer: the
+    // other node may be deploying for the session already. (That is a
+    // process that stood still for longer than a lease stands, and renews
+    // as it runs again.)
+    #[tokio::test]
+    async fn a_lease_another_node_took_ends_the_deploy_at_once() {
+        let store = Arc::new(Store::default());
+        let patient = ShareTiming {
+            lease_ttl: Duration::from_secs(60),
+            renew_every: Duration::from_millis(50),
+            retry_every: Duration::from_millis(50),
+            give_up_after: Duration::from_secs(30),
+            ..quick()
+        };
+        let a = Jobs::new();
+        a.shared_through(store.node("a", patient));
+        let job = begun(&a, "s", "1");
+        assert!(matches!(a.claim(&job, "s").await, Claim::Ours));
+        let hold = a.hold_lease(&job);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!job.stop().is_cancelled(), "renewed, and running");
+
+        let taken = Instant::now();
+        store.hand_lease("s", "b");
+        settled("the deploy is interrupted", || job.stop().is_cancelled()).await;
+        assert!(job.lost_lease());
+        assert!(taken.elapsed() < Duration::from_secs(4), "at its next renewal");
+        assert_eq!(store.lease_of("s").as_deref(), Some("b"), "which stays the other node's");
         drop(hold);
     }
 

@@ -44,8 +44,8 @@ use tokio_util::sync::CancellationToken;
 pub(super) mod shared;
 
 pub use shared::{
-    Began, Claim, Claimed, FoundRecord, FoundRecords, Lease, LeaseOp, ShareTiming, Shared,
-    SharedRecord, StoredRecord, Takeover, SHARED_RECORD_BYTES,
+    Began, Claim, Claimed, FoundRecord, FoundRecords, Lease, LeaseOp, NotPublished, ShareTiming,
+    Shared, SharedRecord, StoredRecord, Takeover, SHARED_RECORD_BYTES,
 };
 
 /// How many attempts the same deploy gets: `attempt` is 1 to this. A deploy

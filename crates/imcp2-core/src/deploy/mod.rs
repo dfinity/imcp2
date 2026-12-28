@@ -117,9 +117,9 @@ pub use host::{
 use identity::RefreshingIdentity;
 use jobs::{Began, Claim};
 pub use jobs::{
-    Claimed, FoundRecord, FoundRecords, Jobs, Lease, LeaseOp, ShareTiming, Shared, SharedRecord,
-    StoredRecord, Takeover, CUT_OFF, DEFAULT_ANSWER_WITHIN, DEFAULT_MAX_DURATION, JOB_RECORD_TTL,
-    MAX_ATTEMPTS, SHARED_RECORD_BYTES,
+    Claimed, FoundRecord, FoundRecords, Jobs, Lease, LeaseOp, NotPublished, ShareTiming, Shared,
+    SharedRecord, StoredRecord, Takeover, CUT_OFF, DEFAULT_ANSWER_WITHIN, DEFAULT_MAX_DURATION,
+    JOB_RECORD_TTL, MAX_ATTEMPTS, SHARED_RECORD_BYTES,
 };
 use jobs::{Found, Job, JobEnd, JobKey, JobView, MAX_JOBS_PER_OWNER};
 pub use observe::{Claiming, DeployObserver, Ended, Refused};
