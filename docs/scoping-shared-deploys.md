@@ -824,7 +824,7 @@ and the other is answered with what stands in its way:
 | the job, running on another node | answers that it was begun by an earlier call and runs on another server, and to make the same call again. Nothing runs, and nothing of the answer is kept |
 | the job, running on a node that has gone silent (below) | answers that the same call made again reads what that deploy had come to. Nothing runs |
 | the session's lease, held by another deploy | refuses as one node does (`SESSION_BUSY`): one deploy per session, on whichever nodes its calls land |
-| no usable answer: the canister is not reached for 12 s (`CLAIM_WINDOW`), refuses the call (its cap, this node's identity), or has no such method | refuses: "nothing was deployed, call again in a few minutes". A deploy is never begun unclaimed. The claim may have been stored and its answer lost, so the node takes it off the record as the refusal goes out, by that claim's own revisions, and keeps trying for ten minutes: no node is then told of a deploy that never began |
+| no usable answer: the canister is not reached for 12 s (`CLAIM_WINDOW`), refuses the call (its cap, this node's identity), or has no such method | refuses: "nothing was deployed, call again in a few minutes". A deploy is never begun unclaimed. The claim may have been stored and its answer lost, or be stored yet (the call that carried it lives three minutes), so the node takes the record, the pointer and the lease off again every 30 s for five minutes, by that claim's own revisions: no node is then told of a deploy that never began |
 
 What a node itself left behind does not stand in its way. A record or a lease it stored for a
 deploy that this very process has since given up, and whose withdrawal has not landed, is stored
@@ -865,14 +865,16 @@ elsewhere. It never begins a deploy: that is the claim's alone.
 | running on this very node, which knows no such job (its state directory was lost) | read again by consensus first: a replica may show a deploy running long after the canister took its result, and that result is then what the node takes in. If the record still says so, the call is answered as for a deploy cut off with its process: `interrupted`, with the mapping on record. The node stores that end under the revision it read, so it replaces that state and nothing newer |
 | running, and not written for 120 s | answered here at once as `interrupted` (below). The holders are not asked: one of them would take the call for a new deploy |
 | a stub | sent to the node it names, which has the result. If that fails, told to call again in a minute |
-| nothing, or the query fails | handled as before this section: whether a deploy begins is the claim's to say |
+| nothing, or the query fails | handled as before this section: whether a deploy begins is the claim's to say. A node that holds no such upload does not say so on that: it reads the record by consensus first, answers from it if a deploy was begun, and if the canister gives no answer says to call again and not to upload. With a fleet, an upload every holder disowns is likewise left to the tool on the node the call came to |
 
 The same user under a later session (§7.9) is found the same way, by the node a call comes to
 and by the node that routes it. The asked pointer names the job, and a result found by it is
 theirs if its alias is the one their principal gives.
 
-Each look at the record is under the call's own time and cancellation: a canister slow to
-answer holds a call no longer than a deploy on this node would.
+Each look at the record, the first one included, is under the call's own time and
+cancellation: a canister slow to answer holds a call no longer than a deploy on this node
+would. A call whose time runs out before the first look is answered begins nothing, and is told
+to ask again.
 
 **A node that goes silent.** A deploy's record is written with every renewal, and its node stops
 the deploy long before the lease lapses if it cannot renew. So a record that says the deploy
@@ -911,9 +913,15 @@ bundles (`Uploads::kept_across_restarts`):
 - **A start holds again** each bundle with a record it can read and time left, with its count
   and its share of the budget (the newest first, should the budget have shrunk). One whose
   deploy was running when the process went is held as that deploy's end would have left it:
-  waiting, that deploy counted, for `UPLOAD_TTL` from the start. Everything else the store named
-  is removed, as before: a bundle that never arrived whole, a copy not committed, one past its
-  time or its five deploys. Tickets are not kept.
+  waiting, that deploy counted, for what is left of its time and `UPLOAD_TTL` at the most. Its
+  time is 35 minutes from when the deploy took it, what a deploy may last and the wait its end
+  leaves: a start later than that finds it lapsed. Of a session's bundles only the newest is
+  held, since an upload replaces the one before it. Everything else the store named is removed,
+  as before: a bundle that never arrived whole, a copy not committed, one past its time or its
+  five deploys. Tickets are not kept.
+- **Used up comes first.** A deploy that succeeds takes its upload's record away before its
+  result is written, so a process that went between the two does not hold again a bundle its
+  own records call used up.
 - **Asked for an upload it holds again,** a node answers `held`, with the results of its deploys
   and their count. A copy below defers to it as to any holder above (§7.4), and one that had
   heard a deploy begin there has now heard it end.
@@ -964,13 +972,18 @@ bundles (`Uploads::kept_across_restarts`):
   evicted to make room: a result given up early would let the same call deploy again.
 - **New data in the canister:** canister ids and log tails, sealed, for a day. The privacy draft
   says so, pending sign-off.
+- **The pointer by what was asked is one user's.** On a server that takes uploads, what was
+  asked names an upload, and an upload is one session's. Were bundles named by path shared this
+  way, two users deploying the same path with the same arguments would share one pointer, and
+  only the first one's result would be found by it.
 - **Queries can be withheld or stale.** At worst one call is answered `in_progress` or
   `interrupted` wrongly, or goes on to a claim. Nothing begins by a hint, and nothing is ended
   on record by one: that takes a read by consensus.
 - **An earlier process's last word can cross a recovery.** A node that ends a deploy its
-  earlier process left running stores that end at the revision it read. If that process's own
-  end is still on its way and lands after, the canister holds the real result and this node
-  keeps answering with the one it made, until its record lapses.
+  earlier process left running stores that end at the revision it read, and keeps that revision
+  for it, on disk too. If that process's own end is still on its way and lands after, the
+  canister holds the real result, which nothing this node publishes later writes over, and this
+  node keeps answering with the end it made until its record lapses.
 
 ## 8. Failures
 
@@ -1177,7 +1190,8 @@ These are independent of routing, and needed for the sizes in question either wa
     every node reads it; a lease lapses unless renewed, under the revision it was claimed with,
     and a node that lost it still publishes its end; a late release removes nothing a later
     claim stored; a withdrawal takes a record under the revisions its job gave it and no
-    other; a read by consensus is not a replica's word; a record's age runs from its last
+    other, takes the pointer its claim stored, and goes through though the lease is another
+    node's by now; a read by consensus is not a replica's word; a record's age runs from its last
     write by the canister's clock; a node's own leftovers are stored over only when it says
     so; a claim is retried within its window; a replica cannot forge or move a record; a node
     on another keyring shares nothing; a new epoch is told;
@@ -1189,8 +1203,11 @@ These are independent of routing, and needed for the sizes in question either wa
     earlier process left running is cut off; a stale hint does not end a deploy that has its
     result; a recovered end is stored at the revision it was read at; a job begun meanwhile is
     not taken for the recovered result; a late end leaves the lease the session's next deploy
-    took; a claim whose answer was lost is taken off the record; a result not published at
-    the start is tried again; a record too large is cut down and said so;
+    took; a claim whose answer was lost is taken off the record, and one that lands after its
+    withdrawal is taken off too; a recovered end keeps its number across a restart; a result
+    unsaid does not keep the registry; a deploy a hint shows nothing of is confirmed by
+    consensus; a result not published at the start is tried again; a record too large is cut
+    down and said so;
   - *the tool* (`deploy/mod.rs`): a deploy another server ran is answered and not run again; one
     that cannot be claimed is refused and forgotten; one whose server went silent is answered
     from its record; a result under another session is found by what was asked when routing;
@@ -1198,15 +1215,19 @@ These are independent of routing, and needed for the sizes in question either wa
     went; a deploy whose node cannot be reached is followed from its record; one whose node
     stays down is answered as interrupted, and by that node's result once it is back; a node
     back without its records answers its own deploy as cut off; a slow canister holds a
-    followed call no longer than its time;
+    followed call no longer than its time; a node without the upload asks the canister before
+    saying so; a call whose time is up before the first look begins nothing;
   - *kept uploads* (`uploads.rs`, `src/deploy.rs`): a bundle whole at the stop is held again
     with its session, count and time left; a partial one, a lapsed one, a pending copy and one
     with an unreadable record are removed; a deploy cut off with the process leaves its bundle
-    waiting, that deploy counted; what a copy's holders say is on its record for the next
-    process; a store that keeps nothing clears what a keeping one left; a state that shares
-    its deploys lets go of its directory when it is dropped; a claim and a lost lease are
-    counted through the state's own observer.
-- **Not covered by a test:** the keep-alive timing on a real partition. For §7.10: two real
+    waiting, that deploy counted; a taken upload is not held again past its deploy's time; a
+    start holds neither a replaced upload nor one used up; what a copy's holders say is on
+    its record for the next process; a store that keeps nothing clears what a keeping one
+    left; a state that shares its deploys lets go of its directory when it is dropped; a claim
+    and a lost lease are counted through the state's own observer.
+- **Not covered by a test:** the keep-alive timing on a real partition. For §7.10: the place
+  where a deploy that succeeded takes its upload off the record (the harness cannot take a
+  deploy to success; the store's part of it is tested), two real
   deploys racing for one claim over HTTP (the harness cannot take a deploy past its identity
   step, so the race is tested at the registry and at the store), a fleet node restarted in the
   harness with its uploads kept (its restart makes a new state directory), and the canister's

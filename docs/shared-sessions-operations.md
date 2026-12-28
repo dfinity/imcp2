@@ -1096,9 +1096,10 @@ it shares deploys with". Upgrade the canister (step 1), or turn the setting off 
 
 **Rolling restarts** go as in 6.5, with two differences:
 
-- **A node comes back holding the uploads it had,** for what is left of their five minutes. Its
-  log says `read the uploads an earlier run left` (info), with how many it holds again (`held`)
-  and how many it removed (`left`).
+- **A node comes back holding the uploads it had,** for what is left of their five minutes. One
+  whose deploy was running is held again if the node is back within 35 minutes of that deploy's
+  start. Its log says `read the uploads an earlier run left` (info), with how many it holds
+  again (`held`) and how many it removed (`left`).
 - **A deploy its stop cut short is published as `interrupted` before the process exits,** if
   the canister answers within 5 s, and otherwise at the node's next start. Either way the same
   call through any node is answered with it, and the next call with the returned `canister_ids`
