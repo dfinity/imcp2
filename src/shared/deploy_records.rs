@@ -279,6 +279,44 @@ impl DeployShare {
     }
 }
 
+impl DeployShare {
+    /// The records under `keys` as all of the canister holds them, and its
+    /// time in nanoseconds.
+    async fn read_agreed(
+        &self,
+        keys: &[[u8; DEPLOY_KEY_LEN]],
+    ) -> Result<(Vec<Option<DeployRecord>>, u64), String> {
+        let inner = self.shared.inner();
+        let wanted = keys.iter().map(|key| key.to_vec()).collect();
+        let read =
+            inner.backend.get_deploy_records(&inner.metrics, wanted, ReadMode::Replicated).await;
+        match read {
+            Ok(Ok(ok)) if ok.items.len() == keys.len() => Ok((ok.items, ok.now_ns)),
+            Ok(Ok(_)) => Err("the canister answered for another number of records".into()),
+            Ok(Err(err)) => Err(err.err_str),
+            Err(err) => Err(err.label().to_string()),
+        }
+    }
+
+    /// A record that all of the canister holds under `key`. One that cannot
+    /// be read here (sealed under a key this node no longer has, or another
+    /// keyring's) is given with no bytes: it is on record all the same, and
+    /// says that a deploy began.
+    fn agreed(
+        &self,
+        key: &[u8; DEPLOY_KEY_LEN],
+        stored: &DeployRecord,
+        now_ns: u64,
+    ) -> StoredRecord {
+        StoredRecord {
+            bytes: self.open(key, stored).unwrap_or_default(),
+            own: self.own(stored),
+            age: age_of(stored, now_ns),
+            rev: stored.rev,
+        }
+    }
+}
+
 /// How long ago `stored` was last written, by the canister's clock: its time
 /// (`now_ns`) less the record's. Nothing for a record written after that
 /// time (a replica behind the one that stored it).
@@ -396,15 +434,45 @@ impl Shared for DeployShare {
             }
         }
         let puts = puts.into_iter().collect::<Result<Vec<_>, _>>().map_err(unanswered)?;
-        match self.send(puts).await.map_err(unanswered)?.applied {
-            true => Ok(()),
+        let ok = self.send(puts).await.map_err(unanswered)?;
+        if !ok.applied {
             // Answered, and not applied: the record is another node's, a
             // newer state of this node's stands, or a lease to renew is no
             // longer this claim's.
-            false => Err(NotPublished::Refused(
+            return Err(NotPublished::Refused(
                 "a record stood in the way: another node's, or a newer one".into(),
-            )),
+            ));
         }
+        // The pointer was left as it stood (`Keep`). One of this node's own
+        // that no node can read any more (sealed under a key retired since)
+        // finds nothing by what was asked, for as long as it stands: it is
+        // sealed again, to this job. One that reads is left, whichever job
+        // it names, and so is another node's. Tried once: the next publish
+        // of the job tries again.
+        let pointer_key = record_key(Kind::Asked, &record.asked);
+        let unread = ok
+            .outcomes
+            .get(1)
+            .and_then(|outcome| outcome.existing.as_ref())
+            .filter(|stored| self.own(stored) && self.open(&pointer_key, stored).is_none());
+        if let Some(stored) = unread {
+            // Numbered no lower than it was: an update never goes back.
+            let rev = record.rev.max(stored.rev);
+            let again = self.put(
+                Kind::Asked,
+                &record.asked,
+                Update,
+                rev,
+                record.ttl,
+                record.key.as_bytes(),
+            );
+            if let Ok(again) = again {
+                if let Err(e) = self.send(vec![again]).await {
+                    tracing::warn!(%e, "a deploy's pointer could not be sealed again");
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn withdraw(
@@ -441,20 +509,37 @@ impl Shared for DeployShare {
         Ok(())
     }
 
-    async fn read(&self, key: &str) -> Result<FoundRecord, String> {
+    async fn read(&self, key: &str, asked: Option<&str>) -> Result<FoundRecords, String> {
         let job_key = record_key(Kind::Job, key);
-        let inner = self.shared.inner();
-        let read = inner
-            .backend
-            .get_deploy_records(&inner.metrics, vec![job_key.to_vec()], ReadMode::Replicated)
-            .await;
-        match read {
-            Ok(Ok(ok)) => {
-                Ok(self.found(&job_key, ok.items.first().and_then(Option::as_ref), ok.now_ns))
-            }
-            Ok(Err(err)) => Err(err.err_str),
-            Err(err) => Err(err.label().to_string()),
+        let mut keys = vec![job_key];
+        keys.extend(asked.map(|asked| record_key(Kind::Asked, asked)));
+        let (read, now_ns) = self.read_agreed(&keys).await?;
+        let job = read
+            .first()
+            .and_then(Option::as_ref)
+            .map(|stored| self.agreed(&job_key, stored, now_ns));
+        if job.is_some() || asked.is_none() {
+            return Ok(FoundRecords { job, asked: None });
         }
+        let Some(pointer) = read.get(1).and_then(Option::as_ref) else {
+            return Ok(FoundRecords::default());
+        };
+        // A pointer that is there and cannot be read here names a job this
+        // node cannot look up: that is not knowing, not there being none.
+        let pointed = self
+            .open(&keys[1], pointer)
+            .and_then(|key| String::from_utf8(key).ok())
+            .ok_or("a pointer to a deploy is on record and cannot be read here")?;
+        if pointed == key {
+            return Ok(FoundRecords::default());
+        }
+        let their_key = record_key(Kind::Job, &pointed);
+        let (read, now_ns) = self.read_agreed(&[their_key]).await?;
+        let theirs = read.first().and_then(Option::as_ref);
+        Ok(FoundRecords {
+            job: None,
+            asked: theirs.map(|stored| self.agreed(&their_key, stored, now_ns)),
+        })
     }
 
     async fn find(&self, key: &str, asked: Option<&str>) -> FoundRecords {
@@ -535,6 +620,11 @@ mod tests {
     /// Giving up the lease of `session` that was claimed under `rev`.
     fn released(session: &str, rev: u64) -> LeaseOp {
         LeaseOp::Release { session: session.to_string(), rev }
+    }
+
+    /// [`claimed`], under a name the tests can use beside a local `claimed`.
+    async fn claimed_as(share: &Arc<dyn Shared>, session: &str, job: &str, rev: u64) -> Claimed {
+        claimed(share, session, job, rev).await
     }
 
     async fn claimed(share: &Arc<dyn Shared>, session: &str, job: &str, rev: u64) -> Claimed {
@@ -754,13 +844,92 @@ mod tests {
             }
         });
         assert!(a.find("j1", None).await.job.is_none(), "the replica withholds it");
-        let read = a.read("j1").await.unwrap().expect("stored");
+        let read = a.read("j1", None).await.unwrap().job.expect("stored");
         assert_eq!((read.bytes, read.own, read.rev), (b"the result".to_vec(), true, 4));
-        assert_eq!(b.read("j1").await.unwrap().map(|r| (r.own, r.rev)), Some((false, 4)));
-        assert!(b.read("unknown").await.unwrap().is_none(), "none there is an answer too");
+        let read = b.read("j1", None).await.unwrap();
+        assert_eq!(read.job.map(|r| (r.own, r.rev)), Some((false, 4)));
+        let none = b.read("unknown", Some("asked for nothing")).await.unwrap();
+        assert!(none.job.is_none() && none.asked.is_none(), "none there is an answer too");
+        // By what was asked too, under whatever key: the pointer and the
+        // record it names are both read by consensus.
+        let by_asked = b.read("a later session's key", Some("asked for j1")).await.unwrap();
+        assert!(by_asked.job.is_none());
+        assert_eq!(held(by_asked.asked), Some((b"the result".to_vec(), false)));
+        assert!(b.find("a later session's key", Some("asked for j1")).await.asked.is_none());
         cluster.canister.clear_query_hook();
         cluster.canister.set_down(true);
-        a.read("j1").await.expect_err("no answer is not `none there`");
+        a.read("j1", None).await.expect_err("no answer is not `none there`");
+    }
+
+    /// A record stored under the key of `kind` and `name` by node `node`
+    /// that no node can open: what one sealed under a key retired since is.
+    async fn unreadable(cluster: &TestCluster, node: usize, kind: Kind, name: &str, rev: u64) {
+        let inner = cluster.node(node).shared.inner();
+        let put = DeployPut {
+            key: record_key(kind, name).to_vec(),
+            mode: DeployPutMode::Create,
+            rev,
+            ttl_secs: 3_600,
+            sealed: vec![0xEE; 64],
+        };
+        let stored = inner.backend.put_deploy_records(&inner.metrics, vec![put]).await;
+        assert!(stored.unwrap().unwrap().applied);
+    }
+
+    // A record that is there and cannot be read here is not a record that
+    // is not there: read by consensus, it is given with nothing in it, which
+    // still says that a deploy began. A pointer that cannot be read names a
+    // deploy this node cannot look up, and that is no answer at all.
+    #[tokio::test]
+    async fn a_record_that_cannot_be_read_is_on_record_all_the_same() {
+        let (cluster, shares) = sharing(2).await;
+        let a = &shares[0];
+        unreadable(&cluster, 1, Kind::Job, "j1", 3).await;
+        assert!(a.find("j1", None).await.job.is_none(), "a hint that does not open is no hint");
+        let read = a.read("j1", None).await.unwrap().job.expect("on record");
+        assert_eq!((read.bytes, read.own, read.rev), (Vec::new(), false, 3));
+        unreadable(&cluster, 1, Kind::Asked, "asked for j5", 4).await;
+        let unread = a.read("j5", Some("asked for j5")).await.expect_err("not `none there`");
+        assert!(unread.contains("cannot be read"), "{unread}");
+        // The claim says the same of it, as it always did.
+        match claimed(a, "s", "j1", 5).await {
+            Claimed::Began { record, own, .. } => assert_eq!((record, own), (Vec::new(), false)),
+            other => panic!("a deploy on record was claimed again: {other:?}"),
+        }
+    }
+
+    // A pointer of this node's own that no node can read any more (its key
+    // was retired) finds nothing by what was asked for as long as it stands,
+    // and `Keep` would leave it standing. The node's next publish of the job
+    // seals it again. A pointer that reads is left, whichever job it names,
+    // and so is another node's.
+    #[tokio::test]
+    async fn a_pointer_that_cannot_be_read_is_sealed_again_by_its_node() {
+        let (cluster, shares) = sharing(2).await;
+        let (a, b) = (&shares[0], &shares[1]);
+        let pointed = |share: &Arc<dyn Shared>, asked: &'static str| {
+            let share = share.clone();
+            async move { held(share.find("a later session's key", Some(asked)).await.asked) }
+        };
+        unreadable(&cluster, 0, Kind::Asked, "asked for j1", 9).await;
+        assert!(matches!(claimed(a, "s", "j1", 1).await, Claimed::Ours));
+        assert!(pointed(b, "asked for j1").await.is_none(), "left as it stood by the claim");
+        a.publish(&record("j1", 2, b"the result"), released("s", 1)).await.unwrap();
+        assert_eq!(pointed(b, "asked for j1").await, Some((b"the result".to_vec(), false)));
+
+        // One that reads names the job it names: another job's publish
+        // leaves it.
+        let other = SharedRecord { asked: "asked for j1".into(), ..record("j2", 3, b"j2") };
+        let claimed = a.claim(&other, &lease("t", "j2", 3), Takeover::default()).await;
+        assert!(matches!(claimed, Claimed::Ours), "{claimed:?}");
+        a.publish(&SharedRecord { rev: 4, ..other }, LeaseOp::Keep).await.unwrap();
+        assert_eq!(pointed(b, "asked for j1").await, Some((b"the result".to_vec(), false)));
+
+        // Another node's is not this one's to seal again.
+        unreadable(&cluster, 1, Kind::Asked, "asked for j7", 9).await;
+        assert!(matches!(claimed_as(a, "u", "j7", 5).await, Claimed::Ours));
+        a.publish(&record("j7", 6, b"j7"), LeaseOp::Keep).await.unwrap();
+        assert!(pointed(b, "asked for j7").await.is_none());
     }
 
     // A lease stands for its time by the canister's clock, from its last

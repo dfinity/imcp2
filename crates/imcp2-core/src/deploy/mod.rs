@@ -564,11 +564,16 @@ fn alias_of(principal: &Principal, asked: &str) -> JobKey {
 
 /// What a call is told whose time ran out, or that ended, before the
 /// servers that share their deploys said whether this one was begun.
-const WHERE_IT_RUNS: &str = "whether this deploy was already begun on another server of this     deployment could not be established in time. Nothing was begun. Call icp_deploy again with     the same arguments; do not upload again";
+const WHERE_IT_RUNS: &str = "whether this deploy was already begun on another server of this \
+    deployment could not be established in time. Nothing was begun. Call icp_deploy again with \
+    the same arguments; do not upload again";
 
 /// What a call is told when this server holds no such upload and could not
 /// find out whether the deploy was begun elsewhere.
-const NOT_KNOWN_ELSEWHERE: &str = "this server does not hold the upload, and could not find out     from the servers it shares deploys with whether this deploy was already begun on one of     them. Nothing was deployed. Call icp_deploy again with the same arguments in a minute, and     do not upload again before it has answered";
+const NOT_KNOWN_ELSEWHERE: &str = "this server does not hold the upload, and could not find out \
+    from the servers it shares deploys with whether this deploy was already begun on one of \
+    them. Nothing was deployed. Call icp_deploy again with the same arguments in a minute, and \
+    do not upload again before it has answered";
 
 /// What a call is told when who is asking could not be established in the
 /// time a call has, for a deploy that may be theirs.
@@ -1816,25 +1821,16 @@ impl IcDeployTools {
                         // That is asked only where a deploy asked for with
                         // these arguments is known at all: where none is,
                         // there is nothing of theirs to find.
-                        if self.jobs.asked_besides(&job) {
-                            match until(&stop, self.signing_as(sid, &lands)).await {
-                                Some(Ok(identity)) => {
-                                    let first = self.begun_before(&job, identity.as_ref());
-                                    if let Some(first) = first {
-                                        drop(claim);
-                                        return same_as(&first, &stop).await;
-                                    }
-                                }
-                                Some(Err(e)) => return rejected(e),
-                                None => return interrupted_before_it_began(),
-                            }
-                        }
                         // Nor are they told so on a hint that showed no
                         // record of this deploy: another node may run it, or
                         // hold what it came to, and a replica can lag or
-                        // withhold. What all of the store holds says.
-                        match until(&stop, self.jobs.confirm(&job)).await {
-                            Some(Confirmed::Absent) => {}
+                        // withhold. What all of the store holds says, under
+                        // this session's key and, by what was asked, under
+                        // an earlier one's: a result found that way is taken
+                        // in, and is theirs or not by the check below.
+                        let elsewhere = match until(&stop, self.jobs.confirm(&job)).await {
+                            Some(Confirmed::Absent) => None,
+                            Some(Confirmed::Asked { alias }) => Some(alias),
                             Some(Confirmed::Began(began)) => {
                                 drop(claim);
                                 return (Some(began_elsewhere(began)), Told::Nothing);
@@ -1845,6 +1841,41 @@ impl IcDeployTools {
                                 return (Some(JobEnd::Refused(why.0)), Told::Nothing);
                             }
                             None => return interrupted_before_it_began(),
+                        };
+                        if self.jobs.asked_besides(&job) || elsewhere.is_some() {
+                            match until(&stop, self.signing_as(sid, &lands)).await {
+                                Some(Ok(identity)) => {
+                                    let mine = identity
+                                        .sender()
+                                        .ok()
+                                        .map(|principal| alias_of(&principal, job.asked()));
+                                    let first = self.begun_before(&job, identity.as_ref());
+                                    if let Some(first) = first {
+                                        drop(claim);
+                                        return same_as(&first, &stop).await;
+                                    }
+                                    // A deploy of theirs that has not ended,
+                                    // by another node's record: told to make
+                                    // the same call again, which the node
+                                    // that runs it follows. One whose record
+                                    // names nobody is not taken for no
+                                    // deploy at all.
+                                    let theirs = |alias: &String| {
+                                        mine.as_ref().is_some_and(|mine| mine.as_str() == alias)
+                                    };
+                                    let why = match &elsewhere {
+                                        Some(Some(alias)) if theirs(alias) => Some(RUNS_ELSEWHERE),
+                                        Some(None) => Some(WHO_IS_ASKING),
+                                        _ => None,
+                                    };
+                                    if let Some(why) = why {
+                                        drop(claim);
+                                        return (Some(JobEnd::Refused(why.into())), Told::Nothing);
+                                    }
+                                }
+                                Some(Err(e)) => return rejected(e),
+                                None => return interrupted_before_it_began(),
+                            }
                         }
                         return rejected(format!(
                             "no upload '{bundle}' for this session: it may have expired ({} \
@@ -1955,20 +1986,30 @@ impl IcDeployTools {
                 Claim::Unavailable(_) => Claiming::Unavailable,
             });
         }
+        // A claim that keeps the deploy from beginning leaves the upload as it
+        // was: this was no deploy of it, and is not counted as one of those
+        // it gets. Asking again, as each of these answers says to, would
+        // otherwise use it up.
+        let spare = |upload: &mut Option<TakenUpload>| {
+            keep(upload);
+            if let Some(upload) = upload {
+                upload.not_begun();
+            }
+        };
         match claimed {
             Claim::Ours => {}
             Claim::Began(began) => {
-                keep(&mut upload);
+                spare(&mut upload);
                 drop((upload, claim));
                 return (Some(began_elsewhere(began)), Told::Nothing);
             }
             Claim::SessionBusy => {
-                keep(&mut upload);
+                spare(&mut upload);
                 return refused(SESSION_BUSY.into(), Told::Refused(Refused::SessionBusy));
             }
             Claim::Unavailable(e) => {
                 tracing::error!(%e, "deploy not begun: it could not be claimed");
-                keep(&mut upload);
+                spare(&mut upload);
                 let why = RequestError::server_fault(
                     "it could not record the deploy with the servers it shares deploys with \
                      before beginning it, so nothing was deployed. Call icp_deploy again with \
@@ -3488,6 +3529,98 @@ mod tests {
         assert_eq!(b.runs_on("a later session", &call).await, None, "it runs nowhere");
         assert!(b.follows("a later session", &call), "taken in by the look");
         assert!(b.jobs.get(&key_of("s", call.clone())).is_some_and(|job| job.has_ended()));
+    }
+
+    // A deploy that its claim keeps from beginning is none of the deploys
+    // its upload gets. The caller is told to ask again, and does, more times
+    // than an upload has deploys: the upload is still there for the deploy
+    // that begins.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_claim_that_refuses_a_deploy_does_not_use_its_upload_up() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(jobs::shared::testing::Store::default());
+        let limits = BundleLimits::new(1 << 20, 1 << 20);
+        let uploads = Uploads::new(dir.path().join("uploads"), limits);
+        let (tools, tally) = deploying(&dir.path().join("a"));
+        let tools = tools.with_uploads(uploads.clone(), "https://example.com/upload".into());
+        tools.jobs.shared_through(store.node("a", jobs::shared::testing::quick()));
+        let ticket = uploads.mint("s").await.ticket;
+        let body = std::io::Cursor::new(app_bundle());
+        let upload_id = uploads.receive(&ticket, None, body).await.unwrap().upload_id;
+        let call = serde_json::json!({
+            "bundle_upload": upload_id, "environment": "ic", "no_create": true,
+        });
+
+        store.down.store(true, SeqCst);
+        for asked in 0..=MAX_DEPLOYS_PER_UPLOAD {
+            let refused = begun_and_run(&tools, "s", call.clone()).await;
+            match &refused.end {
+                Some(JobEnd::Refused(why)) => {
+                    assert!(why.contains("could not record the deploy"), "{asked}: {why}")
+                }
+                other => panic!("{asked}: a deploy that could not be claimed ran: {other:?}"),
+            }
+            assert_eq!(uploads.held().uploads, 1, "{asked}: the upload waits as it was");
+        }
+        store.down.store(false, SeqCst);
+        let ran = begun_and_run(&tools, "s", call).await;
+        assert_eq!(ended(&ran).0["status"], "failed", "it ran, from the same upload");
+        assert!(tally.0.lock().unwrap().iter().any(|event| event == "claim:claimed"));
+    }
+
+    // A user who signed in again makes the same call at a server that holds
+    // neither the upload nor a record, while the deploy their earlier
+    // session began runs on another: the replicas show nothing of it. They
+    // are not told there is no such upload. What all of the store holds is
+    // read by what was asked, and the deploy found there is theirs by the
+    // principal they deploy as: they are told that it runs. Somebody else's,
+    // found the same way, is nothing of theirs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_users_running_deploy_under_an_earlier_session_is_not_taken_for_no_upload() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(jobs::shared::testing::Store::default());
+        let node = |name: &str| {
+            let limits = BundleLimits::new(1 << 20, 1 << 20);
+            let uploads = Uploads::new(dir.path().join(name).join("uploads"), limits);
+            let (tools, _) = deploying(&dir.path().join(name));
+            let tools = tools.with_uploads(uploads, "https://example.com/upload".into());
+            tools.jobs.shared_through(store.node(name, jobs::shared::testing::quick()));
+            tools
+        };
+        let (a, b) = (node("a"), node("b"));
+        // The deploy runs on the first server, begun under the session "s"
+        // by the user the tests sign as, or by somebody else.
+        let running_for = |upload: &str, principal: Principal| {
+            let call = serde_json::json!({ "bundle_upload": upload, "environment": "ic" });
+            let args = args(call.clone());
+            let asked = asked(&args, attempt_of(&args).unwrap(), true);
+            let key = job_key("s", &asked);
+            let (bundle, given) = (bundle_of(&args, true), given_ids(&args));
+            let found = a.jobs.find_or_begin(key, "s", &asked, &bundle, "ic", 1, given);
+            let Found::Begun(job) = found else { panic!("known") };
+            assert!(a.jobs.claim_alias(&job, alias_of(&principal, &asked)).is_none());
+            (call, job)
+        };
+        let (theirs, job) = running_for(&"a".repeat(64), Principal::anonymous());
+        assert!(matches!(a.jobs.claim(&job, "s").await, Claim::Ours));
+        let (anothers, job) = running_for(&"b".repeat(64), Principal::management_canister());
+        assert!(matches!(a.jobs.claim(&job, "u").await, Claim::Ours));
+        store.withheld.store(true, SeqCst);
+
+        let told = begun_and_run(&b, "a later session", theirs).await;
+        match &told.end {
+            Some(JobEnd::Refused(why)) => assert_eq!(why, RUNS_ELSEWHERE),
+            other => panic!("{other:?}"),
+        }
+        let told = begun_and_run(&b, "a later session", anothers).await;
+        match &told.end {
+            Some(JobEnd::Refused(why)) => {
+                assert!(why.contains("upload the archive again"), "{why}")
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     // A second deploy of a session is refused while the lease of its first
