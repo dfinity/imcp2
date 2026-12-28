@@ -949,10 +949,18 @@ impl Jobs {
     pub fn results_of(&self, bundle: &str) -> Vec<serde_json::Value> {
         let of_bundle: Vec<Arc<Job>> =
             self.jobs().values().filter(|job| job.bundle == bundle).cloned().collect();
+        // Where deploys are shared, an end a start made of a deploy and has
+        // not yet set against the shared record ([`Self::republish`]) is not
+        // handed on: the record may hold what the deploy really came to, and
+        // a node that took this end in would know the deploy by it, and
+        // take in nothing after. Such a node finds the deploy on the shared
+        // record meanwhile, where its claim finds it too.
+        let unsettled = |record: &Record| self.is_shared() && record.presumed;
         let mut records: Vec<Record> = of_bundle
             .iter()
             .map(|job| job.record())
             .filter(|record| matches!(record.end, Some(JobEnd::Ran { .. })))
+            .filter(|record| !unsettled(record))
             .map(handed)
             .collect();
         // The newest first: what is left out, if anything is, is the oldest.

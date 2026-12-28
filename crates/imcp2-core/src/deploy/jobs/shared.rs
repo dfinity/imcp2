@@ -616,6 +616,12 @@ impl Jobs {
                         state.ended_at = record.ended_at.or(state.ended_at);
                         (state.end, state.ids, state.log) = (record.end, record.ids, record.log);
                         (state.rev, state.presumed) = (stored.rev, false);
+                        // An end an earlier start gave the deploy, stored
+                        // at the number its record was read at, keeps that
+                        // number here too: published under a new one, it
+                        // would be stored over a later word of the process
+                        // that ran the deploy.
+                        state.rev_pinned = record.pinned;
                     }
                     self.settled(job).await;
                     return Settled::Kept;
@@ -2675,6 +2681,86 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(store.rev_of(&stored), Some(read_at + 1));
         assert_eq!(store.job(&key).unwrap()["end"]["Ran"]["output"]["status"], "deployed");
+    }
+
+    // What a start makes of a deploy is not handed to another node with the
+    // upload before it has been set against the shared record: the record
+    // may hold what the deploy really came to, and a node that took the
+    // start's reading in would know the deploy by it and take nothing in
+    // after. A registry that shares nothing hands on what it has, as ever.
+    #[tokio::test]
+    async fn an_end_a_start_made_is_handed_on_only_once_it_is_settled() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::default());
+        {
+            let jobs = Jobs::kept_in(dir.path()).unwrap();
+            jobs.shared_through(store.node("a", quick()));
+            let job = begun(&jobs, "s", "1");
+            jobs.save(&store_claimed(&jobs, job.clone(), "s").await).await.unwrap();
+        }
+        let later = Jobs::kept_in(dir.path()).unwrap();
+        assert_eq!(later.results_of("/b.tar.gz").len(), 1, "where nothing is shared");
+        store.down.store(true, SeqCst);
+        later.shared_through(store.node("a", quick()));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(later.results_of("/b.tar.gz").is_empty(), "not before the record was asked");
+        store.down.store(false, SeqCst);
+        settled("it is handed on once it is settled", || !later.results_of("/b.tar.gz").is_empty())
+            .await;
+        let handed = later.results_of("/b.tar.gz");
+        assert!(handed[0].get("presumed").is_none(), "as a result like any other: {handed:?}");
+    }
+
+    // An end an earlier start gave a deploy is on record at the number that
+    // start read. A later start that finds it there, and not on its disk,
+    // takes it with that number, and keeps to it: what it publishes from
+    // then on is never stored over a later word of the process that ran
+    // the deploy.
+    #[tokio::test]
+    async fn an_end_taken_from_the_record_keeps_the_number_it_is_pinned_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::default());
+        let key = {
+            let jobs = Jobs::kept_in(dir.path()).unwrap();
+            jobs.shared_through(store.node("a", quick()));
+            let job = begun(&jobs, "s", "1");
+            jobs.save(&store_claimed(&jobs, job.clone(), "s").await).await.unwrap();
+            job.key().clone()
+        };
+        let stored = format!("job:{}", key.as_str());
+        let read_at = store.rev_of(&stored).unwrap();
+        // The end an earlier start made, stored at the number it read, and
+        // not written here.
+        let mut recovered = store.job(&key).unwrap();
+        recovered["end"] = serde_json::json!({
+            "Ran": { "output": { "status": "interrupted" }, "is_error": true }
+        });
+        recovered["ended_at"] = now().into();
+        recovered["pinned"] = true.into();
+        store.put(&stored, "a", read_at, &serde_json::to_vec(&recovered).unwrap());
+
+        let later = Jobs::kept_in(dir.path()).unwrap();
+        later.shared_through(store.node("a", quick()));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        // The last word of the process that ran the deploy lands.
+        let mut genuine = recovered.clone();
+        genuine["end"]["Ran"]["output"]["status"] = "deployed".into();
+        store.put(&stored, "a", read_at + 1, &serde_json::to_vec(&genuine).unwrap());
+        let stands = |when: &str| {
+            assert_eq!(store.rev_of(&stored), Some(read_at + 1), "{when}");
+            let status = store.job(&key).unwrap()["end"]["Ran"]["output"]["status"].clone();
+            assert_eq!(status, "deployed", "{when}");
+        };
+        // The store is rewound, and the node publishes what it holds.
+        later.republish();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        stands("after a republish");
+        // And it starts again.
+        drop(later);
+        let again = Jobs::kept_in(dir.path()).unwrap();
+        again.shared_through(store.node("a", quick()));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        stands("after a restart");
     }
 
     // A node that recorded a call and went before it claimed the deploy
