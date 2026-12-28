@@ -18,6 +18,23 @@ use crate::shared::multi_instance_tests::{
     app, json, text, Deployment, Session, Spec, HOST, NODES, PROD, PUBLIC_URL,
 };
 
+/// Bind `address` again, which a listener told to stop held a moment ago: as
+/// soon as its accept loop has let go of it, however long that takes on a
+/// machine that is busy.
+async fn bound_again(address: std::net::SocketAddr) -> TcpListener {
+    let started = std::time::Instant::now();
+    loop {
+        match TcpListener::bind(address).await {
+            Ok(listener) => return listener,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                assert!(started.elapsed() < Duration::from_secs(20), "{address} stays taken");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => panic!("{address} could not be bound again: {e}"),
+        }
+    }
+}
+
 /// The name of node `i`.
 fn name(i: usize) -> String {
     format!("node-{i}")
@@ -151,7 +168,7 @@ impl Fleets {
         self.cut_off(i).await;
         self.d.restart(i);
         self.d.nodes[i].start().await;
-        let listener = TcpListener::bind(address).await.expect("the same address");
+        let listener = bound_again(address).await;
         let (fleet, stop) = self.join(i, listener);
         self.fleets[i] = fleet;
         self.stops[i] = stop;
@@ -856,8 +873,7 @@ impl Fleets {
     /// Serve node `i`'s peer listener again at its address, after
     /// [`Self::cut_off`]: the same process, reachable again.
     async fn reconnect(&mut self, i: usize) {
-        let listener =
-            TcpListener::bind(self.fleets[i].config().listen).await.expect("its address");
+        let listener = bound_again(self.fleets[i].config().listen).await;
         let fleet = self.fleets[i].clone();
         let peer_app = Router::new()
             .nest_service(PROD.path, self.d.nodes[i].server.mcp_router())
@@ -872,7 +888,7 @@ impl Fleets {
     async fn hang(&self, i: usize) {
         let address = self.fleets[i].config().listen;
         self.cut_off(i).await;
-        let silent = TcpListener::bind(address).await.expect("its address");
+        let silent = bound_again(address).await;
         tokio::spawn(async move {
             let mut held = Vec::new();
             while let Ok((connection, _)) = silent.accept().await {
@@ -1216,8 +1232,7 @@ impl Fleets {
         Fut: std::future::Future<Output = Response> + Send + 'static,
     {
         self.cut_off(i).await;
-        let listener =
-            TcpListener::bind(self.fleets[i].config().listen).await.expect("its address");
+        let listener = bound_again(self.fleets[i].config().listen).await;
         let fleet = self.fleets[i].clone();
         let peer_app = Router::new()
             .nest_service(PROD.path, self.d.nodes[i].server.mcp_router())
