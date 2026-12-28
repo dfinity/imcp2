@@ -3106,6 +3106,69 @@ async fn a_forwarded_call_is_given_what_is_left_of_its_time() {
     assert_eq!(f.held()[home], 1, "and the upload waits for the call that follows");
 }
 
+// A holder that takes a relayed deploy and says nothing holds the call for
+// the call's own time, not for the fleet's wait for a hop's answer, which is
+// how a node is found down and is longer. The call is told that the holder
+// did not answer, and that the deploy may have begun there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_holder_that_never_answers_holds_a_call_for_its_own_time() {
+    let deploy =
+        crate::deploy::DeployConfig { answer_within: Duration::from_secs(3), ..Default::default() };
+    let mut f = Fleets::of(Spec { deploy, ..Spec::default() }, "1", timing(), false).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let upload_id = f.uploaded(others[1], &session).await;
+    f.serve_through(home, |request, next: axum::middleware::Next| async move {
+        if is_forwarded_hop(&request) {
+            std::future::pending::<()>().await;
+        }
+        next.run(request).await
+    })
+    .await;
+
+    let asked = std::time::Instant::now();
+    let answer = f.deploy(others[1], &session, &upload_id).await;
+    let took = asked.elapsed();
+    assert!(answer.contains(&format!("({}) did not answer in the time this call has", name(home))));
+    assert!(answer.contains("If the deploy began there it is running"), "{answer}");
+    assert!(answer.contains("do not upload again"), "{answer}");
+    assert!(took >= Duration::from_millis(2_500), "its own time, whole: {took:?}");
+    assert!(took < Duration::from_secs(6), "not the wait for a hop's answer: {took:?}");
+    assert!(took < timing().head);
+}
+
+// So does the node that runs a deploy, by the record the nodes share, when a
+// call that follows the deploy is sent to it: the call is told that the
+// deploy runs there and to make the same call again, in its own time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_runner_that_never_answers_holds_a_call_for_its_own_time() {
+    let deploy =
+        crate::deploy::DeployConfig { answer_within: Duration::from_secs(3), ..Default::default() };
+    let mut f = Fleets::of(Spec { deploy, ..Spec::default() }, "1", timing(), true).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let upload_id = f.uploaded(others[1], &session).await;
+    f.claimed(home, &session, &upload_id).await;
+    f.serve_through(home, |request, next: axum::middleware::Next| async move {
+        if is_forwarded_hop(&request) {
+            std::future::pending::<()>().await;
+        }
+        next.run(request).await
+    })
+    .await;
+
+    let asked = std::time::Instant::now();
+    let answer = f.deploy(others[1], &session, &upload_id).await;
+    let took = asked.elapsed();
+    assert!(answer.contains("runs on another server of this deployment"), "{answer}");
+    assert!(answer.contains(&format!("({})", name(home))), "{answer}");
+    assert!(answer.contains("did not answer in the time this call has"), "{answer}");
+    assert!(answer.contains("EXACTLY the same arguments"), "{answer}");
+    assert!(took >= Duration::from_millis(2_500), "its own time, whole: {took:?}");
+    assert!(took < Duration::from_secs(6), "not the wait for a hop's answer: {took:?}");
+    assert_eq!(f.running(), [0; NODES], "and nothing was begun for it");
+}
+
 // A deploy that has ended on a record too small to carry what it came to is
 // its node's alone to answer for. While that node cannot be asked, the call
 // is told so at once: looking at the record again brings nothing more, so

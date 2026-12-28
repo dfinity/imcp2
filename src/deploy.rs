@@ -979,6 +979,12 @@ async fn deploy_at_holder(
     // is: a canister slow to answer holds neither a cancelled call nor one
     // whose time is up. The call's time began when it reached this node, and
     // what is spent here is not given to it again where it is served.
+    //
+    // A look that ran out of time says nothing, and the call goes on to the
+    // holders as it does where nothing is shared: the look is a hint, and a
+    // canister slow to answer must not cost the call the node that runs its
+    // deploy, which answers at once. A holder asked with no time left is
+    // given a moment to do so, and no more ([`Call::hop_by`]).
     let runner = tokio::select! {
         runner = shared_runner(mcp, sid, &bytes) => runner,
         _ = call.stop.cancelled() => return cancelled_before_it_began(&bytes),
@@ -1012,11 +1018,15 @@ async fn deploy_at_holder(
         let watch = watch_relayed(mcp, fleet, &name, &bytes, sid, &call.stop);
         let body = Body::from(bytes.clone());
         call.stamp(&mut parts);
+        let by = call.hop_by(fleet.timing.connect);
         let forwarded = tokio::select! {
             forwarded = fleet.forward(&name, Route::Deploy, &parts, &mcp.mcp_path, body) => {
                 forwarded
             }
             () = &mut cut => return stopping_before_it_answered(&bytes, &name),
+            // The call's time, not the fleet's wait for a head: a node that
+            // took the hop and says nothing holds the call no longer.
+            () = tokio::time::sleep_until(by) => return runner_out_of_time(&bytes, &name),
         };
         return match forwarded {
             Ok(response)
@@ -1070,12 +1080,25 @@ async fn deploy_at_holder(
         // answer, goes on to `name`.
         let watch = watch_relayed(mcp, fleet, name, &bytes, sid, &call.stop);
         call.stamp(&mut parts);
+        let by = call.hop_by(fleet.timing.connect);
         let forwarded = tokio::select! {
             forwarded = fleet.forward(name, Route::Deploy, &parts, &mcp.mcp_path, body) => {
-                forwarded
+                Some(forwarded)
             }
             // `name` was told to stop the call, if it has begun it there.
             () = &mut cut => return stopping_before_it_answered(&bytes, name),
+            () = tokio::time::sleep_until(by) => None,
+        };
+        let Some(forwarded) = forwarded else {
+            // The call's time is up, and `name` has not begun its answer.
+            // No other holder is asked: the call has no time to hear one,
+            // and this one may have begun the deploy. What a holder asked
+            // before it refused the call for says more, and is what the
+            // call is told.
+            if refusal.is_some() {
+                break;
+            }
+            return holder_out_of_time(&bytes, name);
         };
         match forwarded {
             // Held there, and not that node's to deploy now: why, read as
@@ -1085,6 +1108,9 @@ async fn deploy_at_holder(
                     why = refusal_of(response, name) => why,
                     _ = call.stop.cancelled() => return cancelled_before_it_began(&bytes),
                     () = &mut cut => return stopping_before_it_began(&bytes),
+                    () = tokio::time::sleep_until(by) => {
+                        format!("{name} holds it, but may not deploy it now; retry later")
+                    }
                 };
                 refusal = Some(why);
             }
@@ -1208,6 +1234,18 @@ impl Call {
         self
     }
 
+    /// By when a node this call is forwarded to is to have begun its
+    /// answer: the call's own time, and `floor` from now at the least. The
+    /// fleet's own wait for a hop's answer is longer, and is how a node is
+    /// found down; it is not the call's to wait out. A node asked with no
+    /// time left answers at once if it is there (the hop says how much is
+    /// left, [`Self::stamp`]), so it is given a moment to: without one, a
+    /// call whose time went on finding where it goes would never hear the
+    /// node that has its answer.
+    fn hop_by(&self, floor: Duration) -> tokio::time::Instant {
+        self.answer_by.max(tokio::time::Instant::now() + floor)
+    }
+
     /// Say in `parts`, about to be forwarded to a peer, how much of the
     /// call's time is left.
     fn stamp(&self, parts: &mut axum::http::request::Parts) {
@@ -1244,6 +1282,34 @@ fn stopping_before_it_answered(body: &[u8], name: &str) -> Response {
             "this server stopped before the node holding this upload ({name}) answered. If the \
              deploy began there it is running: call icp_deploy again with the same arguments \
              shortly, to follow it or to begin it"
+        ),
+    )
+}
+
+/// The answer to a deploy call whose time ran out while the node that runs
+/// its deploy (`name`, by the record the nodes share) had not begun to
+/// answer: the deploy is that node's, and nothing was begun for the call.
+fn runner_out_of_time(body: &[u8], name: &str) -> Response {
+    tool_error(
+        body,
+        &format!(
+            "this deploy was begun by an earlier call and runs on another server of this \
+             deployment ({name}), which did not answer in the time this call has; nothing new \
+             was begun. Call icp_deploy again with EXACTLY the same arguments to follow it, and \
+             do not upload or deploy again before it has answered"
+        ),
+    )
+}
+
+/// The answer to a deploy call whose time ran out while the holder `name`
+/// had not begun to answer: it took the call, and may have begun the deploy.
+fn holder_out_of_time(body: &[u8], name: &str) -> Response {
+    tool_error(
+        body,
+        &format!(
+            "the node holding this upload ({name}) did not answer in the time this call has. \
+             If the deploy began there it is running: call icp_deploy again with the same \
+             arguments shortly, to follow it or to begin it, and do not upload again meanwhile"
         ),
     )
 }
