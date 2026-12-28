@@ -126,8 +126,9 @@ acceptance, and removing it ends participation. Before adding a manifest,
 or listing the canisters on a site the user already runs, decide which of
 two cases applies.
 
-**The app is clearly within the terms.** Go ahead, and tell the user
-before the deploy that publishes the manifest, so they can opt out first.
+**The app is clearly within the terms.** Tell the user before the deploy
+that publishes the manifest, then pause and wait for their reply so they
+have a chance to opt out first.
 For example:
 
 > This deploy will publish `/.well-known/ic-architecture`, which accepts
