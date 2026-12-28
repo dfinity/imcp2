@@ -117,6 +117,53 @@ here (see "Read the answer").
 Adding the manifest changes the user's project, and for a backend-only
 project it adds a canister. Say what you will add before you add it.
 
+### The ICP MCP App Operator Terms
+
+**Publishing the manifest accepts the [ICP MCP App Operator
+Terms](https://internetcomputer.org/icp-mcp/app-operator-terms/)** for the
+app. No signature or form is involved: the published file is the
+acceptance, and removing it ends participation. Before adding a manifest,
+or listing the canisters on a site the user already runs, decide which of
+two cases applies.
+
+**The app is clearly within the terms.** Go ahead, and tell the user
+before the deploy that publishes the manifest, so they can opt out first.
+For example:
+
+> This deploy will publish `/.well-known/ic-architecture`, which accepts
+> the ICP MCP App Operator Terms (link) for your app, so that agents
+> (including me) can read and call it through this connector. Say so if
+> you'd rather not, and I'll deploy without it.
+
+"Clearly within" means all of the following hold:
+
+- The user operates the app, or is authorized to act for its operator.
+  Only the operator can accept.
+- Every canister the manifest lists is operated by them or under their
+  authority.
+- The app has no financial functions. That means no token transfers,
+  ledgers, payments, trading, staking or custody of funds.
+- Nothing in it impersonates someone, deceives users, or facilitates
+  unlawful activity.
+
+**Otherwise, ask, and default to no.** Summarize the specific concern and
+let the user choose. For example:
+
+> Your app has financial functions, so accepting the ICP MCP App Operator
+> Terms (link) may not be compliant. Do you still want to accept the terms
+> (y), or should we deploy this app without accepting them (N)? Without
+> them, agents, including me, won't be able to talk to this app directly
+> through the Internet Computer MCP.
+
+Name the concern you saw: financial methods, canisters the user does not
+operate, building the app for someone else who operates it, or anything
+else. If the user answers no, or does not answer, deploy without the
+manifest. Then say in the result that the canisters are not reachable here.
+
+Either way, mention that registering is optional. The terms describe it,
+by email to `mcp@dfinity.org`, so that DFINITY can reach the operator.
+Registration is the operator's step, not yours.
+
 ### Generate the manifest at build time, not in `presync`
 
 `skill://service-discoverability` writes the manifest in the
@@ -884,5 +931,6 @@ deploy itself does.
     with another `derivation_origin` (`https://cli.id.ai`, the deploy's own)
     does not help. Before bundling, decide whether the app should be reachable
     here and add the manifest if so. For a backend-only project, that means
-    a small site canister to serve it. See "Before you bundle: make the app
-    reachable here".
+    a small site canister to serve it. Publishing the manifest accepts the ICP
+    MCP App Operator Terms, so first settle that as "The ICP MCP App Operator
+    Terms" describes. See "Before you bundle: make the app reachable here".

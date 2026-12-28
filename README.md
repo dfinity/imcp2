@@ -612,7 +612,10 @@ so a bundle that publishes no manifest deploys, and unless another app's
 manifest lists them its canisters cannot be read or called here afterwards,
 even by the principal that deployed and controls them. The tool's description says so, and `skill://deploy-with-mcp`
 has the agent add the manifest before bundling when the app should be
-reachable: generated in the frontend's `build` commands from the ids file (a
+reachable. Publishing it accepts the [ICP MCP App Operator
+Terms](https://internetcomputer.org/icp-mcp/app-operator-terms/), so the
+agent tells the user when the app is clearly within them, and otherwise
+asks, defaulting to no. The manifest is generated in the frontend's `build` commands from the ids file (a
 static-site `presync` hook is a script sync step, which a bundle cannot
 carry), over two deploys the first time, and served by a small static-site
 canister in a backend-only project.

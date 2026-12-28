@@ -228,7 +228,11 @@ or another site of yours, publishes one. That holds even though you deployed it 
 manifest is generated in a frontend's `build` commands, because a bundle
 cannot carry the static-site `presync` hook. A first deploy takes two passes.
 A backend-only project gets a small static-site canister to serve the
-manifest.
+manifest. Publishing the manifest accepts the [ICP MCP App Operator
+Terms](https://internetcomputer.org/icp-mcp/app-operator-terms/) for your
+app. The agent tells you when it adds one, so you can opt out. If your app
+may not be within those terms, for example because it moves funds, the agent
+asks first, and the default answer is no.
 
 One deploy runs at a time: a call for another deploy while one is running is
 refused rather than queued, since the mapping it carries would be stale by
