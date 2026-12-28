@@ -251,10 +251,11 @@ struct JobState {
     /// deploy an earlier process left running and this one ends
     /// ([`Jobs::recovered`]).
     rev_pinned: bool,
-    /// Its claim got no answer: it may have been stored, and may be yet,
-    /// for as long as the call that carried it can still be taken
-    /// ([`Jobs::withdraw`]).
-    claim_unanswered: bool,
+    /// Until when something this job sent to be stored may yet be stored,
+    /// unknown to this node: its claim, or a publish of it, that got no
+    /// answer or was given up on, for as long as the call that carried it
+    /// can still be taken ([`Jobs::withdraw`]).
+    may_land_until: Option<Instant>,
     /// The session whose lease its deploy holds, from its claim to its end,
     /// and the number that claim gave the lease. In memory alone: nothing of
     /// a session is written.
@@ -427,7 +428,7 @@ impl Job {
                 rev: record.rev,
                 first_rev: 0,
                 rev_pinned: record.pinned,
-                claim_unanswered: false,
+                may_land_until: None,
                 lease: None,
             }),
             changed,

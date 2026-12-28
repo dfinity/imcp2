@@ -159,6 +159,15 @@ const PATH_STEP: &str = "(2) pass that bundle's absolute path as `bundle_path`;"
 #[derive(Clone, Debug)]
 pub struct ClientGone(pub CancellationToken);
 
+/// A transport's word of when a call is to be answered by, where the call's
+/// time began before it reached the tool: a server that routes calls between
+/// its nodes spends some of it finding where the call goes, and that is the
+/// call's time too. Left in the HTTP request's extensions, as [`ClientGone`]
+/// is. Without it, and never later than it, a call has
+/// [`IcDeployTools::answers_within`] from when the tool takes it.
+#[derive(Clone, Copy, Debug)]
+pub struct AnswerBy(pub tokio::time::Instant);
+
 /// Whether a deploy that was sent no progress token reports its phases as
 /// log messages: the word of the handler serving the tools ([`WithDeploy`]),
 /// from the level its client last asked for with `logging/setLevel`, left in
@@ -1178,6 +1187,13 @@ impl IcDeployTools {
         self
     }
 
+    /// How long a call has to be answered in ([`Self::answering_within`]):
+    /// for a server that spends some of that before the tool is reached, to
+    /// say by when ([`AnswerBy`]).
+    pub fn answers_within(&self) -> std::time::Duration {
+        self.answer_within
+    }
+
     /// Whether this server shares its deploys with other nodes
     /// ([`Jobs::shared_through`]): what a deploy came to may then be on
     /// record where this server knows nothing of it.
@@ -1287,7 +1303,14 @@ impl IcDeployTools {
         };
         // One time for the whole call, whatever it spends it on: finding
         // whose deploy this is, and following it.
-        let deadline = tokio::time::Instant::now() + self.answer_within;
+        let deadline = {
+            let whole = tokio::time::Instant::now() + self.answer_within;
+            let told = ctx
+                .extensions
+                .get::<http::request::Parts>()
+                .and_then(|parts| parts.extensions.get::<AnswerBy>());
+            told.map_or(whole, |by| by.0.min(whole))
+        };
         // What has lapsed is forgotten before anything is looked up: a
         // result past its time answers no call, under whatever session.
         self.jobs.sweep();
@@ -1544,7 +1567,14 @@ impl IcDeployTools {
         };
         tokio::pin!(over);
         loop {
-            if let Began::Ended(_) | Began::CutOff(_) | Began::Stalled { .. } = &began {
+            // Nothing more comes of looking again: a result, a deploy whose
+            // node has gone silent, or one that has ended on a record too
+            // small to carry what it came to.
+            if let Began::Ended(_)
+            | Began::CutOff(_)
+            | Began::Stalled { .. }
+            | Began::Elsewhere { ended: true, .. } = &began
+            {
                 break;
             }
             tokio::select! {
@@ -1896,6 +1926,14 @@ impl IcDeployTools {
                             UPLOAD_TTL.as_secs() / 60
                         );
                         return refused(why, Told::Refused(Refused::NoRoom));
+                    }
+                    Err(TakeError::NotRecorded) => {
+                        let why = RequestError::server_fault(
+                            "it could not record that this deploy takes the upload, so nothing \
+                             was deployed and the upload is kept. Call icp_deploy again with the \
+                             same arguments in a few minutes",
+                        );
+                        return (Some(JobEnd::Refused(why.0)), Told::Ended(Ended::SetupFailed));
                     }
                 };
                 match Utf8PathBuf::from_path_buf(taken.dir().to_path_buf()) {
@@ -4018,6 +4056,61 @@ mod tests {
         );
         // While each attempt's result is still read by the call that asked.
         assert_eq!(ended(&deployed(&tools, "s", call(1)).await).0["attempt"], 1);
+    }
+
+    // A deploy whose taking of its upload cannot be put on record (the store
+    // keeps its bundles across restarts, and can write nothing beside this
+    // one) is not begun, and says so as the server's doing: the upload is
+    // kept, and the same call deploys it once the record can be written.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deploy_that_cannot_record_taking_its_upload_is_not_begun() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (tools, _tally) = deploying(dir.path());
+        let root = dir.path().join("uploads");
+        let limits = BundleLimits::new(1 << 20, 1 << 20);
+        let uploads = Uploads::kept_across_restarts(root.clone(), limits, 8 << 20);
+        let tools = tools.with_uploads(uploads.clone(), "https://mcp.example/deploy/upload".into());
+        let bundle = app_bundle();
+        let ticket = uploads.mint("s").await.ticket;
+        let id = uploads
+            .receive(&ticket, Some(bundle.len() as u64), std::io::Cursor::new(bundle))
+            .await
+            .unwrap()
+            .upload_id;
+        let call = serde_json::json!({
+            "bundle_upload": id, "environment": "ic", "no_create": true,
+        });
+        let mode = |mode: u32| {
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o500);
+        // Whoever may write anywhere is not kept out by that, and has
+        // nothing to see here.
+        if std::fs::write(root.join("probe"), b"").is_ok() {
+            mode(0o700);
+            return;
+        }
+        let refused = deployed(&tools, "s", call.clone()).await;
+        mode(0o700);
+        match &refused.end {
+            Some(JobEnd::Refused(why)) => {
+                assert!(
+                    why.contains("could not record that this deploy takes the upload"),
+                    "{why}"
+                );
+                assert!(why.contains("the upload is kept"), "{why}");
+                assert!(why.contains("same arguments"), "{why}");
+            }
+            other => panic!("a deploy that could not be recorded was begun: {other:?}"),
+        }
+        assert_eq!(uploads.held().uploads, 1, "kept for the call that follows");
+        // Which deploys it, with no new upload and all five deploys to go.
+        let view = deployed(&tools, "s", call).await;
+        let (output, _) = ended(&view);
+        assert_eq!(output["status"], "failed", "{output}");
+        assert!(output["next"].as_str().unwrap().contains("needs no new upload"), "{output}");
     }
 
     // A deploy refused before it ran uses its upload up, as it always did,

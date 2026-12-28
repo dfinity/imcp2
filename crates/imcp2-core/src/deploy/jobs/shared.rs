@@ -506,9 +506,15 @@ impl Jobs {
             let mut pending = ours;
             let mut pause = Duration::from_secs(1);
             loop {
-                let Some(jobs) = weak.upgrade() else { return };
                 let mut unanswered = Vec::new();
                 for job in pending {
+                    // Held for this one record alone: a server dropped
+                    // while the store is out of reach waits for the publish
+                    // in flight, not for every one still to come.
+                    let Some(jobs) = weak.upgrade() else { return };
+                    if !jobs.keeps(&job) {
+                        continue;
+                    }
                     job.claimed.store(true, SeqCst);
                     match jobs.publish(&job, With::Nothing).await {
                         Ok(()) => {}
@@ -520,11 +526,10 @@ impl Jobs {
                 }
                 let failed = unanswered.len();
                 tracing::info!(results, failed, "published the deploy results kept here");
-                pending = unanswered.into_iter().filter(|job| jobs.keeps(job)).collect();
+                pending = unanswered;
                 if pending.is_empty() {
                     return;
                 }
-                drop(jobs);
                 tokio::time::sleep(pause).await;
                 pause = (pause * 2).min(Duration::from_secs(60));
             }
@@ -653,6 +658,19 @@ impl Jobs {
         // Whoever ran it is who its result is.
         let ran_by = record.node.clone();
         let began = self.began(shared, record.clone(), stored.own, stored.age)?;
+        // And the user it is theirs by: the job stands for that deploy
+        // before it has asked who its own caller is, and what it comes to
+        // is saved, and for a deploy cut off published, under this alias or
+        // under none. Under none, the same user would not find it again
+        // after their next sign-in.
+        if let Some(alias) = record.alias.clone().map(JobKey) {
+            let mut aliases = self.aliases();
+            let mut state = job.state();
+            if state.alias.is_none() {
+                aliases.entry(alias.clone()).or_insert_with(|| job.key.clone());
+                state.alias = Some(alias);
+            }
+        }
         match &began {
             // This node's to answer for from now on, with what the record
             // held.
@@ -740,7 +758,7 @@ impl Jobs {
                     // revision of this claim, so that nothing else under
                     // those keys is touched if it was not.
                     holds(job);
-                    job.state().claim_unanswered = true;
+                    job.state().may_land_until = Some(Instant::now() + timing.claim_lands_within);
                     return Claim::Unavailable(why);
                 }
                 Claimed::Began { record, own, age, rev } => {
@@ -879,7 +897,21 @@ impl Jobs {
                 None => LeaseOp::Keep,
             },
         };
-        shared.publish(&record, lease).await
+        // On its way from here until it is answered: a send that is given up
+        // on (its caller's time ran out) or gets no answer may be stored
+        // all the same, for as long as the call that carries it lives. That
+        // is remembered for the job, for a withdrawal of it to outlast
+        // ([`Self::withdraw`]).
+        let lands_within = shared.timing().claim_lands_within;
+        let before = {
+            let mut state = job.state();
+            state.may_land_until.replace(Instant::now() + lands_within)
+        };
+        let sent = shared.publish(&record, lease).await;
+        if !matches!(sent, Err(NotPublished::Unanswered(_))) {
+            job.state().may_land_until = before;
+        }
+        sent
     }
 
     /// Publish `job` as it stands, soon: at a checkpoint of its deploy. On a
@@ -980,17 +1012,18 @@ impl Jobs {
         let job = job.clone();
         let withdrawing = tokio::spawn(async move {
             let _sharing = job.sharing.lock().await;
-            let (revs, lease, unanswered) = {
+            let (revs, lease, lands_until) = {
                 let mut state = job.state();
-                (state.first_rev..=state.rev, state.lease.take(), state.claim_unanswered)
+                (state.first_rev..=state.rev, state.lease.take(), state.may_land_until)
             };
             let lease = lease.as_ref().map(|(session, rev)| (session.as_str(), *rev));
             let started = Instant::now();
-            // A claim that got no answer can be stored yet, after a
-            // withdrawal that found nothing to take: the call that carried
-            // it lives on for a while. So it is withdrawn again, by the
-            // same numbers, until it no longer can be.
-            let lands_until = unanswered.then(|| started + timing.claim_lands_within);
+            // A claim, or a renewal, that got no answer can be stored yet,
+            // after a withdrawal that found nothing to take: the call that
+            // carried it lives on for a while, and what it stores where
+            // nothing stands is the job, its pointer and its lease again.
+            // So the job is withdrawn again, by the same numbers, until
+            // nothing it sent can land any more.
             let mut pause = Duration::from_secs(1);
             loop {
                 let withdrawn =
@@ -1202,6 +1235,15 @@ pub(crate) mod testing {
         pub(crate) withheld: AtomicBool,
         /// No write is taken, while reads are answered.
         pub(crate) writes_down: AtomicBool,
+        /// The next publish gets no answer, and is stored only when the test
+        /// lets it land ([`Self::land_publish`]): a call still on its way.
+        pub(crate) hold_publish: AtomicBool,
+        held_publish: Mutex<Option<(String, SharedRecord, LeaseOp)>>,
+        /// Where every publish waits to be let through, while there is one
+        /// ([`Self::gate_publishes`]): a store slow to answer.
+        gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+        /// How many publishes wait there now.
+        pub(crate) waiting: AtomicUsize,
     }
 
     impl Store {
@@ -1235,6 +1277,29 @@ pub(crate) mod testing {
             let claimed =
                 self.node(&name, quick()).claim(&record, &lease, Takeover::default()).await;
             assert!(matches!(claimed, Claimed::Ours), "{claimed:?}");
+        }
+
+        /// Whether a publish was held back ([`Self::hold_publish`]) and has
+        /// not landed yet.
+        pub(crate) fn holds_publish(&self) -> bool {
+            self.held_publish.lock().unwrap().is_some()
+        }
+
+        /// Let the publish held back ([`Self::hold_publish`]) be stored, as
+        /// a call that was slow to arrive would.
+        pub(crate) async fn land_publish(self: &Arc<Self>) {
+            let held = self.held_publish.lock().unwrap().take();
+            let (name, record, lease) = held.expect("a publish was held back");
+            let published = self.node(&name, quick()).publish(&record, lease).await;
+            assert_eq!(published, Ok(()));
+        }
+
+        /// Make every publish from now on wait until it is let through, one
+        /// for each permit added to what this returns.
+        pub(crate) fn gate_publishes(&self) -> Arc<tokio::sync::Semaphore> {
+            let gate = Arc::new(tokio::sync::Semaphore::new(0));
+            *self.gate.lock().unwrap() = Some(gate.clone());
+            gate
         }
 
         /// The record of the job `key` as the node `name` reads it now.
@@ -1386,6 +1451,19 @@ pub(crate) mod testing {
 
         async fn publish(&self, record: &SharedRecord, lease: LeaseOp) -> Result<(), NotPublished> {
             self.takes_writes().map_err(NotPublished::Unanswered)?;
+            // Unanswered, and not stored yet: the call is still on its way.
+            if self.store.hold_publish.swap(false, SeqCst) {
+                let held = (self.name.clone(), record.clone(), lease);
+                *self.store.held_publish.lock().unwrap() = Some(held);
+                return Err(NotPublished::Unanswered("no answer in time".into()));
+            }
+            let gate = self.store.gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                self.store.waiting.fetch_add(1, SeqCst);
+                let let_through = gate.acquire().await;
+                self.store.waiting.fetch_sub(1, SeqCst);
+                let_through.expect("the gate is never closed").forget();
+            }
             let now = Instant::now();
             let mut entries = self.store.entries();
             let job = format!("job:{}", record.key);
@@ -2045,6 +2123,34 @@ mod tests {
         assert!(matches!(b.claim(&again, "s").await, Claim::Ours));
     }
 
+    // What a running deploy sends may be stored late too: a renewal of its
+    // lease that got no answer carries the record and the lease, and stores
+    // both again where it finds neither. A deploy refused after that (its
+    // run turned the bundle down) is taken off the record, and stays off:
+    // the withdrawal goes on for as long as that renewal can land.
+    #[tokio::test]
+    async fn a_renewal_that_lands_after_the_withdrawal_is_taken_off_too() {
+        let store = Arc::new(Store::default());
+        let (a, b) = (node(&store, "a"), node(&store, "b"));
+        let job = store_claimed(&a, begun(&a, "s", "1"), "s").await;
+        store.hold_publish.store(true, SeqCst);
+        let hold = a.hold_lease(&job);
+        settled("a renewal is sent, and gets no answer", || store.holds_publish()).await;
+        drop(hold);
+        a.end(&job, JobEnd::Refused("the bundle is outside the rule".into())).await;
+        assert!(store.job(job.key()).is_none() && store.lease_of("s").is_none(), "withdrawn");
+
+        store.land_publish().await;
+        assert!(store.job(job.key()).is_some() && store.lease_of("s").is_some(), "it landed");
+        settled("the late renewal is taken off the record", || {
+            store.job(job.key()).is_none() && store.lease_of("s").is_none()
+        })
+        .await;
+        // The same call, anywhere, asks afresh.
+        let again = begun(&b, "s", "1");
+        assert!(matches!(b.claim(&again, "s").await, Claim::Ours));
+    }
+
     // The end a node gave a deploy its earlier process left running keeps
     // its number where it is written. The process that starts over it
     // publishes it under that number still: where that earlier process's
@@ -2097,6 +2203,34 @@ mod tests {
         let weak = jobs.downgrade();
         drop((jobs, job));
         settled("the registry is not kept by its own retries", || weak.upgrade().is_none()).await;
+    }
+
+    // What a node holds is published one record after another, and the
+    // registry is held for one at a time: a server dropped while the store
+    // is slow to answer waits for the publish that is on its way, not for
+    // every one behind it.
+    #[tokio::test]
+    async fn publishing_what_is_kept_holds_the_registry_for_one_record_at_a_time() {
+        let store = Arc::new(Store::default());
+        let jobs = node(&store, "a");
+        for attempt in ["1", "2", "3"] {
+            let job = store_claimed(&jobs, begun(&jobs, "s", attempt), "s").await;
+            jobs.end(&job, ran("deployed")).await;
+        }
+        let gate = store.gate_publishes();
+        let writes = store.writes.load(SeqCst);
+        jobs.republish();
+        settled("the first result is on its way", || store.waiting.load(SeqCst) == 1).await;
+        let weak = jobs.downgrade();
+        drop(jobs);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(weak.upgrade().is_some(), "held while that publish is on its way");
+
+        gate.add_permits(1);
+        settled("the registry is let go of once it has been answered", || weak.upgrade().is_none())
+            .await;
+        assert_eq!(store.writes.load(SeqCst), writes + 1, "and nothing more is published");
+        assert_eq!(store.waiting.load(SeqCst), 0);
     }
 
     // A node that cannot run a deploy (it holds no such bundle) reads what
@@ -2265,6 +2399,42 @@ mod tests {
         let theirs = b.by_alias(&alias).expect("found by the principal it signs as");
         assert_eq!(status_of(&theirs.view().end.unwrap()), "deployed");
         assert!(b.by_alias(&JobKey::new("principal:q", &wanted("1"))).is_none());
+    }
+
+    // A deploy a node ends for an earlier process of its own stays the
+    // user's it was. The job that comes to stand for it does so before it
+    // has asked who its caller is, so it takes the alias the record gives:
+    // what it publishes as cut off names that user still, and they find it
+    // after their next sign-in, on any node.
+    #[tokio::test]
+    async fn a_deploy_cut_off_stays_the_users_it_was() {
+        let store = Arc::new(Store::default());
+        let before = node(&store, "a");
+        let job = begun(&before, "s1", "1");
+        let alias = JobKey::new("principal:p", &wanted("1"));
+        assert!(before.claim_alias(&job, alias.clone()).is_none());
+        store_claimed(&before, job.clone(), "s1").await;
+        assert_eq!(store.job(job.key()).unwrap()["alias"], alias.as_str());
+
+        // The node is back without its records, and asked to begin it.
+        let after = node(&store, "a");
+        let again = begun(&after, "s1", "1");
+        match after.claim(&again, "s1").await {
+            Claim::Began(Began::CutOff(end)) => after.end(&again, end).await,
+            _ => panic!("a deploy cut off was begun again, or taken for another node's"),
+        }
+        let shared = store.job(job.key()).unwrap();
+        assert_eq!(shared["end"]["Ran"]["output"]["status"], "interrupted");
+        assert_eq!(shared["alias"], alias.as_str(), "published as that user's");
+        assert!(after.by_alias(&alias).is_some_and(|theirs| Arc::ptr_eq(&theirs, &again)));
+
+        // The same user under a later session, on a node that never heard
+        // of the deploy.
+        let b = node(&store, "b");
+        let found = b.find_shared(&key("s2", "1"), Some(&wanted("1"))).await;
+        assert!(found.own.is_none() && found.asked);
+        let theirs = b.by_alias(&alias).expect("found by the principal it signs as");
+        assert_eq!(status_of(&theirs.view().end.unwrap()), "interrupted");
     }
 
     // What a registry already holds is published when it comes to share: a

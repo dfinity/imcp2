@@ -182,11 +182,16 @@ struct Inner {
 
 impl Inner {
     /// Write the record beside the upload `key` as it stands, where bundles
-    /// are kept across restarts. A record that cannot be written costs only
-    /// that: the next start removes a bundle it cannot place.
-    fn record(&self, key: &str, upload: &Upload, taken: bool) {
+    /// are kept across restarts. A record that cannot be written takes the
+    /// one before it away: left there, a start would hold the bundle as it
+    /// was then, with a deploy fewer counted or more time than it has. With
+    /// none, the next start removes a bundle it cannot place. `false` only
+    /// where an older record still stands that could be neither written
+    /// over nor removed: what the caller is about to do would not be on
+    /// record.
+    fn record(&self, key: &str, upload: &Upload, taken: bool) -> bool {
         if !self.keep || upload.pending {
-            return;
+            return true;
         }
         // One a deploy has taken waits on that deploy: for as long as a
         // deploy may last, and the time its end would leave the upload. Not
@@ -202,12 +207,17 @@ impl Inner {
             holders: upload.holders.clone(),
             deploys: upload.deploys,
             spared: upload.spared,
-            expires_at: unix_now().saturating_add(left.as_secs()),
+            expires_at: unix_after(left),
             taken,
         };
-        if let Err(e) = write_kept(&self.dir, key, &kept) {
-            tracing::warn!(upload_id = key, %e, "an upload's record could not be written");
-        }
+        let Err(e) = write_kept(&self.dir, key, &kept) else { return true };
+        let stale = kept_path(&self.dir.join(key));
+        let gone = match std::fs::remove_file(&stale) {
+            Ok(()) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        };
+        tracing::warn!(upload_id = key, %e, gone, "an upload's record could not be written");
+        gone
     }
 
     /// The state, whatever a panic elsewhere left of the lock: every change
@@ -605,6 +615,9 @@ pub enum TakeError {
     /// The upload is there, and stays, but the store has no room for its
     /// deploy to run in.
     NoRoom,
+    /// The upload is there, and stays: the store keeps its bundles across
+    /// restarts, and could not put on record that a deploy takes this one.
+    NotRecorded,
 }
 
 /// An upload handed to its deploy: the bundle's directory, for the deploy to
@@ -827,7 +840,9 @@ impl Drop for TakenUpload {
         }
         // The bundle goes the way a lapsed one does, its room held until it
         // has gone: this runs where a deploy ends, on one of the runtime's
-        // workers, and a tree is not removed there.
+        // workers, and a tree is not removed there. Its record goes here
+        // and now, as that of any upload that leaves.
+        remove_kept(&self.dir);
         clear(vec![Leaving {
             store: self.store.clone(),
             dir: std::mem::take(&mut self.dir),
@@ -1555,7 +1570,16 @@ impl Uploads {
             // goes while it runs leaves the upload for the next one to hold
             // again, as the deploy's own end would.
             upload.deploys = deploys;
-            self.inner.record(upload_id, &upload, true);
+            if !self.inner.record(upload_id, &upload, true) {
+                // Not on record, with an older record in its place: a
+                // process that went mid-deploy would leave an upload that
+                // counts a deploy fewer than it has had. The upload stays
+                // as it was, and the deploy is not begun.
+                upload.deploys = deploys - 1;
+                state.bytes = state.bytes.saturating_sub(charged - bytes);
+                state.uploads.insert(upload_id.to_string(), upload);
+                return Err(TakeError::NotRecorded);
+            }
             // Remembered for every upload of a node in a fleet, copies or not:
             // a copy whose commit went unconfirmed still holds a list naming
             // this node, and asks it what became of the upload.
@@ -1975,6 +1999,13 @@ fn sweep(store: &Arc<Inner>, state: &mut State, leaving: &mut Vec<Leaving>) {
 /// what this returns is dropped, which is not to be under the lock.
 fn remove_upload(store: &Arc<Inner>, state: &mut State, upload_id: &str) -> Option<Leaving> {
     let upload = state.uploads.remove(upload_id)?;
+    // Off the record now, while the store still answers for it having gone:
+    // the tree is removed later, on a thread of its own, and a process that
+    // went in between would find a bundle on record that a holder was told
+    // is done with, or that had lapsed.
+    if store.keep {
+        remove_kept(&upload.dir);
+    }
     Some(Leaving { store: store.clone(), dir: upload.dir, bytes: upload.bytes })
 }
 
@@ -1992,6 +2023,17 @@ fn owner_of(session: &str) -> String {
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+/// The second `left` from now falls in, by the wall clock: one sum, cut to a
+/// second once. The same deadline is then written the same at every write of
+/// a record; the seconds of now and of what is left, each cut by itself,
+/// come to one fewer at some writes than at others.
+fn unix_after(left: Duration) -> u64 {
+    std::time::SystemTime::now()
+        .checked_add(left)
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |since| since.as_secs())
 }
 
@@ -3711,6 +3753,114 @@ pub(crate) mod tests {
         holds(&uploads, 0).await;
         assert!(!record_of(dir.path(), &id).exists());
         assert_eq!(keeping(dir.path()).held().uploads, 0);
+    }
+
+    // An upload that leaves the store (a holder says it was deployed, its
+    // time runs out, a newer one takes its place) is off the record there
+    // and then. Its tree is removed later, on a thread that may block, and a
+    // process that went in between would leave a bundle on record for the
+    // next one to hold again: one its holders were told is done with.
+    #[test]
+    fn an_upload_that_leaves_is_off_the_record_before_its_tree_is_removed() {
+        // One thread to block on, and it is busy: what the store leaves to
+        // such a thread waits.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let uploads = keeping(dir.path());
+            let id = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
+            let used = put(&uploads, "t", bundle(10)).await.unwrap().upload_id;
+            let tree = |id: &str| dir.path().join("uploads").join(upload_key(id));
+            let record = |id: &str| record_of(dir.path(), id);
+            let taken = uploads.take(&used, "t").await.unwrap();
+            assert!(record(&id).exists() && record(&used).exists());
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let busy = tokio::task::spawn_blocking(move || {
+                let _ = held.recv();
+            });
+
+            // A holder above this one says it was deployed.
+            uploads.discard(&id);
+            assert!(!record(&id).exists(), "off the record as it leaves");
+            assert!(tree(&id).exists(), "with its tree yet to be removed");
+            // And one its own deploy used up.
+            drop(taken);
+            assert!(!record(&used).exists(), "off the record as its deploy ends");
+            assert!(tree(&used).exists());
+
+            drop(release);
+            busy.await.unwrap();
+            holds(&uploads, 0).await;
+            assert!(!tree(&id).exists() && !tree(&used).exists());
+        });
+    }
+
+    // What is beside an upload says how it stands, or there is nothing
+    // beside it: a record that cannot be written takes the one before it
+    // away. Left there, the next process would hold the bundle as it stood
+    // then, with a deploy fewer than it has had. With none, it removes a
+    // bundle it cannot place.
+    #[tokio::test]
+    async fn a_record_that_cannot_be_written_takes_the_one_before_it_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("uploads");
+        let uploads = keeping(dir.path());
+        let id = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
+        let record = record_of(dir.path(), &id);
+        assert!(record.exists());
+        // In the way of where a record is written before it is moved into
+        // place.
+        let partial = root.join(format!("{}.partial", upload_key(&id)));
+        std::fs::create_dir(&partial).unwrap();
+        let taken = uploads.take(&id, "s").await.expect("the deploy goes on");
+        assert!(!record.exists(), "what said it had had no deploy is gone");
+        // The process goes with the deploy running.
+        std::mem::forget(taken);
+        std::fs::remove_dir(&partial).unwrap();
+        assert_eq!(keeping(dir.path()).held().uploads, 0);
+        assert!(!root.join(upload_key(&id)).exists(), "removed by the start");
+    }
+
+    // A record that can be neither written nor taken away leaves the one
+    // before it standing, and that one says a deploy fewer than the upload
+    // is about to have. The deploy is not begun: the upload stays as it
+    // was, for the call that follows.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_deploy_whose_taking_cannot_be_recorded_is_not_begun() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("uploads");
+        let uploads = keeping(dir.path());
+        let id = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
+        let on_record = || -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(record_of(dir.path(), &id)).unwrap()).unwrap()
+        };
+        let (before, held) = (on_record(), uploads.held());
+        let mode = |mode: u32| {
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o500);
+        // Whoever may write anywhere is not kept out by that, and has
+        // nothing to see here.
+        if std::fs::write(root.join("probe"), b"").is_ok() {
+            mode(0o700);
+            return;
+        }
+        let refused = uploads.take(&id, "s").await;
+        mode(0o700);
+        assert!(matches!(refused, Err(TakeError::NotRecorded)));
+        assert_eq!(uploads.held(), held, "as it was, with the room it had");
+        assert_eq!(on_record(), before);
+
+        let taken = uploads.take(&id, "s").await.expect("deployed once that can be recorded");
+        assert_eq!(on_record()["deploys"], 1, "the deploy not begun was none of its five");
+        assert_eq!(on_record()["taken"], true);
+        drop(taken);
     }
 
     // A store that does not keep its bundles removes them at its start, with
