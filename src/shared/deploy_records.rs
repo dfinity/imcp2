@@ -685,6 +685,24 @@ mod tests {
         assert!(matches!(claimed(b, "t", "j8", 21).await, Claimed::SessionBusy { .. }));
     }
 
+    // A deploy refused once its lease had lapsed and another node had taken
+    // it is taken off the record all the same: that lease is not its to give
+    // up, and a release that removes nothing holds back none of the call.
+    #[tokio::test]
+    async fn a_withdrawal_goes_through_though_the_lease_is_anothers_by_now() {
+        let (cluster, shares) = sharing(2).await;
+        let (a, b) = (&shares[0], &shares[1]);
+        assert!(matches!(claimed(a, "s", "j1", 1).await, Claimed::Ours));
+        cluster.clock.advance(Duration::from_secs(121));
+        assert!(matches!(claimed(b, "s", "j2", 2).await, Claimed::Ours), "lapsed, and taken");
+        a.withdraw("j1", 1..=1, Some(("s", 1))).await.unwrap();
+        assert!(b.find("j1", None).await.job.is_none(), "the unused job is off the record");
+        assert!(
+            matches!(claimed(a, "s", "j3", 3).await, Claimed::SessionBusy { own: false, .. }),
+            "and the lease is the other node's still"
+        );
+    }
+
     // What a node acts on where a hint will not do is read by consensus: a
     // replica that shows an older state, or none, changes nothing of it.
     #[tokio::test]
