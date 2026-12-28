@@ -321,12 +321,19 @@ impl PluginLimits {
 /// A plugin is known by what it is — the hash of its bytes, which is also
 /// what `icp project bundle` records for it — never by the name or path the
 /// bundle gives it, which are the bundle's to choose.
-pub const KNOWN_PLUGINS: [(&str, &str); 4] = [
+pub const KNOWN_PLUGINS: [(&str, &str); 5] = [
     // icp_js_plugin.wasm of
     // https://github.com/dfinity/icp-cli-quickjs-plugin/releases/tag/0.1.0
     (
         "67164eb4fc7b0f8811170cd9aa248040b800960d34096e30eb6fc67a0ff5b41f",
         "the QuickJS sync plugin (icp-cli-quickjs-plugin), v0.1.0",
+    ),
+    // plugin-release.wasm of
+    // https://github.com/dfinity/certified-assets/releases/tag/v1.1.0, which
+    // the @dfinity/static-site recipe pins
+    (
+        "8535a16887c7bf40109e416325e87f472d5fc3ee8469ccf4180022b79eea8512",
+        "the static-site sync plugin, v1.1.0",
     ),
     (
         "6deedcc2127a3bda014af9e08aff83ee58c95125050acb296676aa234906a08e",
