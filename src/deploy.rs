@@ -1092,12 +1092,10 @@ async fn deploy_at_holder(
         let Some(forwarded) = forwarded else {
             // The call's time is up, and `name` has not begun its answer.
             // No other holder is asked: the call has no time to hear one,
-            // and this one may have begun the deploy. What a holder asked
-            // before it refused the call for says more, and is what the
-            // call is told.
-            if refusal.is_some() {
-                break;
-            }
+            // and this one may have begun the deploy. That is what the call
+            // is told, whatever a holder asked before it refused the call
+            // for: a refusal says nothing was begun, which is not known of
+            // this one.
             return holder_out_of_time(&bytes, name);
         };
         match forwarded {

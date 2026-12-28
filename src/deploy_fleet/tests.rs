@@ -3137,6 +3137,46 @@ async fn a_holder_that_never_answers_holds_a_call_for_its_own_time() {
     assert!(took < timing().head);
 }
 
+// A holder that did not answer in the call's time is what the call is told
+// of, whatever a holder asked before it refused the call for: a refusal says
+// that nothing was begun, which is not known of the one that took the call
+// and said nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_holder_out_of_time_is_said_over_an_earlier_holders_refusal() {
+    let deploy =
+        crate::deploy::DeployConfig { answer_within: Duration::from_secs(3), ..Default::default() };
+    let mut f = Fleets::of(Spec { deploy, ..Spec::default() }, "2", timing(), false).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let upload_id = f.uploaded(rank[3], &session).await;
+    f.until_held(&holding(&rank[..2]), "the upload and its copy").await;
+    // The home refuses the call, and the copy takes it and says nothing.
+    f.serve_through(rank[0], |request, next: axum::middleware::Next| async move {
+        if is_forwarded_hop(&request) {
+            let why = "it holds the upload, but may not deploy it now; retry later";
+            return (StatusCode::MISDIRECTED_REQUEST, why).into_response();
+        }
+        next.run(request).await
+    })
+    .await;
+    f.serve_through(rank[1], |request, next: axum::middleware::Next| async move {
+        if is_forwarded_hop(&request) {
+            std::future::pending::<()>().await;
+        }
+        next.run(request).await
+    })
+    .await;
+
+    let asked = std::time::Instant::now();
+    let answer = f.deploy(rank[3], &session, &upload_id).await;
+    let took = asked.elapsed();
+    let silent = format!("({}) did not answer in the time this call has", name(rank[1]));
+    assert!(answer.contains(&silent), "{answer}");
+    assert!(answer.contains("If the deploy began there it is running"), "{answer}");
+    assert!(!answer.contains("Nothing was begun"), "{answer}");
+    assert!(took < Duration::from_secs(6), "{took:?}");
+}
+
 // So does the node that runs a deploy, by the record the nodes share, when a
 // call that follows the deploy is sent to it: the call is told that the
 // deploy runs there and to make the same call again, in its own time.
