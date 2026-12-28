@@ -131,6 +131,14 @@ pub const UPLOAD_TTL: Duration = Duration::from_secs(5 * 60);
 /// uses the upload up however it ends, so a bundle is not held for ever by
 /// deploys that keep failing.
 pub const MAX_DEPLOYS_PER_UPLOAD: u8 = 5;
+/// How many times one upload is handed to a deploy at the most, whether the
+/// deploy then began or not ([`TakenUpload::not_begun`]): what its count can
+/// hold, here, on record and between its holders. The last of them uses the
+/// upload up however it ends. A count left to stand still there would stop
+/// telling the deploys of an upload apart, and the ones that did not begin
+/// from the ones that ran: an upload asked for often enough without a deploy
+/// beginning would then be deployed without end.
+pub const MAX_TAKES_PER_UPLOAD: u8 = u8::MAX;
 /// How long a body may go without a byte arriving before it is given up on.
 pub const UPLOAD_IDLE: Duration = Duration::from_secs(30);
 /// How long a body may take to arrive in all: an upload holds its
@@ -339,6 +347,12 @@ impl Upload {
     /// [`MAX_DEPLOYS_PER_UPLOAD`] of.
     fn ran(&self) -> u8 {
         self.deploys.saturating_sub(self.spared)
+    }
+
+    /// Whether a deploy may still take it: it has run fewer than it gets,
+    /// and been handed out fewer times than its count holds.
+    fn can_be_taken(&self) -> bool {
+        self.ran() < MAX_DEPLOYS_PER_UPLOAD && self.deploys < MAX_TAKES_PER_UPLOAD
     }
 
     fn new(session: String, dir: PathBuf, bytes: u64, expires: Instant, generation: u64) -> Self {
@@ -710,9 +724,12 @@ impl TakenUpload {
     }
 
     /// Whether this is the last deploy the upload is taken for: it is used
-    /// up when this drops, whatever [`Self::keep`] said.
+    /// up when this drops, whatever [`Self::keep`] said. The last of the
+    /// deploys it gets to run, or the last time its count lets it be handed
+    /// out at all ([`MAX_TAKES_PER_UPLOAD`]).
     pub fn is_last(&self) -> bool {
         self.deploys.saturating_sub(self.spared) >= MAX_DEPLOYS_PER_UPLOAD
+            || self.deploys == MAX_TAKES_PER_UPLOAD
     }
 
     /// What the bundle extracted to, in bytes.
@@ -1550,7 +1567,7 @@ impl Uploads {
                 .uploads
                 .get(upload_id)
                 .filter(|u| u.session == owner && !u.pending)
-                .filter(|u| u.ran() < MAX_DEPLOYS_PER_UPLOAD)
+                .filter(|u| u.can_be_taken())
                 .map(|u| u.bytes)
             else {
                 tracing::info!(session, upload_id, "no such upload for the session");
@@ -2163,7 +2180,8 @@ fn restore_kept(dir: &Path, max_total_bytes: u64) -> (Vec<(String, Upload)>, usi
     // Within its time, and with a deploy left to it.
     found.retain(|(_, _, kept)| {
         let ran = kept.deploys.saturating_sub(kept.spared);
-        kept.expires_at > now && !(kept.taken && ran >= MAX_DEPLOYS_PER_UPLOAD)
+        let last = ran >= MAX_DEPLOYS_PER_UPLOAD || kept.deploys == MAX_TAKES_PER_UPLOAD;
+        kept.expires_at > now && !(kept.taken && last)
     });
     let mut held: Vec<(String, Upload)> = Vec::new();
     let mut bytes = 0u64;
@@ -3012,6 +3030,40 @@ pub(crate) mod tests {
         let spent = put(&other, "s", bundle(10)).await.unwrap().upload_id;
         other.note_deploys(&spent, MAX_DEPLOYS_PER_UPLOAD);
         assert!(other.take(&spent, "s").await.is_err());
+    }
+
+    // An upload is handed to a deploy as often as its count holds, and no
+    // more: the last time uses it up, whether that deploy begins or not. A
+    // count that stood still there would take every deploy after it for one
+    // that never began, and the upload would be deployed without end.
+    #[tokio::test]
+    async fn an_upload_is_handed_out_no_more_often_than_its_count_holds() {
+        let (_dir, uploads) = store(limits(1 << 20, 1 << 20));
+        let id = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
+        for _ in 1..MAX_TAKES_PER_UPLOAD {
+            let mut taken = uploads.take(&id, "s").await.expect("still there");
+            assert!(!taken.is_last());
+            taken.not_begun();
+        }
+        assert_eq!(uploads.deploys_of(&id), MAX_TAKES_PER_UPLOAD - 1);
+        let mut taken = uploads.take(&id, "s").await.expect("once more");
+        assert!(taken.is_last(), "the last time it can be handed out");
+        taken.not_begun();
+        drop(taken);
+        holds(&uploads, 0).await;
+        assert!(matches!(uploads.take(&id, "s").await, Err(TakeError::NoSuchUpload)));
+
+        // Nor is one handed out that a holder says has been that often,
+        // though none of those deploys ran: by its count alone.
+        let (_dir, copy) = store(limits(1 << 20, 1 << 20));
+        let id = put(&copy, "s", bundle(10)).await.unwrap().upload_id;
+        for _ in 1..MAX_TAKES_PER_UPLOAD {
+            let mut taken = copy.take(&id, "s").await.unwrap();
+            taken.not_begun();
+        }
+        copy.note_deploys(&id, MAX_TAKES_PER_UPLOAD);
+        assert_eq!(copy.deploys_of(&id), MAX_TAKES_PER_UPLOAD);
+        assert!(matches!(copy.take(&id, "s").await, Err(TakeError::NoSuchUpload)));
     }
 
     // A holder that hands the upload back while a deploy here has it taken

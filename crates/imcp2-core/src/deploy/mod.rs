@@ -2543,9 +2543,9 @@ const UPLOAD_NOT_KEPT_HERE: &str = "This server did not keep the upload (it was 
 fn about_upload(upload: &TakenUpload) -> String {
     if upload.is_last() {
         format!(
-            "This was the upload's {MAX_DEPLOYS_PER_UPLOAD}th deploy, the most one upload gets: \
-             the server has removed the bundle. To deploy again, call {UPLOAD_TOOL} and upload \
-             it again."
+            "This was the last deploy this upload gets ({MAX_DEPLOYS_PER_UPLOAD} that run, at \
+             the most): the server has removed the bundle. To deploy again, call {UPLOAD_TOOL} \
+             and upload it again."
         )
     } else {
         format!(

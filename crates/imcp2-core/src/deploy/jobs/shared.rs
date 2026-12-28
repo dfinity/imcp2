@@ -565,8 +565,16 @@ impl Jobs {
     ///   word, should it still be on its way, is then neither kept out nor
     ///   written over.
     /// - With nothing on record, the end is published like any result.
-    /// - Another node's record is left, as a publish over it would be
-    ///   refused.
+    /// - Another node's record is of a deploy that node ran: this node's
+    ///   earlier process recorded the call and went before it claimed it.
+    ///   What this disk has of it is a place kept and nothing more, and is
+    ///   dropped, so that calls are answered from the record, as for any
+    ///   deploy another node runs. Unless it recorded a canister as created:
+    ///   then it is the one trace of that, and is kept.
+    ///
+    /// An end that is kept as this disk's reading, beside a record that says
+    /// otherwise, stays marked: it is set against the record again before
+    /// any later publish, and never published unasked.
     async fn settle(&self, shared: &Arc<dyn Shared>, job: &Arc<Job>) -> Settled {
         let stored = match shared.read(job.key.as_str(), None).await {
             Ok(found) => found.job,
@@ -575,38 +583,59 @@ impl Jobs {
                 return Settled::Unanswered;
             }
         };
-        let mut publish = true;
+        let own_result = |stored: &StoredRecord| {
+            serde_json::from_slice::<Record>(&stored.bytes)
+                .ok()
+                .filter(|record| matches!(record.end, Some(JobEnd::Ran { .. })))
+        };
         match stored {
             None => {}
-            Some(stored) if !stored.own => publish = false,
-            Some(stored) => match serde_json::from_slice::<Record>(&stored.bytes) {
-                Ok(record) if matches!(record.end, Some(JobEnd::Ran { .. })) => {
-                    publish = false;
-                    if !record.partial {
-                        tracing::warn!(
-                            job = job.key.as_str(),
-                            "a deploy's result was on record and not on this disk: taken from \
-                             the record"
-                        );
+            Some(stored) if !stored.own => {
+                if created_nothing(job) {
+                    tracing::warn!(
+                        job = job.key.as_str(),
+                        "a deploy recorded here and never run is another node's on record: its \
+                         place here is given up"
+                    );
+                    self.forget(job);
+                }
+                return Settled::Kept;
+            }
+            Some(stored) => match own_result(&stored) {
+                // How it ended, and no more: this disk's mapping is kept,
+                // and stays this disk's reading.
+                Some(record) if record.partial => return Settled::Kept,
+                Some(record) => {
+                    tracing::warn!(
+                        job = job.key.as_str(),
+                        "a deploy's result was on record and not on this disk: taken from the \
+                         record"
+                    );
+                    {
                         let mut state = job.state();
                         state.ended_at = record.ended_at.or(state.ended_at);
                         (state.end, state.ids, state.log) = (record.end, record.ids, record.log);
-                        state.rev = stored.rev;
+                        (state.rev, state.presumed) = (stored.rev, false);
                     }
+                    self.settled(job).await;
+                    return Settled::Kept;
                 }
-                _ => self.recovered(job, stored.rev),
+                None => self.recovered(job, stored.rev),
             },
         }
         job.state().presumed = false;
+        self.settled(job).await;
+        Settled::Publish
+    }
+
+    /// Write `job` as [`Self::settle`] left it, and let whoever follows it
+    /// see it.
+    async fn settled(&self, job: &Arc<Job>) {
         self.retain(job, record_bytes(&job.record()));
         if let Err(e) = self.save(job).await {
             tracing::warn!(%e, "a deploy cut off is settled in memory alone");
         }
         job.bump();
-        match publish {
-            true => Settled::Publish,
-            false => Settled::Kept,
-        }
     }
 
     /// Whether `job` is the one this registry keeps under its key.
@@ -1251,6 +1280,13 @@ impl WeakJobs {
     pub fn upgrade(&self) -> Option<Jobs> {
         self.0.upgrade().map(|inner| Jobs { inner })
     }
+}
+
+/// Whether `job` has recorded no canister as created: every id it holds is
+/// one its call gave it.
+fn created_nothing(job: &Job) -> bool {
+    let state = job.state();
+    state.ids.iter().all(|(name, id)| job.given.get(name) == Some(id))
 }
 
 /// What came of setting a start's reading of a deploy against the shared
@@ -2639,6 +2675,103 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(store.rev_of(&stored), Some(read_at + 1));
         assert_eq!(store.job(&key).unwrap()["end"]["Ran"]["output"]["status"], "deployed");
+    }
+
+    // A node that recorded a call and went before it claimed the deploy
+    // comes back to a place kept on its disk, for a deploy another node
+    // then claimed and ran. That place is nothing a call is answered from:
+    // it is given up at the start, and the deploy is the other node's to
+    // answer for, followed while it runs and taken in once it has ended.
+    // What recorded a canister as created is the one trace of that, and
+    // stays.
+    #[tokio::test]
+    async fn a_place_kept_for_a_deploy_another_node_ran_is_given_up_at_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::default());
+        let (never_ran, created) = {
+            let a = Jobs::kept_in(dir.path()).unwrap();
+            a.shared_through(store.node("a", quick()));
+            let never_ran = begun(&a, "s", "1");
+            a.save(&never_ran).await.unwrap();
+            // And one that ran here unclaimed (the nodes shared nothing
+            // yet), as far as a canister.
+            let created = begun(&a, "t", "2");
+            let ids = BTreeMap::from([
+                ("given".to_string(), "aaaaa-aa".to_string()),
+                ("created".to_string(), "2vxsx-fae".to_string()),
+            ]);
+            assert!(created.set_ids(ids));
+            a.save(&created).await.unwrap();
+            (never_ran.key().clone(), created.key().clone())
+        };
+        // The same calls reach b, which claims both.
+        let b = node(&store, "b");
+        let theirs = store_claimed(&b, begun(&b, "s", "1"), "s").await;
+        store_claimed(&b, begun(&b, "t", "2"), "t").await;
+
+        let a = Jobs::kept_in(dir.path()).unwrap();
+        assert!(a.get(&never_ran).is_some_and(|job| job.has_ended()), "cut off, by this disk");
+        let writes = store.writes.load(SeqCst);
+        a.shared_through(store.node("a", quick()));
+        settled("the place kept for it is given up", || a.get(&never_ran).is_none()).await;
+        assert!(!dir.path().join(format!("{}.json", never_ran.as_str())).exists());
+        assert!(matches!(a.find_shared(&never_ran, None).await.own, Some(Began::Running { .. })));
+        b.end(&theirs, ran("deployed")).await;
+        match a.find_shared(&never_ran, None).await.own {
+            Some(Began::Ended(end)) => assert_eq!(status_of(&end), "deployed"),
+            _ => panic!("b's result was not read"),
+        }
+        assert_eq!(a.get(&never_ran).unwrap().node().as_deref(), Some("b"));
+
+        // What created a canister is kept, and written nowhere.
+        let kept = a.get(&created).expect("the one trace of the canister");
+        assert_eq!(status_of(&kept.view().end.unwrap()), "interrupted");
+        assert_eq!(kept.view().ids.len(), 2);
+        assert_eq!(store.job(&created).unwrap()["node"], "b");
+        assert_eq!(store.writes.load(SeqCst), writes + 1, "b's end alone was written");
+    }
+
+    // A result too large to share is on record as a stub that says how the
+    // deploy ended. A node that finds its own stub there, and on its disk
+    // only the deploy as it ran, keeps the mapping its disk has and leaves
+    // the stub: at this start, and at every one after it.
+    #[tokio::test]
+    async fn a_stub_of_a_result_is_written_over_by_no_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::default());
+        let key = {
+            let jobs = Jobs::kept_in(dir.path()).unwrap();
+            jobs.shared_through(store.node("a", quick()));
+            let job = begun(&jobs, "s", "1");
+            jobs.save(&store_claimed(&jobs, job.clone(), "s").await).await.unwrap();
+            job.key().clone()
+        };
+        // What the process that ran it published last, and did not write
+        // here: the deploy's end, cut down to a stub.
+        let stored = format!("job:{}", key.as_str());
+        let rev = store.rev_of(&stored).unwrap() + 1;
+        let mut stub = store.job(&key).unwrap();
+        stub["partial"] = true.into();
+        stub["ended_at"] = now().into();
+        stub["end"] = serde_json::json!({
+            "Ran": { "output": { "status": "deployed" }, "is_error": false }
+        });
+        store.put(&stored, "a", rev, &serde_json::to_vec(&stub).unwrap());
+
+        for start in 1..=3 {
+            let jobs = Jobs::kept_in(dir.path()).unwrap();
+            jobs.shared_through(store.node("a", quick()));
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            // And where the store is rewound, which publishes again too.
+            jobs.republish();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert_eq!(store.rev_of(&stored), Some(rev), "start {start}");
+            let on_record = store.job(&key).unwrap();
+            assert_eq!(on_record["end"]["Ran"]["output"]["status"], "deployed", "start {start}");
+            let here = jobs.get(&key).expect("kept here");
+            assert_eq!(status_of(&here.view().end.unwrap()), "interrupted");
+            assert_eq!(here.view().ids.len(), 1, "with the mapping this disk has");
+        }
     }
 
     // What is shared is bounded: a record too large loses its log, and one
