@@ -179,7 +179,8 @@ type DeployKey = blob;  // 32 bytes: SHA-256("imcp2/deploy-record/v1\00" ‖ kin
 type DeployRecord = record {
   key : DeployKey;
   owner : principal;            // the backend that stored it: only it may replace or release it
-  rev : nat64;                  // a replacement carries a greater one
+  rev : nat64;                  // what its owner numbered this state: a replacement carries one
+                                // that is not lower, and a release names it
   created_at : Seconds;
   updated_at : Seconds;
   expires_at : Seconds;         // from then on absent to every put and read, purged or not
@@ -190,11 +191,13 @@ type DeployPutMode = variant {
   Create;                       // store if none; the same owner, rev and bytes again is a retry;
                                 // any other record in the way is a conflict
   Keep;                         // store if none, else leave the one there is; never a conflict
-  Update;                       // replace the caller's own with a greater rev (the same rev and
-                                // bytes again is a retry), or store if none; another owner's
-                                // record, or a rev that is not greater, is a conflict
-  Release;                      // remove the caller's own; none is no conflict, another
-                                // owner's is; rev, ttl_secs and sealed are not read
+  Update;                       // replace the caller's own whose rev is not greater (the same
+                                // rev again stores it again and moves its expiry: a lease is
+                                // renewed so), or store if none; another owner's record, or a
+                                // lower rev, is a conflict
+  Release;                      // remove the caller's own if its rev is exactly this one; never
+                                // a conflict: another rev, another owner's or none is left as
+                                // it is; ttl_secs and sealed are not read
 };
 type DeployPut = record {
   key : DeployKey;

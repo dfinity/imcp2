@@ -118,8 +118,8 @@ use identity::RefreshingIdentity;
 use jobs::{Began, Claim};
 pub use jobs::{
     Claimed, FoundRecord, FoundRecords, Jobs, Lease, LeaseOp, NotPublished, ShareTiming, Shared,
-    SharedRecord, StoredRecord, Takeover, CUT_OFF, DEFAULT_ANSWER_WITHIN, DEFAULT_MAX_DURATION,
-    JOB_RECORD_TTL, MAX_ATTEMPTS, SHARED_RECORD_BYTES,
+    SharedRecord, StoredRecord, Takeover, WeakJobs, CUT_OFF, DEFAULT_ANSWER_WITHIN,
+    DEFAULT_MAX_DURATION, JOB_RECORD_TTL, MAX_ATTEMPTS, SHARED_RECORD_BYTES,
 };
 use jobs::{Found, Job, JobEnd, JobKey, JobView, MAX_JOBS_PER_OWNER};
 pub use observe::{Claiming, DeployObserver, Ended, Refused};
@@ -1503,7 +1503,15 @@ impl IcDeployTools {
                 () = &mut over => break,
                 () = tokio::time::sleep(poll) => {}
             }
-            match self.jobs.find_shared(key, None).await.own {
+            // The look is under the call's time and its cancellation too: a
+            // store slow to answer holds neither a call whose time is up nor
+            // one whose client has gone.
+            let found = tokio::select! {
+                biased;
+                () = &mut over => break,
+                found = self.jobs.find_shared(key, None) => found,
+            };
+            match found.own {
                 Some(next) => began = next,
                 // Gone from the record, or not read this time: what was read
                 // last is what there is to say.
@@ -1553,7 +1561,11 @@ impl IcDeployTools {
             return None;
         }
         let wait = self.jobs.share_timing().wait;
-        let looking = self.jobs.find_shared(&own, None);
+        // By what was asked too: the same user under a later session has
+        // another key, and finds the result by the pointer. It is taken in
+        // by the look, and the caller then finds this server knows what was
+        // asked ([`Self::follows`]), with no holder of the upload to ask.
+        let looking = self.jobs.find_shared(&own, Some(&asked));
         match tokio::time::timeout(wait, looking).await.ok()?.own? {
             Began::Running { node: Some(node), .. } | Began::Elsewhere { node: Some(node), .. } => {
                 Some(RunsOn::Node(node))
@@ -3392,6 +3404,28 @@ mod tests {
         assert_eq!(*tally_b.0.lock().unwrap(), ["claim:begun"], "nothing ran");
         assert!(b.jobs.get(&key).is_none(), "forgotten");
         assert_eq!(store.job(&key).unwrap()["node"], "a", "the first server's record stands");
+    }
+
+    // The same user under a later session has another key for the deploy,
+    // and finds its result by what was asked. A server that routes calls
+    // looks there too: the result is taken in by the look, so the server
+    // answers the call itself, with no holder of the upload to ask.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_result_under_another_session_is_found_by_what_was_asked_when_routing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_store, [(a, _), (b, _)]) = sharing(dir.path());
+        let path = dir.path().join("app.tar.gz");
+        std::fs::write(&path, app_bundle()).unwrap();
+        let call = serde_json::json!({
+            "bundle_path": path, "environment": "ic", "no_create": true, "attempt": 1,
+        });
+        let first = begun_and_run(&a, "s", call.clone()).await;
+        assert_eq!(ended(&first).0["status"], "failed");
+
+        assert!(!b.follows("a later session", &call), "nothing of it is known here");
+        assert_eq!(b.runs_on("a later session", &call).await, None, "it runs nowhere");
+        assert!(b.follows("a later session", &call), "taken in by the look");
+        assert!(b.jobs.get(&key_of("s", call.clone())).is_some_and(|job| job.has_ended()));
     }
 
     // A second deploy of a session is refused while the lease of its first

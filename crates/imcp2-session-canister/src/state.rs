@@ -538,7 +538,9 @@ impl<M: Memory + Clone> State<M> {
     /// A record past its expiry counts as absent here, purged or not: a put
     /// that finds one stores over it. A put in conflict leaves the whole call
     /// unapplied and is answered `Ok`, with the record in its way: that is an
-    /// answer a backend acts on, not a failure. At a cap a call that would
+    /// answer a backend acts on, not a failure. A release is never in
+    /// conflict: it removes the caller's own record at the revision it names,
+    /// and leaves anything else as it is. At a cap a call that would
     /// add is refused, and nothing is evicted to make room: a record given up
     /// before its time would let the deploy it stands for run again. Records
     /// past their expiry are removed first, within one purge batch.
@@ -614,11 +616,21 @@ impl<M: Memory + Clone> State<M> {
                 (_, None) => Some(DeployStep::Store),
                 (DeployPutMode::Keep, Some(_)) => Some(DeployStep::Leave),
                 (DeployPutMode::Create, Some(_)) => same.then_some(DeployStep::Leave),
-                (DeployPutMode::Update, Some(rec)) if own && put.rev > rec.rev => {
-                    Some(DeployStep::Replace)
+                // The same revision again stores the record again: that is
+                // how a lease is renewed under the revision it was taken
+                // with, which is what its release names.
+                (DeployPutMode::Update, Some(rec)) => {
+                    (own && put.rev >= rec.rev).then_some(DeployStep::Replace)
                 }
-                (DeployPutMode::Update, Some(_)) => same.then_some(DeployStep::Leave),
-                (DeployPutMode::Release, Some(_)) => own.then_some(DeployStep::Remove),
+                // Only the very state the caller names: a release that comes
+                // late, after its owner stored the record anew for something
+                // else, removes nothing. Nor does one of another backend's
+                // record, and neither is a conflict: what a release asks for,
+                // that its caller hold the record no more, is so either way.
+                (DeployPutMode::Release, Some(rec)) => Some(match own && rec.rev == put.rev {
+                    true => DeployStep::Remove,
+                    false => DeployStep::Leave,
+                }),
             };
             outcomes.push(DeployPutOutcome {
                 conflict: step.is_none(),

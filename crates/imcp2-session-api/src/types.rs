@@ -576,12 +576,16 @@ pub enum DeployPutMode {
     /// Store it if there is none, and leave the one there is as it is. Never
     /// a conflict.
     Keep,
-    /// Replace the caller's own record with a greater `rev` (the same `rev`
-    /// and bytes again is a retry), or store it if there is none. Another
-    /// owner's record, or a `rev` that is not greater, is a conflict.
+    /// Replace the caller's own record whose `rev` is not greater than this
+    /// one, or store it if there is none. The same `rev` again stores the
+    /// record again and moves its expiry: how a lease is renewed under the
+    /// revision it was taken with. Another owner's record, or a lower `rev`,
+    /// is a conflict.
     Update,
-    /// Remove the caller's own record; `rev`, `ttl_secs` and `sealed` are not
-    /// read. None there is no conflict; another owner's is.
+    /// Remove the caller's own record if its `rev` is exactly this one;
+    /// `ttl_secs` and `sealed` are not read. Never a conflict: a record with
+    /// another `rev` (its owner stored it anew since), another owner's, or
+    /// none, is left as it is, and the answer shows what stood there.
     Release,
 }
 
@@ -629,7 +633,8 @@ pub struct DeployPutOutcome {
     pub conflict: bool,
     /// The record that was under the key before the call, if there was one
     /// within its time: the one in the way of a conflict, the one a `Keep`
-    /// left, the one an `Update` replaced or a `Release` removed.
+    /// left, the one an `Update` replaced, the one a `Release` removed or,
+    /// its `rev` or owner being another, left.
     pub existing: Option<DeployRecord>,
 }
 

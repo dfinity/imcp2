@@ -2931,7 +2931,10 @@ async fn a_result_the_nodes_share_is_answered_where_no_copy_went() {
     // Its deploy ran at the home and was interrupted, as the home shared it.
     f.claimed(home, &session, &upload_id).await;
     let ended = f.shared_record(home, &session, &upload_id, Some("interrupted"), 2);
-    f.share(home).publish(&ended, LeaseOp::Release(session.sid.clone())).await.unwrap();
+    f.share(home)
+        .publish(&ended, LeaseOp::Release { session: session.sid.clone(), rev: 1 })
+        .await
+        .unwrap();
     f.cut_off(home).await;
 
     let answer = f.deploy(others[1], &session, &upload_id).await;
@@ -2970,13 +2973,39 @@ async fn a_deploy_whose_node_cannot_be_reached_is_followed_from_its_record() {
     let sid = session.sid.clone();
     let ending = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(500)).await;
-        share.publish(&ended, LeaseOp::Release(sid)).await.unwrap();
+        share.publish(&ended, LeaseOp::Release { session: sid, rev: 1 }).await.unwrap();
     });
     let asked = std::time::Instant::now();
     let answer = f.deploy(others[2], &session, &upload_id).await;
     ending.await.unwrap();
     assert!(answer.contains("deployed") && !answer.contains("in_progress"), "{answer}");
     assert!(asked.elapsed() < Duration::from_millis(1_900), "before the call's time was up");
+}
+
+// A call following a deploy from its record is held by its own time, not by
+// the canister's: a look at the record that the canister is slow to answer
+// is given up when the call's time is up, and the call answers with what it
+// read last.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_canister_holds_a_followed_call_no_longer_than_its_time() {
+    let f = Fleets::sharing("1").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let upload_id = f.uploaded(others[0], &session).await;
+    f.claimed(home, &session, &upload_id).await;
+    f.cut_off(home).await;
+
+    let asked = std::time::Instant::now();
+    // The first looks are answered at once; from here on each takes far
+    // longer than the call has (two seconds in this harness).
+    let slow = async {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        f.d.canister().set_delay(Duration::from_secs(8));
+    };
+    let (answer, ()) = tokio::join!(f.deploy(others[1], &session, &upload_id), slow);
+    f.d.canister().set_delay(Duration::ZERO);
+    assert!(answer.contains("in_progress") && answer.contains("aaaaa-aa"), "{answer}");
+    assert!(asked.elapsed() < Duration::from_secs(5), "held for {:?}", asked.elapsed());
 }
 
 // A deploy whose node went down while it ran, and stays down, is not followed
@@ -3009,7 +3038,10 @@ async fn a_deploy_whose_node_stays_down_is_answered_as_interrupted_from_its_reco
 
     // Back, the node shares what the deploy came to.
     let ended = f.shared_record(home, &session, &upload_id, Some("failed"), 2);
-    f.share(home).publish(&ended, LeaseOp::Release(session.sid.clone())).await.unwrap();
+    f.share(home)
+        .publish(&ended, LeaseOp::Release { session: session.sid.clone(), rev: 1 })
+        .await
+        .unwrap();
     let answer = f.deploy(others[1], &session, &upload_id).await;
     assert!(answer.contains("failed") && !answer.contains("no sign of it"), "{answer}");
     assert_eq!(f.results_on(others[1], &key), 1, "taken in, as any result");

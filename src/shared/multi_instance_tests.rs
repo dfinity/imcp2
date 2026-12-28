@@ -421,6 +421,11 @@ impl Deployment {
         &self.nodes[i]
     }
 
+    /// The session canister, for a test to stage what it answers.
+    pub(crate) fn canister(&self) -> &MemoryCanister {
+        &self.canister
+    }
+
     /// Let `by` pass, waking whatever waits on the pacer.
     pub(crate) fn advance(&self, by: Duration) {
         self.pacer.0.advance(by);

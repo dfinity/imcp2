@@ -45,7 +45,7 @@ pub(super) mod shared;
 
 pub use shared::{
     Began, Claim, Claimed, FoundRecord, FoundRecords, Lease, LeaseOp, NotPublished, ShareTiming,
-    Shared, SharedRecord, StoredRecord, Takeover, SHARED_RECORD_BYTES,
+    Shared, SharedRecord, StoredRecord, Takeover, WeakJobs, SHARED_RECORD_BYTES,
 };
 
 /// How many attempts the same deploy gets: `attempt` is 1 to this. A deploy
@@ -243,9 +243,18 @@ struct JobState {
     boot: Option<String>,
     /// What the last publish of it was numbered ([`Jobs::claim`]).
     rev: u64,
-    /// The session whose lease its deploy holds, from its claim to its end.
-    /// In memory alone: nothing of a session is written.
-    lease: Option<String>,
+    /// What the first publish of it by this process was numbered: with
+    /// `rev`, the numbers its record can be stored under by this job's
+    /// doing, which is what a withdrawal of it names.
+    first_rev: u64,
+    /// Its number stays what it is: the one its record was read at, for a
+    /// deploy an earlier process left running and this one ends
+    /// ([`Jobs::recovered`]).
+    rev_pinned: bool,
+    /// The session whose lease its deploy holds, from its claim to its end,
+    /// and the number that claim gave the lease. In memory alone: nothing of
+    /// a session is written.
+    lease: Option<(String, u64)>,
 }
 
 impl Job {
@@ -411,6 +420,8 @@ impl Job {
                 node: record.node,
                 boot: record.boot,
                 rev: record.rev,
+                first_rev: 0,
+                rev_pinned: false,
                 lease: None,
             }),
             changed,
@@ -497,6 +508,9 @@ struct Inner {
     shared: std::sync::OnceLock<Arc<dyn Shared>>,
     /// What names this registry among those a node has had, one per process.
     boot: Boot,
+    /// The last number given to a record or a lease that was shared
+    /// ([`Jobs::next_rev`]).
+    last_rev: std::sync::atomic::AtomicU64,
 }
 
 /// A name of its own for each registry: random, so that two processes of one
@@ -633,6 +647,7 @@ impl Jobs {
                 adopting: Default::default(),
                 shared: Default::default(),
                 boot: Boot::default(),
+                last_rev: Default::default(),
             }),
         })
     }

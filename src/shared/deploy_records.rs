@@ -191,12 +191,14 @@ impl DeployShare {
         })
     }
 
-    /// A release of the record of `kind` that `name` names.
-    fn release(kind: Kind, name: &str) -> DeployPut {
+    /// A release of the record of `kind` that `name` names, as this node
+    /// numbered it `rev`: the canister removes that very state of it, and
+    /// leaves whatever else stands under the key.
+    fn release(kind: Kind, name: &str, rev: u64) -> DeployPut {
         DeployPut {
             key: record_key(kind, name).to_vec(),
             mode: DeployPutMode::Release,
-            rev: 0,
+            rev,
             ttl_secs: 0,
             sealed: Vec::new(),
         }
@@ -272,6 +274,7 @@ impl DeployShare {
             bytes: self.open(key, stored)?,
             own: self.own(stored),
             age: age_of(stored, now_ns),
+            rev: stored.rev,
         })
     }
 }
@@ -346,7 +349,7 @@ impl Shared for DeployShare {
             // still says that the deploy began.
             let record = self.open(&job, stored).unwrap_or_default();
             let (own, age) = (self.own(stored), age_of(stored, ok.now_ns));
-            return Claimed::Began { record, own, age };
+            return Claimed::Began { record, own, age, rev: stored.rev };
         }
         if let Some(stored) = in_the_way(2) {
             let job = self.open(&leased, stored).and_then(|key| String::from_utf8(key).ok());
@@ -385,42 +388,66 @@ impl Shared for DeployShare {
                 lease.ttl,
                 lease.job.as_bytes(),
             )),
-            LeaseOp::Release(session) => puts.push(Ok(Self::release(Kind::Lease, session))),
-        }
-        let mut puts = puts.into_iter().collect::<Result<Vec<_>, _>>().map_err(unanswered)?;
-        let ok = self.send(puts.clone()).await.map_err(unanswered)?;
-        if ok.applied {
-            return Ok(());
-        }
-        // A lease to give up that another node holds by now (this node's
-        // lapsed, and was taken) is given up already. The record is stored
-        // without it: held back with the lease, the deploy's end would stay
-        // unsaid for as long as that node's deploy runs.
-        let in_the_way = |at: usize| ok.outcomes.get(at).is_some_and(|outcome| outcome.conflict);
-        let others_lease = matches!(lease, LeaseOp::Release(_))
-            && in_the_way(2)
-            && !in_the_way(0)
-            && ok.outcomes.get(2).and_then(|o| o.existing.as_ref()).is_some_and(|l| !self.own(l));
-        if others_lease {
-            puts.truncate(2);
-            if self.send(puts).await.map_err(unanswered)?.applied {
-                return Ok(());
+            // Never a conflict: a lease that is not the one named (another
+            // node's by now, or this node's for a later deploy) is left, and
+            // the record is stored all the same.
+            LeaseOp::Release { session, rev } => {
+                puts.push(Ok(Self::release(Kind::Lease, session, *rev)))
             }
         }
-        // Answered, and not applied: the record or the lease is another
-        // node's, or a newer state of this node's stands.
-        Err(NotPublished::Refused(
-            "a record stood in the way: another node's, or a newer one".into(),
-        ))
+        let puts = puts.into_iter().collect::<Result<Vec<_>, _>>().map_err(unanswered)?;
+        match self.send(puts).await.map_err(unanswered)?.applied {
+            true => Ok(()),
+            // Answered, and not applied: the record is another node's, a
+            // newer state of this node's stands, or a lease to renew is no
+            // longer this claim's.
+            false => Err(NotPublished::Refused(
+                "a record stood in the way: another node's, or a newer one".into(),
+            )),
+        }
     }
 
-    async fn withdraw(&self, key: &str, session: Option<&str>) -> Result<(), String> {
-        let mut puts = vec![Self::release(Kind::Job, key)];
-        puts.extend(session.map(|session| Self::release(Kind::Lease, session)));
+    async fn withdraw(
+        &self,
+        key: &str,
+        revs: std::ops::RangeInclusive<u64>,
+        lease: Option<(&str, u64)>,
+    ) -> Result<(), String> {
+        // The record as it was last numbered, and the lease as it was
+        // claimed. A release removes only the state it names, so one call
+        // cannot say "any of these": where the record stands under an
+        // earlier number of the job's (its last publish did not land), the
+        // answer shows it, and a second call names that one.
+        let mut puts = vec![Self::release(Kind::Job, key, *revs.end())];
+        puts.extend(lease.map(|(session, rev)| Self::release(Kind::Lease, session, rev)));
         let ok = self.send(puts).await.map_err(|e| e.to_string())?;
-        match ok.applied {
-            true => Ok(()),
-            false => Err("the record is another node's".into()),
+        let earlier = ok
+            .outcomes
+            .first()
+            .and_then(|outcome| outcome.existing.as_ref())
+            .filter(|stored| self.own(stored))
+            .map(|stored| stored.rev)
+            .filter(|rev| rev != revs.end() && revs.contains(rev));
+        if let Some(rev) = earlier {
+            let again = vec![Self::release(Kind::Job, key, rev)];
+            self.send(again).await.map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    async fn read(&self, key: &str) -> Result<FoundRecord, String> {
+        let job_key = record_key(Kind::Job, key);
+        let inner = self.shared.inner();
+        let read = inner
+            .backend
+            .get_deploy_records(&inner.metrics, vec![job_key.to_vec()], ReadMode::Replicated)
+            .await;
+        match read {
+            Ok(Ok(ok)) => {
+                Ok(self.found(&job_key, ok.items.first().and_then(Option::as_ref), ok.now_ns))
+            }
+            Ok(Err(err)) => Err(err.err_str),
+            Err(err) => Err(err.label().to_string()),
         }
     }
 
@@ -499,6 +526,11 @@ mod tests {
         record.map(|record| (record.bytes, record.own))
     }
 
+    /// Giving up the lease of `session` that was claimed under `rev`.
+    fn released(session: &str, rev: u64) -> LeaseOp {
+        LeaseOp::Release { session: session.to_string(), rev }
+    }
+
     async fn claimed(share: &Arc<dyn Shared>, session: &str, job: &str, rev: u64) -> Claimed {
         share
             .claim(
@@ -569,16 +601,111 @@ mod tests {
         // state is read, and the session is free for the other node.
         let ended = record("j1", 5, b"the result");
         b.publish(&ended, LeaseOp::Keep).await.expect_err("not the node that stored it");
-        a.publish(&ended, LeaseOp::Release("s".into())).await.unwrap();
+        // The lease by the number it was claimed with.
+        a.publish(&ended, released("s", 1)).await.unwrap();
         assert_eq!(found(b, "j1").await, Some((b"the result".to_vec(), false)));
         a.publish(&record("j1", 4, b"older"), LeaseOp::Keep).await.expect_err("an older state");
         assert!(matches!(claimed(b, "s", "j2", 6).await, Claimed::Ours));
 
-        // Taken off the record by its node alone.
-        a.withdraw("j2", Some("s")).await.expect_err("another node's record");
-        b.withdraw("j2", Some("s")).await.unwrap();
+        // Taken off the record by its node alone: another node's withdrawal
+        // is answered, and removes nothing.
+        a.withdraw("j2", 6..=6, Some(("s", 6))).await.unwrap();
+        assert_eq!(found(a, "j2").await, Some((b"j2".to_vec(), false)));
+        assert!(matches!(claimed(a, "s", "j4", 7).await, Claimed::SessionBusy { .. }));
+        b.withdraw("j2", 6..=6, Some(("s", 6))).await.unwrap();
         assert!(a.find("j2", None).await.job.is_none());
         assert!(matches!(claimed(a, "s", "j4", 7).await, Claimed::Ours), "its lease went too");
+    }
+
+    // A release names the claim it is of. One that lands late, after the
+    // same node has stored the record or the lease anew for a claim that
+    // came after, removes neither: the session's next deploy keeps its
+    // lease, and a deploy claimed again keeps its record. Other nodes are
+    // kept out by both for as long as that claim stands.
+    #[tokio::test]
+    async fn a_late_release_removes_nothing_a_later_claim_stored() {
+        let (_cluster, shares) = sharing(2).await;
+        let (a, b) = (&shares[0], &shares[1]);
+        let over = Takeover { job: true, lease: true };
+        let claim = |job: &'static str, rev, takeover| {
+            let share = a.clone();
+            async move {
+                share
+                    .claim(&record(job, rev, job.as_bytes()), &lease("s", job, rev), takeover)
+                    .await
+            }
+        };
+        // The first deploy of the session, whose end is still on its way
+        // when the next one takes the lease it left.
+        assert!(matches!(claim("j1", 1, Takeover::default()).await, Claimed::Ours));
+        assert!(matches!(claim("j2", 5, over).await, Claimed::Ours));
+        a.publish(&record("j1", 6, b"the end of j1"), released("s", 1)).await.unwrap();
+        assert_eq!(found(b, "j1").await, Some((b"the end of j1".to_vec(), false)), "stored");
+        assert!(
+            matches!(claimed(b, "s", "j3", 7).await, Claimed::SessionBusy { own: false, .. }),
+            "and the lease is the second deploy's still"
+        );
+
+        // A deploy refused and claimed again by the same call: the
+        // withdrawal of the first claim comes after the second.
+        assert!(matches!(claim("j2", 9, over).await, Claimed::Ours));
+        a.withdraw("j2", 5..=5, Some(("s", 5))).await.unwrap();
+        assert_eq!(found(b, "j2").await, Some((b"j2".to_vec(), false)), "claimed anew, and kept");
+        assert!(matches!(claimed(b, "s", "j3", 10).await, Claimed::SessionBusy { .. }));
+        match claimed(b, "t", "j2", 10).await {
+            Claimed::Began { rev, .. } => assert_eq!(rev, 9, "the second claim's"),
+            other => panic!("the record of a deploy claimed again was withdrawn: {other:?}"),
+        }
+        // The withdrawal of that claim itself takes both.
+        a.withdraw("j2", 9..=9, Some(("s", 9))).await.unwrap();
+        assert!(b.find("j2", None).await.job.is_none());
+        assert!(matches!(claimed(b, "s", "j3", 11).await, Claimed::Ours));
+    }
+
+    // A withdrawal takes a job's record under any number that job gave it,
+    // and under no other: the last publish may not have landed, and what
+    // stands may be an earlier process's record under the same key, which
+    // is not this job's to remove.
+    #[tokio::test]
+    async fn a_withdrawal_takes_the_record_under_the_numbers_its_job_gave_it() {
+        let (_cluster, shares) = sharing(2).await;
+        let (a, b) = (&shares[0], &shares[1]);
+        // Claimed at 3, published at 5; a publish at 8 was sent and lost.
+        assert!(matches!(claimed(a, "s", "j1", 3).await, Claimed::Ours));
+        a.publish(&record("j1", 5, b"so far"), LeaseOp::Renew(lease("s", "j1", 3))).await.unwrap();
+        a.withdraw("j1", 3..=8, Some(("s", 3))).await.unwrap();
+        assert!(b.find("j1", None).await.job.is_none(), "under the number it stood at");
+        assert!(matches!(claimed(b, "s", "j9", 9).await, Claimed::Ours), "and its lease");
+
+        // What an earlier process left under the key, numbered before this
+        // job began: a claim that got no answer withdraws by its own number.
+        assert!(matches!(claimed(a, "t", "j2", 2).await, Claimed::Ours));
+        a.withdraw("j2", 20..=20, Some(("t", 20))).await.unwrap();
+        assert_eq!(found(b, "j2").await, Some((b"j2".to_vec(), false)), "not this claim's");
+        assert!(matches!(claimed(b, "t", "j8", 21).await, Claimed::SessionBusy { .. }));
+    }
+
+    // What a node acts on where a hint will not do is read by consensus: a
+    // replica that shows an older state, or none, changes nothing of it.
+    #[tokio::test]
+    async fn a_read_by_consensus_is_not_a_replicas_word() {
+        let (cluster, shares) = sharing(2).await;
+        let (a, b) = (&shares[0], &shares[1]);
+        assert!(matches!(claimed(a, "s", "j1", 1).await, Claimed::Ours));
+        a.publish(&record("j1", 4, b"the result"), released("s", 1)).await.unwrap();
+        cluster.canister.set_query_hook(|_, reply| {
+            if let QueryReply::GetDeployRecords { reply: Ok(ok), .. } = reply {
+                ok.items.iter_mut().for_each(|item| *item = None);
+            }
+        });
+        assert!(a.find("j1", None).await.job.is_none(), "the replica withholds it");
+        let read = a.read("j1").await.unwrap().expect("stored");
+        assert_eq!((read.bytes, read.own, read.rev), (b"the result".to_vec(), true, 4));
+        assert_eq!(b.read("j1").await.unwrap().map(|r| (r.own, r.rev)), Some((false, 4)));
+        assert!(b.read("unknown").await.unwrap().is_none(), "none there is an answer too");
+        cluster.canister.clear_query_hook();
+        cluster.canister.set_down(true);
+        a.read("j1").await.expect_err("no answer is not `none there`");
     }
 
     // A lease stands for its time by the canister's clock, from its last
@@ -589,16 +716,20 @@ mod tests {
         let (a, b) = (&shares[0], &shares[1]);
         assert!(matches!(claimed(a, "s", "j1", 1).await, Claimed::Ours));
         cluster.clock.advance(Duration::from_secs(100));
-        a.publish(&record("j1", 2, b"so far"), LeaseOp::Renew(lease("s", "j1", 2))).await.unwrap();
+        // Renewed under the number it was claimed with, as often as it is.
+        a.publish(&record("j1", 2, b"so far"), LeaseOp::Renew(lease("s", "j1", 1))).await.unwrap();
         cluster.clock.advance(Duration::from_secs(100));
         assert!(matches!(claimed(b, "s", "j2", 3).await, Claimed::SessionBusy { .. }), "renewed");
+        a.publish(&record("j1", 3, b"so far"), LeaseOp::Renew(lease("s", "j1", 1))).await.unwrap();
+        cluster.clock.advance(Duration::from_secs(100));
+        assert!(matches!(claimed(b, "s", "j2", 3).await, Claimed::SessionBusy { .. }), "again");
         // Not renewed by another node's word.
         b.publish(&record("j9", 3, b"x"), LeaseOp::Renew(lease("s", "j9", 4))).await.unwrap_err();
 
         cluster.clock.advance(Duration::from_secs(21));
         assert!(matches!(claimed(b, "s", "j2", 5).await, Claimed::Ours), "lapsed, and taken");
         // The node that lost it cannot renew it back.
-        let renewal = LeaseOp::Renew(lease("s", "j1", 9));
+        let renewal = LeaseOp::Renew(lease("s", "j1", 1));
         let late = a.publish(&record("j1", 9, b"late"), renewal).await;
         assert!(matches!(late, Err(NotPublished::Refused(_))), "the lease is b's now: {late:?}");
         assert_eq!(found(b, "j1").await, Some((b"so far".to_vec(), false)), "nor half of it");
@@ -606,7 +737,7 @@ mod tests {
         // What its deploy came to it still says: a lease that is another
         // node's is not its to give up, and the record goes without it.
         let ended = record("j1", 10, b"the end");
-        a.publish(&ended, LeaseOp::Release("s".into())).await.expect("its own record");
+        a.publish(&ended, released("s", 1)).await.expect("its own record");
         assert_eq!(found(b, "j1").await, Some((b"the end".to_vec(), false)));
         assert!(
             matches!(claimed(a, "s", "j3", 11).await, Claimed::SessionBusy { own: false, .. }),
@@ -614,7 +745,7 @@ mod tests {
         );
         // Not so a record that is another node's: nothing of that is stored.
         let theirs = record("j2", 12, b"not a's");
-        a.publish(&theirs, LeaseOp::Release("s".into())).await.expect_err("b's record");
+        a.publish(&theirs, released("s", 1)).await.expect_err("b's record");
         assert_eq!(found(a, "j2").await, Some((b"j2".to_vec(), false)));
 
         // No answer is no refusal: it says nothing of whose the records are,

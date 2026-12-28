@@ -2670,11 +2670,12 @@ mod deploy_records {
         assert_eq!(fx.deploy(1), Some(first));
     }
 
-    // A record is its owner's to replace, and only forward: a greater revision
-    // replaces it and moves its expiry, the same one sent again as it was changes
-    // nothing, a lower one and another backend's are conflicts.
+    // A record is its owner's to replace, and never backward: a revision that is
+    // not lower replaces it and moves its expiry, the same one included (a lease
+    // is renewed under the revision it was taken with); a lower one and another
+    // backend's are conflicts.
     #[test]
-    fn only_its_owner_updates_a_deploy_record_and_only_forward() {
+    fn only_its_owner_updates_a_deploy_record_and_never_backward() {
         let mut fx = Fx::new();
         assert_eq!(fx.dput(node(1), dput(Update, 1, 5)), (true, None), "none there: stored");
         let first = fx.deploy(1).unwrap();
@@ -2686,27 +2687,49 @@ mod deploy_records {
         assert_eq!((second.created_at, second.updated_at), (T0, T0 + 100), "created when first");
         assert_eq!(second.expires_at, T0 + 100 + DAY);
 
+        // The same revision again: stored again, with whatever it brings,
+        // and good for its time from now.
         fx.advance(100);
-        assert_eq!(fx.dput(node(1), dput(Update, 1, 6)), (true, Some(second.clone())), "a retry");
-        assert_eq!(fx.deploy(1), Some(second.clone()), "which moves nothing, the expiry included");
-        assert_eq!(fx.dput(node(1), dput(Update, 1, 5)), (false, Some(second.clone())));
         let other_bytes = DeployPut { sealed: dsealed(0xEE, 40), ..dput(Update, 1, 6) };
-        assert_eq!(fx.dput(node(1), other_bytes), (false, Some(second.clone())));
-        assert_eq!(fx.dput(node(2), dput(Update, 1, 99)), (false, Some(second.clone())));
-        assert_eq!(fx.deploy(1), Some(second));
+        assert_eq!(fx.dput(node(1), other_bytes), (true, Some(second.clone())));
+        let third = fx.deploy(1).unwrap();
+        assert_eq!((third.rev, third.sealed.clone()), (6, dsealed(0xEE, 40)));
+        assert_eq!((third.created_at, third.updated_at), (T0, T0 + 200));
+        assert_eq!(third.expires_at, T0 + 200 + DAY);
+
+        assert_eq!(fx.dput(node(1), dput(Update, 1, 5)), (false, Some(third.clone())), "lower");
+        assert_eq!(fx.dput(node(2), dput(Update, 1, 99)), (false, Some(third.clone())));
+        assert_eq!(fx.deploy(1), Some(third));
     }
 
+    // A release removes the very state it names and nothing else: its caller's
+    // own record, at that revision. Anything else under the key is left, and
+    // that is no conflict, so a release never holds back the puts it comes with.
     #[test]
-    fn release_removes_the_owners_record_and_no_other() {
+    fn release_removes_the_owners_record_at_the_revision_it_names_and_no_other() {
         let mut fx = Fx::new();
-        assert_eq!(fx.dput(node(1), dput(Release, 1, 0)), (true, None), "none there: no conflict");
-        fx.dput(node(1), dput(Create, 1, 1));
+        assert_eq!(fx.dput(node(1), dput(Release, 1, 4)), (true, None), "none there: no conflict");
+        fx.dput(node(1), dput(Create, 1, 4));
         let stored = fx.deploy(1).unwrap();
-        assert_eq!(fx.dput(node(2), dput(Release, 1, 0)), (false, Some(stored.clone())));
-        assert!(fx.deploy(1).is_some());
-        // Nothing of a release is read but its key.
-        let bare = DeployPut { key: dkey(1), mode: Release, rev: 0, ttl_secs: 0, sealed: vec![] };
-        assert_eq!(fx.dput(node(1), bare), (true, Some(stored)));
+        // Another backend's record is not its to remove.
+        assert_eq!(fx.dput(node(2), dput(Release, 1, 4)), (true, Some(stored.clone())));
+        assert_eq!(fx.deploy(1), Some(stored.clone()));
+        // Nor its own under another revision: stored anew since, for a claim
+        // that came after the one this release is of.
+        fx.dput(node(1), dput(Update, 1, 9));
+        let anew = fx.deploy(1).unwrap();
+        for late in [4, 8, 10] {
+            assert_eq!(fx.dput(node(1), dput(Release, 1, late)), (true, Some(anew.clone())));
+        }
+        assert_eq!(fx.deploy(1), Some(anew.clone()), "a late release removed nothing");
+        // A release in a batch holds nothing back, whether or not it removes.
+        let batch = vec![dput(Create, 2, 1), dput(Release, 1, 4)];
+        assert!(fx.dputs(node(1), batch).unwrap().applied);
+        assert!(fx.deploy(2).is_some() && fx.deploy(1).is_some());
+
+        // Of a release nothing is read but its key and its revision.
+        let bare = DeployPut { key: dkey(1), mode: Release, rev: 9, ttl_secs: 0, sealed: vec![] };
+        assert_eq!(fx.dput(node(1), bare), (true, Some(anew)));
         assert_eq!(fx.deploy(1), None);
         assert_eq!(fx.dput(node(2), dput(Create, 1, 1)), (true, None), "the key is free again");
     }
@@ -2733,7 +2756,7 @@ mod deploy_records {
         assert_eq!(fx.status().deploy_records, Some(1));
 
         // Once the lease is released, the same batch goes through whole.
-        fx.dput(node(2), dput(Release, 3, 0));
+        fx.dput(node(2), dput(Release, 3, 1));
         assert!(fx.dputs(node(1), batch).unwrap().applied);
         assert!(fx.deploy(1).is_some() && fx.deploy(2).is_some() && fx.deploy(3).is_some());
     }
@@ -2964,10 +2987,9 @@ mod deploy_records {
                                 .as_ref()
                                 .is_some_and(|h| own && h.rev == put.rev && h.sealed == put.sealed);
                             match (put.mode, &held) {
-                                (_, None) | (Keep, Some(_)) => true,
+                                (_, None) | (Keep, Some(_)) | (Release, Some(_)) => true,
                                 (Create, Some(_)) => same,
-                                (Update, Some(h)) => (own && put.rev > h.rev) || same,
-                                (Release, Some(_)) => own,
+                                (Update, Some(h)) => own && put.rev >= h.rev,
                             }
                         })
                         .collect();
@@ -2991,9 +3013,13 @@ mod deploy_records {
                         let stores = match (put.mode, &held) {
                             (Release, _) => false,
                             (_, None) => true,
-                            (Update, Some(h)) => own && put.rev > h.rev,
+                            (Update, Some(h)) => own && put.rev >= h.rev,
                             _ => false,
                         };
+                        // A release removes its caller's own record at the
+                        // revision it names, and leaves any other.
+                        let releases = put.mode == Release
+                            && held.as_ref().is_some_and(|h| own && h.rev == put.rev);
                         if stores {
                             let (rev, expires) = (put.rev, now + put.ttl_secs);
                             *seen
@@ -3006,9 +3032,11 @@ mod deploy_records {
                                 n,
                                 Held { owner: caller, rev, expires, sealed: put.sealed.clone() },
                             );
-                        } else if put.mode == Release && held.is_some() {
+                        } else if releases {
                             model.remove(&n);
                             *seen.entry("released").or_default() += 1;
+                        } else if put.mode == Release && held.is_some() {
+                            *seen.entry("left_by_a_release").or_default() += 1;
                         }
                     }
                 }
@@ -3056,9 +3084,16 @@ mod deploy_records {
             }
         }
         // The runs must have exercised what they claim to check.
-        for name in
-            ["stored", "replaced", "released", "conflicts", "taken_over", "purged", "restored"]
-        {
+        for name in [
+            "stored",
+            "replaced",
+            "released",
+            "left_by_a_release",
+            "conflicts",
+            "taken_over",
+            "purged",
+            "restored",
+        ] {
             assert!(total.get(name).is_some_and(|n| *n > 0), "no {name} in any run: {total:?}");
         }
     }
