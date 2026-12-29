@@ -937,7 +937,7 @@ can be behind the canister: a result is published though its write to disk faile
 | The record holds | The node |
 |---|---|
 | the deploy's result, stored by this node | takes it as what the deploy came to, in memory and on disk, and publishes nothing. An end an earlier start made is taken with the revision it is pinned to, so what is published of it later is never stored over a later word of the process that ran the deploy |
-| a stub of that result (it was too large to share) | keeps the mapping its disk has, since the stub says how the deploy ended and no more, and leaves the stub. That end stays marked as the disk's reading: it is set against the record again at every later start and epoch, and never published over the stub |
+| a stub of that result (it was too large to share) | keeps the mapping its disk has, since the stub says how the deploy ended and no more, and leaves the stub. That end stays marked as the disk's reading: it is set against the record again at every later start and epoch, and never published over the stub. Where the stub says the deploy succeeded, that is kept with it, on disk too: the upload is used up |
 | the deploy, running | stores `interrupted` over that state at the revision read, as a node without its records does (above) |
 | nothing | publishes `interrupted` like any result |
 | another node's record | gives up the place it kept: its earlier process recorded the call and went before it claimed the deploy, which the other node then claimed and ran. Calls are answered from the record, as for any deploy another node runs. If what the disk has records a canister as created, it is the one trace of that: it is kept, marked as above, and published nowhere |
@@ -946,6 +946,10 @@ can be behind the canister: a result is published though its write to disk faile
 Until it has been set against the record, such an end is not handed to another node with the
 upload either (§7.9): a node that took it in would know the deploy by it, and take in nothing
 after. That node finds the deploy on the shared record meanwhile, where its claim finds it too.
+Nor does a deploy take that deploy's upload before then: it may have succeeded, and used the
+upload up. The call is refused as the server's doing, told to make the same call again in a
+few seconds, and the upload is kept. Each process asks once, so this lasts for one read by
+consensus after a start, or for as long as the canister gives no answer.
 
 **Uploads kept across a restart.** Without this section every start removes the uploads it
 finds: they belonged to the sessions and tickets of a process that is gone. With shared sessions
@@ -1027,6 +1031,14 @@ bundles (`Uploads::kept_across_restarts`):
   publish of the job: the restart that ends an emergency rotation does that for every result
   the node holds (runbook 4.6). Until then a result is found by its own key and not by what
   was asked.
+- **A pointer follows the claim that holds its job.** A claim that got no answer is given up,
+  and its withdrawal takes the pointer by that claim's revision whenever it lands. When the
+  same call has claimed the job again meanwhile, the pointer is stored again under the new
+  claim's revision: by that claim, and by each renewal and by the end after it, should the
+  claim's own try have failed. The late withdrawal then finds another revision, and leaves it.
+- **A pointer that could not be put right fails the publish,** where that may be the job's last:
+  its end, or a result a node says again at a start. The publish is then made again until the
+  pointer is stored too. A renewal goes through all the same, and the next one looks again.
 - **A pointer is kept as long as its record, within 45 minutes.** It is stored with the claim,
   for as long as the record is then, and a publish leaves it as it stands. Where the record
   comes to outlast it by more than that (the end a node gives, hours later, to a deploy its
@@ -1273,6 +1285,8 @@ These are independent of routing, and needed for the sizes in question either wa
     node's by now; a read by consensus is not a replica's word, and follows the pointer; a
     record that cannot be read is on record all the same; a pointer that cannot be read is
     sealed again by its node, and one that would lapse long before its record is stored again;
+    a pointer an abandoned claim left is taken along by the next; a pointer that could not be
+    put right has the publish made again;
     a record's age runs from its last
     write by the canister's clock; a node's own leftovers are stored over only when it says
     so; a claim is retried within its window; a replica cannot forge or move a record; a node
@@ -1306,7 +1320,7 @@ These are independent of routing, and needed for the sizes in question either wa
     by what was asked when routing; a user's running deploy under an earlier session is not
     taken for no upload, and their result under one is answered where it is not kept; a deploy
     that cannot record taking its upload is not begun; an upload a deploy used up is not
-    deployed again though it is held;
+    deployed again though it is held, and is not taken before its earlier deploy is settled;
   - *four nodes over HTTP* (`src/deploy_fleet/tests.rs`): a result is answered where no copy
     went; a deploy whose node cannot be reached is followed from its record; one whose node
     stays down is answered as interrupted, and by that node's result once it is back; a node
