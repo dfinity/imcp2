@@ -877,7 +877,7 @@ elsewhere. It never begins a deploy: that is the claim's alone.
 | running on another node | sent to that node first, where there is a fleet, past the holders and the fence: it begins nothing, and only that node follows the deploy as it goes. If the node cannot be reached, or there is no fleet, it is answered here: `in_progress` with the mapping so far, read again every 5 s for the call's time |
 | running on this very node, which knows no such job (its state directory was lost) | read again by consensus first: a replica may show a deploy running long after the canister took its result, and that result is then what the node takes in. If the record still says so, the call is answered as for a deploy cut off with its process: `interrupted`, with the mapping on record. The node stores that end under the revision it read, so it replaces that state and nothing newer, and with the alias the record had, so the same user under a later session still finds it |
 | running, and not written for 120 s | answered here at once as `interrupted` (below). The holders are not asked: one of them would take the call for a new deploy |
-| a stub | sent to the node it names, which has the result. If that fails, told to call again in a minute: at once where the stub says the deploy has ended, since looking again brings nothing more, and after the call's time where it still runs |
+| a stub | kept in one respect: if it says the deploy succeeded, the node that reads it (by a look, or by the claim of the same call) keeps the word that the upload is used up, under a key no call has, so a copy of the upload that outlived the deploy there is not deployed again. The call is sent to the node it names, which has the result. If that fails, told to call again in a minute: at once where the stub says the deploy has ended, since looking again brings nothing more, and after the call's time where it still runs |
 | nothing, or the query fails | handled as before this section: whether a deploy begins is the claim's to say. A node that holds no such upload does not say so on that: it reads the record by consensus first, under the session's key and, by the pointer, under what was asked. A deploy that was begun is answered from it. A result under an earlier session is taken in, and a deploy that still runs there is said to run, each only to the user whose principal the record's alias gives. A record that is there and cannot be read (its key was retired) still says that a deploy began. If the canister gives no answer the caller is told to call again and not to upload. With a fleet, an upload every holder disowns is likewise left to the tool on the node the call came to |
 
 The same user under a later session (§7.9) is found the same way, by the node a call comes to
@@ -1313,7 +1313,8 @@ These are independent of routing, and needed for the sizes in question either wa
     user's it was; a start asks the record before it says a deploy was cut off, and says so
     over the state that was read; a place kept for a deploy another node ran is given up at
     the start, and takes what that node's deploy came to where it has ended; a place given up
-    for a stub leaves word that the upload is used up; a stub of a result is written over by
+    for a stub leaves word that the upload is used up, and so does a look or a claim that
+    meets a stub that says its deploy succeeded; a stub of a result is written over by
     no start; an end a start made is handed
     on only once it is settled; an end taken from the record keeps the number it is pinned to,
     and so does one a claim finds; an earlier start's end is confirmed before it is kept; a

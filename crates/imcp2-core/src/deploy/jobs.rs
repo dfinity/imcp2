@@ -143,6 +143,45 @@ impl JobKey {
     }
 }
 
+/// That a deploy of a bundle succeeded, and whose it was: what is kept of a
+/// deploy nothing else is kept of here ([`Jobs::mark_used_up`]).
+pub(super) struct UsedUp {
+    bundle: String,
+    owner: String,
+    environment: String,
+    attempt: u32,
+    began_at: u64,
+    ran_on: Option<String>,
+}
+
+impl UsedUp {
+    /// By a stub: a record that says how its deploy ended and no more, if
+    /// it says that the deploy succeeded.
+    fn by_stub(record: &Record) -> Option<Self> {
+        let succeeded = matches!(record.end, Some(JobEnd::Ran { is_error: false, .. }));
+        (record.partial && succeeded).then(|| Self {
+            bundle: record.bundle.clone(),
+            owner: record.owner.clone(),
+            environment: record.environment.clone(),
+            attempt: record.attempt,
+            began_at: record.began_at,
+            ran_on: record.node.clone(),
+        })
+    }
+
+    /// Of the deploy `job` is of, which ran on `ran_on`.
+    fn of(job: &Job, ran_on: Option<String>) -> Self {
+        Self {
+            bundle: job.bundle.clone(),
+            owner: job.owner.clone(),
+            environment: job.environment.clone(),
+            attempt: job.attempt,
+            began_at: job.began_at,
+            ran_on,
+        }
+    }
+}
+
 /// What a job has come to. A deploy that ran has an answer whatever became of
 /// it; one refused before it ran has only the reason.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -842,38 +881,38 @@ impl Jobs {
         })
     }
 
-    /// Keep the word that a deploy of the bundle of `like` succeeded, on the
-    /// node `ran_on`, where nothing else of that deploy is kept here: for a
-    /// result this node cannot answer with (another node's, too large to
-    /// share whole), whose upload is used up all the same ([`Self::used_up`]).
+    /// Keep the word that a deploy of a bundle succeeded, where nothing else
+    /// of that deploy is kept here: for a result this node cannot answer
+    /// with (another node's, too large to share whole), whose upload is used
+    /// up all the same ([`Self::used_up`]).
     ///
     /// Kept as a result is, on disk and for a result's day, under a key that
     /// no call's deploy has: it answers no call, is found by nothing that
-    /// was asked, and is nobody's by any alias. It goes with the upload's
-    /// other results to a node the upload is handed to.
-    pub(super) async fn mark_used_up(&self, like: &Job, ran_on: Option<String>) {
+    /// was asked, and is nobody's by any alias. One to a bundle. It goes
+    /// with the upload's other results to a node the upload is handed to.
+    pub(super) async fn mark_used_up(&self, of: UsedUp) {
         let ended_at = now();
         let output = serde_json::json!({
             "status": "deployed",
-            "environment": like.environment,
-            "attempt": like.attempt,
+            "environment": of.environment,
+            "attempt": of.attempt,
         });
         let marker = Record {
-            key: digest(&[("imcp2/deploy-used-up/v1", &like.bundle)]),
+            key: digest(&[("imcp2/deploy-used-up/v1", &of.bundle)]),
             asked: String::new(),
-            owner: like.owner.clone(),
+            owner: of.owner,
             alias: None,
             workdir: None,
-            bundle: like.bundle.clone(),
-            environment: like.environment.clone(),
-            attempt: like.attempt,
-            began_at: like.began_at.min(ended_at),
+            bundle: of.bundle,
+            environment: of.environment,
+            attempt: of.attempt,
+            began_at: of.began_at.min(ended_at),
             ended_at: Some(ended_at),
             given: BTreeMap::new(),
             ids: BTreeMap::new(),
             log: Vec::new(),
             end: Some(JobEnd::Ran { output, is_error: false }),
-            node: ran_on,
+            node: of.ran_on,
             boot: None,
             rev: 0,
             pinned: false,

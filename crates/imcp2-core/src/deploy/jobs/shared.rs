@@ -678,7 +678,7 @@ impl Jobs {
                 // the upload free to be taken. Not as this call's answer,
                 // which the node that ran the deploy has.
                 if succeeded {
-                    self.mark_used_up(job, ran_on).await;
+                    self.mark_used_up(UsedUp::of(job, ran_on)).await;
                 }
                 self.forget(job);
                 Settled::Kept
@@ -816,7 +816,7 @@ impl Jobs {
     /// holds it, says of the deploy: begun before, and `job` stands for that
     /// deploy from here on. `None` for a record this very process left
     /// behind, of a deploy it knows no more: nothing in the way.
-    fn stands_for(
+    async fn stands_for(
         &self,
         shared: &Arc<dyn Shared>,
         job: &Arc<Job>,
@@ -825,6 +825,9 @@ impl Jobs {
         let Ok(record) = serde_json::from_slice::<Record>(&stored.bytes) else {
             return Some(Began::Elsewhere { node: None, ended: false });
         };
+        // A stub that says the deploy succeeded carries no result to stand
+        // for, and one thing to keep: its upload is used up.
+        let used_up = UsedUp::by_stub(&record);
         // Whoever ran it is who its result is.
         let ran_by = record.node.clone();
         let began = self.began(shared, record.clone(), stored.own, stored.age)?;
@@ -862,6 +865,9 @@ impl Jobs {
             }
             _ => job.state().node = ran_by,
         }
+        if let Some(used_up) = used_up {
+            self.mark_used_up(used_up).await;
+        }
         Some(began)
     }
 
@@ -883,7 +889,7 @@ impl Jobs {
             Err(e) => return Confirmed::Unknown(e),
         };
         if let Some(stored) = found.job {
-            return match self.stands_for(&shared, job, stored) {
+            return match self.stands_for(&shared, job, stored).await {
                 Some(began) => Confirmed::Began(began),
                 None => Confirmed::Absent,
             };
@@ -954,7 +960,7 @@ impl Jobs {
                 }
                 Claimed::Began { record, own, age, rev } => {
                     let stored = StoredRecord { bytes: record, own, age, rev };
-                    match self.stands_for(&shared, job, stored) {
+                    match self.stands_for(&shared, job, stored).await {
                         // Left by this process, which knows no such deploy:
                         // stored over.
                         None if !takeover.job => takeover.job = true,
@@ -1325,6 +1331,13 @@ impl Jobs {
                 return None;
             }
             let began = self.began(shared, record.clone(), stored.own, stored.age)?;
+            // A stub that says the deploy succeeded is no result to keep,
+            // and says one thing that is kept: its upload is used up. A
+            // copy of the upload that outlived the deploy here is then not
+            // deployed again, under whatever arguments.
+            if let Some(used_up) = UsedUp::by_stub(&record) {
+                self.mark_used_up(used_up).await;
+            }
             let cut_off_here = matches!(began, Began::CutOff(_));
             // A deploy to be ended here, for every node, on the word that an
             // earlier process of this one left it running: a replica may
@@ -3205,6 +3218,45 @@ mod tests {
             let again = Jobs::kept_in(dir.path()).unwrap();
             assert_eq!(again.used_up("/b.tar.gz"), !is_error, "{status}");
             assert!(again.get(&key).is_none(), "{status}");
+        }
+    }
+
+    // A stub that says its deploy succeeded is no result to keep, and still
+    // says that the upload is used up: however a node comes to read it, by
+    // a look or by the claim of the same call, it keeps that word. A copy of
+    // the upload that outlived the deploy there (the node missed the word
+    // that it was done) is then not deployed again, under whatever
+    // arguments. A stub of a deploy that failed says no such thing.
+    #[tokio::test]
+    async fn a_stub_that_says_a_deploy_succeeded_marks_its_upload_used_up() {
+        for (status, is_error) in [("deployed", false), ("failed", true)] {
+            let store = Arc::new(Store::default());
+            let (a, b, c) = (node(&store, "a"), node(&store, "b"), node(&store, "c"));
+            let job = store_claimed(&a, begun(&a, "s", "1"), "s").await;
+            let stored = format!("job:{}", job.key().as_str());
+            let rev = store.rev_of(&stored).unwrap() + 1;
+            let mut stub = store.job(job.key()).unwrap();
+            stub["partial"] = true.into();
+            stub["ended_at"] = now().into();
+            stub["end"] = serde_json::json!({
+                "Ran": { "output": { "status": status }, "is_error": is_error }
+            });
+            store.put(&stored, "a", rev, &serde_json::to_vec(&stub).unwrap());
+
+            // By a look.
+            let found = b.find_shared(job.key(), None).await.own;
+            assert!(matches!(found, Some(Began::Elsewhere { ended: true, .. })), "{status}");
+            assert_eq!(b.used_up("/b.tar.gz"), !is_error, "{status}");
+            assert!(b.get(job.key()).is_none(), "nothing of the result is kept: {status}");
+            assert!(!b.knows_asked(&wanted("1")), "{status}");
+            // By the claim of the same call.
+            let again = begun(&c, "s", "1");
+            let claimed = c.claim(&again, "s").await;
+            assert!(
+                matches!(claimed, Claim::Began(Began::Elsewhere { ended: true, .. })),
+                "{status}"
+            );
+            assert_eq!(c.used_up("/b.tar.gz"), !is_error, "{status}");
         }
     }
 
