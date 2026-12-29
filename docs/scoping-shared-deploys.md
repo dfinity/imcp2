@@ -940,7 +940,9 @@ can be behind the canister: a result is published though its write to disk faile
 | a stub of that result (it was too large to share) | keeps the mapping its disk has, since the stub says how the deploy ended and no more, and leaves the stub. That end stays marked as the disk's reading: it is set against the record again at every later start and epoch, and never published over the stub. Where the stub says the deploy succeeded, that is kept with it, on disk too: the upload is used up |
 | the deploy, running | stores `interrupted` over that state at the revision read, as a node without its records does (above) |
 | nothing | publishes `interrupted` like any result |
-| another node's record | gives up the place it kept: its earlier process recorded the call and went before it claimed the deploy, which the other node then claimed and ran. Calls are answered from the record, as for any deploy another node runs. If what the disk has records a canister as created, it is the one trace of that: it is kept, marked as above, and published nowhere |
+| another node's result | takes it in the place it kept, as that node's: its earlier process recorded the call and went before it claimed the deploy, which the other node then claimed and ran. The same call is answered with it here, and an upload that deploy used up is known here to be used up |
+| anything else of another node's (its deploy runs, a stub, a record that cannot be read) | gives up the place it kept. Calls are answered from the record, as for any deploy another node runs |
+| another node's record, where the disk records a canister as created | keeps what the disk has, the one trace of that canister, marked as above and published nowhere, with the word that the deploy on record succeeded where it did |
 | no answer | publishes nothing until there is one. Calls that reach the node meanwhile are answered `interrupted`, from its disk |
 
 Until it has been set against the record, such an end is not handed to another node with the
@@ -949,7 +951,8 @@ after. That node finds the deploy on the shared record meanwhile, where its clai
 Nor does a deploy take that deploy's upload before then: it may have succeeded, and used the
 upload up. The call is refused as the server's doing, told to make the same call again in a
 few seconds, and the upload is kept. Each process asks once, so this lasts for one read by
-consensus after a start, or for as long as the canister gives no answer.
+consensus after a start, or for as long as the canister gives no answer. That the record was
+asked shows in the same step as what it said, so no deploy sees the one without the other.
 
 **Uploads kept across a restart.** Without this section every start removes the uploads it
 finds: they belonged to the sessions and tickets of a process that is gone. With shared sessions
@@ -1309,7 +1312,8 @@ These are independent of routing, and needed for the sizes in question either wa
     is published with the registry held for one record at a time; a deploy cut off stays the
     user's it was; a start asks the record before it says a deploy was cut off, and says so
     over the state that was read; a place kept for a deploy another node ran is given up at
-    the start; a stub of a result is written over by no start; an end a start made is handed
+    the start, and takes what that node's deploy came to where it has ended; a stub of a
+    result is written over by no start; an end a start made is handed
     on only once it is settled; an end taken from the record keeps the number it is pinned to,
     and so does one a claim finds; an earlier start's end is confirmed before it is kept; a
     result on record is kept only while there is room, and one under an earlier session that
