@@ -873,7 +873,7 @@ elsewhere. It never begins a deploy: that is the claim's alone.
 
 | The record says | The call is |
 |---|---|
-| ended | answered with the result, which the node takes in and answers with from then on |
+| ended | answered with the result, which the node takes in and answers with from then on, while it has room for it: within the bounds it begins a deploy within (4096 jobs, 256 MiB of results, 128 jobs of one owner). Past them the call is answered from the record all the same, and nothing of it is kept, so the results of every node's deploys do not fill the node that is asked for them. An end an earlier start gave a deploy (it is pinned to the revision that start read) is read again by consensus before it is kept: the process that ran the deploy may have said more since |
 | running on another node | sent to that node first, where there is a fleet, past the holders and the fence: it begins nothing, and only that node follows the deploy as it goes. If the node cannot be reached, or there is no fleet, it is answered here: `in_progress` with the mapping so far, read again every 5 s for the call's time |
 | running on this very node, which knows no such job (its state directory was lost) | read again by consensus first: a replica may show a deploy running long after the canister took its result, and that result is then what the node takes in. If the record still says so, the call is answered as for a deploy cut off with its process: `interrupted`, with the mapping on record. The node stores that end under the revision it read, so it replaces that state and nothing newer, and with the alias the record had, so the same user under a later session still finds it |
 | running, and not written for 120 s | answered here at once as `interrupted` (below). The holders are not asked: one of them would take the call for a new deploy |
@@ -1055,7 +1055,8 @@ bundles (`Uploads::kept_across_restarts`):
   on record by one: that takes a read by consensus.
 - **An earlier process's last word can cross a recovery.** A node that ends a deploy its
   earlier process left running stores that end at the revision it read, and keeps that revision
-  for it, on disk too. If that process's own end is still on its way and lands after, the
+  for it, on disk too. So does a node that finds such an end on record, by a claim or at a
+  start, and comes to publish it again. If that process's own end is still on its way and lands after, the
   canister holds the real result, which nothing this node publishes later writes over, and this
   node keeps answering with the end it made until its record lapses.
 
@@ -1291,7 +1292,9 @@ These are independent of routing, and needed for the sizes in question either wa
     user's it was; a start asks the record before it says a deploy was cut off, and says so
     over the state that was read; a place kept for a deploy another node ran is given up at
     the start; a stub of a result is written over by no start; an end a start made is handed
-    on only once it is settled; an end taken from the record keeps the number it is pinned to;
+    on only once it is settled; an end taken from the record keeps the number it is pinned to,
+    and so does one a claim finds; an earlier start's end is confirmed before it is kept; a
+    result on record is kept only while there is room;
   - *the tool* (`deploy/mod.rs`): a deploy another server ran is answered and not run again; one
     that cannot be claimed is refused and forgotten, and does not use its upload up; one whose
     server went silent is answered from its record; a result under another session is found
@@ -1306,7 +1309,8 @@ These are independent of routing, and needed for the sizes in question either wa
     saying so; a call whose time is up before the first look begins nothing, within that
     time; a forwarded call is given what is left of its time; a result only its node holds is
     said so at once; a holder that never answers, and a runner that never does, hold a call
-    for its own time; a holder out of time is said over an earlier holder's refusal;
+    for its own time; a holder out of time is said over an earlier holder's refusal; a result
+    a node has no room for is answered from the record;
   - *kept uploads* (`uploads.rs`, `src/deploy.rs`): a bundle whole at the stop is held again
     with its session, count and time left; a partial one, a lapsed one, a pending copy and one
     with an unreadable record are removed; a deploy cut off with the process leaves its bundle
