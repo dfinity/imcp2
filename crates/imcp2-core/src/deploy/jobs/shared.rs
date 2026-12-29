@@ -579,7 +579,9 @@ impl Jobs {
     /// - Anything else of another node's (its deploy runs, or the record is
     ///   a stub, or cannot be read) leaves this disk's reading a place kept
     ///   and nothing more: it is given up, so that calls are answered from
-    ///   the record, as for any deploy another node runs.
+    ///   the record, as for any deploy another node runs. A stub that says
+    ///   the deploy succeeded leaves the word that its upload is used up
+    ///   ([`Jobs::mark_used_up`]).
     ///
     /// What this disk has is kept, whatever another node's record says,
     /// where it records a canister as created: it is the one trace of that.
@@ -610,6 +612,7 @@ impl Jobs {
             .filter(|record| matches!(record.end, Some(JobEnd::Ran { .. })));
         let succeeded =
             matches!(&result, Some(Record { end: Some(JobEnd::Ran { is_error: false, .. }), .. }));
+        let ran_on = result.as_ref().and_then(|record| record.node.clone());
         let only_trace = !stored.own && !created_nothing(job);
         match result {
             // What the deploy came to, whole.
@@ -669,6 +672,14 @@ impl Jobs {
                     "a deploy recorded here and never run is another node's on record: its \
                      place here is given up"
                 );
+                // Where that deploy succeeded, by a stub that carries no
+                // result to take: the upload is used up, and that word is
+                // kept before the place is given up, so that at no moment is
+                // the upload free to be taken. Not as this call's answer,
+                // which the node that ran the deploy has.
+                if succeeded {
+                    self.mark_used_up(job, ran_on).await;
+                }
                 self.forget(job);
                 Settled::Kept
             }
@@ -3141,6 +3152,60 @@ mod tests {
         assert_eq!(status(&again, &never_ran).as_deref(), Some("deployed"));
         assert!(again.used_up("/b.tar.gz"));
         assert_eq!(on_disk(&never_ran)["node"], "b");
+    }
+
+    // Where the other node's result was too large to share, its record is a
+    // stub: nothing to answer the same call with, which that node has. The
+    // place kept here is given up for that, and where the stub says the
+    // deploy succeeded, the word that its upload is used up is kept first:
+    // on disk, under a key no call has, so it answers nothing and keeps the
+    // bundle from another deploy.
+    #[tokio::test]
+    async fn a_place_given_up_for_a_stub_leaves_word_that_the_upload_is_used_up() {
+        for (status, is_error) in [("deployed", false), ("failed", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(Store::default());
+            let key = {
+                let a = Jobs::kept_in(dir.path()).unwrap();
+                a.shared_through(store.node("a", quick()));
+                let job = begun(&a, "s", "1");
+                a.save(&job).await.unwrap();
+                job.key().clone()
+            };
+            let b = node(&store, "b");
+            store_claimed(&b, begun(&b, "s", "1"), "s").await;
+            let stored = format!("job:{}", key.as_str());
+            let rev = store.rev_of(&stored).unwrap() + 1;
+            let mut stub = store.job(&key).unwrap();
+            stub["partial"] = true.into();
+            stub["ended_at"] = now().into();
+            stub["end"] = serde_json::json!({
+                "Ran": { "output": { "status": status }, "is_error": is_error }
+            });
+            store.put(&stored, "b", rev, &serde_json::to_vec(&stub).unwrap());
+
+            let a = Jobs::kept_in(dir.path()).unwrap();
+            assert!(!a.used_up("/b.tar.gz"), "{status}: by this disk alone");
+            let writes = store.writes.load(SeqCst);
+            a.shared_through(store.node("a", quick()));
+            settled("the place kept is given up", || a.get(&key).is_none()).await;
+            assert_eq!(a.used_up("/b.tar.gz"), !is_error, "{status}");
+            // It is no answer to the call, which is the record's still, and
+            // nothing asked finds it.
+            assert!(!a.knows_asked(&wanted("1")), "{status}");
+            let found = a.find_shared(&key, None).await.own;
+            assert!(matches!(found, Some(Began::Elsewhere { ended: true, .. })), "{status}");
+            assert!(a.get(&key).is_none(), "{status}");
+            // Nor is it this node's to publish.
+            a.republish();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(store.writes.load(SeqCst), writes, "{status}");
+            // And it is on this disk: the next start has it.
+            drop(a);
+            let again = Jobs::kept_in(dir.path()).unwrap();
+            assert_eq!(again.used_up("/b.tar.gz"), !is_error, "{status}");
+            assert!(again.get(&key).is_none(), "{status}");
+        }
     }
 
     // A result too large to share is on record as a stub that says how the

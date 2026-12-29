@@ -941,7 +941,7 @@ can be behind the canister: a result is published though its write to disk faile
 | the deploy, running | stores `interrupted` over that state at the revision read, as a node without its records does (above) |
 | nothing | publishes `interrupted` like any result |
 | another node's result | takes it in the place it kept, as that node's: its earlier process recorded the call and went before it claimed the deploy, which the other node then claimed and ran. The same call is answered with it here, and an upload that deploy used up is known here to be used up |
-| anything else of another node's (its deploy runs, a stub, a record that cannot be read) | gives up the place it kept. Calls are answered from the record, as for any deploy another node runs |
+| anything else of another node's (its deploy runs, a stub, a record that cannot be read) | gives up the place it kept. Calls are answered from the record, as for any deploy another node runs. A stub that says the deploy succeeded carries no result to take, but its upload is used up: the node keeps that word first, on disk and for a result's day, under a key no call has, so it answers nothing and keeps the bundle from another deploy |
 | another node's record, where the disk records a canister as created | keeps what the disk has, the one trace of that canister, marked as above and published nowhere, with the word that the deploy on record succeeded where it did |
 | no answer | publishes nothing until there is one. Calls that reach the node meanwhile are answered `interrupted`, from its disk |
 
@@ -1312,8 +1312,9 @@ These are independent of routing, and needed for the sizes in question either wa
     is published with the registry held for one record at a time; a deploy cut off stays the
     user's it was; a start asks the record before it says a deploy was cut off, and says so
     over the state that was read; a place kept for a deploy another node ran is given up at
-    the start, and takes what that node's deploy came to where it has ended; a stub of a
-    result is written over by no start; an end a start made is handed
+    the start, and takes what that node's deploy came to where it has ended; a place given up
+    for a stub leaves word that the upload is used up; a stub of a result is written over by
+    no start; an end a start made is handed
     on only once it is settled; an end taken from the record keeps the number it is pinned to,
     and so does one a claim finds; an earlier start's end is confirmed before it is kept; a
     result on record is kept only while there is room, and one under an earlier session that

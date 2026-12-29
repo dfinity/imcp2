@@ -842,6 +842,50 @@ impl Jobs {
         })
     }
 
+    /// Keep the word that a deploy of the bundle of `like` succeeded, on the
+    /// node `ran_on`, where nothing else of that deploy is kept here: for a
+    /// result this node cannot answer with (another node's, too large to
+    /// share whole), whose upload is used up all the same ([`Self::used_up`]).
+    ///
+    /// Kept as a result is, on disk and for a result's day, under a key that
+    /// no call's deploy has: it answers no call, is found by nothing that
+    /// was asked, and is nobody's by any alias. It goes with the upload's
+    /// other results to a node the upload is handed to.
+    pub(super) async fn mark_used_up(&self, like: &Job, ran_on: Option<String>) {
+        let ended_at = now();
+        let output = serde_json::json!({
+            "status": "deployed",
+            "environment": like.environment,
+            "attempt": like.attempt,
+        });
+        let marker = Record {
+            key: digest(&[("imcp2/deploy-used-up/v1", &like.bundle)]),
+            asked: String::new(),
+            owner: like.owner.clone(),
+            alias: None,
+            workdir: None,
+            bundle: like.bundle.clone(),
+            environment: like.environment.clone(),
+            attempt: like.attempt,
+            began_at: like.began_at.min(ended_at),
+            ended_at: Some(ended_at),
+            given: BTreeMap::new(),
+            ids: BTreeMap::new(),
+            log: Vec::new(),
+            end: Some(JobEnd::Ran { output, is_error: false }),
+            node: ran_on,
+            boot: None,
+            rev: 0,
+            pinned: false,
+            presumed: false,
+            succeeded: true,
+            partial: false,
+        };
+        if let Ok(marker) = serde_json::to_value(&marker) {
+            self.adopt(vec![marker]).await;
+        }
+    }
+
     /// Whether what this registry says of a deploy of `bundle` may be less
     /// than the record the nodes share does: an end a start made of it has
     /// not been set against that record by this process yet
