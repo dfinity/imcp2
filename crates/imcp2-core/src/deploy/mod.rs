@@ -1676,7 +1676,18 @@ impl IcDeployTools {
         // by the look, and the caller then finds this server knows what was
         // asked ([`Self::follows`]), with no holder of the upload to ask.
         let looking = self.jobs.find_shared(&own, Some(&asked));
-        match tokio::time::timeout(wait, looking).await.ok()?.own? {
+        let found = tokio::time::timeout(wait, looking).await.ok()?;
+        // A result under another session that this server had no room to
+        // take in is on the record still, and the caller's if the alias it
+        // gives is theirs: that is this server's to establish and to answer
+        // ([`Self::deploy`]), not a holder's. The upload is the earlier
+        // session's, so a holder has nothing to deploy for this call, and
+        // one that cannot be reached would have the call told so, with the
+        // result found.
+        if found.own.is_none() && found.unkept.is_some() {
+            return Some(RunsOn::Record);
+        }
+        match found.own? {
             Began::Running { node: Some(node), .. } | Began::Elsewhere { node: Some(node), .. } => {
                 Some(RunsOn::Node(node))
             }
@@ -3802,10 +3813,18 @@ mod tests {
             }
         }
 
+        // A server that routes the call answers it itself, from the record:
+        // no holder of the upload is asked for a result that was found.
+        assert_eq!(b.runs_on("a later session", &theirs).await, Some(RunsOn::Record));
         let told = begun_and_run(&b, "a later session", theirs.clone()).await;
         let (output, is_error) = ended(&told);
         assert_eq!((output["status"].as_str(), is_error), (Some("deployed"), false), "{output}");
         assert_eq!(output["canister_ids"]["app"], "aaaaa-aa");
+        // One with room takes the result in by that look, and answers from
+        // what it then knows.
+        let c = node("c");
+        assert_eq!(c.runs_on("a later session", &theirs).await, None);
+        assert!(c.jobs.knows_asked(&asked(&args(theirs.clone()), 1, true)));
         let told = begun_and_run(&b, "a later session", anothers).await;
         match &told.end {
             Some(JobEnd::Refused(why)) => {

@@ -884,7 +884,9 @@ The same user under a later session (§7.9) is found the same way, by the node a
 and by the node that routes it. The asked pointer names the job, and a result found by it is
 theirs if its alias is the one their principal gives. Where the node has no room to keep that
 result, both looks hand on what the deploy came to with the alias its record gives: the user
-it is theirs by is answered with it, from the record, and is not told to upload again.
+it is theirs by is answered with it, from the record, and is not told to upload again. A node
+that routes such a call answers it itself, and asks no holder: the upload is the earlier
+session's, so a holder has nothing to deploy for it.
 
 Each look at the record, the first one included, is under the call's own time and
 cancellation: a canister slow to answer holds a call no longer than a deploy on this node
