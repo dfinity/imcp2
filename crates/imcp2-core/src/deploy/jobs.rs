@@ -257,6 +257,16 @@ struct JobState {
     /// may be there, where its write of it here failed. Not published
     /// before it has been ([`Jobs::republish`]).
     presumed: bool,
+    /// Such an end has been set against the shared record by this process
+    /// ([`Jobs::settle`]), whatever came of that. In memory alone: each
+    /// process asks the record again, and until it has, what this job says
+    /// of its deploy may be less than the record does.
+    settled: bool,
+    /// The deploy is known to have succeeded, by a record that says how it
+    /// ended and no more (a stub, of a result too large to share), while
+    /// what is kept here says less: its upload is used up all the same
+    /// ([`Jobs::used_up`]).
+    succeeded: bool,
     /// Until when something this job sent to be stored may yet be stored,
     /// unknown to this node: its claim, or a publish of it, that got no
     /// answer or was given up on, for as long as the call that carried it
@@ -398,6 +408,7 @@ impl Job {
             rev: state.rev,
             pinned: state.rev_pinned,
             presumed: state.presumed,
+            succeeded: state.succeeded,
             partial: false,
         }
     }
@@ -436,6 +447,8 @@ impl Job {
                 first_rev: 0,
                 rev_pinned: record.pinned,
                 presumed: record.presumed,
+                settled: false,
+                succeeded: record.succeeded,
                 may_land_until: None,
                 lease: None,
             }),
@@ -492,6 +505,11 @@ struct Record {
     /// starts before that was done does it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     presumed: bool,
+    /// The deploy succeeded, by a record that says no more than how it
+    /// ended, though the end kept here says otherwise
+    /// ([`JobState::succeeded`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    succeeded: bool,
     /// Cut down to fit what is shared: it says that the deploy began, where,
     /// and how it ended, and holds neither its mapping nor its log. Nothing
     /// is answered from it but that ([`SHARED_RECORD_BYTES`]).
@@ -817,9 +835,24 @@ impl Jobs {
     /// under its name.
     pub fn used_up(&self, bundle: &str) -> bool {
         self.jobs().values().any(|job| {
+            let state = job.state();
             job.bundle == bundle
-                && matches!(job.state().end, Some(JobEnd::Ran { is_error: false, .. }))
+                && (state.succeeded
+                    || matches!(state.end, Some(JobEnd::Ran { is_error: false, .. })))
         })
+    }
+
+    /// Whether what this registry says of a deploy of `bundle` may be less
+    /// than the record the nodes share does: an end a start made of it has
+    /// not been set against that record by this process yet
+    /// ([`Self::republish`]). The deploy may have succeeded there, and used
+    /// the upload up. Never where nothing is shared.
+    pub fn unsettled(&self, bundle: &str) -> bool {
+        self.is_shared()
+            && self.jobs().values().any(|job| {
+                let state = job.state();
+                job.bundle == bundle && state.presumed && !state.settled
+            })
     }
 
     /// Whether another job than `job` asks for the same deploy: one that may

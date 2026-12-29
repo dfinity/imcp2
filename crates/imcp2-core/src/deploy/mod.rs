@@ -1909,6 +1909,18 @@ impl IcDeployTools {
                 // used up is. By the upload's own part of the id, which is
                 // what a job keeps: in a fleet the id names the nodes that
                 // hold the upload before it.
+                //
+                // A deploy of it that this server took for cut off at its
+                // start may be that one: until the record the nodes share
+                // has been asked what it came to, nothing takes the upload.
+                if self.jobs.unsettled(upload_key(&bundle)) {
+                    let why = RequestError::server_fault(
+                        "this server has restarted, and is still finding out what an earlier \
+                         deploy of this upload came to; nothing was deployed and the upload is \
+                         kept. Call icp_deploy again with the same arguments in a few seconds",
+                    );
+                    return (Some(JobEnd::Refused(why.0)), Told::Ended(Ended::SetupFailed));
+                }
                 if self.jobs.used_up(upload_key(&bundle)) {
                     uploads.discard(&bundle);
                 }
@@ -4360,6 +4372,72 @@ mod tests {
         assert_eq!(uploads.held().uploads, 0, "and the bundle is gone");
         let told = tally.0.lock().unwrap()[before..].to_vec();
         assert!(!told.iter().any(|told| told.starts_with("ended:failed")), "{told:?}");
+    }
+
+    // A server that restarted takes a deploy its disk says was running for
+    // cut off, and asks the record the nodes share what it came to. Until it
+    // has, no deploy takes that deploy's upload: it may have succeeded, and
+    // used the upload up. The call is told to ask again, and the upload is
+    // kept for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_upload_is_not_taken_before_its_earlier_deploy_is_settled() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(jobs::shared::testing::Store::default());
+        let uploads = Uploads::new(dir.path().join("uploads"), BundleLimits::new(1 << 20, 1 << 20));
+        let serving = || {
+            let (tools, _) = deploying(dir.path());
+            let jobs = Jobs::kept_in(&dir.path().join("deploys/jobs")).unwrap();
+            let url = "https://mcp.example/deploy/upload".to_string();
+            tools.with_jobs(jobs).with_uploads(uploads.clone(), url)
+        };
+        let bundle = app_bundle();
+        let ticket = uploads.mint("s").await.ticket;
+        let id = uploads
+            .receive(&ticket, Some(bundle.len() as u64), std::io::Cursor::new(bundle))
+            .await
+            .unwrap()
+            .upload_id;
+        let call = |attempt: u8| {
+            serde_json::json!({
+                "bundle_upload": id, "environment": "ic", "no_create": true, "attempt": attempt,
+            })
+        };
+        // The process that began a deploy of it goes with the deploy running.
+        {
+            let tools = serving();
+            let args = args(call(1));
+            let asked = asked(&args, attempt_of(&args).unwrap(), true);
+            let (bundle, given) = (bundle_of(&args, true), given_ids(&args));
+            let key = job_key("s", &asked);
+            let found = tools.jobs.find_or_begin(key, "s", &asked, &bundle, "ic", 1, given);
+            let Found::Begun(job) = found else { panic!("known") };
+            tools.jobs.save(&job).await.unwrap();
+        }
+        // The next one cannot ask the record yet.
+        store.down.store(true, SeqCst);
+        let tools = serving();
+        tools.jobs.shared_through(store.node("a", jobs::shared::testing::quick()));
+        let refused = deployed(&tools, "s", call(2)).await;
+        match &refused.end {
+            Some(JobEnd::Refused(why)) => {
+                assert!(why.contains("still finding out what an earlier deploy"), "{why}");
+                assert!(why.contains("the upload is kept"), "{why}");
+            }
+            other => panic!("the upload was taken before that deploy was settled: {other:?}"),
+        }
+        assert_eq!(uploads.held().uploads, 1);
+
+        // Once it has asked, the upload is deployed: that deploy was cut
+        // off, and left it.
+        store.down.store(false, SeqCst);
+        let asked = std::time::Instant::now();
+        while tools.jobs.unsettled(upload_key(&id)) {
+            assert!(asked.elapsed() < std::time::Duration::from_secs(10), "never settled");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let view = deployed(&tools, "s", call(2)).await;
+        assert_eq!(ended(&view).0["status"], "failed", "it ran, from the same upload");
     }
 
     // A deploy refused before it ran uses its upload up, as it always did,

@@ -595,6 +595,9 @@ impl Jobs {
                 .ok()
                 .filter(|record| matches!(record.end, Some(JobEnd::Ran { .. })))
         };
+        // Asked, whatever comes of it: from here on the job says of its
+        // deploy what the record let it.
+        job.state().settled = true;
         match stored {
             None => {}
             Some(stored) if !stored.own => {
@@ -610,8 +613,16 @@ impl Jobs {
             }
             Some(stored) => match own_result(&stored) {
                 // How it ended, and no more: this disk's mapping is kept,
-                // and stays this disk's reading.
-                Some(record) if record.partial => return Settled::Kept,
+                // and stays this disk's reading. That the deploy succeeded
+                // is kept with it: its upload is used up, whatever the end
+                // made here says.
+                Some(record) if record.partial => {
+                    if matches!(record.end, Some(JobEnd::Ran { is_error: false, .. })) {
+                        job.state().succeeded = true;
+                        self.settled(job).await;
+                    }
+                    return Settled::Kept;
+                }
                 Some(record) => {
                     tracing::warn!(
                         job = job.key.as_str(),
@@ -2762,13 +2773,18 @@ mod tests {
         }
         let later = Jobs::kept_in(dir.path()).unwrap();
         assert_eq!(later.results_of("/b.tar.gz").len(), 1, "where nothing is shared");
+        assert!(!later.unsettled("/b.tar.gz"), "nor is anything to be settled there");
         store.down.store(true, SeqCst);
         later.shared_through(store.node("a", quick()));
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert!(later.results_of("/b.tar.gz").is_empty(), "not before the record was asked");
+        // Nor does a deploy take the upload meanwhile: the one before it may
+        // have used it up.
+        assert!(later.unsettled("/b.tar.gz") && !later.unsettled("/another.tar.gz"));
         store.down.store(false, SeqCst);
         settled("it is handed on once it is settled", || !later.results_of("/b.tar.gz").is_empty())
             .await;
+        assert!(!later.unsettled("/b.tar.gz"));
         let handed = later.results_of("/b.tar.gz");
         assert!(handed[0].get("presumed").is_none(), "as a result like any other: {handed:?}");
     }
@@ -3063,8 +3079,14 @@ mod tests {
 
         for start in 1..=3 {
             let jobs = Jobs::kept_in(dir.path()).unwrap();
+            // That the deploy succeeded is what the stub does say, and it is
+            // kept with the end made here: the upload is used up. On disk
+            // too, for a start that cannot ask.
+            assert_eq!(jobs.used_up("/b.tar.gz"), start > 1, "start {start}");
             jobs.shared_through(store.node("a", quick()));
             tokio::time::sleep(Duration::from_millis(150)).await;
+            assert!(jobs.used_up("/b.tar.gz"), "start {start}");
+            assert!(!jobs.unsettled("/b.tar.gz"), "asked, by this process: start {start}");
             // And where the store is rewound, which publishes again too.
             jobs.republish();
             tokio::time::sleep(Duration::from_millis(150)).await;
