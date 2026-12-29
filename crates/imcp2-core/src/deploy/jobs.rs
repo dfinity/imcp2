@@ -563,6 +563,9 @@ struct Inner {
     /// The uploads known to be used up, each until when (Unix seconds),
     /// where nothing else kept here says so ([`Jobs::use_up`]).
     used_up: Mutex<HashMap<String, u64>>,
+    /// Held while they are written to disk: one write at a time, each of
+    /// the set as it stands when its turn comes.
+    writing_used_up: tokio::sync::Mutex<()>,
 }
 
 /// A name of its own for each registry: random, so that two processes of one
@@ -705,6 +708,7 @@ impl Jobs {
                 boot: Boot::default(),
                 last_rev: Default::default(),
                 used_up: Mutex::new(read_used_up(dir)),
+                writing_used_up: Default::default(),
             }),
         })
     }
@@ -867,7 +871,7 @@ impl Jobs {
     /// are, so that a start has it before it can ask anything.
     pub(super) async fn use_up(&self, bundle: &str) {
         let now = now();
-        let kept = {
+        {
             let mut used_up = self.inner.used_up.lock().unwrap_or_else(|e| e.into_inner());
             used_up.retain(|_, until| *until > now);
             if used_up.contains_key(bundle) {
@@ -880,9 +884,14 @@ impl Jobs {
                 }
             }
             used_up.insert(bundle.to_string(), now.saturating_add(USED_UP_FOR.as_secs()));
-            used_up.clone()
-        };
+        }
         let Some(dir) = self.inner.dir.clone() else { return };
+        // One write at a time, of the set as it stands when the write's
+        // turn comes, not as it stood when this word was added: two that
+        // come at once would otherwise share one file to write to, and the
+        // one written last could be the older, without the other's word.
+        let _writing = self.inner.writing_used_up.lock().await;
+        let kept = self.inner.used_up.lock().unwrap_or_else(|e| e.into_inner()).clone();
         match tokio::task::spawn_blocking(move || write_used_up(&dir, &kept)).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => tracing::warn!(%e, "that an upload is used up is kept in memory alone"),

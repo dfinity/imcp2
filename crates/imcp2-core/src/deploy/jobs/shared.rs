@@ -3267,6 +3267,32 @@ mod tests {
         assert!(left.is_empty(), "nothing was set aside or left over: {left:?}");
     }
 
+    // Words that come at once are all on disk once each has been taken: they
+    // are written one at a time, each write of the set as it stands then,
+    // so none is written over by an older state of the set.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn uploads_used_up_at_once_are_all_kept_across_a_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundles: Vec<String> = (0..96).map(|n| format!("bundle {n}")).collect();
+        {
+            let jobs = Jobs::kept_in(dir.path()).unwrap();
+            let using: Vec<_> = bundles
+                .iter()
+                .cloned()
+                .map(|bundle| {
+                    let jobs = jobs.clone();
+                    tokio::spawn(async move { jobs.use_up(&bundle).await })
+                })
+                .collect();
+            for used in using {
+                used.await.unwrap();
+            }
+        }
+        let later = Jobs::kept_in(dir.path()).unwrap();
+        let lost: Vec<&String> = bundles.iter().filter(|bundle| !later.used_up(bundle)).collect();
+        assert!(lost.is_empty(), "not on disk: {lost:?}");
+    }
+
     // A stub that says its deploy succeeded is no result to keep, and still
     // says that the upload is used up: however a node comes to read it, by
     // a look or by the claim of the same call, it keeps that word. A copy of
