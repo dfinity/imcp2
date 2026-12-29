@@ -1351,6 +1351,7 @@ impl IcDeployTools {
         // It is one replica's word, which can answer a call and begins
         // nothing: no record there means only that the call goes on, and the
         // claim settles whether a deploy begins.
+        let mut unkept = None;
         if self.jobs.is_shared() && self.jobs.get(&own).is_none() {
             let wait = self.jobs.share_timing().wait;
             let looking = self.jobs.find_shared(&own, Some(&asked));
@@ -1372,6 +1373,7 @@ impl IcDeployTools {
                 () = client_gone => return Ok(err(WHERE_IT_RUNS.into())),
                 () = tokio::time::sleep_until(deadline) => return Ok(err(WHERE_IT_RUNS.into())),
             };
+            unkept = found.unkept;
             match found.own {
                 Some(
                     began @ (Began::Running { .. }
@@ -1390,6 +1392,32 @@ impl IcDeployTools {
             }
         }
         let lands = Lands::of(&args).ok();
+        // The result of this very call under another session, which this
+        // server had no room to keep: the caller's own if the alias its
+        // record gives is the one their principal gives. It is answered
+        // from the record then, and kept nowhere here. Anybody else's is
+        // nothing of theirs, and the call goes on.
+        if let (Some((alias, end)), Some(lands)) = (unkept, lands.as_ref()) {
+            let gone = client_gone(&ctx);
+            let client_gone = async {
+                match &gone {
+                    Some(gone) => gone.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let theirs = tokio::select! {
+                theirs = self.is_the_alias_of(&sid, &asked, lands, alias.as_deref()) => Some(theirs),
+                _ = ctx.ct.cancelled() => None,
+                () = client_gone => None,
+                () = tokio::time::sleep_until(deadline) => None,
+            };
+            match theirs {
+                Some(Ok(true)) => return Ok(answer_with(end)),
+                Some(Ok(false)) => {}
+                Some(Err(why)) => return rejected(why),
+                None => return Ok(err(WHO_IS_ASKING.into())),
+            }
+        }
         if let Some(lands) =
             lands.filter(|_| self.jobs.get(&own).is_none() && self.jobs.knows_asked(&asked))
         {
@@ -1616,15 +1644,7 @@ impl IcDeployTools {
             Began::Elsewhere { .. } => err(RESULT_ELSEWHERE.into()),
             Began::Ended(end) | Began::CutOff(end) => match self.jobs.get(key) {
                 Some(job) => answer(&job.view()),
-                None => answer(&JobView {
-                    environment: String::new(),
-                    attempt: 1,
-                    elapsed: std::time::Duration::ZERO,
-                    log: Vec::new(),
-                    given: BTreeMap::new(),
-                    ids: BTreeMap::new(),
-                    end: Some(end),
-                }),
+                None => answer_with(end),
             },
         }
     }
@@ -1734,6 +1754,22 @@ impl IcDeployTools {
         let identity = self.signing_as(sid.to_string(), lands).await?;
         let principal = identity.sender()?;
         Ok(self.jobs.by_alias(&alias_of(&principal, asked)))
+    }
+
+    /// Whether `alias`, which the record of a deploy asked for with `asked`
+    /// gives, is the one the user of the session `sid` gives: the deploy is
+    /// theirs then, begun under another session. No alias is nobody's, and
+    /// asks for no identity. An error is their principal not being had.
+    async fn is_the_alias_of(
+        &self,
+        sid: &str,
+        asked: &str,
+        lands: &Lands,
+        alias: Option<&str>,
+    ) -> Result<bool, String> {
+        let Some(alias) = alias else { return Ok(false) };
+        let identity = self.signing_as(sid.to_string(), lands).await?;
+        Ok(alias_of(&identity.sender()?, asked).as_str() == alias)
     }
 
     /// The job that is the same deploy as `job` under an earlier session of
@@ -1888,7 +1924,7 @@ impl IcDeployTools {
                         // in, and is theirs or not by the check below.
                         let elsewhere = match until(&stop, self.jobs.confirm(&job)).await {
                             Some(Confirmed::Absent) => None,
-                            Some(Confirmed::Asked { alias }) => Some(alias),
+                            Some(Confirmed::Asked { alias, end }) => Some((alias, end)),
                             Some(Confirmed::Began(began)) => {
                                 drop(claim);
                                 return (Some(began_elsewhere(began)), Told::Nothing);
@@ -1921,14 +1957,25 @@ impl IcDeployTools {
                                     let theirs = |alias: &String| {
                                         mine.as_ref().is_some_and(|mine| mine.as_str() == alias)
                                     };
-                                    let why = match &elsewhere {
-                                        Some(Some(alias)) if theirs(alias) => Some(RUNS_ELSEWHERE),
-                                        Some(None) => Some(WHO_IS_ASKING),
+                                    // One of theirs that has ended, which
+                                    // this server had no room to keep: what
+                                    // it came to is what this call comes to,
+                                    // as for one found here ([`same_as`]).
+                                    let end = match elsewhere {
+                                        Some((Some(alias), Some(end))) if theirs(&alias) => {
+                                            Some(end)
+                                        }
+                                        Some((Some(alias), None)) if theirs(&alias) => {
+                                            Some(JobEnd::Refused(RUNS_ELSEWHERE.into()))
+                                        }
+                                        Some((None, _)) => {
+                                            Some(JobEnd::Refused(WHO_IS_ASKING.into()))
+                                        }
                                         _ => None,
                                     };
-                                    if let Some(why) = why {
+                                    if let Some(end) = end {
                                         drop(claim);
-                                        return (Some(JobEnd::Refused(why.into())), Told::Nothing);
+                                        return (Some(end), Told::Nothing);
                                     }
                                 }
                                 Some(Err(e)) => return rejected(e),
@@ -2519,6 +2566,20 @@ async fn same_as(first: &Arc<Job>, stop: &CancellationToken) -> (Option<JobEnd>,
 /// A deploy that ran, as its job ends with it.
 fn ran(output: &DeployBundleOutput, is_error: bool) -> JobEnd {
     JobEnd::Ran { output: serde_json::to_value(output).unwrap_or_default(), is_error }
+}
+
+/// The answer to a call for a deploy that came to `end` and that this server
+/// keeps nothing of: read from the record the nodes share, for this call.
+fn answer_with(end: JobEnd) -> CallToolResult {
+    answer(&JobView {
+        environment: String::new(),
+        attempt: 1,
+        elapsed: std::time::Duration::ZERO,
+        log: Vec::new(),
+        given: BTreeMap::new(),
+        ids: BTreeMap::new(),
+        end: Some(end),
+    })
 }
 
 /// The answer to a call following a job seen as `view`: the deploy's result
@@ -3689,6 +3750,83 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    // The same for a deploy of theirs that has ended, at a server that has
+    // no room to keep its result: they are answered with what it came to,
+    // not told to upload again. Somebody else's is nothing of theirs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_users_result_under_an_earlier_session_is_answered_where_it_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(jobs::shared::testing::Store::default());
+        let node = |name: &str| {
+            let limits = BundleLimits::new(1 << 20, 1 << 20);
+            let uploads = Uploads::new(dir.path().join(name).join("uploads"), limits);
+            let (tools, _) = deploying(&dir.path().join(name));
+            let tools = tools.with_uploads(uploads, "https://example.com/upload".into());
+            tools.jobs.shared_through(store.node(name, jobs::shared::testing::quick()));
+            tools
+        };
+        let (a, b) = (node("a"), node("b"));
+        // A deploy the first server ran and ended, begun under `session` by
+        // the user the tests sign as, or by somebody else.
+        let ended_for = |upload: &str, session: &'static str, principal: Principal| {
+            let call = serde_json::json!({ "bundle_upload": upload, "environment": "ic" });
+            let args = args(call.clone());
+            let asked = asked(&args, attempt_of(&args).unwrap(), true);
+            let key = job_key(session, &asked);
+            let (bundle, given) = (bundle_of(&args, true), given_ids(&args));
+            let found = a.jobs.find_or_begin(key, session, &asked, &bundle, "ic", 1, given);
+            let Found::Begun(job) = found else { panic!("known") };
+            assert!(a.jobs.claim_alias(&job, alias_of(&principal, &asked)).is_none());
+            (call, job)
+        };
+        let result = || JobEnd::Ran {
+            output: serde_json::json!({ "status": "deployed", "canister_ids": { "app": "aaaaa-aa" } }),
+            is_error: false,
+        };
+        let (theirs, job) = ended_for(&"a".repeat(64), "s", Principal::anonymous());
+        assert!(matches!(a.jobs.claim(&job, "s").await, Claim::Ours));
+        a.jobs.end(&job, result()).await;
+        let (anothers, job) = ended_for(&"b".repeat(64), "u", Principal::management_canister());
+        assert!(matches!(a.jobs.claim(&job, "u").await, Claim::Ours));
+        a.jobs.end(&job, result()).await;
+        // The second server keeps as many jobs of each of those sessions as
+        // one session gets.
+        for session in ["s", "u"] {
+            for n in 0..MAX_JOBS_PER_OWNER {
+                let (key, asked) = (job_key(session, &format!("other {n}")), format!("other {n}"));
+                let found =
+                    b.jobs.find_or_begin(key, session, &asked, "b", "ic", 1, BTreeMap::new());
+                assert!(matches!(found, Found::Begun(_)));
+            }
+        }
+
+        let told = begun_and_run(&b, "a later session", theirs.clone()).await;
+        let (output, is_error) = ended(&told);
+        assert_eq!((output["status"].as_str(), is_error), (Some("deployed"), false), "{output}");
+        assert_eq!(output["canister_ids"]["app"], "aaaaa-aa");
+        let told = begun_and_run(&b, "a later session", anothers).await;
+        match &told.end {
+            Some(JobEnd::Refused(why)) => {
+                assert!(why.contains("upload the archive again"), "{why}")
+            }
+            other => panic!("{other:?}"),
+        }
+        // Whose a deploy is, by the alias its record gives: no alias is
+        // nobody's.
+        let args = args(theirs);
+        let asked = asked(&args, attempt_of(&args).unwrap(), true);
+        let lands = Lands::of(&args).unwrap();
+        let mine = alias_of(&Principal::anonymous(), &asked);
+        let anothers = alias_of(&Principal::management_canister(), &asked);
+        let is_mine =
+            |alias: Option<&'static str>| b.is_the_alias_of("later", &asked, &lands, alias);
+        let mine: &'static str = Box::leak(mine.as_str().to_string().into_boxed_str());
+        let anothers: &'static str = Box::leak(anothers.as_str().to_string().into_boxed_str());
+        assert_eq!(is_mine(Some(mine)).await, Ok(true));
+        assert_eq!(is_mine(Some(anothers)).await, Ok(false));
+        assert_eq!(is_mine(None).await, Ok(false));
     }
 
     // A second deploy of a session is refused while the lease of its first

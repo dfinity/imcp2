@@ -279,6 +279,11 @@ pub struct FoundShared {
     /// ended, and its result was taken in: whether it is the caller's is
     /// theirs to establish ([`Jobs::by_alias`]).
     pub asked: bool,
+    /// Such a deploy has ended, and there was no room here to take its
+    /// result in ([`Jobs::adopt_if_room`]): the alias its record gives, and
+    /// what it came to. The caller's own if their principal gives that
+    /// alias, and theirs to be answered with then; nothing of it is kept.
+    pub unkept: Option<(Option<String>, JobEnd)>,
 }
 
 /// Whether a deploy was begun before, by what all of the store holds
@@ -289,10 +294,12 @@ pub enum Confirmed {
     /// It was.
     Began(Began),
     /// A deploy asked for with the same arguments under another session is
-    /// on record and has not ended there, or cannot be read here: the
-    /// caller's own if `alias` is the one their principal gives, and not to
-    /// be taken for no deploy at all where the record names none.
-    Asked { alias: Option<String> },
+    /// on record, and nothing of it is kept here: it has not ended there,
+    /// cannot be read here, or has ended (`end`: what it came to) where
+    /// this registry had no room to take that in. The caller's own if
+    /// `alias` is the one their principal gives, and not to be taken for no
+    /// deploy at all where the record names none.
+    Asked { alias: Option<String>, end: Option<JobEnd> },
     /// The store gave no answer.
     Unknown(String),
 }
@@ -826,13 +833,24 @@ impl Jobs {
                 None => Confirmed::Absent,
             };
         }
-        let Some(theirs) = found.asked else { return Confirmed::Absent };
-        let alias = serde_json::from_slice::<Record>(&theirs.bytes).ok().and_then(|r| r.alias);
-        match self.took_in_as(&shared, Some(theirs), None, true).await {
-            // Taken in: found here from now on, by whoever it is theirs.
-            Some(Began::Ended(_) | Began::CutOff(_)) => Confirmed::Absent,
+        if found.asked.is_none() {
+            return Confirmed::Absent;
+        }
+        let named = named_by(&found.asked);
+        let alias = named.as_ref().and_then(|(_, alias)| alias.clone());
+        match self.took_in_as(&shared, found.asked, None, true).await {
+            Some(Began::Ended(end) | Began::CutOff(end)) => {
+                match named.is_some_and(|(key, _)| self.get(&key).is_some()) {
+                    // Taken in: found here from now on, by whoever it is
+                    // theirs.
+                    true => Confirmed::Absent,
+                    // No room to: what it came to goes to the caller, to be
+                    // answered with if it is theirs.
+                    false => Confirmed::Asked { alias, end: Some(end) },
+                }
+            }
             // Running, stalled, or not to be read here.
-            _ => Confirmed::Asked { alias },
+            _ => Confirmed::Asked { alias, end: None },
         }
     }
 
@@ -1183,12 +1201,25 @@ impl Jobs {
         let own = self.took_in(&shared, found.job, Some(key)).await;
         // Only a result can be another session's to read: a deploy that runs
         // is followed by the session that began it.
+        let named = named_by(&found.asked);
         let theirs = match own {
             Some(_) => None,
             None => self.took_in(&shared, found.asked, None).await,
         };
-        let asked = matches!(theirs, Some(Began::Ended(_) | Began::CutOff(_)));
-        FoundShared { own, asked }
+        let Some(Began::Ended(end) | Began::CutOff(end)) = theirs else {
+            return FoundShared { own, ..Default::default() };
+        };
+        // Taken in, or left on the record for want of room: then what it
+        // came to goes to whoever asked, with the alias to tell whose it is.
+        match named {
+            Some((key, _)) if self.get(&key).is_some() => {
+                FoundShared { own, asked: true, unkept: None }
+            }
+            named => {
+                let alias = named.and_then(|(_, alias)| alias);
+                FoundShared { own, asked: false, unkept: Some((alias, end)) }
+            }
+        }
     }
 
     /// What `found` says of a deploy begun before, with a result taken in
@@ -1309,6 +1340,14 @@ impl WeakJobs {
     pub fn upgrade(&self) -> Option<Jobs> {
         self.0.upgrade().map(|inner| Jobs { inner })
     }
+}
+
+/// The job a record found by what was asked is of, and the alias it gives:
+/// by which the caller is told whose the deploy is, and whether its result
+/// was taken in.
+fn named_by(found: &FoundRecord) -> Option<(JobKey, Option<String>)> {
+    let record = serde_json::from_slice::<Record>(&found.as_ref()?.bytes).ok()?;
+    Some((JobKey(record.key), record.alias))
 }
 
 /// Whether `job` has recorded no canister as created: every id it holds is
@@ -2475,7 +2514,7 @@ mod tests {
         // One that runs: on record, under the alias its record gives.
         let later = begun(&b, "another later session", "2");
         match b.confirm(&later).await {
-            Confirmed::Asked { alias: on_record } => {
+            Confirmed::Asked { alias: on_record, end: None } => {
                 assert_eq!(on_record.as_deref(), Some(alias.as_str()))
             }
             _ => panic!("a deploy that runs under an earlier session was taken for none"),
@@ -2891,6 +2930,54 @@ mod tests {
         // Where there is room, it is kept.
         assert!(matches!(c.find_shared(job.key(), None).await.own, Some(Began::Ended(_))));
         assert!(c.get(job.key()).is_some());
+    }
+
+    // A user who signed in again asks for a deploy their earlier session
+    // ran, of a node that has no room to keep its result. The result is not
+    // lost to them for that: both looks hand on what the deploy came to and
+    // the alias its record gives, for the caller to be answered with if the
+    // alias is theirs. Nothing of it is kept.
+    #[tokio::test]
+    async fn a_result_under_an_earlier_session_with_no_room_here_goes_to_the_caller() {
+        let store = Arc::new(Store::default());
+        let (a, b, c) = (node(&store, "a"), node(&store, "b"), node(&store, "c"));
+        let job = begun(&a, "s1", "1");
+        let alias = JobKey::new("principal:p", &wanted("1"));
+        assert!(a.claim_alias(&job, alias.clone()).is_none());
+        a.end(&store_claimed(&a, job.clone(), "s1").await, ran("deployed")).await;
+        // b keeps as many jobs of that earlier session as one session gets.
+        for n in 0..MAX_JOBS_PER_OWNER {
+            begun(&b, "s1", &format!("other {n}"));
+        }
+
+        // By the hint a call takes first.
+        let found = b.find_shared(&key("s2", "1"), Some(&wanted("1"))).await;
+        assert!(found.own.is_none() && !found.asked);
+        match found.unkept {
+            Some((Some(on_record), end)) => {
+                assert_eq!(on_record, alias.as_str());
+                assert_eq!(status_of(&end), "deployed");
+            }
+            _ => panic!("what the deploy came to was dropped"),
+        }
+        // And by what all of the store holds, for a deploy the node cannot
+        // run.
+        let later = begun(&b, "s2", "1");
+        match b.confirm(&later).await {
+            Confirmed::Asked { alias: Some(on_record), end: Some(end) } => {
+                assert_eq!(on_record, alias.as_str());
+                assert_eq!(status_of(&end), "deployed");
+            }
+            _ => panic!("the deploy was taken for none, or for one that runs"),
+        }
+        assert!(b.get(job.key()).is_none() && b.by_alias(&alias).is_none(), "kept nowhere here");
+
+        // Where there is room it is taken in, and found by its alias.
+        let found = c.find_shared(&key("s2", "1"), Some(&wanted("1"))).await;
+        assert!(found.asked && found.unkept.is_none());
+        let later = begun(&c, "s2", "1");
+        assert!(matches!(c.confirm(&later).await, Confirmed::Absent));
+        assert!(c.by_alias(&alias).is_some());
     }
 
     // A node that recorded a call and went before it claimed the deploy
