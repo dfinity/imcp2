@@ -882,7 +882,9 @@ elsewhere. It never begins a deploy: that is the claim's alone.
 
 The same user under a later session (§7.9) is found the same way, by the node a call comes to
 and by the node that routes it. The asked pointer names the job, and a result found by it is
-theirs if its alias is the one their principal gives.
+theirs if its alias is the one their principal gives. Where the node has no room to keep that
+result, both looks hand on what the deploy came to with the alias its record gives: the user
+it is theirs by is answered with it, from the record, and is not told to upload again.
 
 Each look at the record, the first one included, is under the call's own time and
 cancellation: a canister slow to answer holds a call no longer than a deploy on this node
@@ -1294,13 +1296,15 @@ These are independent of routing, and needed for the sizes in question either wa
     the start; a stub of a result is written over by no start; an end a start made is handed
     on only once it is settled; an end taken from the record keeps the number it is pinned to,
     and so does one a claim finds; an earlier start's end is confirmed before it is kept; a
-    result on record is kept only while there is room;
+    result on record is kept only while there is room, and one under an earlier session that
+    there is no room for goes to the caller;
   - *the tool* (`deploy/mod.rs`): a deploy another server ran is answered and not run again; one
     that cannot be claimed is refused and forgotten, and does not use its upload up; one whose
     server went silent is answered from its record; a result under another session is found
     by what was asked when routing; a user's running deploy under an earlier session is not
-    taken for no upload; a deploy that cannot record taking its upload is not begun; an
-    upload a deploy used up is not deployed again though it is held;
+    taken for no upload, and their result under one is answered where it is not kept; a deploy
+    that cannot record taking its upload is not begun; an upload a deploy used up is not
+    deployed again though it is held;
   - *four nodes over HTTP* (`src/deploy_fleet/tests.rs`): a result is answered where no copy
     went; a deploy whose node cannot be reached is followed from its record; one whose node
     stays down is answered as interrupted, and by that node's result once it is back; a node
