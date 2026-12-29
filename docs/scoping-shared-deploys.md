@@ -369,6 +369,10 @@ Keys follow the keyring's kids:
     the call for. That is not held against the node, which only the 15 s wait marks down. A node asked when the call's time is already up is given the
     connect timeout (2 s) to begin its answer: the hop tells it how much time is left, so a
     node that has the answer gives it at once.
+  - An answer that has begun is over within the call's time and 15 s: the node was told the
+    call's time, and answers by it. One that stalls its answer is ended there by the relay, as
+    at a stop: the stream ends without a result, the deploy runs on, and the same call made
+    again follows it.
   - Otherwise a forward runs as long as the request it carries: a deploy is bounded by its own
     stop logic, not by the proxy.
 - **A node marked down** is probed every 10 s (`GET /peer/v1/health`) until it answers, which
@@ -1049,6 +1053,9 @@ bundles (`Uploads::kept_across_restarts`):
   publish of the job: the restart that ends an emergency rotation does that for every result
   the node holds (runbook 4.6). Until then a result is found by its own key and not by what
   was asked.
+- **A withdrawal takes its pointer first,** and gives up the job and its lease only once the
+  pointer is gone. While the job's record stands no other node can claim the job, so none
+  comes to hold a deploy under a pointer the withdrawal is still to take.
 - **A pointer follows the claim that holds its job.** A claim that got no answer is given up,
   and its withdrawal takes the pointer by that claim's revision whenever it lands. When the
   same call has claimed the job again meanwhile, the pointer is stored again under the new
@@ -1305,7 +1312,8 @@ These are independent of routing, and needed for the sizes in question either wa
     node's by now; a read by consensus is not a replica's word, and follows the pointer; a
     record that cannot be read is on record all the same; a pointer that cannot be read is
     sealed again by its node, and one that would lapse long before its record is stored again;
-    a pointer an abandoned claim left is taken along by the next; a pointer that could not be
+    a pointer an abandoned claim left is taken along by the next; a withdrawal takes its
+    pointer before the job can be claimed again; a pointer that could not be
     put right has the publish made again;
     a record's age runs from its last
     write by the canister's clock; a node's own leftovers are stored over only when it says
@@ -1353,7 +1361,8 @@ These are independent of routing, and needed for the sizes in question either wa
     saying so; a call whose time is up before the first look begins nothing, within that
     time; a forwarded call is given what is left of its time; a result only its node holds is
     said so at once; a holder that never answers, and a runner that never does, hold a call
-    for its own time; a holder out of time is said over an earlier holder's refusal; a result
+    for its own time; a holder out of time is said over an earlier holder's refusal; a relayed answer that
+    stalls is ended in the call's time; a result
     a node has no room for is answered from the record;
   - *kept uploads* (`uploads.rs`, `src/deploy.rs`): a bundle whole at the stop is held again
     with its session, count and time left; a partial one, a lapsed one, a pending copy and one
