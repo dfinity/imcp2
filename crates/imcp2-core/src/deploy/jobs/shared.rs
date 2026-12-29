@@ -581,7 +581,7 @@ impl Jobs {
     ///   and nothing more: it is given up, so that calls are answered from
     ///   the record, as for any deploy another node runs. A stub that says
     ///   the deploy succeeded leaves the word that its upload is used up
-    ///   ([`Jobs::mark_used_up`]).
+    ///   ([`Jobs::use_up`]).
     ///
     /// What this disk has is kept, whatever another node's record says,
     /// where it records a canister as created: it is the one trace of that.
@@ -612,7 +612,6 @@ impl Jobs {
             .filter(|record| matches!(record.end, Some(JobEnd::Ran { .. })));
         let succeeded =
             matches!(&result, Some(Record { end: Some(JobEnd::Ran { is_error: false, .. }), .. }));
-        let ran_on = result.as_ref().and_then(|record| record.node.clone());
         let only_trace = !stored.own && !created_nothing(job);
         match result {
             // What the deploy came to, whole.
@@ -652,12 +651,12 @@ impl Jobs {
             // beside another node's deploy. That the deploy on record
             // succeeded is kept with it: its upload is used up.
             Some(_) if stored.own || only_trace => {
-                {
-                    let mut state = job.state();
-                    state.succeeded |= succeeded;
-                    state.settled = true;
+                // Kept before the job is said to be settled: nothing sees
+                // the one without the other.
+                if succeeded {
+                    self.use_up(&job.bundle).await;
                 }
-                self.settled(job).await;
+                job.state().settled = true;
                 Settled::Kept
             }
             None if only_trace => {
@@ -678,7 +677,7 @@ impl Jobs {
                 // the upload free to be taken. Not as this call's answer,
                 // which the node that ran the deploy has.
                 if succeeded {
-                    self.mark_used_up(UsedUp::of(job, ran_on)).await;
+                    self.use_up(&job.bundle).await;
                 }
                 self.forget(job);
                 Settled::Kept
@@ -825,9 +824,11 @@ impl Jobs {
         let Ok(record) = serde_json::from_slice::<Record>(&stored.bytes) else {
             return Some(Began::Elsewhere { node: None, ended: false });
         };
-        // A stub that says the deploy succeeded carries no result to stand
-        // for, and one thing to keep: its upload is used up.
-        let used_up = UsedUp::by_stub(&record);
+        // A record that says its deploy succeeded says that the upload is
+        // used up, whatever else of it is kept here: a stub carries no
+        // result to stand for, and that word all the same.
+        let succeeded = matches!(record.end, Some(JobEnd::Ran { is_error: false, .. }));
+        let bundle = record.bundle.clone();
         // Whoever ran it is who its result is.
         let ran_by = record.node.clone();
         let began = self.began(shared, record.clone(), stored.own, stored.age)?;
@@ -865,8 +866,8 @@ impl Jobs {
             }
             _ => job.state().node = ran_by,
         }
-        if let Some(used_up) = used_up {
-            self.mark_used_up(used_up).await;
+        if succeeded {
+            self.use_up(&bundle).await;
         }
         Some(began)
     }
@@ -1331,12 +1332,14 @@ impl Jobs {
                 return None;
             }
             let began = self.began(shared, record.clone(), stored.own, stored.age)?;
-            // A stub that says the deploy succeeded is no result to keep,
-            // and says one thing that is kept: its upload is used up. A
-            // copy of the upload that outlived the deploy here is then not
-            // deployed again, under whatever arguments.
-            if let Some(used_up) = UsedUp::by_stub(&record) {
-                self.mark_used_up(used_up).await;
+            // A record that says its deploy succeeded says that the upload
+            // is used up, and that word is kept whatever becomes of the
+            // result: a stub is none to keep, and a whole one is kept only
+            // while there is room. A copy of the upload that outlived the
+            // deploy here is then not deployed again, under whatever
+            // arguments.
+            if matches!(record.end, Some(JobEnd::Ran { is_error: false, .. })) {
+                self.use_up(&record.bundle).await;
             }
             let cut_off_here = matches!(began, Began::CutOff(_));
             // A deploy to be ended here, for every node, on the word that an
@@ -3000,6 +3003,9 @@ mod tests {
             _ => panic!("the result was not read"),
         }
         assert!(b.get(job.key()).is_none(), "answered from the record, and not kept");
+        // That its upload is used up is kept all the same: by the word
+        // alone, which takes no result's place.
+        assert!(b.used_up("/b.tar.gz"));
         // Where there is room, it is kept.
         assert!(matches!(c.find_shared(job.key(), None).await.own, Some(Began::Ended(_))));
         assert!(c.get(job.key()).is_some());
@@ -3151,10 +3157,17 @@ mod tests {
         .await;
         assert_eq!(a.get(&never_ran).unwrap().node().as_deref(), Some("b"));
         assert!(a.used_up("/b.tar.gz"));
-        settled("the one trace of a canister is kept, and marked", || {
-            on_disk(&created)["succeeded"] == true
-        })
-        .await;
+        // The one trace of a canister is kept as it is, and the word that
+        // the deploy on record succeeded is kept beside the records: by it
+        // alone, where no result here says so.
+        let used_up = || -> serde_json::Value {
+            std::fs::read(dir.path().join(USED_UP_FILE))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default()
+        };
+        settled("the word that its upload is used up is kept", || used_up()["/b.tar.gz"].is_u64())
+            .await;
         assert_eq!(status(&a, &created).as_deref(), Some("interrupted"));
         assert_eq!(a.get(&created).unwrap().view().ids.len(), 2);
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -3219,6 +3232,39 @@ mod tests {
             assert_eq!(again.used_up("/b.tar.gz"), !is_error, "{status}");
             assert!(again.get(&key).is_none(), "{status}");
         }
+    }
+
+    // The word that an upload is used up is the upload's, not a result's: it
+    // takes no deploy's place in the registry, there are only so many of
+    // them, and a start has them from its disk before it can ask anything.
+    #[tokio::test]
+    async fn the_uploads_known_to_be_used_up_are_bounded_and_outlive_a_start() {
+        let jobs = Jobs::new();
+        for n in 0..MAX_USED_UP + 3 {
+            jobs.use_up(&format!("bundle {n}")).await;
+        }
+        let known = (0..MAX_USED_UP + 3).filter(|n| jobs.used_up(&format!("bundle {n}"))).count();
+        assert_eq!(known, MAX_USED_UP, "the oldest gave way");
+        assert!(jobs.used_up(&format!("bundle {}", MAX_USED_UP + 2)), "not the newest");
+        assert!(jobs.results_of("bundle 7").is_empty() && jobs.jobs().is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let jobs = Jobs::kept_in(dir.path()).unwrap();
+            assert!(!jobs.used_up("an upload"));
+            jobs.use_up("an upload").await;
+            assert!(jobs.used_up("an upload"));
+        }
+        let later = Jobs::kept_in(dir.path()).unwrap();
+        assert!(later.used_up("an upload") && !later.used_up("another"));
+        assert!(later.jobs().is_empty(), "and it was taken for no record");
+        let left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name != LOCK_FILE && name != USED_UP_FILE)
+            .collect();
+        assert!(left.is_empty(), "nothing was set aside or left over: {left:?}");
     }
 
     // A stub that says its deploy succeeded is no result to keep, and still

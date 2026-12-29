@@ -105,6 +105,21 @@ const UNREADABLE: &str = "unreadable";
 /// The file in a registry's directory whose lock says a process owns it.
 const LOCK_FILE: &str = ".lock";
 
+/// The file in a registry's directory that keeps the uploads known to be
+/// used up ([`Jobs::use_up`]).
+const USED_UP_FILE: &str = ".used-up";
+
+/// How long the word that an upload is used up is kept: well past the time
+/// a copy of an upload can outlive, on any node, the deploy that used it up
+/// (a bundle a deploy had taken is held again by a start for about half an
+/// hour at the most, and then waits minutes).
+const USED_UP_FOR: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// The most uploads known to be used up at once. Past it the one whose time
+/// is up soonest gives way: what is kept of each is a key and a time, held
+/// to this bound whatever the results a registry remembers come to.
+const MAX_USED_UP: usize = 4096;
+
 /// A digest (hex) of `fields`, each by name, in the order given.
 fn digest(fields: &[(&str, &str)]) -> String {
     let mut hasher = Sha256::new();
@@ -140,45 +155,6 @@ impl JobKey {
 
     pub fn as_str(&self) -> &str {
         &self.0
-    }
-}
-
-/// That a deploy of a bundle succeeded, and whose it was: what is kept of a
-/// deploy nothing else is kept of here ([`Jobs::mark_used_up`]).
-pub(super) struct UsedUp {
-    bundle: String,
-    owner: String,
-    environment: String,
-    attempt: u32,
-    began_at: u64,
-    ran_on: Option<String>,
-}
-
-impl UsedUp {
-    /// By a stub: a record that says how its deploy ended and no more, if
-    /// it says that the deploy succeeded.
-    fn by_stub(record: &Record) -> Option<Self> {
-        let succeeded = matches!(record.end, Some(JobEnd::Ran { is_error: false, .. }));
-        (record.partial && succeeded).then(|| Self {
-            bundle: record.bundle.clone(),
-            owner: record.owner.clone(),
-            environment: record.environment.clone(),
-            attempt: record.attempt,
-            began_at: record.began_at,
-            ran_on: record.node.clone(),
-        })
-    }
-
-    /// Of the deploy `job` is of, which ran on `ran_on`.
-    fn of(job: &Job, ran_on: Option<String>) -> Self {
-        Self {
-            bundle: job.bundle.clone(),
-            owner: job.owner.clone(),
-            environment: job.environment.clone(),
-            attempt: job.attempt,
-            began_at: job.began_at,
-            ran_on,
-        }
     }
 }
 
@@ -301,11 +277,6 @@ struct JobState {
     /// process asks the record again, and until it has, what this job says
     /// of its deploy may be less than the record does.
     settled: bool,
-    /// The deploy is known to have succeeded, by a record that says how it
-    /// ended and no more (a stub, of a result too large to share), while
-    /// what is kept here says less: its upload is used up all the same
-    /// ([`Jobs::used_up`]).
-    succeeded: bool,
     /// Until when something this job sent to be stored may yet be stored,
     /// unknown to this node: its claim, or a publish of it, that got no
     /// answer or was given up on, for as long as the call that carried it
@@ -447,7 +418,6 @@ impl Job {
             rev: state.rev,
             pinned: state.rev_pinned,
             presumed: state.presumed,
-            succeeded: state.succeeded,
             partial: false,
         }
     }
@@ -487,7 +457,6 @@ impl Job {
                 rev_pinned: record.pinned,
                 presumed: record.presumed,
                 settled: false,
-                succeeded: record.succeeded,
                 may_land_until: None,
                 lease: None,
             }),
@@ -544,11 +513,6 @@ struct Record {
     /// starts before that was done does it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     presumed: bool,
-    /// The deploy succeeded, by a record that says no more than how it
-    /// ended, though the end kept here says otherwise
-    /// ([`JobState::succeeded`]).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    succeeded: bool,
     /// Cut down to fit what is shared: it says that the deploy began, where,
     /// and how it ended, and holds neither its mapping nor its log. Nothing
     /// is answered from it but that ([`SHARED_RECORD_BYTES`]).
@@ -596,6 +560,9 @@ struct Inner {
     /// The last number given to a record or a lease that was shared
     /// ([`Jobs::next_rev`]).
     last_rev: std::sync::atomic::AtomicU64,
+    /// The uploads known to be used up, each until when (Unix seconds),
+    /// where nothing else kept here says so ([`Jobs::use_up`]).
+    used_up: Mutex<HashMap<String, u64>>,
 }
 
 /// A name of its own for each registry: random, so that two processes of one
@@ -667,7 +634,7 @@ impl Jobs {
         let mut retained = 0;
         for entry in std::fs::read_dir(dir)?.flatten() {
             let path = entry.path();
-            if entry.file_name() == LOCK_FILE {
+            if entry.file_name() == LOCK_FILE || entry.file_name() == USED_UP_FILE {
                 continue;
             }
             if path.extension().is_some_and(|e| e == UNREADABLE) {
@@ -737,6 +704,7 @@ impl Jobs {
                 shared: Default::default(),
                 boot: Boot::default(),
                 last_rev: Default::default(),
+                used_up: Mutex::new(read_used_up(dir)),
             }),
         })
     }
@@ -871,57 +839,54 @@ impl Jobs {
 
     /// Whether a deploy of `bundle` is known to have succeeded: an upload
     /// is used up by that, wherever it ran and whatever a store still holds
-    /// under its name.
+    /// under its name. By a result kept here, or by the word alone
+    /// ([`Self::use_up`]).
     pub fn used_up(&self, bundle: &str) -> bool {
-        self.jobs().values().any(|job| {
-            let state = job.state();
-            job.bundle == bundle
-                && (state.succeeded
-                    || matches!(state.end, Some(JobEnd::Ran { is_error: false, .. })))
-        })
+        let by_word = {
+            let used_up = self.inner.used_up.lock().unwrap_or_else(|e| e.into_inner());
+            used_up.get(bundle).is_some_and(|until| *until > now())
+        };
+        by_word
+            || self.jobs().values().any(|job| {
+                job.bundle == bundle
+                    && matches!(job.state().end, Some(JobEnd::Ran { is_error: false, .. }))
+            })
     }
 
-    /// Keep the word that a deploy of a bundle succeeded, where nothing else
-    /// of that deploy is kept here: for a result this node cannot answer
-    /// with (another node's, too large to share whole), whose upload is used
-    /// up all the same ([`Self::used_up`]).
+    /// Keep the word that a deploy of `bundle` succeeded, which the record
+    /// the nodes share says, where the result itself is not kept here: it
+    /// is another node's and too large to share whole, or there was no room
+    /// to take it in, or what this disk has of the deploy says less. The
+    /// upload is used up all the same ([`Self::used_up`]), and a copy of it
+    /// that outlived the deploy on this node is not deployed again, under
+    /// whatever arguments.
     ///
-    /// Kept as a result is, on disk and for a result's day, under a key that
-    /// no call's deploy has: it answers no call, is found by nothing that
-    /// was asked, and is nobody's by any alias. One to a bundle. It goes
-    /// with the upload's other results to a node the upload is handed to.
-    pub(super) async fn mark_used_up(&self, of: UsedUp) {
-        let ended_at = now();
-        let output = serde_json::json!({
-            "status": "deployed",
-            "environment": of.environment,
-            "attempt": of.attempt,
-        });
-        let marker = Record {
-            key: digest(&[("imcp2/deploy-used-up/v1", &of.bundle)]),
-            asked: String::new(),
-            owner: of.owner,
-            alias: None,
-            workdir: None,
-            bundle: of.bundle,
-            environment: of.environment,
-            attempt: of.attempt,
-            began_at: of.began_at.min(ended_at),
-            ended_at: Some(ended_at),
-            given: BTreeMap::new(),
-            ids: BTreeMap::new(),
-            log: Vec::new(),
-            end: Some(JobEnd::Ran { output, is_error: false }),
-            node: of.ran_on,
-            boot: None,
-            rev: 0,
-            pinned: false,
-            presumed: false,
-            succeeded: true,
-            partial: false,
+    /// The word is the upload's, not a result's: a key and a time, kept for
+    /// [`USED_UP_FOR`], [`MAX_USED_UP`] of them at the most, and counted
+    /// against no deploy's place in the registry. On disk where records
+    /// are, so that a start has it before it can ask anything.
+    pub(super) async fn use_up(&self, bundle: &str) {
+        let now = now();
+        let kept = {
+            let mut used_up = self.inner.used_up.lock().unwrap_or_else(|e| e.into_inner());
+            used_up.retain(|_, until| *until > now);
+            if used_up.contains_key(bundle) {
+                return;
+            }
+            if used_up.len() >= MAX_USED_UP {
+                let soonest = used_up.iter().min_by_key(|(_, until)| **until);
+                if let Some(soonest) = soonest.map(|(bundle, _)| bundle.clone()) {
+                    used_up.remove(&soonest);
+                }
+            }
+            used_up.insert(bundle.to_string(), now.saturating_add(USED_UP_FOR.as_secs()));
+            used_up.clone()
         };
-        if let Ok(marker) = serde_json::to_value(&marker) {
-            self.adopt(vec![marker]).await;
+        let Some(dir) = self.inner.dir.clone() else { return };
+        match tokio::task::spawn_blocking(move || write_used_up(&dir, &kept)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!(%e, "that an upload is used up is kept in memory alone"),
+            Err(e) => tracing::warn!(%e, "writing the used-up uploads panicked"),
         }
     }
 
@@ -1380,6 +1345,39 @@ fn record_bytes(record: &Record) -> usize {
 
 fn record_path(dir: &Path, key: &str) -> PathBuf {
     dir.join(format!("{key}.json"))
+}
+
+/// The uploads an earlier process kept as used up ([`Jobs::use_up`]), less
+/// the ones whose time is up. None where there is no such file, or it does
+/// not read: the word is one more guard, and nothing is answered from it.
+fn read_used_up(dir: &Path) -> HashMap<String, u64> {
+    let read = std::fs::read(dir.join(USED_UP_FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<HashMap<String, u64>>(&bytes).ok());
+    let now = now();
+    let mut used_up = read.unwrap_or_default();
+    used_up.retain(|_, until| *until > now);
+    used_up
+}
+
+/// Write the uploads kept as used up, whole or not at all.
+fn write_used_up(dir: &Path, used_up: &HashMap<String, u64>) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(used_up).map_err(std::io::Error::other)?;
+    let partial = dir.join(format!("{USED_UP_FILE}.partial"));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    {
+        use std::io::Write;
+        let mut file = options.open(&partial)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&partial, dir.join(USED_UP_FILE))
 }
 
 /// Write `record` whole or not at all: to a file of its own, then moved into
