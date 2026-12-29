@@ -1906,8 +1906,10 @@ impl IcDeployTools {
                 // bundle again. What that deploy came to says so, known
                 // here or taken in from the other nodes, and the bundle
                 // goes now: the call is told what a call for any upload
-                // used up is.
-                if self.jobs.used_up(&bundle) {
+                // used up is. By the upload's own part of the id, which is
+                // what a job keeps: in a fleet the id names the nodes that
+                // hold the upload before it.
+                if self.jobs.used_up(upload_key(&bundle)) {
                     uploads.discard(&bundle);
                 }
                 let taken = match uploads.take_for(&bundle, &sid, hand_back.clone()).await {
@@ -4343,8 +4345,12 @@ mod tests {
         assert!(tools.jobs.used_up(upload_key(&id)));
         assert_eq!(uploads.held().uploads, 1, "held still, as a start would hold it again");
 
+        // Asked for by the id a fleet gives it, which names the nodes that
+        // hold the upload before the part that is the upload's own.
         let before = tally.0.lock().unwrap().len();
-        let refused = deployed(&tools, "s", call(3)).await;
+        let mut by_fleet_id = call(3);
+        by_fleet_id["bundle_upload"] = format!("node-0.node-1.{}", upload_key(&id)).into();
+        let refused = deployed(&tools, "s", by_fleet_id).await;
         match &refused.end {
             Some(JobEnd::Refused(why)) => {
                 assert!(why.contains("no upload") && why.contains("used up"), "{why}");
