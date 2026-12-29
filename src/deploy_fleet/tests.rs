@@ -3275,6 +3275,43 @@ async fn a_holder_out_of_time_is_said_over_an_earlier_holders_refusal() {
     assert!(took < Duration::from_secs(6), "{took:?}");
 }
 
+// A node that begins its answer to a relayed deploy and then stalls it holds
+// the call no longer than the call's time and the margin a node is given to
+// answer in: the relay ends the stream, where it would otherwise stay open
+// for as long as the client waits. Nothing is stopped by that: the deploy is
+// not the call's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relayed_answer_that_stalls_is_ended_in_the_calls_time() {
+    let deploy =
+        crate::deploy::DeployConfig { answer_within: Duration::from_secs(1), ..Default::default() };
+    let head = Duration::from_secs(2);
+    let spec = Spec { deploy, ..Spec::default() };
+    let mut f = Fleets::of(spec, "1", Timing { head, ..timing() }, false).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let upload_id = f.uploaded(others[1], &session).await;
+    f.serve_through(home, |request, next: axum::middleware::Next| async move {
+        let hop = is_forwarded_hop(&request);
+        let response = next.run(request).await;
+        match hop {
+            true => stalled_body(response),
+            false => response,
+        }
+    })
+    .await;
+
+    let asked = std::time::Instant::now();
+    let answer = f.d.send(others[1], f.deploy_request(&session, &upload_id)).await;
+    assert_eq!(answer.status(), StatusCode::OK, "the answer had begun");
+    let body = tokio::time::timeout(Duration::from_secs(10), text(answer))
+        .await
+        .expect("ended by the relay, though the node never ends it");
+    let took = asked.elapsed();
+    assert!(took >= Duration::from_millis(2_500), "not before the margin was up: {took:?}");
+    assert!(took < Duration::from_secs(8), "{took:?}");
+    assert!(!body.contains("\"result\""), "{body}");
+}
+
 // So does the node that runs a deploy, by the record the nodes share, when a
 // call that follows the deploy is sent to it: the call is told that the
 // deploy runs there and to make the same call again, in its own time.

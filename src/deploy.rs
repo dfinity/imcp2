@@ -1033,7 +1033,8 @@ async fn deploy_at_holder(
                 if response.status() != StatusCode::MISDIRECTED_REQUEST
                     && response.status() != StatusCode::GONE =>
             {
-                relayed(response, watch, call.registered, cut)
+                let ends_by = call.ends_by(fleet.timing.head);
+                relayed(response, watch, call.registered, cut, ends_by)
             }
             _ => {
                 drop(watch);
@@ -1114,7 +1115,10 @@ async fn deploy_at_holder(
             }
             // Not held there.
             Ok(response) if response.status() == StatusCode::GONE => {}
-            Ok(response) => return relayed(response, watch, call.registered, cut),
+            Ok(response) => {
+                let ends_by = call.ends_by(fleet.timing.head);
+                return relayed(response, watch, call.registered, cut, ends_by);
+            }
             Err(_) => {
                 unreachable
                     .get_or_insert(format!("the node holding this upload ({name}) is unavailable"));
@@ -1242,6 +1246,15 @@ impl Call {
     /// node that has its answer.
     fn hop_by(&self, floor: Duration) -> tokio::time::Instant {
         self.answer_by.max(tokio::time::Instant::now() + floor)
+    }
+
+    /// By when the answer a node relays for this call is to be over: the
+    /// call's own time, and `past` more. The node that answers was told the
+    /// call's time and answers by it, so a relay that ended the stream at
+    /// that very moment would cut off every answer that comes just then:
+    /// the margin is what the fleet gives a node to begin an answer.
+    fn ends_by(&self, past: Duration) -> tokio::time::Instant {
+        self.answer_by + past
     }
 
     /// Say in `parts`, about to be forwarded to a peer, how much of the
@@ -1383,16 +1396,32 @@ fn watch_relayed(
 /// stream goes, or `cut` resolves: once this server is stopping, the stream
 /// ends at the latest when a deploy stopped here would have ended, so a peer
 /// that never confirms its stop cannot hold the drain.
+///
+/// Nor past `ends_by`, stopping or not: the peer was told how much time the
+/// call has, and answers by then. One that began its answer and stalls it
+/// would otherwise hold the call for as long as the client waits. The
+/// stream is ended, as at a stop: an answer that has begun cannot be taken
+/// back for another, and the deploy is not the call's to stop. The same
+/// call made again follows it.
 fn relayed(
     response: Response,
     watch: tokio_util::sync::DropGuard,
     registered: Option<Registered>,
     cut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+    ends_by: tokio::time::Instant,
 ) -> Response {
     let (parts, body) = response.into_parts();
     let guard = (watch, registered);
+    let over = Box::pin(async move {
+        tokio::select! {
+            () = cut => {}
+            () = tokio::time::sleep_until(ends_by) => {
+                tracing::warn!("a relayed deploy's answer was not over in the call's time: ended");
+            }
+        }
+    });
     let stream = futures_util::stream::unfold(
-        (body.into_data_stream().take_until(cut), guard),
+        (body.into_data_stream().take_until(over), guard),
         |(mut data, guard)| async move { data.next().await.map(|item| (item, (data, guard))) },
     );
     Response::from_parts(parts, Body::from_stream(stream))
