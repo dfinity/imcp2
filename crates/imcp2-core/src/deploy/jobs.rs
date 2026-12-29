@@ -998,15 +998,50 @@ impl Jobs {
     /// place being taken and the result being shown would otherwise leave
     /// there a job that never ends, which every later call would follow.
     pub async fn adopt(&self, results: Vec<serde_json::Value>) -> usize {
+        self.adopt_as(results, false).await
+    }
+
+    /// [`Self::adopt`], for results that the record the nodes share holds,
+    /// which are kept here only to answer with: as far as there is room.
+    /// Past the bounds a deploy is begun within ([`MAX_JOBS`],
+    /// [`MAX_RETAINED_BYTES`], and for the result's owner
+    /// [`MAX_JOBS_PER_OWNER`]) a result is not taken in, and whoever asked
+    /// for it answers from the record itself. Nothing is given up by that:
+    /// the record holds the result, and the claim of the same call finds it
+    /// there. Taken in without bound, the results of every node's deploys
+    /// would come to be kept on whichever node is asked for them, and leave
+    /// it no room to begin a deploy of its own.
+    ///
+    /// What a node hands on with an upload ([`Self::adopt`]) is not held to
+    /// this: where nothing is shared it is the one way the result gets here.
+    pub(super) async fn adopt_if_room(&self, results: Vec<serde_json::Value>) -> usize {
+        self.adopt_as(results, true).await
+    }
+
+    async fn adopt_as(&self, results: Vec<serde_json::Value>, within_bounds: bool) -> usize {
         let jobs = self.clone();
-        let adopting = tokio::spawn(async move { jobs.adopt_all(results).await });
+        let adopting = tokio::spawn(async move { jobs.adopt_all(results, within_bounds).await });
         adopting.await.unwrap_or_else(|e| {
             tracing::error!(%e, "taking in the results of another node's deploys failed");
             0
         })
     }
 
-    async fn adopt_all(&self, results: Vec<serde_json::Value>) -> usize {
+    /// Whether a result of `owner`'s may be taken in within the bounds a
+    /// deploy is begun within ([`Self::find_or_begin`]).
+    fn has_room_for(&self, owner: &str) -> bool {
+        let jobs = self.jobs();
+        let retained = self.inner.retained.load(std::sync::atomic::Ordering::SeqCst);
+        jobs.len() < MAX_JOBS
+            && retained < MAX_RETAINED_BYTES
+            && jobs.values().filter(|job| job.owner == owner).count() < MAX_JOBS_PER_OWNER
+    }
+
+    async fn adopt_all(&self, results: Vec<serde_json::Value>, within_bounds: bool) -> usize {
+        if within_bounds {
+            // What has lapsed is room.
+            self.sweep();
+        }
         // One hand-over at a time: the same results come from more than one
         // node, and by more than one way, and two takings-in of one would
         // write one file.
@@ -1025,6 +1060,9 @@ impl Jobs {
             let named = record.key.len() == 64 && record.key.bytes().all(|b| b.is_ascii_hexdigit());
             let known = self.jobs().contains_key(&JobKey(record.key.clone()));
             if !ended || lapsed || !named || known {
+                continue;
+            }
+            if within_bounds && !self.has_room_for(&record.owner) {
                 continue;
             }
             // Its place is taken first, with nothing yet to read in it: a

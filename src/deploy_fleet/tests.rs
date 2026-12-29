@@ -2962,6 +2962,55 @@ async fn a_result_the_nodes_share_is_answered_where_no_copy_went() {
     assert!(again.contains("interrupted") && again.contains("aaaaa-aa"), "{again}");
 }
 
+// A node keeps a result the canister holds only while it has room for it,
+// within the bounds it begins a deploy within. Past them the call is
+// answered all the same, from the record, and nothing of it is kept: the
+// same call reads the record again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_a_node_has_no_room_for_is_answered_from_the_record() {
+    use imcp2_core::deploy::LeaseOp;
+    let f = Fleets::sharing("1").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let upload_id = f.uploaded(others[0], &session).await;
+    let key = upload_key(&upload_id).to_string();
+    f.claimed(home, &session, &upload_id).await;
+    let ended = f.shared_record(home, &session, &upload_id, Some("deployed"), 2);
+    f.share(home)
+        .publish(&ended, LeaseOp::Release { session: session.sid.clone(), rev: 1 })
+        .await
+        .unwrap();
+    f.cut_off(home).await;
+
+    // The node asked holds as many results of that owner as one owner gets
+    // (the record names none, and neither do these).
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let kept: Vec<Value> = (0..imcp2_core::deploy::MAX_JOBS_PER_OWNER)
+        .map(|n| {
+            let output = json!({ "status": "failed" });
+            json!({
+                "key": format!("{n:064x}"), "asked": format!("asked {n}"), "bundle": "another",
+                "environment": "ic", "attempt": 1, "began_at": now - 3, "ended_at": now,
+                "given": {}, "ids": {}, "log": [],
+                "end": { "Ran": { "output": output, "is_error": true } },
+            })
+        })
+        .collect();
+    let jobs = f.d.nodes[others[1]].server.deploys().jobs();
+    assert_eq!(jobs.adopt(kept).await, imcp2_core::deploy::MAX_JOBS_PER_OWNER);
+
+    for _ in 0..2 {
+        let answer = f.deploy(others[1], &session, &upload_id).await;
+        assert!(answer.contains("deployed") && answer.contains("aaaaa-aa"), "{answer}");
+        assert_eq!(f.results_on(others[1], &key), 0, "nothing of it is kept");
+    }
+    assert_eq!(f.running(), [0; NODES], "and nothing was begun for it");
+    // A node with room keeps it, as before.
+    let answer = f.deploy(others[2], &session, &upload_id).await;
+    assert!(answer.contains("deployed"), "{answer}");
+    assert_eq!(f.results_on(others[2], &key), 1);
+}
+
 // A deploy that runs on a node the call cannot be sent to is followed from
 // what that node last shared of it: how far it has got, for as long as the
 // call has, and its result once the node has shared that.

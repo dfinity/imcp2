@@ -788,6 +788,16 @@ impl Jobs {
                 state.ids = record.ids;
                 state.log = record.log;
             }
+            // A result it stands for keeps the number it stands at on
+            // record, and the pin of one an earlier start gave the deploy:
+            // should it be this node's to publish again, it is not stored
+            // under a new number, over a later word of the process that ran
+            // the deploy.
+            Began::Ended(_) => {
+                let mut state = job.state();
+                state.node = ran_by;
+                (state.rev, state.rev_pinned) = (stored.rev, record.pinned);
+            }
             _ => job.state().node = ran_by,
         }
         Some(began)
@@ -1236,7 +1246,13 @@ impl Jobs {
             // an end made up from it would then be this node's answer, and
             // written over the real one. So the record is read again, by
             // consensus, and judged by that.
-            if cut_off_here && !confirmed {
+            // So is an end an earlier start gave a deploy, before it is
+            // kept here: what the process that ran the deploy said last may
+            // have been stored since, and a replica that lags shows the
+            // older end. Kept here, that end would answer every later call,
+            // and the newer one would never be looked for.
+            let recovery = record.pinned && matches!(began, Began::Ended(_));
+            if (cut_off_here || recovery) && !confirmed {
                 stored = shared.read(&record.key, None).await.ok()?.job?;
                 confirmed = true;
                 continue;
@@ -1252,7 +1268,14 @@ impl Jobs {
                 }
                 let key = JobKey(record.key.clone());
                 let value = serde_json::to_value(&record).ok()?;
-                let taken_in = self.adopt(vec![value]).await;
+                // A deploy this node ends is its own to keep, whatever room
+                // there is. Any other result is the record's, kept here to
+                // answer with while there is room, and answered from the
+                // record by whoever asked where there is none.
+                let taken_in = match cut_off_here {
+                    true => self.adopt(vec![value]).await,
+                    false => self.adopt_if_room(vec![value]).await,
+                };
                 // A deploy cut off with an earlier process of this node is
                 // this node's to answer for, here and on record: where it
                 // was taken in just now. A job the same call began here
@@ -2761,6 +2784,113 @@ mod tests {
         again.shared_through(store.node("a", quick()));
         tokio::time::sleep(Duration::from_millis(150)).await;
         stands("after a restart");
+    }
+
+    // The same holds for an end a claim finds: a node back without its
+    // records, asked to begin a deploy an earlier start of it had ended on
+    // record, stands for that end with the number it is pinned to.
+    #[tokio::test]
+    async fn an_end_a_claim_finds_keeps_the_number_it_is_pinned_to() {
+        let store = Arc::new(Store::default());
+        let before = node(&store, "a");
+        let job = store_claimed(&before, begun(&before, "s", "1"), "s").await;
+        let stored = format!("job:{}", job.key().as_str());
+        let read_at = store.rev_of(&stored).unwrap();
+        let mut recovered = store.job(job.key()).unwrap();
+        recovered["end"] = serde_json::json!({
+            "Ran": { "output": { "status": "interrupted" }, "is_error": true }
+        });
+        recovered["ended_at"] = now().into();
+        recovered["pinned"] = true.into();
+        store.put(&stored, "a", read_at, &serde_json::to_vec(&recovered).unwrap());
+
+        let after = node(&store, "a");
+        let again = begun(&after, "s", "1");
+        match after.claim(&again, "s").await {
+            Claim::Began(Began::Ended(end)) => after.end(&again, end).await,
+            _ => panic!("the end on record was not what the claim found"),
+        }
+        // The last word of the process that ran the deploy lands, and the
+        // node publishes what it holds.
+        let mut genuine = recovered.clone();
+        genuine["end"]["Ran"]["output"]["status"] = "deployed".into();
+        store.put(&stored, "a", read_at + 1, &serde_json::to_vec(&genuine).unwrap());
+        after.republish();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(store.rev_of(&stored), Some(read_at + 1));
+        assert_eq!(store.job(job.key()).unwrap()["end"]["Ran"]["output"]["status"], "deployed");
+    }
+
+    // An end an earlier start gave a deploy can be followed on record by
+    // what the process that ran it said last. A replica that lags shows the
+    // older one: it is read again by consensus before it is kept here, where
+    // it would answer every later call. A result like any other is kept on
+    // the replica's word, which costs no such read.
+    #[tokio::test]
+    async fn an_earlier_starts_end_is_confirmed_before_it_is_kept() {
+        let store = Arc::new(Store::default());
+        let (a, b) = (node(&store, "a"), node(&store, "b"));
+        let job = store_claimed(&a, begun(&a, "s", "1"), "s").await;
+        let stored = format!("job:{}", job.key().as_str());
+        let read_at = store.rev_of(&stored).unwrap();
+        let mut recovered = store.job(job.key()).unwrap();
+        recovered["end"] = serde_json::json!({
+            "Ran": { "output": { "status": "interrupted" }, "is_error": true }
+        });
+        recovered["ended_at"] = now().into();
+        recovered["pinned"] = true.into();
+        // What the store holds by now, and what a replica still shows.
+        let mut genuine = recovered.clone();
+        genuine["end"]["Ran"]["output"]["status"] = "deployed".into();
+        genuine["pinned"] = false.into();
+        store.put(&stored, "a", read_at + 1, &serde_json::to_vec(&genuine).unwrap());
+        let lagging = StoredRecord {
+            bytes: serde_json::to_vec(&recovered).unwrap(),
+            own: false,
+            age: Duration::ZERO,
+            rev: read_at,
+        };
+        store.stale.lock().unwrap().insert(job.key().as_str().to_string(), lagging);
+
+        let reads = store.reads.load(SeqCst);
+        match b.find_shared(job.key(), None).await.own {
+            Some(Began::Ended(end)) => assert_eq!(status_of(&end), "deployed"),
+            _ => panic!("the deploy's result was not read"),
+        }
+        assert_eq!(store.reads.load(SeqCst), reads + 1, "read again, by consensus");
+        let kept = b.get(job.key()).expect("kept");
+        assert_eq!(status_of(&kept.view().end.unwrap()), "deployed");
+
+        // A result that is no such end is taken on the replica's word.
+        let other = store_claimed(&a, begun(&a, "t", "2"), "t").await;
+        a.end(&other, ran("deployed")).await;
+        let reads = store.reads.load(SeqCst);
+        assert!(matches!(b.find_shared(other.key(), None).await.own, Some(Began::Ended(_))));
+        assert_eq!(store.reads.load(SeqCst), reads);
+    }
+
+    // A result the record holds is kept here to answer with while there is
+    // room, within the bounds a deploy is begun within. Past them it is
+    // answered from the record and not kept: the results of every node's
+    // deploys do not come to fill the node that is asked for them.
+    #[tokio::test]
+    async fn a_result_on_record_is_kept_here_only_while_there_is_room() {
+        let store = Arc::new(Store::default());
+        let (a, b, c) = (node(&store, "a"), node(&store, "b"), node(&store, "c"));
+        let job = store_claimed(&a, begun(&a, "s", "1"), "s").await;
+        a.end(&job, ran("deployed")).await;
+        // b keeps as many jobs of this session as one session gets.
+        for n in 0..MAX_JOBS_PER_OWNER {
+            begun(&b, "s", &format!("other {n}"));
+        }
+        match b.find_shared(job.key(), None).await.own {
+            Some(Began::Ended(end)) => assert_eq!(status_of(&end), "deployed"),
+            _ => panic!("the result was not read"),
+        }
+        assert!(b.get(job.key()).is_none(), "answered from the record, and not kept");
+        // Where there is room, it is kept.
+        assert!(matches!(c.find_shared(job.key(), None).await.own, Some(Began::Ended(_))));
+        assert!(c.get(job.key()).is_some());
     }
 
     // A node that recorded a call and went before it claimed the deploy

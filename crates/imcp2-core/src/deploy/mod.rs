@@ -119,9 +119,9 @@ use jobs::{Began, Claim, Confirmed};
 pub use jobs::{
     Claimed, FoundRecord, FoundRecords, Jobs, Lease, LeaseOp, NotPublished, ShareTiming, Shared,
     SharedRecord, StoredRecord, Takeover, WeakJobs, CUT_OFF, DEFAULT_ANSWER_WITHIN,
-    DEFAULT_MAX_DURATION, JOB_RECORD_TTL, MAX_ATTEMPTS, SHARED_RECORD_BYTES,
+    DEFAULT_MAX_DURATION, JOB_RECORD_TTL, MAX_ATTEMPTS, MAX_JOBS_PER_OWNER, SHARED_RECORD_BYTES,
 };
-use jobs::{Found, Job, JobEnd, JobKey, JobView, MAX_JOBS_PER_OWNER};
+use jobs::{Found, Job, JobEnd, JobKey, JobView};
 pub use observe::{Claiming, DeployObserver, Ended, Refused};
 pub use run::{
     deploy_bundle, may_have_created_unlisted, prune_abandoned_deploys, remove_old_deploy_records,
@@ -1372,11 +1372,21 @@ impl IcDeployTools {
                 () = client_gone => return Ok(err(WHERE_IT_RUNS.into())),
                 () = tokio::time::sleep_until(deadline) => return Ok(err(WHERE_IT_RUNS.into())),
             };
-            if let Some(
-                began @ (Began::Running { .. } | Began::Stalled { .. } | Began::Elsewhere { .. }),
-            ) = found.own
-            {
-                return Ok(self.follow_elsewhere(&own, began, &ctx, deadline).await);
+            match found.own {
+                Some(
+                    began @ (Began::Running { .. }
+                    | Began::Stalled { .. }
+                    | Began::Elsewhere { .. }),
+                ) => return Ok(self.follow_elsewhere(&own, began, &ctx, deadline).await),
+                // A result this server had no room to take in is answered
+                // from the record, and nothing of it is kept here: the
+                // same call reads the record again.
+                Some(began @ (Began::Ended(_) | Began::CutOff(_)))
+                    if self.jobs.get(&own).is_none() =>
+                {
+                    return Ok(self.follow_elsewhere(&own, began, &ctx, deadline).await);
+                }
+                _ => {}
             }
         }
         let lands = Lands::of(&args).ok();
@@ -1626,8 +1636,9 @@ impl IcDeployTools {
     /// the node that can follow the deploy as it goes, and to keep it from
     /// the nodes that would take it for a new deploy. `None` where nothing
     /// is shared, the deploy is known here (a result found is taken in by
-    /// the look), or no record of it is read. A hint, like everything read
-    /// there.
+    /// the look), or no record of it is read. A result this server had no
+    /// room to take in is on the record still, and is answered from it
+    /// here. A hint, like everything read there.
     pub async fn runs_on(&self, session: &str, arguments: &serde_json::Value) -> Option<RunsOn> {
         if !self.jobs.is_shared() {
             return None;
@@ -1652,7 +1663,13 @@ impl IcDeployTools {
             Began::Running { .. } | Began::Elsewhere { .. } | Began::Stalled { .. } => {
                 Some(RunsOn::Record)
             }
-            Began::Ended(_) | Began::CutOff(_) => None,
+            // Taken in by the look, and this server's to answer with: or,
+            // where it had no room for it, answered from the record, which
+            // is here too and no holder's to say.
+            Began::Ended(_) | Began::CutOff(_) => match self.jobs.get(&own) {
+                Some(_) => None,
+                None => Some(RunsOn::Record),
+            },
         }
     }
 
