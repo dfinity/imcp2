@@ -873,11 +873,11 @@ elsewhere. It never begins a deploy: that is the claim's alone.
 
 | The record says | The call is |
 |---|---|
-| ended | answered with the result, which the node takes in and answers with from then on, while it has room for it: within the bounds it begins a deploy within (4096 jobs, 256 MiB of results, 128 jobs of one owner). Past them the call is answered from the record all the same, and nothing of it is kept, so the results of every node's deploys do not fill the node that is asked for them. An end an earlier start gave a deploy (it is pinned to the revision that start read) is read again by consensus before it is kept: the process that ran the deploy may have said more since |
+| ended | answered with the result, which the node takes in and answers with from then on, while it has room for it: within the bounds it begins a deploy within (4096 jobs, 256 MiB of results, 128 jobs of one owner). Past them the call is answered from the record all the same, and nothing of the result is kept, so the results of every node's deploys do not fill the node that is asked for them. That its upload is used up is kept all the same, where the deploy succeeded. An end an earlier start gave a deploy (it is pinned to the revision that start read) is read again by consensus before it is kept: the process that ran the deploy may have said more since |
 | running on another node | sent to that node first, where there is a fleet, past the holders and the fence: it begins nothing, and only that node follows the deploy as it goes. If the node cannot be reached, or there is no fleet, it is answered here: `in_progress` with the mapping so far, read again every 5 s for the call's time |
 | running on this very node, which knows no such job (its state directory was lost) | read again by consensus first: a replica may show a deploy running long after the canister took its result, and that result is then what the node takes in. If the record still says so, the call is answered as for a deploy cut off with its process: `interrupted`, with the mapping on record. The node stores that end under the revision it read, so it replaces that state and nothing newer, and with the alias the record had, so the same user under a later session still finds it |
 | running, and not written for 120 s | answered here at once as `interrupted` (below). The holders are not asked: one of them would take the call for a new deploy |
-| a stub | kept in one respect: if it says the deploy succeeded, the node that reads it (by a look, or by the claim of the same call) keeps the word that the upload is used up, under a key no call has, so a copy of the upload that outlived the deploy there is not deployed again. The call is sent to the node it names, which has the result. If that fails, told to call again in a minute: at once where the stub says the deploy has ended, since looking again brings nothing more, and after the call's time where it still runs |
+| a stub | kept in one respect: if it says the deploy succeeded, the node that reads it (by a look, or by the claim of the same call) keeps the word that the upload is used up (*Used-up uploads*, below), so a copy of the upload that outlived the deploy there is not deployed again. The call is sent to the node it names, which has the result. If that fails, told to call again in a minute: at once where the stub says the deploy has ended, since looking again brings nothing more, and after the call's time where it still runs |
 | nothing, or the query fails | handled as before this section: whether a deploy begins is the claim's to say. A node that holds no such upload does not say so on that: it reads the record by consensus first, under the session's key and, by the pointer, under what was asked. A deploy that was begun is answered from it. A result under an earlier session is taken in, and a deploy that still runs there is said to run, each only to the user whose principal the record's alias gives. A record that is there and cannot be read (its key was retired) still says that a deploy began. If the canister gives no answer the caller is told to call again and not to upload. With a fleet, an upload every holder disowns is likewise left to the tool on the node the call came to |
 
 The same user under a later session (§7.9) is found the same way, by the node a call comes to
@@ -937,12 +937,12 @@ can be behind the canister: a result is published though its write to disk faile
 | The record holds | The node |
 |---|---|
 | the deploy's result, stored by this node | takes it as what the deploy came to, in memory and on disk, and publishes nothing. An end an earlier start made is taken with the revision it is pinned to, so what is published of it later is never stored over a later word of the process that ran the deploy |
-| a stub of that result (it was too large to share) | keeps the mapping its disk has, since the stub says how the deploy ended and no more, and leaves the stub. That end stays marked as the disk's reading: it is set against the record again at every later start and epoch, and never published over the stub. Where the stub says the deploy succeeded, that is kept with it, on disk too: the upload is used up |
+| a stub of that result (it was too large to share) | keeps the mapping its disk has, since the stub says how the deploy ended and no more, and leaves the stub. That end stays marked as the disk's reading: it is set against the record again at every later start and epoch, and never published over the stub. Where the stub says the deploy succeeded, the node keeps the word that the upload is used up |
 | the deploy, running | stores `interrupted` over that state at the revision read, as a node without its records does (above) |
 | nothing | publishes `interrupted` like any result |
 | another node's result | takes it in the place it kept, as that node's: its earlier process recorded the call and went before it claimed the deploy, which the other node then claimed and ran. The same call is answered with it here, and an upload that deploy used up is known here to be used up |
-| anything else of another node's (its deploy runs, a stub, a record that cannot be read) | gives up the place it kept. Calls are answered from the record, as for any deploy another node runs. A stub that says the deploy succeeded carries no result to take, but its upload is used up: the node keeps that word first, on disk and for a result's day, under a key no call has, so it answers nothing and keeps the bundle from another deploy |
-| another node's record, where the disk records a canister as created | keeps what the disk has, the one trace of that canister, marked as above and published nowhere, with the word that the deploy on record succeeded where it did |
+| anything else of another node's (its deploy runs, a stub, a record that cannot be read) | gives up the place it kept. Calls are answered from the record, as for any deploy another node runs. A stub that says the deploy succeeded carries no result to take, but its upload is used up: the node keeps that word first, so that at no moment is the upload free to be taken |
+| another node's record, where the disk records a canister as created | keeps what the disk has, the one trace of that canister, marked as above and published nowhere, and keeps the word that the upload is used up where the deploy on record succeeded |
 | no answer | publishes nothing until there is one. Calls that reach the node meanwhile are answered `interrupted`, from its disk |
 
 Until it has been set against the record, such an end is not handed to another node with the
@@ -953,6 +953,21 @@ upload up. The call is refused as the server's doing, told to make the same call
 few seconds, and the upload is kept. Each process asks once, so this lasts for one read by
 consensus after a start, or for as long as the canister gives no answer. That the record was
 asked shows in the same step as what it said, so no deploy sees the one without the other.
+
+**Used-up uploads.** A deploy that succeeds uses its upload up, on every node that holds a copy,
+and the node that ran it tells the others (§7.4). A node that missed that word, or holds the
+upload again after a restart, could deploy the bundle again under another attempt or mapping:
+that is another call, with another claim. So a node that learns from the shared record that a
+deploy succeeded keeps that as the upload's own word, whatever becomes of the result: taken in,
+left on the record for want of room, or a stub with nothing to take.
+
+- **What is kept** is the upload's key and a time: two hours, well past the time a copy can
+  outlive the deploy, and 4096 of them at the most, the one soonest to lapse giving way. In a
+  file of its own beside the job records, so a start has it before it can ask anything.
+- **It is not a result.** It answers no call, is found by nothing that was asked, and takes no
+  deploy's place in the registry.
+- **A deploy of such an upload** discards the bundle and is told what a call for any upload
+  used up is told. So is one whose own result, or one taken in, says it succeeded.
 
 **Uploads kept across a restart.** Without this section every start removes the uploads it
 finds: they belonged to the sessions and tickets of a process that is gone. With shared sessions
@@ -1049,8 +1064,10 @@ bundles (`Uploads::kept_across_restarts`):
   pointer again, to last as long. A deploy that ran its course costs no such write, and a
   pointer that names another job is left.
 - **A deploy that never began is still numbered** among an upload's deploys, so that what the
-  holders tell each other of a deploy's number stays in order. Its holder does not hold it
-  against the upload's five; a copy that deploys the upload after a hand-back does. The number
+  holders tell each other of a deploy's number stays in order. Neither its holder nor a copy holds it against
+  the upload's five: how many never began goes to the copies with how many took it, at each
+  `kept` and hand-back. A node from before this says the one count, and a copy then counts
+  them all. The number
   is a byte, so an upload is handed to a deploy 255 times at the most
   (`MAX_TAKES_PER_UPLOAD`), begun or not, and the last time uses it up: a count that stood
   still there would take every later deploy for one that never began.
@@ -1314,7 +1331,8 @@ These are independent of routing, and needed for the sizes in question either wa
     over the state that was read; a place kept for a deploy another node ran is given up at
     the start, and takes what that node's deploy came to where it has ended; a place given up
     for a stub leaves word that the upload is used up, and so does a look or a claim that
-    meets a stub that says its deploy succeeded; a stub of a result is written over by
+    meets a stub that says its deploy succeeded; the uploads known to be used up are bounded
+    and outlive a start; a stub of a result is written over by
     no start; an end a start made is handed
     on only once it is settled; an end taken from the record keeps the number it is pinned to,
     and so does one a claim finds; an earlier start's end is confirmed before it is kept; a
@@ -1346,7 +1364,8 @@ These are independent of routing, and needed for the sizes in question either wa
     its record for the next process; an upload that leaves is off the record before its tree is
     removed; a record that cannot be written takes the one before it away; a deploy whose
     taking cannot be recorded is not begun; a used-up upload whose record cannot be removed is
-    said so; an upload is handed out no more often than its count holds; a store that keeps nothing clears what a keeping one
+    said so; an upload is handed out no more often than its count holds; deploys that never began are
+    none of the five on a copy either (and over HTTP: a copy is told how many never began); a store that keeps nothing clears what a keeping one
     left; a state that shares its deploys lets go of its directory when it is dropped; a claim
     and a lost lease are counted through the state's own observer.
 - **Not covered by a test:** the keep-alive timing on a real partition. For §7.10: the place
