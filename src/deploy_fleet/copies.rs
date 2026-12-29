@@ -115,6 +115,14 @@ struct Said {
     /// ([`imcp2_core::deploy::CopyView::unsettled`]).
     #[serde(default, skip_serializing_if = "is_zero")]
     deploys: u8,
+    /// With a `handed back` or a [`KEPT`]: how many of those deploys took
+    /// the upload and never began (a claim that refused them). They are
+    /// numbered among its deploys and are none of the five it gets: a
+    /// holder told only `deploys` would count them, and refuse an upload
+    /// that was never deployed. A node from before this says none, and is
+    /// counted as before.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    spared: u8,
 }
 
 fn is_zero(n: &u8) -> bool {
@@ -123,7 +131,8 @@ fn is_zero(n: &u8) -> bool {
 
 impl Said {
     fn state(state: &str) -> Self {
-        Self { state: state.to_string(), session: None, results: Vec::new(), deploys: 0 }
+        let (session, results) = (None, Vec::new());
+        Self { state: state.to_string(), session, results, deploys: 0, spared: 0 }
     }
 }
 
@@ -764,7 +773,7 @@ impl Fleet {
                     jobs.adopt(said.results).await;
                 }
                 if let Some(store) = self.store() {
-                    store.note_deploys(key, said.deploys);
+                    store.note_counts(key, said.deploys, said.spared);
                     // A node that no longer holds the upload (it restarted)
                     // and still answers with what its deploys of it came to
                     // has read its records back: each deploy writes one
@@ -987,6 +996,7 @@ impl Fleet {
                         session: Some(session.clone()),
                         results: Vec::new(),
                         deploys,
+                        spared: 0,
                     };
                     let request = json_request(Method::POST, &replica_path(&key, "/state"), &said);
                     let sent_at = tokio::time::Instant::now();
@@ -1114,7 +1124,8 @@ impl Fleet {
                     let jobs = fleet.jobs.get();
                     said.results = jobs.map(|jobs| jobs.results_of(&key)).unwrap_or_default();
                     if label == HANDED_BACK || label == KEPT {
-                        said.deploys = fleet.store().map_or(0, |store| store.deploys_of(&key));
+                        (said.deploys, said.spared) =
+                            fleet.store().map_or((0, 0), |store| store.counts_of(&key));
                     }
                 }
                 json_request(Method::POST, &path, &said)
@@ -1442,7 +1453,7 @@ async fn state_of(State(fleet): State<Arc<Fleet>>, Path(key): Path<String>) -> R
     if ended.contains(&state) {
         let jobs = fleet.jobs.get();
         said.results = jobs.map(|jobs| jobs.results_of(upload_key(&key))).unwrap_or_default();
-        said.deploys = fleet.store().map_or(0, |store| store.deploys_of(&key));
+        (said.deploys, said.spared) = fleet.store().map_or((0, 0), |store| store.counts_of(&key));
     }
     Json(said).into_response()
 }
@@ -1510,7 +1521,7 @@ async fn note(
         }
     }
     if !matches!(message, Some(HolderMessage::Taken | HolderMessage::Done)) {
-        uploads.note_deploys(&key, said.deploys);
+        uploads.note_counts(&key, said.deploys, said.spared);
     }
     if matches!(message, Some(HolderMessage::HandedBack)) {
         // A deploy of it running here has one holder fewer to lose.

@@ -295,7 +295,7 @@ enum Taken {
     Done { until: Instant },
     /// Its deploy was cut short by this node stopping: its copies may deploy
     /// it. Remembered until `until`, with how many deploys had taken it.
-    HandedBack { until: Instant, deploys: u8 },
+    HandedBack { until: Instant, deploys: u8, spared: u8 },
 }
 
 struct Ticket {
@@ -817,7 +817,7 @@ impl Drop for TakenUpload {
                 // too, though not named here).
                 let until = Instant::now() + UPLOAD_TTL;
                 let taken = match by_stop {
-                    true => Taken::HandedBack { until, deploys: self.deploys },
+                    true => Taken::HandedBack { until, deploys: self.deploys, spared: self.spared },
                     false => Taken::Done { until },
                 };
                 state.taken.insert(self.key.clone(), taken);
@@ -1763,11 +1763,20 @@ impl Uploads {
     /// knows: of one waiting here, or of one it handed back. What goes with
     /// a hand-back, for the count to be the upload's and not each node's.
     pub fn deploys_of(&self, key: &str) -> u8 {
+        self.counts_of(key).0
+    }
+
+    /// [`Self::deploys_of`], with how many of those deploys took the upload
+    /// and never began ([`TakenUpload::not_begun`]): they are numbered among
+    /// its deploys, and are none of the ones it gets
+    /// ([`MAX_DEPLOYS_PER_UPLOAD`]). Both go with a hand-back, so that a
+    /// node that deploys the upload next counts as this one does.
+    pub fn counts_of(&self, key: &str) -> (u8, u8) {
         let key = upload_key(key);
         self.locked(|state, _| match (state.uploads.get(key), state.taken.get(key)) {
-            (Some(upload), _) => upload.deploys,
-            (None, Some(Taken::HandedBack { deploys, .. })) => *deploys,
-            (None, _) => 0,
+            (Some(upload), _) => (upload.deploys, upload.spared),
+            (None, Some(Taken::HandedBack { deploys, spared, .. })) => (*deploys, *spared),
+            (None, _) => (0, 0),
         })
     }
 
@@ -1776,11 +1785,22 @@ impl Uploads {
     /// upload gets ([`MAX_DEPLOYS_PER_UPLOAD`]) is counted across its
     /// holders.
     pub fn note_deploys(&self, key: &str, deploys: u8) {
+        self.note_counts(key, deploys, 0);
+    }
+
+    /// [`Self::note_deploys`], with how many of those deploys never began
+    /// on the node that says so ([`Self::counts_of`]). Without that a copy
+    /// would count each of them as one of the five the upload gets, and
+    /// refuse an upload that was asked for five times and never deployed.
+    /// Neither count goes down, and no more are spared than were taken.
+    pub fn note_counts(&self, key: &str, deploys: u8, spared: u8) {
         let key = upload_key(key);
         self.locked(|state, _| {
             if let Some(upload) = state.uploads.get_mut(key) {
-                if deploys > upload.deploys {
-                    upload.deploys = deploys;
+                let before = (upload.deploys, upload.spared);
+                upload.deploys = upload.deploys.max(deploys);
+                upload.spared = upload.spared.max(spared).min(upload.deploys);
+                if (upload.deploys, upload.spared) != before {
                     self.inner.record(key, upload, false);
                 }
             }
@@ -3064,6 +3084,54 @@ pub(crate) mod tests {
         copy.note_deploys(&id, MAX_TAKES_PER_UPLOAD);
         assert_eq!(copy.deploys_of(&id), MAX_TAKES_PER_UPLOAD);
         assert!(matches!(copy.take(&id, "s").await, Err(TakeError::NoSuchUpload)));
+    }
+
+    // A deploy that took the upload and never began is none of its five on
+    // the node the upload goes to next either: how many never began goes
+    // with how many took it. Told the one count alone, a copy would hold
+    // every one of them against the upload, and refuse one that was asked
+    // for five times and never deployed.
+    #[tokio::test]
+    async fn deploys_that_never_began_are_none_of_the_five_on_a_copy_either() {
+        let (_dir, home) = store(limits(1 << 20, 1 << 20));
+        home.name_node("a");
+        let id = put(&home, "s", bundle(10)).await.unwrap().upload_id;
+        assert_eq!(home.set_holders(&id, holders()), NamedHolders::Waiting);
+        for _ in 0..MAX_DEPLOYS_PER_UPLOAD {
+            let mut taken = home.take(&id, "s").await.unwrap();
+            taken.not_begun();
+        }
+        assert_eq!(home.counts_of(&id), (MAX_DEPLOYS_PER_UPLOAD, MAX_DEPLOYS_PER_UPLOAD));
+        // One that ran, cut short by the node stopping: handed back with
+        // both counts.
+        let mut taken = home.take(&id, "s").await.unwrap();
+        home.stop();
+        taken.keep();
+        drop(taken);
+        assert_eq!(home.state_of(&id), HolderState::HandedBack);
+        let counts = home.counts_of(&id);
+        assert_eq!(counts, (MAX_DEPLOYS_PER_UPLOAD + 1, MAX_DEPLOYS_PER_UPLOAD));
+
+        // The node its copy is on deploys it: one deploy has run of it.
+        let (_dir, copy) = store(limits(1 << 20, 1 << 20));
+        copy.name_node("b");
+        let theirs = put(&copy, "s", bundle(10)).await.unwrap().upload_id;
+        assert_eq!(copy.set_holders(&theirs, holders()), NamedHolders::Waiting);
+        copy.note_counts(&theirs, counts.0, counts.1);
+        let taken = copy.take(&theirs, "s").await.expect("deployed once, and so far only");
+        assert!(!taken.is_last());
+        drop(taken);
+        // Neither count goes down, and no more are spared than were taken.
+        let (_dir, other) = store(limits(1 << 20, 1 << 20));
+        let id = put(&other, "s", bundle(10)).await.unwrap().upload_id;
+        other.note_counts(&id, 3, 9);
+        assert_eq!(other.counts_of(&id), (3, 3));
+        other.note_counts(&id, 2, 1);
+        assert_eq!(other.counts_of(&id), (3, 3));
+        // Told the one count alone, as a node from before this says it, a
+        // copy counts every one.
+        other.note_deploys(&id, MAX_DEPLOYS_PER_UPLOAD + 3);
+        assert!(other.take(&id, "s").await.is_err());
     }
 
     // A holder that hands the upload back while a deploy here has it taken

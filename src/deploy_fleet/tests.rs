@@ -745,6 +745,40 @@ async fn a_handed_back_upload_brings_the_results_of_its_deploys() {
     assert_eq!(f.state_on(rank[1], &key), HolderState::Held, "its copy is left to deploy");
 }
 
+// How many deploys took an upload goes to its copies with how many of them
+// never began: a copy counts only the ones that ran against the five the
+// upload gets. Here its home was asked for it five times and began none
+// (each claim was refused), and the copies are left able to deploy it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_is_told_how_many_deploys_never_began() {
+    let f = Fleets::new("3").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let upload_id = f.uploaded(rank[3], &session).await;
+    let key = upload_key(&upload_id).to_string();
+    f.until_held(&held_by(&rank[..3]), "the home and two copies hold it").await;
+
+    let most = imcp2_core::deploy::MAX_DEPLOYS_PER_UPLOAD;
+    let home = f.store_on(rank[0]);
+    for _ in 0..most {
+        let mut taken = home.take(&upload_id, &session.sid).await.expect("still there");
+        taken.not_begun();
+    }
+    assert_eq!(home.counts_of(&key), (most, most));
+    for copy in &rank[1..3] {
+        let store = f.store_on(*copy);
+        let started = std::time::Instant::now();
+        while store.counts_of(&key) != (most, most) {
+            let counts = store.counts_of(&key);
+            assert!(started.elapsed() < Duration::from_secs(20), "node {copy} has {counts:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    // And one of them deploys it, were the home to go.
+    let taken = f.store_on(rank[1]).take(&upload_id, &session.sid).await;
+    assert!(taken.is_ok_and(|taken| !taken.is_last()), "never deployed, and still deployable");
+}
+
 // A node that runs a deploy and can tell none of the upload's other holders
 // so ends the deploy itself: to them it is a node that is gone, and once the
 // fence has run out one of them deploys its copy. The deploy has ended by
