@@ -304,6 +304,58 @@ impl DeployShare {
         }
     }
 
+    /// The pointer `kept` under what `record` asked, which a `Keep` left as
+    /// it stood, if it is this node's own and is to be stored again, to
+    /// `record`'s job:
+    /// - one that no node can read any more (sealed under a key retired
+    ///   since) finds nothing by what was asked for as long as it stands;
+    /// - one that names this job and would lapse long before the job's
+    ///   record does (`lasts_until`): the record of a deploy recovered long
+    ///   after it began is kept a day from then, the pointer from the claim;
+    /// - one that names this job under a number earlier than the claim the
+    ///   job holds now (`claimed_at`): a claim of the job that was given up
+    ///   left it, and that claim's withdrawal, should it still land, takes
+    ///   the pointer by that number.
+    ///
+    /// A pointer that reads and names another job is another deploy's, and
+    /// another node's is not this node's to store.
+    fn stale_pointer<'a>(
+        &self,
+        record: &SharedRecord,
+        kept: Option<&'a DeployRecord>,
+        lasts_until: u64,
+        claimed_at: Option<u64>,
+    ) -> Option<&'a DeployRecord> {
+        let pointer_key = record_key(Kind::Asked, &record.asked);
+        let stored = kept.filter(|stored| self.own(stored))?;
+        let stale = match self.open(&pointer_key, stored) {
+            None => true,
+            Some(names) => {
+                names == record.key.as_bytes()
+                    && (stored.expires_at.saturating_add(POINTER_SLACK.as_secs()) < lasts_until
+                        || claimed_at.is_some_and(|claimed_at| stored.rev < claimed_at))
+            }
+        };
+        stale.then_some(stored)
+    }
+
+    /// Store the pointer under what `record` asked again, to `record`'s job
+    /// and for as long as its record: over `stored`, one of this node's own
+    /// ([`Self::stale_pointer`]). Numbered no lower than it was: an update
+    /// never goes back.
+    async fn repoint(&self, record: &SharedRecord, stored: &DeployRecord) -> Result<(), PutFailed> {
+        let rev = record.rev.max(stored.rev);
+        let again = self.put(
+            Kind::Asked,
+            &record.asked,
+            DeployPutMode::Update,
+            rev,
+            record.ttl,
+            record.key.as_bytes(),
+        )?;
+        self.send(vec![again]).await.map(|_| ())
+    }
+
     /// A record that all of the canister holds under `key`. One that cannot
     /// be read here (sealed under a key this node no longer has, or another
     /// keyring's) is given with no bytes: it is on record all the same, and
@@ -382,6 +434,20 @@ impl Shared for DeployShare {
             Err(failed) => return Claimed::Unavailable(failed.to_string()),
         };
         if ok.applied {
+            // The pointer was left as it stood (`Keep`). One of this node's
+            // own that names this very job under an earlier number is what
+            // a claim of the job that was given up left, and that claim's
+            // withdrawal names it by that number: it would take the pointer
+            // from under this claim's deploy, whenever it lands. So the
+            // pointer is stored again, under this claim's number. Tried
+            // once here: each renewal looks again.
+            let kept = ok.outcomes.get(1).and_then(|outcome| outcome.existing.as_ref());
+            let lasts_until = (ok.now_ns / 1_000_000_000).saturating_add(record.ttl.as_secs());
+            if let Some(stored) = self.stale_pointer(record, kept, lasts_until, Some(record.rev)) {
+                if let Err(e) = self.repoint(record, stored).await {
+                    tracing::warn!(%e, "a deploy's pointer could not be stored again");
+                }
+            }
             return Claimed::Ours;
         }
         // The job's record first: a deploy that began is said before a
@@ -449,46 +515,25 @@ impl Shared for DeployShare {
                 "a record stood in the way: another node's, or a newer one".into(),
             ));
         }
-        // The pointer was left as it stood (`Keep`). Two things that leaves
-        // wrong are put right here, for a pointer of this node's own:
-        // - one that no node can read any more (sealed under a key retired
-        //   since) finds nothing by what was asked for as long as it
-        //   stands, so it is sealed again, to this job;
-        // - one that names this job and would lapse before the job's record
-        //   does (the record of a deploy recovered long after it began is
-        //   kept a day from then, the pointer from the claim) is stored
-        //   again, to last as long.
-        // A pointer that reads and names another job is left, and so is
-        // another node's. Tried once: the next publish of the job tries
-        // again.
-        let pointer_key = record_key(Kind::Asked, &record.asked);
+        // The pointer was left as it stood (`Keep`). What that leaves wrong
+        // for a pointer of this node's own is put right here
+        // ([`Self::stale_pointer`]). A pointer that reads and names another
+        // job is left, and so is another node's.
+        let claimed_at = match &lease {
+            LeaseOp::Renew(lease) => Some(lease.rev),
+            LeaseOp::Release { rev, .. } => Some(*rev),
+            LeaseOp::Keep => None,
+        };
+        let kept = ok.outcomes.get(1).and_then(|outcome| outcome.existing.as_ref());
         let lasts_until = (ok.now_ns / 1_000_000_000).saturating_add(record.ttl.as_secs());
-        let stale = ok
-            .outcomes
-            .get(1)
-            .and_then(|outcome| outcome.existing.as_ref())
-            .filter(|stored| self.own(stored))
-            .filter(|stored| match self.open(&pointer_key, stored) {
-                None => true,
-                Some(names) => {
-                    names == record.key.as_bytes()
-                        && stored.expires_at.saturating_add(POINTER_SLACK.as_secs()) < lasts_until
-                }
-            });
-        if let Some(stored) = stale {
-            // Numbered no lower than it was: an update never goes back.
-            let rev = record.rev.max(stored.rev);
-            let again = self.put(
-                Kind::Asked,
-                &record.asked,
-                Update,
-                rev,
-                record.ttl,
-                record.key.as_bytes(),
-            );
-            if let Ok(again) = again {
-                if let Err(e) = self.send(vec![again]).await {
-                    tracing::warn!(%e, "a deploy's pointer could not be stored again");
+        if let Some(stored) = self.stale_pointer(record, kept, lasts_until, claimed_at) {
+            if let Err(e) = self.repoint(record, stored).await {
+                tracing::warn!(%e, "a deploy's pointer could not be stored again");
+                // A renewal has done what it is for, and the next one looks
+                // again. Any other publish may be the job's last: said to
+                // be unanswered, it is made again, and the pointer with it.
+                if !matches!(lease, LeaseOp::Renew(_)) {
+                    return Err(unanswered(e));
                 }
             }
         }
@@ -932,10 +977,16 @@ mod tests {
             async move { held(share.find("a later session's key", Some(asked)).await.asked) }
         };
         unreadable(&cluster, 0, Kind::Asked, "asked for j1", 9).await;
+        assert!(pointed(b, "asked for j1").await.is_none(), "nothing is found by it as it is");
+        // Sealed again by the claim of the job asked for with it.
         assert!(matches!(claimed(a, "s", "j1", 1).await, Claimed::Ours));
-        assert!(pointed(b, "asked for j1").await.is_none(), "left as it stood by the claim");
+        assert_eq!(pointed(b, "asked for j1").await, Some((b"j1".to_vec(), false)));
         a.publish(&record("j1", 2, b"the result"), released("s", 1)).await.unwrap();
         assert_eq!(pointed(b, "asked for j1").await, Some((b"the result".to_vec(), false)));
+        // And by a publish alone: a result a node says again at its start.
+        unreadable(&cluster, 0, Kind::Asked, "asked for j5", 9).await;
+        a.publish(&record("j5", 2, b"j5"), LeaseOp::Keep).await.unwrap();
+        assert_eq!(pointed(b, "asked for j5").await, Some((b"j5".to_vec(), false)));
 
         // One that reads names the job it names: another job's publish
         // leaves it.
@@ -995,6 +1046,87 @@ mod tests {
         // Past the hour the pointer was stored for at first.
         cluster.clock.advance(Duration::from_secs(15 * 60));
         assert_eq!(pointed(b, "asked for j1").await, Some((b"the end".to_vec(), false)));
+    }
+
+    // A claim that is given up may have stored its pointer, and its
+    // withdrawal takes the pointer by that claim's number, whenever it
+    // lands. The same call claims the job again meanwhile, and `Keep` would
+    // leave the pointer under the old number: for the late withdrawal to
+    // take from under a deploy that runs, or has ended. The new claim
+    // stores it under its own number, and so does a renewal or an end of a
+    // deploy that finds it under an older one.
+    #[tokio::test]
+    async fn a_pointer_an_abandoned_claim_left_is_taken_along_by_the_next() {
+        let (_cluster, shares) = sharing(2).await;
+        let (a, b) = (&shares[0], &shares[1]);
+        let pointed = |share: &Arc<dyn Shared>, asked: &'static str| {
+            let share = share.clone();
+            async move { held(share.find("a later session's key", Some(asked)).await.asked) }
+        };
+        // The first claim, stored and given up; then the same call again,
+        // over what it left.
+        assert!(matches!(claimed(a, "s", "j1", 1).await, Claimed::Ours));
+        let over = Takeover { job: true, lease: true };
+        let again = a.claim(&record("j1", 5, b"again"), &lease("s", "j1", 5), over).await;
+        assert!(matches!(again, Claimed::Ours), "{again:?}");
+        // The first claim's withdrawal lands late, by its own numbers.
+        a.withdraw("j1", "asked for j1", 1..=1, Some(("s", 1))).await.unwrap();
+        assert_eq!(found(b, "j1").await, Some((b"again".to_vec(), false)));
+        assert_eq!(pointed(b, "asked for j1").await, Some((b"again".to_vec(), false)));
+
+        // A pointer still under an older number than the claim the job
+        // holds, when the job is published with its lease: taken along too.
+        assert!(matches!(claimed(a, "t", "j2", 1).await, Claimed::Ours));
+        let renewal = LeaseOp::Renew(lease("t", "j2", 5));
+        a.publish(&record("j2", 6, b"so far"), renewal).await.unwrap();
+        a.withdraw("j2", "asked for j2", 1..=1, None).await.unwrap();
+        assert_eq!(pointed(b, "asked for j2").await, Some((b"so far".to_vec(), false)));
+    }
+
+    // A pointer that could not be put right is not a publish that is done,
+    // unless it is a renewal: a deploy's end, or a result published at a
+    // start, may be the last publish of its job, and is made again until
+    // the pointer is stored too. A renewal has done what it is for, and the
+    // next one looks again.
+    #[tokio::test]
+    async fn a_pointer_that_could_not_be_put_right_has_the_publish_made_again() {
+        let (cluster, shares) = sharing(2).await;
+        let (a, b) = (&shares[0], &shares[1]);
+        let puts = || cluster.canister.calls(method::PUT_DEPLOY_RECORDS, CallMode::Update);
+        // The publish itself is stored, and the call after it, which puts
+        // the pointer right, is not answered.
+        let published = |record: SharedRecord, lease: LeaseOp| {
+            let (a, canister) = (a.clone(), cluster.canister.clone());
+            async move {
+                let before = canister.calls(method::PUT_DEPLOY_RECORDS, CallMode::Update);
+                let held =
+                    canister.hold_next_response(method::PUT_DEPLOY_RECORDS, CallMode::Update);
+                let publishing = tokio::spawn(async move { a.publish(&record, lease).await });
+                while canister.calls(method::PUT_DEPLOY_RECORDS, CallMode::Update) == before {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                canister.fail_next(method::PUT_DEPLOY_RECORDS, None, 1, CallError::Timeout);
+                held.release();
+                publishing.await.unwrap()
+            }
+        };
+        assert!(matches!(claimed(a, "s", "j1", 1).await, Claimed::Ours));
+        let ended = record("j1", 6, b"the end");
+        let before = puts();
+        let end = published(ended.clone(), released("s", 5)).await;
+        assert!(matches!(end, Err(NotPublished::Unanswered(_))), "{end:?}");
+        assert_eq!(puts(), before + 2, "the record, and the pointer after it");
+        // Made again, it puts the pointer right: a late withdrawal of the
+        // claim that stored it leaves it.
+        a.publish(&ended, released("s", 5)).await.unwrap();
+        a.withdraw("j1", "asked for j1", 1..=1, None).await.unwrap();
+        let by_asked = b.find("a later session's key", Some("asked for j1")).await.asked;
+        assert_eq!(held(by_asked), Some((b"the end".to_vec(), false)));
+
+        // A renewal is done all the same.
+        assert!(matches!(claimed(a, "t", "j2", 1).await, Claimed::Ours));
+        let renewal = LeaseOp::Renew(lease("t", "j2", 5));
+        assert_eq!(published(record("j2", 6, b"so far"), renewal).await, Ok(()));
     }
 
     // A lease stands for its time by the canister's clock, from its last
