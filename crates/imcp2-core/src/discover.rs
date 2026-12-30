@@ -717,13 +717,49 @@ pub struct AppIdentity {
     pub application_is_ic: Option<bool>,
 }
 
-/// Fetch and parse an origin's `/.well-known/ii-alternative-origins`, using an
-/// SSRF-pinned client for THAT origin's own host (the origin is resolved and
-/// address-pinned independently, since it may be a different host than the app
-/// URL). Empty on any failure (unreachable, non-success, unparseable, or SSRF
-/// refusal) — this list is informational, so it fails soft.
+/// The canister id of an origin on one of the official canister gateway domains,
+/// `https://<canister id>.{ic0.app,icp0.io,icp.net}`; `None` for any other origin.
+/// Strict on purpose: only https on the default port, and only a single label that
+/// parses as a principal, so a named host (`nns.ic0.app`) or a lookalike domain is
+/// never taken for a canister's address.
+fn gateway_canister(origin: &str) -> Option<Principal> {
+    let host = origin.strip_prefix("https://")?;
+    let label = [".ic0.app", ".icp0.io", ".icp.net"]
+        .into_iter()
+        .find_map(|gateway| host.strip_suffix(gateway))?;
+    Principal::from_text(label).ok()
+}
+
+/// Whether two origins are the same site to Internet Identity: equal, or the
+/// addresses of one canister on two of the official gateway domains, which
+/// Internet Identity derives the same principals for. Origins of different
+/// canisters, and any other two different origins, are never the same site: this
+/// is narrower than Internet Identity, which also equates named hosts
+/// (`nns.icp0.io` and `nns.ic0.app`) and `.raw` ones.
+fn same_site(a: &str, b: &str) -> bool {
+    a == b || gateway_canister(a).is_some_and(|canister| gateway_canister(b) == Some(canister))
+}
+
+/// The origin to read `origin`'s `/.well-known/ii-alternative-origins` from: for a
+/// canister's gateway address its `icp0.io` one, where Internet Identity reads it
+/// too, and otherwise `origin` itself. A canister need not be served on all the
+/// gateway domains — `ic0.app` answers 400 for some — while `ic0.app` is the
+/// canonical form an app declares, so the declared address may be one that cannot
+/// serve the list. The canister that answers is the same one either way.
+fn alternative_origins_source(origin: &str) -> String {
+    match gateway_canister(origin) {
+        Some(canister) => format!("https://{canister}.icp0.io"),
+        None => origin.to_string(),
+    }
+}
+
+/// Fetch and parse an origin's `/.well-known/ii-alternative-origins`, from where
+/// [`alternative_origins_source`] says it is served, using an SSRF-pinned client
+/// for THAT host (it is resolved and address-pinned independently, since it may be
+/// a different host than the app URL). Empty on any failure (unreachable,
+/// non-success, unparseable, or SSRF refusal), which authorizes nothing.
 async fn fetch_alternative_origins(origin: &str) -> Vec<String> {
-    let (url, pinned) = match resolve_public_url(origin).await {
+    let (url, pinned) = match resolve_public_url(&alternative_origins_source(origin)).await {
         Ok(v) => v,
         Err(_) => return Vec::new(),
     };
@@ -810,7 +846,9 @@ fn answered_by(resp: &reqwest::Response, expected_origin: &str) -> bool {
 /// (dfinity/internet-identity `validateDerivationOrigin`). A cross-origin claim is
 /// honored ONLY when the DECLARED origin itself lists the application origin in
 /// `declared_alt_origins` (its own `ii-alternative-origins`); a self-declaration
-/// (`declared == application_origin`) needs no cross-origin trust.
+/// (`declared` is the application origin) needs no cross-origin trust. Origins are
+/// compared by [`same_site`]: exactly, except that one canister's gateway addresses
+/// count as one origin, as they do for Internet Identity.
 ///
 /// Trusting the `derivation_origin` a site declares about itself — without this
 /// gate — let ANY site claim another app's identity and make the user's agent act
@@ -822,7 +860,8 @@ fn derivation_origin_authorized(
     declared: &str,
     declared_alt_origins: &[String],
 ) -> bool {
-    declared == application_origin || declared_alt_origins.iter().any(|o| o == application_origin)
+    same_site(declared, application_origin)
+        || declared_alt_origins.iter().any(|o| same_site(o, application_origin))
 }
 
 /// The `(derivation_origin, source)` a manifest resolves to, given the parsed
@@ -1074,7 +1113,7 @@ async fn resolve_declared_origin(
     // The declared origin's ii-alternative-origins is the authorization list, and
     // only a CROSS-origin claim needs it — no declaration and a self-declaration
     // authorize without a fetch. Fetched once here, reused for the display list.
-    let cross_origin = declared.as_deref().is_some_and(|d| d != application_origin);
+    let cross_origin = declared.as_deref().is_some_and(|d| !same_site(d, application_origin));
     let alts = if cross_origin {
         fetch_alternative_origins(declared.as_deref().unwrap_or_default()).await
     } else {
@@ -3272,6 +3311,67 @@ mod tests {
                 "https://app.example.evil".into()
             ]
         ));
+    }
+
+    // One canister's addresses on the official gateway domains are one origin, on
+    // either side of the check, as in Internet Identity's `validateDerivationOrigin`.
+    // Nothing else is relaxed: another canister, a named host, a port, a scheme or a
+    // lookalike domain still has to match exactly.
+    #[test]
+    fn derivation_origin_authorized_treats_gateway_domains_as_one_origin() {
+        use super::derivation_origin_authorized;
+        const CANISTER: &str = "6rhur-lyaaa-aaaao-qqoyq-cai";
+        const OTHER_CANISTER: &str = "hcv4s-uaaaa-aaabq-qaaba-cai";
+        let gateways = ["ic0.app", "icp0.io", "icp.net"];
+        for app_gateway in gateways {
+            let app = format!("https://{CANISTER}.{app_gateway}");
+            for other_gateway in gateways {
+                let same = format!("https://{CANISTER}.{other_gateway}");
+                let other = format!("https://{OTHER_CANISTER}.{other_gateway}");
+                // A self-declaration through another gateway needs no list.
+                assert!(derivation_origin_authorized(&app, &same, &[]), "{app} {same}");
+                // Listing the app under any gateway covers it under all of them.
+                assert!(
+                    derivation_origin_authorized(&app, "https://oisy.com", &[same.clone()]),
+                    "{app} {same}"
+                );
+                // Another canister is another origin, declared or listed.
+                assert!(!derivation_origin_authorized(&app, &other, &[]), "{app} {other}");
+                assert!(
+                    !derivation_origin_authorized(&app, "https://oisy.com", &[other.clone()]),
+                    "{app} {other}"
+                );
+            }
+        }
+        let app = format!("https://{CANISTER}.icp0.io");
+        for unrelated in [
+            format!("https://{CANISTER}.ic0.app:8443"),
+            format!("http://{CANISTER}.ic0.app"),
+            format!("https://{CANISTER}.ic0.app.evil.example"),
+            format!("https://{CANISTER}.evil.example"),
+            format!("https://{CANISTER}.raw.ic0.app"),
+            format!("https://evil.{CANISTER}.ic0.app"),
+        ] {
+            assert!(!derivation_origin_authorized(&app, &unrelated, &[]), "{unrelated}");
+        }
+        // Named gateway hosts are not canister addresses.
+        assert!(!derivation_origin_authorized("https://nns.icp0.io", "https://nns.ic0.app", &[]));
+    }
+
+    // The list is read where Internet Identity reads it: a canister's gateway
+    // address may not serve it on `ic0.app`, the canonical form apps declare. Any
+    // other origin is asked itself.
+    #[test]
+    fn alternative_origins_are_read_from_icp0_io_for_a_canister_address() {
+        use super::alternative_origins_source;
+        let served = "https://6rhur-lyaaa-aaaao-qqoyq-cai.icp0.io";
+        for gateway in ["ic0.app", "icp0.io", "icp.net"] {
+            let declared = format!("https://6rhur-lyaaa-aaaao-qqoyq-cai.{gateway}");
+            assert_eq!(alternative_origins_source(&declared), served);
+        }
+        for origin in ["https://nns.ic0.app", "https://oisy.com", "https://app.example:8443"] {
+            assert_eq!(alternative_origins_source(origin), origin);
+        }
     }
 
     // The full resolver decision (given the parsed declared origin + its
