@@ -103,11 +103,19 @@ impl Fleets {
     /// canister, in a fleet holding `copies` of each upload; a call follows
     /// its deploy for two seconds.
     async fn sharing(copies: &str) -> Self {
+        Self::sharing_and_calling(copies, None).await
+    }
+
+    /// [`Self::sharing`], the servers calling the IC at `ic_url` when given.
+    /// A node that shares its deploys keeps its uploads across a restart,
+    /// as the binary has it.
+    async fn sharing_and_calling(copies: &str, ic_url: Option<String>) -> Self {
         let deploy = crate::deploy::DeployConfig {
             answer_within: Duration::from_secs(2),
+            keep_uploads: true,
             ..Default::default()
         };
-        Self::of(Spec { deploy, ..Spec::default() }, copies, timing(), true).await
+        Self::of(Spec { deploy, ic_url, ..Spec::default() }, copies, timing(), true).await
     }
 
     /// The deployment `spec` describes, its nodes in one fleet.
@@ -172,6 +180,42 @@ impl Fleets {
         let (fleet, stop) = self.join(i, listener);
         self.fleets[i] = fleet;
         self.stops[i] = stop;
+    }
+
+    /// Restart node `i` over the state directory it had: its process goes,
+    /// with everything it held in memory, and a new one starts on what the
+    /// old one left on disk, at the same address, and joins the fleet. As a
+    /// node is upgraded where its data outlives the process.
+    async fn restart_keeping(&mut self, i: usize) {
+        let address = self.fleets[i].config().listen;
+        self.cut_off(i).await;
+        // The old process's hold on its directory goes with it: what this
+        // harness holds of it is let go of first.
+        drop(self.fleets.remove(i));
+        self.d.restart_keeping(i).await;
+        self.d.nodes[i].start().await;
+        let listener = bound_again(address).await;
+        let (fleet, stop) = self.join(i, listener);
+        self.fleets.insert(i, fleet);
+        self.stops[i] = stop;
+    }
+
+    /// `icp_deploy` of `upload_id` on `node`, as the attempt `attempt`: the
+    /// text of its result.
+    async fn deploy_attempt(
+        &self,
+        node: usize,
+        session: &Session,
+        upload_id: &str,
+        attempt: u32,
+    ) -> String {
+        let call = json!({
+            "name": "icp_deploy",
+            "arguments": { "bundle_upload": upload_id, "environment": "ic", "attempt": attempt },
+        });
+        let message = json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": call });
+        let answer = text(self.rpc(node, session, message).await).await;
+        result_of(&answer)
     }
 
     /// The index of the node named `node`.
@@ -3534,4 +3578,82 @@ async fn a_node_back_without_its_records_answers_its_deploy_as_cut_off() {
         assert!(started.elapsed() < Duration::from_secs(5), "{shared}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+// An upload outlives a restart of every node that holds it, where a node's
+// data outlives its process: each holder, back over its own disk, holds the
+// bundle again, and the next deploy of the upload runs with nothing uploaded
+// again. Here the home and its copy are restarted in turn, and the deploy
+// begins on the home.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_outlives_a_restart_of_every_node_that_holds_it() {
+    let (_silent, ic_url) = silent_ic();
+    let mut f = Fleets::sharing_and_calling("2", Some(ic_url)).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let upload_id = f.uploaded(rank[3], &session).await;
+    let held = held_by(&rank[..2]);
+    f.until_held(&held, "the home and its copy hold the upload").await;
+    for holder in [rank[0], rank[1]] {
+        f.restart_keeping(holder).await;
+        assert_eq!(f.held(), held, "held again by {} from its start", name(holder));
+    }
+    // Deployed from where it is held again: by the home, which ranks first.
+    let calling = tokio::spawn(f.d.send(rank[3], f.deploy_request(&session, &upload_id)));
+    f.until_running(rank[0], 1, "the home deploys the upload it holds again").await;
+    assert_eq!(f.running(), held_by(&rank[..1]), "and no other node does");
+    let deploys = f.d.nodes[rank[0]].server.deploys().clone();
+    deploys.stop();
+    assert!(deploys.stopped().await);
+    let _ = calling.await;
+}
+
+// A node that kept its bundle across a restart does not deploy an upload
+// another node has deployed. The copy's deploy of the upload succeeded, and
+// is on record; the home never heard of it (the node that ran a deploy tells
+// the other holders, and a node that is down, or back with nothing in
+// memory, misses it). Back over its own disk, the home holds its bundle
+// again, and is asked for another deploy of the upload, the next attempt:
+// another job, with no record of its own, for an upload this node holds. It
+// is refused as any call for an upload that is gone is, before anything
+// begins, and the bundle goes from every node that still held it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_back_with_its_bundle_deploys_no_upload_its_copy_used_up() {
+    use imcp2_core::deploy::LeaseOp;
+    // A deploy that did begin would wait here, and show as running.
+    let (_silent, ic_url) = silent_ic();
+    let mut f = Fleets::sharing_and_calling("2", Some(ic_url)).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let (home, copy) = (rank[0], rank[1]);
+    let upload_id = f.uploaded(rank[3], &session).await;
+    f.until_held(&held_by(&rank[..2]), "the home and its copy hold the upload").await;
+
+    // The copy's deploy, as its run leaves the record: claimed, and ended in
+    // success, with the session's lease given up.
+    f.claimed(copy, &session, &upload_id).await;
+    let succeeded = f.shared_record(copy, &session, &upload_id, Some("deployed"), 2);
+    f.share(copy)
+        .publish(&succeeded, LeaseOp::Release { session: session.sid.clone(), rev: 1 })
+        .await
+        .unwrap();
+    f.restart_keeping(home).await;
+    assert_eq!(f.held()[home], 1, "the home holds its bundle again");
+    let key = upload_key(&upload_id).to_string();
+    assert_eq!(f.results_on(home, &key), 0, "and knows nothing of that deploy");
+
+    let answer = f.deploy_attempt(rank[3], &session, &upload_id, 2).await;
+    assert!(answer.contains("no upload") && answer.contains("used up"), "{answer}");
+    assert_eq!(f.running(), [0; NODES], "nothing began");
+    assert_eq!(f.held()[home], 0, "and the home let its bundle go");
+    // Nor from the copy this test left on the other holder, which a deploy
+    // that had really run there would have used up: asked for, it is refused
+    // and goes too.
+    let answer = f.deploy_attempt(rank[3], &session, &upload_id, 3).await;
+    assert!(answer.contains("no upload") && answer.contains("used up"), "{answer}");
+    assert_eq!(f.running(), [0; NODES], "nothing began");
+    f.until_held(&[0; NODES], "the upload is held nowhere").await;
+    // The call that succeeded is still answered with what it came to.
+    let answer = f.deploy(rank[3], &session, &upload_id).await;
+    assert!(answer.contains("deployed") && answer.contains("aaaaa-aa"), "{answer}");
 }

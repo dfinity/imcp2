@@ -1699,8 +1699,7 @@ impl IcDeployTools {
         // another key, and finds the result by the pointer. It is taken in
         // by the look, and the caller then finds this server knows what was
         // asked ([`Self::follows`]), with no holder of the upload to ask.
-        let upload = self.has_uploads().then(|| bundle_of(&args, true));
-        let looking = self.jobs.find_shared_of(&own, Some(&asked), upload.as_deref());
+        let looking = self.jobs.find_shared(&own, Some(&asked));
         let found = tokio::time::timeout(wait, looking).await.ok()?;
         // A result under another session that this server had no room to
         // take in is on the record still, and the caller's if the alias it
