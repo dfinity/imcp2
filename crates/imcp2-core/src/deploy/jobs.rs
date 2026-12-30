@@ -287,6 +287,13 @@ struct JobState {
     /// and the number that claim gave the lease. In memory alone: nothing of
     /// a session is written.
     lease: Option<(String, u64)>,
+    /// That lease as the store names it ([`Shared::lease_ref`]), and its
+    /// number: written with the record and shared with it, from the claim
+    /// until the lease has been given up. By it a later process of this node
+    /// gives up the lease of a deploy the earlier one was cut off in, which
+    /// would otherwise stand for as long as a lease does, with every other
+    /// node refusing the session its next deploy.
+    lease_ref: Option<(String, u64)>,
 }
 
 impl Job {
@@ -420,6 +427,7 @@ impl Job {
             pinned: state.rev_pinned,
             presumed: state.presumed,
             partial: false,
+            lease: state.lease_ref.clone(),
         }
     }
 
@@ -460,6 +468,7 @@ impl Job {
                 settled: false,
                 may_land_until: None,
                 lease: None,
+                lease_ref: record.lease,
             }),
             changed,
         }
@@ -519,6 +528,11 @@ struct Record {
     /// is answered from it but that ([`SHARED_RECORD_BYTES`]).
     #[serde(default)]
     partial: bool,
+    /// The lease its deploy holds, as the store names it, and the number it
+    /// was claimed with ([`JobState::lease_ref`]): no session is named by
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lease: Option<(String, u64)>,
 }
 
 fn now() -> u64 {

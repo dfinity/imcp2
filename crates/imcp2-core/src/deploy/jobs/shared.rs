@@ -149,6 +149,10 @@ pub enum LeaseOp {
     /// the lease numbered `rev`, the one this deploy claimed: one the
     /// session's next deploy has taken since is left.
     Release { session: String, rev: u64 },
+    /// [`Self::Release`], of the lease the store names `lease`
+    /// ([`Shared::lease_ref`]): by a process that knows the deploy from its
+    /// record alone, and so not the session it was for.
+    ReleaseRef { lease: String, rev: u64 },
 }
 
 /// What a claim found in the store.
@@ -195,6 +199,10 @@ pub trait Shared: Send + Sync + 'static {
     fn timing(&self) -> ShareTiming {
         ShareTiming::default()
     }
+
+    /// What the store names the lease of `session`, for a record to carry
+    /// ([`LeaseOp::ReleaseRef`]): nothing the session can be told from.
+    fn lease_ref(&self, session: &str) -> String;
 
     /// Store `record` under its key, a pointer to it under what was asked,
     /// and `lease`, all three or none: the record and the lease only where
@@ -647,9 +655,11 @@ impl Jobs {
             self.settled(job).await;
             return Settled::Publish;
         };
-        let result = serde_json::from_slice::<Record>(&stored.bytes)
-            .ok()
-            .filter(|record| matches!(record.end, Some(JobEnd::Ran { .. })));
+        let on_record = serde_json::from_slice::<Record>(&stored.bytes).ok();
+        // The lease the deploy held, by its record: this disk can be behind
+        // that (the process went between its claim and its next write here).
+        let leased = on_record.as_ref().and_then(|record| record.lease.clone());
+        let result = on_record.filter(|record| matches!(record.end, Some(JobEnd::Ran { .. })));
         let succeeded =
             matches!(&result, Some(Record { end: Some(JobEnd::Ran { is_error: false, .. }), .. }));
         let only_trace = !stored.own && !created_nothing(job);
@@ -728,6 +738,10 @@ impl Jobs {
                 {
                     let mut state = job.state();
                     (state.presumed, state.settled) = (false, true);
+                    // Given up with the end that is published next.
+                    if state.lease_ref.is_none() {
+                        state.lease_ref = leased;
+                    }
                 }
                 self.settled(job).await;
                 Settled::Publish
@@ -912,6 +926,8 @@ impl Jobs {
                 let mut state = job.state();
                 state.ids = record.ids;
                 state.log = record.log;
+                // And the lease that deploy held, to give up with its end.
+                state.lease_ref = record.lease;
             }
             // A result it stands for keeps the number it stands at on
             // record, and the pin of one an earlier start gave the deploy:
@@ -987,7 +1003,7 @@ impl Jobs {
         // the way, once for a lease.
         for _ in 0..3 {
             let _sharing = job.sharing.lock().await;
-            let Some(record) = self.shared_record(job) else {
+            let Some(mut record) = self.shared_record(job) else {
                 return Claim::Unavailable("the job is no longer kept here".into());
             };
             // The lease is numbered once, here, and keeps that number for as
@@ -998,10 +1014,17 @@ impl Jobs {
                 rev: record.rev,
                 ttl: timing.lease_ttl,
             };
+            // And the record names it from the claim on, as the store does:
+            // a process that is gone before it says anything more leaves a
+            // record by which the next one gives the lease up.
+            job.state().lease_ref = Some((shared.lease_ref(session), lease.rev));
+            record.bytes = shared_form(job.record());
             let holds = |job: &Job| {
                 job.claimed.store(true, SeqCst);
                 job.state().lease = Some((lease.session.clone(), lease.rev));
             };
+            // A claim that stored nothing holds no lease to name.
+            let holds_none = |job: &Job| job.state().lease_ref = None;
             match shared.claim(&record, &lease, takeover).await {
                 Claimed::Ours => {
                     holds(job);
@@ -1019,6 +1042,7 @@ impl Jobs {
                     return Claim::Unavailable(why);
                 }
                 Claimed::Began { record, own, age, rev } => {
+                    holds_none(job);
                     let stored = StoredRecord { bytes: record, own, age, rev };
                     match self.stands_for(&shared, job, stored).await {
                         // Left by this process, which knows no such deploy:
@@ -1034,10 +1058,12 @@ impl Jobs {
                 // call sees the refusal and then finds the upload free on
                 // this node.
                 Claimed::UsedUp => {
+                    holds_none(job);
                     self.use_up(&job.bundle).await;
                     return Claim::UsedUp;
                 }
                 Claimed::SessionBusy { job: holder, own } => {
+                    holds_none(job);
                     // A lease of this node's own whose deploy is not running
                     // here is one it failed to give up.
                     let running = holder
@@ -1139,11 +1165,26 @@ impl Jobs {
         job.share_pending.store(false, SeqCst);
         // Before the lease is touched: a job that is kept no more shares
         // nothing, and gives nothing up by this.
-        let Some(record) = self.shared_record(job) else {
+        let Some(mut record) = self.shared_record(job) else {
             return Err(NotPublished::Refused("the job is no longer kept here".into()));
         };
+        // The lease of a deploy that has ended, where this process knows it
+        // by the record alone: the deploy was an earlier process's, cut off
+        // with it, and this one ends it ([`Self::recovered`]). Given up with
+        // whatever is published of it, whenever that is, since nothing else
+        // will: left standing, it keeps the session from its next deploy on
+        // every other node for as long as a lease stands.
+        let by_the_record = || {
+            let state = job.state();
+            let ended = state.end.is_some() && state.lease.is_none();
+            state.lease_ref.clone().filter(|_| ended)
+        };
+        let given_up = |named: Option<(String, u64)>| match named {
+            Some((lease, rev)) => LeaseOp::ReleaseRef { lease, rev },
+            None => LeaseOp::Keep,
+        };
         let lease = match with {
-            With::Nothing => LeaseOp::Keep,
+            With::Nothing => given_up(by_the_record()),
             // Only while the deploy holds it: one that has ended gave it up,
             // and a renewal after that would take it again. Under the number
             // it was claimed with, which is what its release will name.
@@ -1156,11 +1197,26 @@ impl Jobs {
                     ttl: shared.timing().lease_ttl,
                 }),
             },
-            With::Release => match job.state().lease.take() {
-                Some((session, rev)) => LeaseOp::Release { session, rev },
-                None => LeaseOp::Keep,
-            },
+            With::Release => {
+                // Taken in a step of its own: the job's state is not held
+                // while it is looked at again.
+                let held = job.state().lease.take();
+                match held {
+                    Some((session, rev)) => LeaseOp::Release { session, rev },
+                    None => given_up(by_the_record()),
+                }
+            }
         };
+        // What is published says no more of a lease this very write gives
+        // up: named until then, and again if the write is not taken.
+        let gives_up = matches!(lease, LeaseOp::Release { .. } | LeaseOp::ReleaseRef { .. });
+        let named = match gives_up {
+            true => job.state().lease_ref.take(),
+            false => None,
+        };
+        if named.is_some() {
+            record.bytes = shared_form(job.record());
+        }
         // On its way from here until it is answered: a send that is given up
         // on (its caller's time ran out) or gets no answer may be stored
         // all the same, for as long as the call that carries it lives. That
@@ -1174,6 +1230,9 @@ impl Jobs {
         let sent = shared.publish(&record, lease).await;
         if !matches!(sent, Err(NotPublished::Unanswered(_))) {
             job.state().may_land_until = before;
+        }
+        if let (Err(_), Some(named)) = (&sent, named) {
+            job.state().lease_ref.get_or_insert(named);
         }
         sent
     }
@@ -1763,6 +1822,10 @@ pub(crate) mod testing {
             self.name.clone()
         }
 
+        fn lease_ref(&self, session: &str) -> String {
+            session.to_string()
+        }
+
         fn timing(&self) -> ShareTiming {
             self.timing
         }
@@ -1854,8 +1917,8 @@ pub(crate) mod testing {
                     }
                     entries.insert(key, self.entry(lease.rev, lease.job.as_bytes(), lease.ttl));
                 }
-                LeaseOp::Release { session, rev } => {
-                    let key = format!("lease:{session}");
+                LeaseOp::Release { session: lease, rev } | LeaseOp::ReleaseRef { lease, rev } => {
+                    let key = format!("lease:{lease}");
                     let named = |e: &Entry| e.owner == self.name && e.rev == *rev;
                     if entries.get(&key).is_some_and(named) {
                         entries.remove(&key);
@@ -3669,5 +3732,115 @@ mod tests {
         tokio::time::sleep_until(back + timing.renew_every + Duration::from_secs(1)).await;
         assert!(store.used_up("/b.tar.gz"), "tried again within a renewal");
         assert_eq!(store.lease_of("s"), None, "and the lease given up with it");
+    }
+
+    /// Times as [`quick`], with a lease that does not lapse within a test.
+    fn leased_long() -> ShareTiming {
+        ShareTiming { lease_ttl: Duration::from_secs(60), ..quick() }
+    }
+
+    // A process that goes in a deploy leaves its session's lease standing,
+    // and every other node refuses the session its next deploy for as long
+    // as it does. The record names that lease, from the claim on, so the
+    // node that ends the deploy (a later process of the one that ran it,
+    // which knows it by the record alone) gives the lease up with the end.
+    // Here by the look a call for the same deploy takes.
+    #[tokio::test]
+    async fn the_lease_of_a_deploy_cut_off_is_given_up_with_its_end() {
+        let store = Arc::new(Store::default());
+        let key = {
+            let before = Jobs::new();
+            before.shared_through(store.node("a", leased_long()));
+            store_claimed(&before, begun(&before, "s", "1"), "s").await.key().clone()
+        };
+        assert_eq!(store.lease_of("s").as_deref(), Some("a"), "left by the process that went");
+        assert!(store.job(&key).unwrap()["lease"].is_array(), "named by the record of its claim");
+        let b = Jobs::new();
+        b.shared_through(store.node("b", leased_long()));
+        let next = begun(&b, "s", "2");
+        assert!(matches!(b.claim(&next, "s").await, Claim::SessionBusy));
+
+        // Back, with nothing on its disk, and asked for the same deploy.
+        let after = Jobs::new();
+        after.shared_through(store.node("a", leased_long()));
+        assert!(matches!(after.find_shared(&key, None).await.own, Some(Began::CutOff(_))));
+        settled("the lease is given up with the end", || store.lease_of("s").is_none()).await;
+        assert_eq!(store.job(&key).unwrap()["end"]["Ran"]["output"]["status"], "interrupted");
+        assert!(store.job(&key).unwrap()["lease"].is_null(), "and no longer named");
+        // The session's next deploy is another node's to claim at once.
+        assert!(matches!(b.claim(&next, "s").await, Claim::Ours));
+        assert_eq!(store.lease_of("s").as_deref(), Some("b"));
+    }
+
+    // An end the store does not take gives nothing up, and the next try
+    // gives the lease up all the same: it is named until a write that gives
+    // it up has been taken.
+    #[tokio::test]
+    async fn the_lease_of_a_deploy_cut_off_is_given_up_by_the_try_that_lands() {
+        let store = Arc::new(Store::default());
+        let key = {
+            let before = Jobs::new();
+            before.shared_through(store.node("a", leased_long()));
+            store_claimed(&before, begun(&before, "s", "1"), "s").await.key().clone()
+        };
+        let after = Jobs::new();
+        after.shared_through(store.node("a", leased_long()));
+        store.writes_down.store(true, SeqCst);
+        assert!(matches!(after.find_shared(&key, None).await.own, Some(Began::CutOff(_))));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(store.lease_of("s").as_deref(), Some("a"), "the end was not taken");
+        store.writes_down.store(false, SeqCst);
+        settled("the lease is given up by the try that lands", || store.lease_of("s").is_none())
+            .await;
+        assert_eq!(store.job(&key).unwrap()["end"]["Ran"]["output"]["status"], "interrupted");
+    }
+
+    // The same where the claim of the same call is what finds the deploy,
+    // the look having shown nothing: the job stands for the deploy that was
+    // cut off, and its end gives that deploy's lease up.
+    #[tokio::test]
+    async fn the_lease_of_a_deploy_cut_off_is_given_up_where_its_claim_finds_it() {
+        let store = Arc::new(Store::default());
+        {
+            let before = Jobs::new();
+            before.shared_through(store.node("a", leased_long()));
+            store_claimed(&before, begun(&before, "s", "1"), "s").await;
+        }
+        let after = Jobs::new();
+        after.shared_through(store.node("a", leased_long()));
+        let job = begun(&after, "s", "1");
+        let Claim::Began(Began::CutOff(end)) = after.claim(&job, "s").await else {
+            panic!("the deploy an earlier process left running was not found cut off");
+        };
+        assert_eq!(store.lease_of("s").as_deref(), Some("a"), "until the end is said");
+        after.end(&job, end).await;
+        settled("the lease is given up with the end", || store.lease_of("s").is_none()).await;
+    }
+
+    // And at a start over the disk the deploy was recorded on, with no call
+    // asking: the end the start gives the deploy is set against the record,
+    // published, and the lease given up with it. The disk can be behind the
+    // record here (the process went between its claim and its next write),
+    // and the lease is then the one the record names.
+    #[tokio::test]
+    async fn the_lease_of_a_deploy_cut_off_is_given_up_by_the_start_that_settles_it() {
+        for written_after_the_claim in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(Store::default());
+            {
+                let jobs = Jobs::kept_in(dir.path()).unwrap();
+                jobs.shared_through(store.node("a", leased_long()));
+                let job = begun(&jobs, "s", "1");
+                jobs.save(&job).await.unwrap();
+                let job = store_claimed(&jobs, job, "s").await;
+                if written_after_the_claim {
+                    jobs.save(&job).await.unwrap();
+                }
+            }
+            assert_eq!(store.lease_of("s").as_deref(), Some("a"));
+            let later = Jobs::kept_in(dir.path()).unwrap();
+            later.shared_through(store.node("a", leased_long()));
+            settled("the lease is given up by the start", || store.lease_of("s").is_none()).await;
+        }
     }
 }

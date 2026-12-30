@@ -434,6 +434,10 @@ impl Shared for DeployShare {
         self.node.clone()
     }
 
+    fn lease_ref(&self, session: &str) -> String {
+        hex::encode(record_key(Kind::Lease, session))
+    }
+
     fn timing(&self) -> ShareTiming {
         self.timing
     }
@@ -561,6 +565,20 @@ impl Shared for DeployShare {
             LeaseOp::Release { session, rev } => {
                 puts.push(Ok(Self::release(Kind::Lease, session, *rev)))
             }
+            // The same, of a lease named by its key ([`Self::lease_ref`]).
+            // What names no key of this canister's is no lease of it.
+            LeaseOp::ReleaseRef { lease, rev } => {
+                let key = hex::decode(lease).ok().filter(|key| key.len() == DEPLOY_KEY_LEN);
+                puts.extend(key.map(|key| {
+                    Ok(DeployPut {
+                        key,
+                        mode: DeployPutMode::Release,
+                        rev: *rev,
+                        ttl_secs: 0,
+                        sealed: Vec::new(),
+                    })
+                }));
+            }
         }
         // The word that the upload is used up goes with the result that
         // says so, in the one step: stored where there is none, by whichever
@@ -592,7 +610,7 @@ impl Shared for DeployShare {
         // job is left, and so is another node's.
         let claimed_at = match &lease {
             LeaseOp::Renew(lease) => Some(lease.rev),
-            LeaseOp::Release { rev, .. } => Some(*rev),
+            LeaseOp::Release { rev, .. } | LeaseOp::ReleaseRef { rev, .. } => Some(*rev),
             LeaseOp::Keep => None,
         };
         let kept = ok.outcomes.get(1).and_then(|outcome| outcome.existing.as_ref());

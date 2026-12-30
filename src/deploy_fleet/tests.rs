@@ -2940,12 +2940,15 @@ impl Fleets {
             });
             json!({ "Ran": { "output": output, "is_error": status != "deployed" } })
         });
+        // The lease its claim takes, as a claim names it in its record.
+        let lease = json!([self.share(i).lease_ref(&session.sid), 1]);
         let record = json!({
             "key": key, "asked": "what was asked", "bundle": upload_key(upload_id),
             "environment": "ic", "attempt": 1,
             "began_at": now - 3, "ended_at": status.map(|_| now),
             "given": {}, "ids": { "backend": "aaaaa-aa" }, "log": ["  create backend: ok"],
             "end": end, "node": node, "boot": "an earlier process", "rev": rev,
+            "lease": status.is_none().then_some(lease),
         });
         imcp2_core::deploy::SharedRecord {
             key,
@@ -3496,6 +3499,29 @@ async fn a_node_back_without_its_records_answers_its_deploy_as_cut_off() {
     assert!(answer.contains("this server was stopped while the deploy ran"), "{answer}");
     assert_eq!(f.results_on(home, &key), 1, "the home answers for it from now on");
     assert_eq!(f.running(), [0; NODES], "nothing ran");
+    // The lease the process that went had left is given up with that end:
+    // the session's next deploy is any node's to claim at once, where it
+    // would be refused for as long as a lease stands.
+    {
+        use imcp2_core::deploy::{Claimed, Lease, Takeover};
+        let next = f.shared_record(others[2], &session, "the-next-upload", None, 7);
+        let lease = Lease {
+            session: session.sid.clone(),
+            job: next.key.clone(),
+            rev: 7,
+            ttl: Duration::from_secs(120),
+        };
+        let started = std::time::Instant::now();
+        loop {
+            let claimed = f.share(others[2]).claim(&next, &lease, Takeover::default()).await;
+            if matches!(claimed, Claimed::Ours) {
+                break;
+            }
+            assert!(matches!(claimed, Claimed::SessionBusy { .. }), "{claimed:?}");
+            assert!(started.elapsed() < Duration::from_secs(5), "the lease still stands");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
     // Shared as ended, for every node to read.
     let started = std::time::Instant::now();
     loop {
