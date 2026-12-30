@@ -1081,8 +1081,9 @@ deploy is refused meanwhile, after 12 s, with "it could not record the deploy wi
 it shares deploys with". Upgrade the canister (step 1), or turn the setting off on every node.
 
 **The caps.** The canister holds at most `max_deploy_records` (50 000) deploy records and
-`max_deploy_bytes` (1 GiB) of them. A deploy stores three for a day: its record, a few KiB to
-128 KiB, and two small ones.
+`max_deploy_bytes` (1 GiB) of them. A deploy stores three: its record, a few KiB to
+128 KiB, and a small pointer, both for a day, and its lease while it runs. One that succeeds
+leaves another small one for two hours, the word that its upload is used up.
 
 - **At a cap** `put_deploy_records` answers `CapacityExceeded`. No deploy begins, and one that
   runs is interrupted after 75 s in which its record could not be stored.

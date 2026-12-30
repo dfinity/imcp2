@@ -792,15 +792,16 @@ needs shared sessions, and works with a fleet or without one. The setting is off
 nothing of §7.1 to §7.9 is replaced: a node's own disk stays what it answers for its own deploys
 from, and the fleet's messages and fence work as before.
 
-**What is stored.** Three kinds of record, each a sealed blob under a key that is a digest,
+**What is stored.** Four kinds of record, each a sealed blob under a key that is a digest,
 `SHA-256("imcp2/deploy-record/v1\0" ‖ kind ‖ "\0" ‖ name)`. The canister learns nothing of a
 session, a principal or a bundle from either:
 
 | Kind | Named by | Holds | Kept for |
 |---|---|---|---|
-| job | the job's key (§7.9) | the job's record as nodes hand it on (`jobs::handed`): the mapping whole, the last 100 log lines, the result, and the node that runs it | the rest of its day once ended; while it runs, a day and the 30 min a deploy may take |
+| job | the job's key (§7.9) | the job's record as nodes hand it on (`jobs::handed`): the mapping whole, the last 100 log lines, the result, the node that runs it, and the lease its deploy holds, by that lease's canister key and revision | the rest of its day once ended; while it runs, a day and the 30 min a deploy may take |
 | asked | the digest of what was asked, whoever asked | the job's key | as the job |
 | lease | the `sid` | the key of the job whose deploy holds it | 120 s from its last renewal |
+| used up | the upload's key | the key of the job whose deploy used the upload up, by succeeding | 2 h (`USED_UP_FOR`): well past the time a copy of the upload can outlive that deploy on any node |
 
 - **Sealed and bound.** Each is sealed under the keyring for a purpose of its own
   (`Purpose::DeployRecord`) and bound to its canister key. A record cannot be replayed under
@@ -813,7 +814,9 @@ session, a principal or a bundle from either:
 
 **The canister's part** is a second record store beside the sessions, generic and additive
 (design record 4.11): `put_deploy_records` (at most 4 puts, applied all or none, each a `Create`,
-`Keep`, `Update` or `Release`), `get_deploy_records` and its query twin. It keeps each blob with
+`Keep`, `Update`, `Release` or `Absent`), `get_deploy_records` and its query twin. An `Absent`
+put stores nothing: the call is applied only if no record stands under its key, which is how a
+claim is made to depend on no deploy having used its upload up. It keeps each blob with
 the principal that stored it, a revision and an expiry, and a record past its expiry counts as
 absent. Only the node that stored a record replaces or releases it, which is why each node
 needs an identity of its own (runbook 3.2). A release names the revision it gives up and
@@ -826,8 +829,9 @@ through every renewal, so that number stands for the claim.
 
 **A claim begins a deploy.** Once the job's first record is on disk, and before anything is
 created, the node makes one update call: `Create` the job's record, `Keep` the asked pointer,
-`Create` the session's lease. Consensus orders the calls, so of two nodes one stores all three,
-and the other is answered with what stands in its way:
+`Create` the session's lease, and check (`Absent`) that no deploy has used the upload up.
+Consensus orders the calls, so of two nodes one stores all three, and the other is answered
+with what stands in its way:
 
 | The claim finds | The node |
 |---|---|
@@ -835,8 +839,9 @@ and the other is answered with what stands in its way:
 | the job, ended | takes the result in (`Jobs::adopt`) and answers with it. Nothing runs, and the upload is kept |
 | the job, running on another node | answers that it was begun by an earlier call and runs on another server, and to make the same call again. Nothing runs, and nothing of the answer is kept |
 | the job, running on a node that has gone silent (below) | answers that the same call made again reads what that deploy had come to. Nothing runs |
+| the word that a deploy used the upload up, and no record of this job | refuses as for any upload that is gone ("no upload … upload the archive again"). Nothing was stored. The node keeps the word, and lets the bundle it held go, telling the other holders (`done`). Said after a record of the job itself, so the call that succeeded still gets its result, and before the lease |
 | the session's lease, held by another deploy | refuses as one node does (`SESSION_BUSY`): one deploy per session, on whichever nodes its calls land |
-| anything but nothing | leaves the upload as it was. A deploy its claim kept from beginning is none of the five the upload gets, and gives it no more time (`TakenUpload::not_begun`): each of these answers says to call again, and calling again must not use the upload up |
+| anything else but nothing | leaves the upload as it was. A deploy its claim kept from beginning is none of the five the upload gets, and gives it no more time (`TakenUpload::not_begun`): each of these answers says to call again, and calling again must not use the upload up |
 | no usable answer: the canister is not reached for 12 s (`CLAIM_WINDOW`), refuses the call (its cap, this node's identity), or has no such method | refuses: "nothing was deployed, call again in a few minutes". A deploy is never begun unclaimed. The claim may have been stored and its answer lost, or be stored yet (the call that carried it lives three minutes), so the node takes the record, the pointer and the lease off again every 30 s for five minutes, by that claim's own revisions: no node is then told of a deploy that never began |
 
 What a node itself left behind does not stand in its way. A record or a lease it stored for a
@@ -858,9 +863,11 @@ others: the new claim's record and lease stay.
   another node's: this process stood still for longer than a lease stands.
 
 **At the end** the result and the release of the lease go in one call, before any call following
-the deploy is told: whoever hears the end can deploy again through any node. The node waits 5 s
-for that call, then leaves it to go on by itself, with growing pauses, for as long as it keeps
-the result. The deploy holds its slot meanwhile, so a stopping process does not exit under it.
+the deploy is told: whoever hears the end can deploy again through any node. Where the deploy
+succeeded, the word that its upload is used up goes in the same call (`Keep`: stored where there
+is none, and never replaced or removed, since it does not stop being so). The node waits 5 s
+for that call, then leaves it to go on by itself, with growing pauses of 30 s at the most (what
+a lease goes between renewals), for as long as it keeps the result. The deploy holds its slot meanwhile, so a stopping process does not exit under it.
 The release names the lease by the revision it was claimed with. One that is no longer that
 (it lapsed and another node took it, or the session's next deploy on this node has taken it
 while this end was still on its way) is left where it is, and the result is stored all the
@@ -874,6 +881,10 @@ can still land.
 one replica's word. A record it returns is checked under the keyring, so it was stored, though
 it may not be the latest, and a replica can withhold it. A hint answers a call or sends it
 elsewhere. It never begins a deploy: that is the claim's alone.
+
+The same query reads the word that a deploy has used the call's upload up. A word that opens is
+the nodes' own, and nothing takes it back, so the node keeps it and the call is refused before
+its upload is taken or an identity is asked for. One a replica withholds is caught by the claim.
 
 | The record says | The call is |
 |---|---|
@@ -925,11 +936,22 @@ its time less the record's last write.
 - **The session is free.** The lease has lapsed, so another deploy of the session can begin on
   any node.
 
+**A node that is back before the lease has lapsed** ends that deploy itself: at its start,
+where its disk recorded the deploy, and otherwise when a call for the deploy reaches it. The
+record is its own by the identity that stored it, under whatever name: a node's name can change
+(turning a fleet on gives every node one), and the name a record gives is only where calls for
+a deploy that runs are sent. The record names the lease the deploy held, by its canister key
+and revision and by no session, so the write that ends the deploy gives the lease up too, and
+the session's next deploy can begin at once on any node. A lease left standing there kept every
+other node refusing that deploy, as one already running, for up to two minutes: with the
+node's own bundle gone, a copy on another node is where it would run.
+
 **At a start, and after a snapshot load,** a node publishes every result of its own that it still
 holds. At a start, so that a deploy cut off with the process shows as `interrupted`, with the
 mapping its id store had. And when the canister shows a new epoch (design record 4.7), since a
 load brings back the records of the snapshot and not what was stored since. A result taken in
-from another node is that node's to publish. One the canister gives no answer for is tried
+from another node is that node's to publish: a result is a node's own by the name it ran under,
+and an end the start itself made (below) is its own under any name. One the canister gives no answer for is tried
 again with growing pauses, for as long as the node keeps it: a start can come before the node
 has a key to seal with. The results go one at a time, and the registry is held only for the one
 on its way: a server dropped meanwhile lets go of its directory once that one is answered.
@@ -942,7 +964,7 @@ can be behind the canister: a result is published though its write to disk faile
 |---|---|
 | the deploy's result, stored by this node | takes it as what the deploy came to, in memory and on disk, and publishes nothing. An end an earlier start made is taken with the revision it is pinned to, so what is published of it later is never stored over a later word of the process that ran the deploy |
 | a stub of that result (it was too large to share) | keeps the mapping its disk has, since the stub says how the deploy ended and no more, and leaves the stub. That end stays marked as the disk's reading: it is set against the record again at every later start and epoch, and never published over the stub. Where the stub says the deploy succeeded, the node keeps the word that the upload is used up |
-| the deploy, running | stores `interrupted` over that state at the revision read, as a node without its records does (above) |
+| the deploy, running | stores `interrupted` over that state at the revision read, as a node without its records does (above), and gives up the lease the record names. The deploy is the node's from then on under the name it has now |
 | nothing | publishes `interrupted` like any result |
 | another node's result | takes it in the place it kept, as that node's: its earlier process recorded the call and went before it claimed the deploy, which the other node then claimed and ran. The same call is answered with it here, and an upload that deploy used up is known here to be used up |
 | anything else of another node's (its deploy runs, a stub, a record that cannot be read) | gives up the place it kept. Calls are answered from the record, as for any deploy another node runs. A stub that says the deploy succeeded carries no result to take, but its upload is used up: the node keeps that word first, so that at no moment is the upload free to be taken |
@@ -964,6 +986,13 @@ upload again after a restart, could deploy the bundle again under another attemp
 that is another call, with another claim. So a node that learns from the shared record that a
 deploy succeeded keeps that as the upload's own word, whatever becomes of the result: taken in,
 left on the record for want of room, or a stub with nothing to take.
+
+That alone holds only a node that reads that deploy's record, and a call under another attempt
+or mapping reads none: it is another job, under another key. A node that kept its bundle across
+a restart, and was down as another node deployed a copy, heard nothing and read nothing. So the
+word is on record too, under the upload's own key, stored with the result that says so, and
+every claim checks it in the step that would store the claim. The canister refuses the claim
+whole while the word stands, whichever node stored it and whatever the claiming node has heard.
 
 - **What is kept** is the upload's key and a time: two hours, well past the time a copy can
   outlive the deploy, and 4096 of them at the most, the one soonest to lapse giving way. In a
@@ -1017,7 +1046,8 @@ bundles (`Uploads::kept_across_restarts`):
   to its copies. After the restart the node and its copies all hold it. A copy treats the node
   as one that left (it does not wait on it, and takes no `taken` from it), so either may run the
   next deploy. The lease keeps that to one at a time, the claim keeps one call to one run, and a
-  deploy that succeeds on either tells the other (`done`). Each counts the upload's five deploys
+  deploy that succeeds on either tells the other (`done`) and puts the word that the upload is
+  used up on record, which holds a node that missed `done`. Each counts the upload's five deploys
   from what it last heard, so an upload held twice can get a few more.
 - **Why the setting is the condition.** Without shared sessions nobody could reach a kept bundle,
   and a bundle held again beside its copies is safe only under the lease.
@@ -1030,6 +1060,7 @@ bundles (`Uploads::kept_across_restarts`):
 |---|---|
 | Results reach holders only. With one copy, or none made, a call for a deploy whose node is down is told to call again (§7.9) | Any node answers, from the canister |
 | A copy that never heard `taken` deploys the upload again after the fence (§7.9) | Its claim finds the job, and nothing runs |
+| A holder that missed `done` (it was down, or is back with nothing in memory) deploys a used-up upload again, asked under another attempt or mapping (§7.3) | Its claim is refused: the word that the upload is used up is on record |
 | A home paused past the fence, or cut off from its peers both ways, deploys while a copy runs the same call or another of the session (§7.4, §8) | The same call is one claim. Another deploy of the session is refused while the lease stands, and the paused or cut-off node stops its own |
 | Around a membership change one session can have a chain on each of two nodes (§8) | The lease is the session's, whatever the nodes think of each other |
 | A roll of every node loses the uploads still waiting (§7.8) | Each node holds its uploads again after its restart, within their five minutes |
@@ -1086,7 +1117,20 @@ bundles (`Uploads::kept_across_restarts`):
   setting, then turn it on everywhere (runbook 6.6).
 - **At the canister's cap** (`max_deploy_records`, `max_deploy_bytes`) no deploy begins, and one
   that runs is interrupted after 75 s in which its record could not be stored. Nothing is
-  evicted to make room: a result given up early would let the same call deploy again.
+  evicted to make room: a result given up early would let the same call deploy again. A deploy
+  that was admitted can so be unable to store its end until records lapse (its result grows
+  the record). Reserving that room at the claim is later work. A success adds no record by
+  count: its write gives the lease up as it stores the used-up word.
+- **Only a success is put on record as using an upload up.** An upload used up by a refusal
+  before its deploy ran, or by its fifth deploy, is known to the nodes that were told. One that
+  missed it refuses the bundle again for the same reason, or runs it once more.
+- **A success that cannot be stored while its lease lapses** leaves the upload free on record
+  until the write lands. That takes a node cut off from the canister from before the deploy
+  ended and for most of the two minutes a lease stands: the end is tried again every 30 s at
+  the most. The other holders are still told directly (`done`).
+- **Which of its ended results a node stores again** (at a start, after a snapshot load) goes by
+  the name they ran under. One from before the node was renamed stays on record as it was
+  stored, and is not stored again should a snapshot load drop it.
 - **New data in the canister:** canister ids and log tails, sealed, for a day. The privacy draft
   says so, pending sign-off.
 - **The pointer by what was asked is one user's.** On a server that takes uploads, what was
@@ -1167,7 +1211,8 @@ leaves*). With it off, both risks stand.
   with a fleet or without.
   - `imcp2 shared-config-check` says whether deploy records are shared or on this node alone.
   - `imcp2_deploy_claims_total{outcome}` counts the claims: `claimed`, `begun` (another node had
-    begun the deploy), `session_busy`, `unavailable` (no deploy began for want of the canister).
+    begun the deploy), `used_up` (a deploy had used the upload up), `session_busy`, `unavailable`
+    (no deploy began for want of the canister).
   - `imcp2_deploy_lease_lost_total` counts the deploys a node stopped because it could not keep
     its session's lease.
   - `imcp2_shared_canister_deploy_records` and `imcp2_shared_canister_deploy_bytes` show what
@@ -1377,13 +1422,31 @@ These are independent of routing, and needed for the sizes in question either wa
     none of the five on a copy either (and over HTTP: a copy is told how many never began); a store that keeps nothing clears what a keeping one
     left; a state that shares its deploys lets go of its directory when it is dropped; a claim
     and a lost lease are counted through the state's own observer.
+  - *an upload used up, on record:* the canister's put that only checks stores nothing, is in
+    the way of its whole call, and reads neither a time nor bytes (and the seeded run has it);
+    over the canister, a success stores the word, a claim of another job of the upload is
+    refused whole, the call that succeeded still finds its deploy, another upload is claimed
+    as ever, and the word is no bar once its time is up; at the registry, a node that never
+    heard is told by its look and held by its claim, and an end the store did not take is
+    tried again within a renewal; through the tool, a node back with its bundle deploys no
+    upload another node used up, by the look and by the claim;
+  - *a fleet restarted over its disks* (`Deployment::restart_keeping`): every holder of an
+    upload restarted in turn holds its bundle again, and the next deploy begins from it; a home
+    back with its bundle after its copy's deploy succeeded is refused the next attempt before
+    anything begins, and the bundle goes from every node that held it;
+  - *a renamed node:* a deploy cut off is settled after its node is renamed, and a node ends
+    its own deploy left running under an earlier name, as its own under the name it has now;
+  - *the lease of a deploy cut off* is given up with its end: by the look a call takes, where
+    the claim of the same call finds the deploy, by the start that settles it (from the record
+    where the disk is behind), and by the try that lands where one did not; over the fleet,
+    the session's next deploy is another node's to claim at once.
 - **Not covered by a test:** the keep-alive timing on a real partition. For §7.10: the place
   where a deploy that succeeded takes its upload off the record (the harness cannot take a
   deploy to success; the store's part of it is tested), two real
   deploys racing for one claim over HTTP (the harness cannot take a deploy past its identity
-  step, so the race is tested at the registry and at the store), a fleet node restarted in the
-  harness with its uploads kept (its restart makes a new state directory), and the canister's
-  methods in PocketIC.
+  step, so the race is tested at the registry and at the store; for the same reason a claim
+  refused for a used-up upload is tested there and through the tool, and over HTTP by the look
+  that comes before it), and the canister's methods in PocketIC.
 - **The existing suites stay green with the settings unset** (no behaviour change).
 
 ## 14. Open questions

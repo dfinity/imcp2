@@ -233,7 +233,10 @@ Computer. Alongside it the canister keeps unencrypted
 technical data: that record identifier, timestamps (created, last written,
 expiry), the record's size, and which of our servers stored it. We keep it so
 that any of our servers can tell your assistant what became of a deploy, and
-so that a deploy is not run twice. In the same mode the project bundle you
+so that a deploy is not run twice. For two hours after a deploy succeeds the
+canister also holds an encrypted note that the bundle it deployed has been
+used, found by a one-way value derived from that upload's identifier; the
+note holds nothing but a reference to the deploy's record. In the same mode the project bundle you
 upload for a deploy stays on our server's disk across a restart of the
 Service, for the rest of the few minutes it is kept. Purpose and legal basis:
 performance of the service you requested.

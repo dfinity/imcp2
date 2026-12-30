@@ -346,7 +346,7 @@ hints have a **query twin** named `*_non_replicated` (D4).
 | `admin_set_key_check` | update | controllers | Publishes a kid's check (`SetKeyCheckArg`); `replace = opt true` is needed to change one. |
 | `admin_retire_kid` | update | controllers | Retires a kid for good (`RetireKidArg`). |
 | `admin_purge_sessions` | update | controllers | Starts a resumable purge by namespace, kid, opener and creation time (`PurgeFilter`). Not idempotent: once a job is done, the same filter starts a new one. |
-| `put_deploy_records` | update | authorized nodes | Stores, replaces or releases at most 4 deploy records, all or none (`DeployPutMode`: `Create`, `Keep`, `Update`, `Release`). A put in conflict is answered `Ok`, unapplied, with the record in its way; a release removes only the state its `rev` names, and is never in conflict (4.11). |
+| `put_deploy_records` | update | authorized nodes | Stores, replaces or releases at most 4 deploy records, all or none (`DeployPutMode`: `Create`, `Keep`, `Update`, `Release`, and `Absent`, which stores nothing and keeps the call from a key that holds a record). A put in conflict is answered `Ok`, unapplied, with the record in its way; a release removes only the state its `rev` names, and is never in conflict (4.11). |
 | `get_deploy_records` | update | authorized nodes | Looks up at most 8 deploy records by key, agreed by consensus: each one within its time, or `null`. |
 | `get_deploy_records_non_replicated` | query | authorized nodes | The same lookup from one replica: a hint. |
 
@@ -925,7 +925,8 @@ every update (`backend.rs`, "Unauthorized callers"; the node's `Health::refused`
   default caps (2 M total, 1 M per namespace) are tripwires, not operating points. Deploy records
   are capped apart, at 50 000 records and 1 GiB of sealed bytes by default. A deploy stores
   three (4.11): its record, a few to a few tens of KiB (128 KiB at the most), and two of about a
-  hundred bytes. An empty canister's stable memory is 128 MiB: 16 memories of 8 MiB each.
+  hundred bytes, of which its lease goes when it ends. One that succeeds leaves another as
+  small for two hours: the word that its upload is used up. An empty canister's stable memory is 128 MiB: 16 memories of 8 MiB each.
 - **Cycles,** estimated for 8 nodes, 2000 sign-ins a day, on a 13-node subnet (multiply by about
   2.6 on a 34-node subnet):
 
@@ -978,6 +979,7 @@ its own clock) and a mode:
 | `Keep` | stored | left as it is. Never a conflict |
 | `Update` | stored (which also covers a record a snapshot load dropped) | replaced, if it is the caller's own and `rev` is not lower. The same `rev` stores it again and moves its expiry. Another backend's record, or a lower `rev`, is a conflict |
 | `Release` | nothing | removed, if it is the caller's own at exactly this `rev`. Anything else is left as it is. Never a conflict |
+| `Absent` | nothing: the call goes on | a conflict, whoever stored it and at whatever `rev`. Nothing is stored either way, and `rev`, `ttl_secs` and `sealed` are not read |
 
 - **A record past `expires_at` counts as absent,** for every mode and every read, purged or not.
   That is what makes a lease: a short `ttl_secs`, renewed by `Update`, and anyone's to `Create`
