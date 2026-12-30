@@ -209,6 +209,10 @@ struct Flusher {
     /// A disk that takes no flush, for a test.
     #[cfg(test)]
     failing: std::sync::atomic::AtomicBool,
+    /// What the flush a take waits for waits on first, for a test to hold
+    /// it back: until the other end is dropped.
+    #[cfg(test)]
+    held: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
 
 impl Flusher {
@@ -1751,9 +1755,17 @@ impl Uploads {
             let failing = self.inner.flusher.failing.load(std::sync::atomic::Ordering::SeqCst);
             #[cfg(not(test))]
             let failing = false;
-            let flushing = tokio::task::spawn_blocking(move || match failing {
-                true => Err(std::io::Error::other("the disk takes no flush")),
-                false => flush(&dir, std::iter::once(&record)),
+            #[cfg(test)]
+            let held = self.inner.flusher.held.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let flushing = tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                if let Some(held) = held {
+                    let _ = held.recv();
+                }
+                match failing {
+                    true => Err(std::io::Error::other("the disk takes no flush")),
+                    false => flush(&dir, std::iter::once(&record)),
+                }
             });
             let flushed = match flushing.await {
                 Ok(flushed) => flushed,
@@ -4217,8 +4229,11 @@ pub(crate) mod tests {
         // A take that is let go of while its record is flushed leaves the
         // upload as it was, for the call that follows: as for a deploy that
         // never began, and not used up by a deploy that never had it.
-        let let_go = tokio::time::timeout(Duration::ZERO, uploads.take(&id, "s")).await;
+        let (flush, held) = std::sync::mpsc::channel();
+        *uploads.inner.flusher.held.lock().unwrap() = Some(held);
+        let let_go = tokio::time::timeout(Duration::from_millis(50), uploads.take(&id, "s")).await;
         assert!(let_go.is_err(), "the take waits for its record to be on disk");
+        drop(flush);
         assert_eq!(uploads.held().uploads, 1, "still held");
         let (deploys, spared) = uploads.counts_of(&id);
         assert_eq!(deploys - spared, 3, "and that one is none of its five");

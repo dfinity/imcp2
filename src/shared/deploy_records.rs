@@ -111,6 +111,16 @@ pub(crate) fn record_key(kind: Kind, name: &str) -> [u8; DEPLOY_KEY_LEN] {
     hasher.finalize().into()
 }
 
+/// What came of releasing a job's record in a call that asked that no
+/// pointer stand under what was asked ([`DeployShare::release_job`]).
+enum Freed {
+    /// The call was applied: the record is gone, where it was this claim's.
+    Yes,
+    /// A pointer stands, and nothing was released: this claim's `own`,
+    /// stored again since it was released, or another claim's.
+    PointerStands { own: bool },
+}
+
 /// The session canister as where a node shares its deploys.
 pub(crate) struct DeployShare {
     shared: SharedSessions,
@@ -385,25 +395,38 @@ impl DeployShare {
         Ok(())
     }
 
-    /// Release this node's pointer under `asked` where it stands under one
-    /// of `revs`, in a call that is applied only while no job stands under
-    /// `key`: decided by the canister in the one step, so that no job is
-    /// claimed and left without the pointer between a look and a release.
-    /// A job that stands there keeps its pointer, and that is no error.
-    async fn release_pointer(
+    /// Release this node's record of the job `key` where it stands under
+    /// one of `revs`, and `lease` with it. With `unless_pointed`, in a call
+    /// that is applied only while no pointer stands under `asked`: decided
+    /// by the canister in the one step, so that no pointer of this claim's
+    /// is left standing over a job that is gone.
+    async fn release_job(
         &self,
-        asked: &str,
         key: &str,
+        asked: &str,
         revs: &std::ops::RangeInclusive<u64>,
-    ) -> Result<(), String> {
+        lease: Option<DeployPut>,
+        unless_pointed: bool,
+    ) -> Result<Freed, String> {
         // The last number first, then the one the answer shows, as for any
         // record ([`Self::release_within`]).
         let mut rev = *revs.end();
         for _ in 0..2 {
-            let puts = vec![Self::release(Kind::Asked, asked, rev), Self::absent(Kind::Job, key)];
+            let mut puts = vec![Self::release(Kind::Job, key, rev)];
+            puts.extend(lease.clone());
+            if unless_pointed {
+                puts.push(Self::absent(Kind::Asked, asked));
+            }
             let ok = self.send(puts).await.map_err(|e| e.to_string())?;
             if !ok.applied {
-                return Ok(());
+                // Only the check stands in a call's way: a release never
+                // does. Whose pointer it found says what is to be done.
+                let own = ok
+                    .outcomes
+                    .last()
+                    .and_then(|outcome| outcome.existing.as_ref())
+                    .is_some_and(|stored| self.own(stored) && revs.contains(&stored.rev));
+                return Ok(Freed::PointerStands { own });
             }
             let earlier = ok
                 .outcomes
@@ -414,10 +437,10 @@ impl DeployShare {
                 .filter(|found| *found != rev && revs.contains(found));
             match earlier {
                 Some(found) => rev = found,
-                None => return Ok(()),
+                None => return Ok(Freed::Yes),
             }
         }
-        Ok(())
+        Ok(Freed::Yes)
     }
 
     /// Store the pointer under what `record` asked again, to `record`'s job
@@ -664,6 +687,16 @@ impl Shared for DeployShare {
         Ok(())
     }
 
+    async fn release_lease(&self, lease: &str, rev: u64) -> Result<(), String> {
+        // What names no key of this canister's is no lease of it.
+        let Some(key) = hex::decode(lease).ok().filter(|key| key.len() == DEPLOY_KEY_LEN) else {
+            return Ok(());
+        };
+        let put =
+            DeployPut { key, mode: DeployPutMode::Release, rev, ttl_secs: 0, sealed: Vec::new() };
+        self.send(vec![put]).await.map(|_| ()).map_err(|e| e.to_string())
+    }
+
     async fn withdraw(
         &self,
         key: &str,
@@ -671,20 +704,35 @@ impl Shared for DeployShare {
         revs: std::ops::RangeInclusive<u64>,
         lease: Option<(&str, u64)>,
     ) -> Result<(), String> {
-        // The job and its lease first, and the pointer only in a call that
-        // is applied while no job stands under the key. A pointer names a
-        // job by its key, whoever claimed it: once another node has claimed
-        // the job this withdrawal freed, the pointer is how that node's
-        // deploy is found by what was asked (its claim left the pointer as
-        // it found it), and it stays. So it does where this very claim has
-        // landed once more, late, and stored the job again: the pass after
-        // this one takes both. Taken first, or in a call that asked nothing
-        // of the job, the pointer could be stored again by such a claim
-        // between the two calls, outlast the job, and be lost to a later
-        // pass by the deploy another node had run under it meanwhile.
+        // The pointer first, and the job and its lease in a call that is
+        // applied only while no pointer stands under what was asked. While
+        // the job's record stands no other node can claim the job, so none
+        // comes to run a deploy under a pointer of this claim's: a node
+        // that did would find its deploy by a pointer it does not own, and
+        // cannot store again, should this node take it later or its sealing
+        // key be retired.
+        //
+        // The claim being withdrawn can land once more between the two
+        // calls (it was sent again while it got no answer, and a call lives
+        // for minutes), and store the pointer anew beside the job. The
+        // second call then finds it, the job stays, and this goes round
+        // again. A pointer another claim stored is none of this one's: the
+        // job goes all the same, and nothing of this claim can come to
+        // stand beside that pointer without its job.
         let lease = lease.map(|(session, rev)| Self::release(Kind::Lease, session, rev));
-        self.release_within(Kind::Job, key, &revs, lease).await?;
-        self.release_pointer(asked, key, &revs).await
+        for _ in 0..3 {
+            self.release_within(Kind::Asked, asked, &revs, None).await?;
+            match self.release_job(key, asked, &revs, lease.clone(), true).await? {
+                Freed::Yes => return Ok(()),
+                Freed::PointerStands { own: true } => continue,
+                Freed::PointerStands { own: false } => {
+                    self.release_job(key, asked, &revs, lease, false).await?;
+                    return Ok(());
+                }
+            }
+        }
+        // Left to the next pass of the withdrawal.
+        Ok(())
     }
 
     async fn read(&self, key: &str, asked: Option<&str>) -> Result<FoundRecords, String> {
@@ -998,13 +1046,22 @@ mod tests {
         // What was asked is free for the next claim to point from, under
         // whatever key: its result is found by it.
         let again = SharedRecord { asked: "asked for j1".into(), ..record("j7", 4, b"j7") };
-        let claimed = b.claim(&again, &lease("t", "j7", 4), Takeover::default()).await;
-        assert!(matches!(claimed, Claimed::Ours), "{claimed:?}");
+        let taken = b.claim(&again, &lease("t", "j7", 4), Takeover::default()).await;
+        assert!(matches!(taken, Claimed::Ours), "{taken:?}");
         assert_eq!(pointed(a, "asked for j1").await, Some((b"j7".to_vec(), false)));
 
         // Another node's pointer, and its own from another claim, are left.
         a.withdraw("j1", "asked for j1", 3..=3, None).await.unwrap();
         assert_eq!(pointed(a, "asked for j1").await, Some((b"j7".to_vec(), false)));
+        // And where a claim found such a pointer under what it asked, and
+        // left it, its withdrawal gives up the job all the same: the
+        // pointer is no part of that claim.
+        assert!(matches!(claimed(a, "s", "j1", 5).await, Claimed::Ours));
+        a.withdraw("j1", "asked for j1", 5..=5, Some(("s", 5))).await.unwrap();
+        assert!(found(b, "j1").await.is_none(), "the job is given up");
+        assert_eq!(pointed(a, "asked for j1").await, Some((b"j7".to_vec(), false)));
+        assert!(matches!(claimed(b, "s", "j8", 6).await, Claimed::Ours), "and its lease");
+        b.withdraw("j8", "asked for j8", 6..=6, Some(("s", 6))).await.unwrap();
         b.withdraw("j9", "asked for j1", 9..=9, None).await.unwrap();
         assert_eq!(pointed(a, "asked for j1").await, Some((b"j7".to_vec(), false)));
     }
@@ -1218,14 +1275,14 @@ mod tests {
         assert_eq!(pointed(b, "asked for j2").await, Some((b"so far".to_vec(), false)));
     }
 
-    // A withdrawal gives up its job first, and its pointer only where no job
-    // stands under the key then. Between the two calls the job is free: a
-    // node that claims it leaves the pointer as it found it, since it names
-    // the same job, and its deploy is found by that pointer from then on.
-    // So the withdrawal leaves it, in this pass and in every later one, and
-    // the result that deploy came to is not lost to it.
+    // A withdrawal takes its pointer before it gives up the job, not with it
+    // or after. A pointer that stands under an earlier number of the job's
+    // than its record takes a second call to remove, and while that call is
+    // on its way the job must not be another node's to claim: that node
+    // would leave the pointer as it found it, since it names the same job,
+    // and find its deploy from then on by a pointer it does not own.
     #[tokio::test]
-    async fn a_withdrawal_leaves_its_pointer_to_a_job_claimed_meanwhile() {
+    async fn a_withdrawal_takes_its_pointer_before_the_job_can_be_claimed_again() {
         let (cluster, shares) = sharing(2).await;
         let (a, b) = (&shares[0], &shares[1]);
         let puts = || cluster.canister.calls(method::PUT_DEPLOY_RECORDS, CallMode::Update);
@@ -1247,37 +1304,40 @@ mod tests {
         while puts() == before {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        // Meanwhile the same deploy is asked of another node: the job is
-        // free, and that node's to claim. Its deploy has ended by the time
-        // the withdrawal goes on.
-        assert!(matches!(claimed(b, "s", "j1", 6).await, Claimed::Ours));
-        b.publish(&record("j1", 7, b"b's result"), released("s", 6)).await.unwrap();
+        // Meanwhile the same deploy is asked of another node: not its to
+        // claim while the first node's record stands.
+        let meanwhile = claimed(b, "s", "j1", 5).await;
+        assert!(matches!(meanwhile, Claimed::Began { own: false, .. }), "{meanwhile:?}");
         held.release();
         withdrawing.await.unwrap().unwrap();
 
-        // The pointer the first claim stored stands, a job standing under
-        // its key: what that deploy came to is found by what was asked.
-        let by_asked = |share: &Arc<dyn Shared>| {
-            let share = share.clone();
-            async move {
-                let found = share.find("a later session's key", Some("asked for j1"), None).await;
-                held_record(found.asked)
-            }
-        };
-        assert_eq!(by_asked(a).await, Some((b"b's result".to_vec(), false)));
-        // And every later pass of the withdrawal leaves both.
-        a.withdraw("j1", "asked for j1", 1..=2, Some(("s", 1))).await.unwrap();
-        assert_eq!(by_asked(a).await, Some((b"b's result".to_vec(), false)));
-        assert_eq!(found(a, "j1").await, Some((b"b's result".to_vec(), false)));
+        // Once the withdrawal is through, it is: and what its deploy comes
+        // to is found by what was asked, by a pointer that is its own.
+        assert!(matches!(claimed(b, "s", "j1", 6).await, Claimed::Ours));
+        b.publish(&record("j1", 7, b"b's result"), released("s", 6)).await.unwrap();
+        let by_asked = b.find("a later session's key", Some("asked for j1"), None).await.asked;
+        assert_eq!(held_record(by_asked), Some((b"b's result".to_vec(), true)));
+        assert_eq!(pointer_owner(&cluster, "asked for j1").await, Some(1), "the claiming node's");
+    }
+
+    /// Which node stored the pointer under `asked`, if there is one.
+    async fn pointer_owner(cluster: &TestCluster, asked: &str) -> Option<usize> {
+        let inner = cluster.node(0).shared.inner();
+        let key = record_key(Kind::Asked, asked).to_vec();
+        let read =
+            inner.backend.get_deploy_records(&inner.metrics, vec![key], ReadMode::Replicated);
+        let stored = read.await.unwrap().unwrap().items.remove(0)?;
+        (0..2).find(|&node| cluster.node(node).shared.inner().backend.caller() == stored.owner)
     }
 
     // The claim that is being withdrawn can land once more, late: it was
     // sent again while it got no answer, and a call lives for minutes. One
-    // that lands between the withdrawal's two calls stores the job again,
-    // beside the pointer it finds there. The pointer then stays with the
-    // record that is back, and the pass after takes both: at no moment is
-    // there a pointer of this claim's with no job of its own under it for
-    // another node's deploy to come to depend on.
+    // that lands between the withdrawal's two calls stores the pointer
+    // again, beside the job that still stands. The job is then not given
+    // up over it: the withdrawal finds the pointer, takes it again, and
+    // only then gives up the job. At no moment is there a pointer of this
+    // claim's with no job of its own under it, for another node's deploy
+    // to come to be found by.
     #[tokio::test]
     async fn a_claim_that_lands_again_amid_its_withdrawal_is_taken_off_whole() {
         let (cluster, shares) = sharing(2).await;
@@ -1291,6 +1351,32 @@ mod tests {
             }
         };
         assert!(matches!(claimed(a, "s", "j1", 1).await, Claimed::Ours));
+        // The claim as it was sent, to the byte: what lands when it lands
+        // once more.
+        let inner = cluster.node(0).shared.inner();
+        let mut again = Vec::new();
+        for (kind, name, mode) in [
+            (Kind::Job, "j1", DeployPutMode::Create),
+            (Kind::Asked, "asked for j1", DeployPutMode::Keep),
+            (Kind::Lease, "s", DeployPutMode::Create),
+        ] {
+            let key = record_key(kind, name).to_vec();
+            let read = inner.backend.get_deploy_records(
+                &inner.metrics,
+                vec![key.clone()],
+                ReadMode::Replicated,
+            );
+            let stored = read.await.unwrap().unwrap().items.remove(0).expect("stored by the claim");
+            again.push(DeployPut {
+                key,
+                mode,
+                rev: stored.rev,
+                ttl_secs: 3_600,
+                sealed: stored.sealed,
+            });
+        }
+        // The withdrawal's first call, which takes the pointer, is taken,
+        // and its answer is slow.
         let before = puts();
         let held =
             cluster.canister.hold_next_response(method::PUT_DEPLOY_RECORDS, CallMode::Update);
@@ -1303,19 +1389,18 @@ mod tests {
         while puts() == before {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        // The same claim once more, as sent: the job and the lease are
-        // stored again, and the pointer is left as it stands.
-        assert!(matches!(claimed(a, "s", "j1", 1).await, Claimed::Ours));
+        assert!(pointed(b).await.is_none(), "the pointer is taken");
+        // The same claim once more, as sent: the job and the lease stand as
+        // they did, and the pointer is stored again.
+        let landed = inner.backend.put_deploy_records(&inner.metrics, again).await;
+        assert!(landed.unwrap().unwrap().applied, "taken as the claim it repeats");
+        assert_eq!(pointed(b).await, Some((b"j1".to_vec(), false)));
         held.release();
         withdrawing.await.unwrap().unwrap();
-        assert_eq!(found(b, "j1").await, Some((b"j1".to_vec(), false)), "back, whole");
-        assert_eq!(pointed(b).await, Some((b"j1".to_vec(), false)), "its pointer with it");
-        // Another node is told the deploy began, as for any claim that
-        // stands, until the next pass.
-        assert!(matches!(claimed(b, "s", "j1", 5).await, Claimed::Began { own: false, .. }));
-        a.withdraw("j1", "asked for j1", 1..=1, Some(("s", 1))).await.unwrap();
         assert!(found(b, "j1").await.is_none() && pointed(b).await.is_none(), "taken off whole");
+        // The next claim of the deploy is found by a pointer of its own.
         assert!(matches!(claimed(b, "s", "j1", 6).await, Claimed::Ours));
+        assert_eq!(pointer_owner(&cluster, "asked for j1").await, Some(1));
     }
 
     // A server's results are published as soon as it is given where to,

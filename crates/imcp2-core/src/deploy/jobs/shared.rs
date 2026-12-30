@@ -204,6 +204,12 @@ pub trait Shared: Send + Sync + 'static {
     /// ([`LeaseOp::ReleaseRef`]): nothing the session can be told from.
     fn lease_ref(&self, session: &str) -> String;
 
+    /// Give up the lease the store names `lease`, if it stands under `rev`
+    /// and is this node's: nothing else is touched. For a result on record
+    /// that still names the lease its deploy held, which nothing of this
+    /// node's publishes again. `Err` is no answer.
+    async fn release_lease(&self, lease: &str, rev: u64) -> Result<(), String>;
+
     /// Store `record` under its key, a pointer to it under what was asked,
     /// and `lease`, all three or none: the record and the lease only where
     /// there is none (or, with `takeover`, where this node's own stands), the
@@ -646,6 +652,27 @@ impl Jobs {
         });
     }
 
+    /// Give up the lease that `record`, a result of this node's own as the
+    /// store holds it, still names. A result names no lease once its end
+    /// has been published with the lease given up. One that does was
+    /// stored by a publish that took the deploy's end before the end itself
+    /// was said, by a process that went in between: nothing of this node's
+    /// publishes that record again, so the lease would stand until it
+    /// lapsed, and every other node would refuse the session its next
+    /// deploy until then. By the very name and number the record gives:
+    /// a lease the session's next deploy has taken since is left.
+    async fn give_up_named(
+        &self,
+        shared: &Arc<dyn Shared>,
+        own: bool,
+        record: &Record,
+    ) -> Result<(), String> {
+        match (own && record.end.is_some(), &record.lease) {
+            (true, Some((lease, rev))) => shared.release_lease(lease, *rev).await,
+            _ => Ok(()),
+        }
+    }
+
     /// Whether a publish of `job`, a result of this node's own, was refused
     /// because the store holds the same deploy's record under a later number
     /// than this process gave it, and if so go on numbering after that one.
@@ -743,6 +770,15 @@ impl Jobs {
         // that (the process went between its claim and its next write here).
         let leased = on_record.as_ref().and_then(|record| record.lease.clone());
         let result = on_record.filter(|record| matches!(record.end, Some(JobEnd::Ran { .. })));
+        // A result of this node's own that still names its deploy's lease:
+        // given up before the result is taken for what the deploy came to,
+        // and asked again if that could not be done.
+        if let Some(record) = &result {
+            if let Err(e) = self.give_up_named(shared, stored.own, record).await {
+                tracing::warn!(%e, "the lease a deploy's result names could not be given up yet");
+                return Settled::Unanswered;
+            }
+        }
         let succeeded =
             matches!(&result, Some(Record { end: Some(JobEnd::Ran { is_error: false, .. }), .. }));
         let only_trace = !stored.own && !created_nothing(job);
@@ -996,6 +1032,9 @@ impl Jobs {
         // Whoever ran it is who its result is.
         let ran_by = record.node.clone();
         let began = self.began(shared, record.clone(), stored.own, stored.age)?;
+        if let Err(e) = self.give_up_named(shared, stored.own, &record).await {
+            tracing::warn!(%e, "the lease a deploy's result names could not be given up");
+        }
         // And the user it is theirs by: the job stands for that deploy
         // before it has asked who its own caller is, and what it comes to
         // is saved, and for a deploy cut off published, under this alias or
@@ -1613,6 +1652,12 @@ impl Jobs {
             if matches!(record.end, Some(JobEnd::Ran { is_error: false, .. })) {
                 self.use_up(&record.bundle).await;
             }
+            // And one of this node's own that still names its deploy's
+            // lease has that lease given up: tried once here, by whoever
+            // comes across the record.
+            if let Err(e) = self.give_up_named(shared, stored.own, &record).await {
+                tracing::warn!(%e, "the lease a deploy's result names could not be given up");
+            }
             let cut_off_here = matches!(began, Began::CutOff(_));
             // A deploy to be ended here, for every node, on the word that an
             // earlier process of this one left it running: a replica may
@@ -2066,12 +2111,15 @@ pub(crate) mod testing {
             lease: Option<(&str, u64)>,
         ) -> Result<(), String> {
             self.takes_writes()?;
-            let now = Instant::now();
+            // In one step here, which is what the store's own order of
+            // calls comes to: no pointer of this claim's is left over a job
+            // that is gone.
             let mut entries = self.store.entries();
-            let ours = |e: &Entry| e.owner == self.name && revs.contains(&e.rev);
-            let (job, pointer) = (format!("job:{key}"), format!("asked:{asked}"));
-            if entries.get(&job).is_some_and(ours) {
-                entries.remove(&job);
+            for stored in [format!("job:{key}"), format!("asked:{asked}")] {
+                let ours = |e: &Entry| e.owner == self.name && revs.contains(&e.rev);
+                if entries.get(&stored).is_some_and(ours) {
+                    entries.remove(&stored);
+                }
             }
             if let Some((session, rev)) = lease {
                 let key = format!("lease:{session}");
@@ -2079,12 +2127,16 @@ pub(crate) mod testing {
                     entries.remove(&key);
                 }
             }
-            // The pointer goes only where no job stands under the key then:
-            // one that does (another node's claim of the job this freed) is
-            // found by it.
-            let stands = entries.get(&job).is_some_and(|e| e.expires > now);
-            if !stands && entries.get(&pointer).is_some_and(ours) {
-                entries.remove(&pointer);
+            self.store.writes.fetch_add(1, SeqCst);
+            Ok(())
+        }
+
+        async fn release_lease(&self, lease: &str, rev: u64) -> Result<(), String> {
+            self.takes_writes()?;
+            let key = format!("lease:{lease}");
+            let mut entries = self.store.entries();
+            if entries.get(&key).is_some_and(|e| e.owner == self.name && e.rev == rev) {
+                entries.remove(&key);
             }
             self.store.writes.fetch_add(1, SeqCst);
             Ok(())
@@ -4242,11 +4294,14 @@ mod tests {
         store.writes_down.store(true, SeqCst);
         let hold = jobs.hold_lease(&job);
         assert!(!job.lost_lease(), "not yet");
-        tokio::time::sleep(timing.give_up_after / 2).await;
-        assert!(
-            job.lost_lease() && job.stop().is_cancelled(),
-            "from the claim, not from the watch"
-        );
+        // Well before the time would be up counted from here, whatever a
+        // busy machine adds.
+        let held = Instant::now();
+        while !job.lost_lease() {
+            assert!(held.elapsed() < timing.give_up_after * 5 / 6, "from the watch, not the claim");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(job.stop().is_cancelled());
         drop(hold);
         store.writes_down.store(false, SeqCst);
         // Claimed longer ago than that already: not begun at all.
@@ -4255,5 +4310,77 @@ mod tests {
         let hold = jobs.hold_lease(&job);
         assert!(job.lost_lease() && job.stop().is_cancelled(), "too old to begin under");
         drop(hold);
+    }
+
+    /// The record of `job` on `store`, said to have ended as `status` while
+    /// it still names the lease its deploy holds: what a publish of the
+    /// job's state leaves that took its end before the end itself was said
+    /// (with the lease given up), by a process that went in between.
+    fn ended_naming_its_lease(store: &Store, job: &JobKey, status: &str) {
+        let stored = format!("job:{}", job.as_str());
+        let rev = store.rev_of(&stored).unwrap();
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&store.held(&stored).unwrap().1).unwrap();
+        assert!(record["lease"].is_array(), "it names the lease: {record}");
+        let end =
+            serde_json::json!({ "Ran": { "output": { "status": status }, "is_error": false } });
+        (record["end"], record["ended_at"], record["rev"]) = (end, now().into(), (rev + 1).into());
+        store.put(&stored, "a", rev + 1, &serde_json::to_vec(&record).unwrap());
+    }
+
+    // A result on record that still names its deploy's lease has that lease
+    // given up by the node whose result it is, when it comes across the
+    // record: nothing of that node's publishes the result again, so the
+    // lease would stand until it lapsed, and every other node would refuse
+    // the session its next deploy until then. At a start, where its disk
+    // has the deploy as running still (the result's write there failed);
+    // and, where its disk has nothing, by the look a call takes or by the
+    // claim of the same call.
+    #[tokio::test]
+    async fn the_lease_a_result_on_record_still_names_is_given_up() {
+        for way in ["a start", "a look", "a claim"] {
+            let at_a_start = way == "a start";
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(Store::default());
+            let key = {
+                let before = Jobs::kept_in(dir.path()).unwrap();
+                before.shared_through(store.node("a", leased_long()));
+                let job = begun(&before, "s", "1");
+                before.save(&job).await.unwrap();
+                store_claimed(&before, job, "s").await.key().clone()
+            };
+            ended_naming_its_lease(&store, &key, "deployed");
+            assert_eq!(store.lease_of("s").as_deref(), Some("a"));
+            let b = node(&store, "b");
+            let next = begun(&b, "s", "2");
+            assert!(matches!(b.claim(&next, "s").await, Claim::SessionBusy));
+
+            let after = match at_a_start {
+                true => Jobs::kept_in(dir.path()).unwrap(),
+                false => Jobs::new(),
+            };
+            after.shared_through(store.node("a", leased_long()));
+            if way == "a look" {
+                assert!(matches!(after.find_shared(&key, None).await.own, Some(Began::Ended(_))));
+            }
+            if way == "a claim" {
+                let same = begun(&after, "s", "1");
+                assert!(matches!(after.claim(&same, "s").await, Claim::Began(Began::Ended(_))));
+                // Ended as the tool ends a job that stands for another.
+                after.end(&same, ran("deployed")).await;
+            }
+            settled("the lease is given up", || store.lease_of("s").is_none()).await;
+            // The result stands as it was stored, and is what this node
+            // answers with.
+            assert_eq!(store.job(&key).unwrap()["end"]["Ran"]["output"]["status"], "deployed");
+            settled("the result is this node's answer", || {
+                after
+                    .get(&key)
+                    .and_then(|job| job.view().end)
+                    .is_some_and(|end| status_of(&end) == "deployed")
+            })
+            .await;
+            assert!(matches!(b.claim(&next, "s").await, Claim::Ours), "the session is free");
+        }
     }
 }
