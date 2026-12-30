@@ -39,7 +39,9 @@ const NS_LABEL: &[u8] = b"imcp2/ns/v1\0";
 const RECORD_KEY_LABEL: &[u8] = b"imcp2/rk/v1\0";
 const X_SEED_INFO: &[u8] = b"imcp2/connect/x/v1";
 const S_SEED_INFO: &[u8] = b"imcp2/connect/s/v1";
+#[cfg(test)]
 const PUT_OP_LABEL: &[u8] = b"imcp2/put/v1";
+const PUT_OP_V2_LABEL: &[u8] = b"imcp2/put/v2";
 const CODE_PROOF_INFO: &[u8] = b"imcp2/code-proof/v1";
 const AT_BIND_INFO: &[u8] = b"imcp2/at-bind/v1";
 const EXCHANGE_LABEL: &[u8] = b"imcp2/exchange/v1";
@@ -382,9 +384,21 @@ pub(crate) fn s_seed(connect_secret: &[u8; 32]) -> Zeroizing<[u8; 32]> {
 
 /// The `op_id` of a connect's `put_session`: `SHA-256("imcp2/put/v1" ‖
 /// connect_secret)[..16]`. Deterministic, so the canister answers a redeem
-/// replayed on any node with the record the first one stored.
+/// replayed on any node with the record the first one stored. Superseded by
+/// [`put_op_for`]; kept for tests that store a record of their own.
+#[cfg(test)]
 pub(crate) fn put_op(connect_secret: &[u8; 32]) -> [u8; 16] {
     sha256_16(&[PUT_OP_LABEL, connect_secret])
+}
+
+/// The `op_id` the redeem puts a connect's record under:
+/// `SHA-256("imcp2/put/v2" ‖ connect_secret ‖ delegation)[..16]`, where
+/// `delegation` is the digest of the delegation redeemed. Only a replay of that
+/// delegation finds the record (the redeem's shortcut, on any node) without
+/// asking II; any other goes to II and then to a put the canister refuses
+/// (create-only per `op_id`).
+pub(crate) fn put_op_for(connect_secret: &[u8; 32], delegation: &[u8; 32]) -> [u8; 16] {
+    sha256_16(&[PUT_OP_V2_LABEL, connect_secret, delegation])
 }
 
 /// The proof an authorization code carries for `consume_code`:
@@ -512,6 +526,10 @@ mod tests {
         let s = s_seed(&tv::CONNECT_SECRET);
         assert_eq!(hex::encode(&s[..]), tv::S_SEED_HEX);
         assert_eq!(hex::encode(put_op(&tv::CONNECT_SECRET)), "eb1f3f9be26e1133bc54eb29873c9602");
+        assert_eq!(
+            hex::encode(put_op_for(&tv::CONNECT_SECRET, &[0x24; 32])),
+            "55581cedc421b93fa2e6ed8169eaff02"
+        );
         let proof = code_proof(&s);
         assert_eq!(hex::encode(proof), tv::CODE_PROOF_HEX);
         assert_eq!(hex::encode(code_lock(&proof)), "c1572f47c8b791ed22e838505cf092e2");

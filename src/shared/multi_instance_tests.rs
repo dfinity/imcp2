@@ -958,7 +958,7 @@ async fn a_sign_in_hops_across_the_nodes_and_every_node_serves_it() {
     let mut browser = Browser::default();
     let link = d.authorize(A, &client, &mut browser).await;
     assert_eq!(d.canister.total_calls(), 0, "register and authorize make no canister call");
-    assert!(browser.cookie("mcp_connect").is_some_and(|c| c.starts_with("imcp2_cx1.")));
+    assert!(browser.cookie("__Host-mcp_connect.mcp").is_some_and(|c| c.starts_with("imcp2_cx1.")));
     assert!(!d.node(A).holds(&link.state).await, "authorize opens no session");
     assert_eq!(link.callback, format!("{ISSUER}/oauth/connect/callback"));
 
@@ -973,7 +973,10 @@ async fn a_sign_in_hops_across_the_nodes_and_every_node_serves_it() {
     assert!(text(page).await.contains("/mcp/oauth/connect/redeem"));
     let resp = d.redeem(B, &mut browser, &link, &d.consent(&link)).await;
     let code = code_from(&client, resp).await;
-    assert!(browser.cookie("mcp_connect").is_none(), "the cookie holding the secret is cleared");
+    assert!(
+        browser.cookie("__Host-mcp_connect.mcp").is_none(),
+        "the cookie holding the secret is cleared"
+    );
     assert_eq!(d.ii.register_calls(), 1);
     assert_eq!(d.canister.calls(method::PUT_SESSION, CallMode::Update), 1);
     assert!(d.node(B).holds(&link.state).await, "opened from the canister's record");
@@ -1090,8 +1093,8 @@ async fn simultaneous_redeems_on_two_nodes_bind_one_session_key() {
 
 // A replayed redeem (the same consent and cookie): the node that ran it
 // returns its redirect again with no call; another node finds the record the
-// connect stored (one free query) and issues a second code without II or a
-// put. Only one of the codes is ever exchanged. A forged chain is refused
+// connect stored (one query, confirmed by one replicated read) and issues a
+// second code without II or a put. Only one of the codes is ever exchanged. A forged chain is refused
 // locally on every node, before any canister or II call, and leaves the
 // genuine consent redeemable.
 #[tokio::test]
@@ -1116,7 +1119,8 @@ async fn a_replayed_redeem_skips_ii_and_the_put_and_a_forged_chain_costs_nothing
     assert_eq!(d.ii.register_calls(), 1, "II is not asked again");
     assert_eq!(d.canister.calls(method::PUT_SESSION, CallMode::Update), 0, "nor is the put");
     assert_eq!(d.canister.calls(method::GET_SESSIONS_NON_REPLICATED, CallMode::Query), 1);
-    assert_eq!(d.canister.paid_calls(), 0);
+    assert_eq!(d.canister.calls(method::GET_SESSIONS, CallMode::Replicated), 1);
+    assert_eq!(d.canister.paid_calls(), 1);
 
     let token = access_token(d.token(D, &client, &other).await).await;
     let (status, error, _) = oauth_error(d.token(A, &client, &code).await).await;
@@ -1532,7 +1536,7 @@ async fn an_outage_keeps_mirrored_sessions_and_a_restarted_node_waits_for_the_ca
     assert_served(d.mcp(C, &unmirrored.token).await, "mirrored at the token step").await;
     let resp = d.redeem(B, &mut browser, &link, &d.consent(&link)).await;
     assert_retry_later(&resp, "redeem");
-    assert!(browser.cookie("mcp_connect").is_some(), "the cookie stays for the retry");
+    assert!(browser.cookie("__Host-mcp_connect.mcp").is_some(), "the cookie stays for the retry");
     let resp = d.token(C, &pending.client, &pending.code).await;
     assert_retry_later(&resp, "token");
     let other = d.register(C).await;
@@ -1696,7 +1700,10 @@ async fn a_server_without_sharing_behaves_as_today_beside_the_fleet() {
     assert_eq!(resp.status(), StatusCode::FOUND);
     assert!(header_of(&resp, header::LOCATION).is_some_and(|l| l.starts_with(PROD.ii_url)));
     let cookie = header_of(&resp, header::SET_COOKIE).expect("today's connect cookie");
-    assert!(cookie.starts_with("mcp_connect=") && !cookie.contains("imcp2_cx1."), "{cookie}");
+    assert!(
+        cookie.starts_with("__Host-mcp_connect.mcp=") && !cookie.contains("imcp2_cx1."),
+        "{cookie}"
+    );
     assert_eq!(d.canister.total_calls(), 0);
 }
 
@@ -1976,7 +1983,7 @@ async fn a_frozen_canister_serves_the_mirrored_sessions_alone() {
     assert_retry_later(&d.mcp_on(&PROD, D, &unmirrored.token).await, "a session D never saw");
     let resp = d.redeem(B, &mut browser, &link, &d.consent(&link)).await;
     assert_retry_later(&resp, "redeem");
-    assert!(browser.cookie("mcp_connect").is_some());
+    assert!(browser.cookie("__Host-mcp_connect.mcp").is_some());
     let resp = d.token(C, &pending.client, &pending.code).await;
     assert_retry_later(&resp, "token");
     for node in &d.nodes {

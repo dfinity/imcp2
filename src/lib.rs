@@ -1225,7 +1225,8 @@ mod lib_tests {
         assert_eq!(resp.status(), StatusCode::FOUND);
         let location = resp.headers()[header::LOCATION].to_str().unwrap().to_string();
         let set_cookie = resp.headers()[header::SET_COOKIE].to_str().unwrap();
-        assert!(set_cookie.contains("; Path=/mcp/oauth;"), "{set_cookie}");
+        assert!(set_cookie.starts_with("__Host-mcp_connect.mcp="), "{set_cookie}");
+        assert!(set_cookie.contains("; Path=/;"), "{set_cookie}");
         let cookie = set_cookie.split(';').next().unwrap().to_string();
         let state = param(&location, "state");
 
