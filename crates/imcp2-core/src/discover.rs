@@ -3332,13 +3332,21 @@ mod tests {
                 assert!(derivation_origin_authorized(&app, &same, &[]), "{app} {same}");
                 // Listing the app under any gateway covers it under all of them.
                 assert!(
-                    derivation_origin_authorized(&app, "https://oisy.com", &[same.clone()]),
+                    derivation_origin_authorized(
+                        &app,
+                        "https://oisy.com",
+                        std::slice::from_ref(&same)
+                    ),
                     "{app} {same}"
                 );
                 // Another canister is another origin, declared or listed.
                 assert!(!derivation_origin_authorized(&app, &other, &[]), "{app} {other}");
                 assert!(
-                    !derivation_origin_authorized(&app, "https://oisy.com", &[other.clone()]),
+                    !derivation_origin_authorized(
+                        &app,
+                        "https://oisy.com",
+                        std::slice::from_ref(&other)
+                    ),
                     "{app} {other}"
                 );
             }
