@@ -2911,6 +2911,20 @@ impl Fleets {
         status: Option<&str>,
         rev: u64,
     ) -> imcp2_core::deploy::SharedRecord {
+        self.shared_record_as(i, &name(i), session, upload_id, status, rev)
+    }
+
+    /// [`Self::shared_record`], as node `i` shared it while it was named
+    /// `node`.
+    fn shared_record_as(
+        &self,
+        i: usize,
+        node: &str,
+        session: &Session,
+        upload_id: &str,
+        status: Option<&str>,
+        rev: u64,
+    ) -> imcp2_core::deploy::SharedRecord {
         let arguments = json!({ "bundle_upload": upload_id, "environment": "ic" });
         let server = &self.d.nodes[i].server;
         let key = server.deploy_tools(server.deploys()).names(&session.sid, &arguments).unwrap();
@@ -2931,7 +2945,7 @@ impl Fleets {
             "environment": "ic", "attempt": 1,
             "began_at": now - 3, "ended_at": status.map(|_| now),
             "given": {}, "ids": { "backend": "aaaaa-aa" }, "log": ["  create backend: ok"],
-            "end": end, "node": name(i), "boot": "an earlier process", "rev": rev,
+            "end": end, "node": node, "boot": "an earlier process", "rev": rev,
         });
         imcp2_core::deploy::SharedRecord {
             key,
@@ -2952,8 +2966,19 @@ impl Fleets {
         session: &Session,
         upload_id: &str,
     ) -> imcp2_core::deploy::SharedRecord {
+        self.claimed_as(i, &name(i), session, upload_id).await
+    }
+
+    /// [`Self::claimed`], by node `i` while it was named `node`.
+    async fn claimed_as(
+        &self,
+        i: usize,
+        node: &str,
+        session: &Session,
+        upload_id: &str,
+    ) -> imcp2_core::deploy::SharedRecord {
         use imcp2_core::deploy::{Claimed, Lease, Takeover};
-        let record = self.shared_record(i, session, upload_id, None, 1);
+        let record = self.shared_record_as(i, node, session, upload_id, None, 1);
         let lease = Lease {
             session: session.sid.clone(),
             job: record.key.clone(),
@@ -2963,6 +2988,41 @@ impl Fleets {
         let claimed = self.share(i).claim(&record, &lease, Takeover::default()).await;
         assert!(matches!(claimed, Claimed::Ours), "{claimed:?}");
         record
+    }
+}
+
+// A node's name can change: turning a fleet on gives every node one. A deploy
+// its earlier process left running on record under the name it had then is
+// still its own, by the identity that stored the record, and it ends that
+// deploy as it ends any it was cut off in: the call is answered with what
+// had been shared, and the record says so from then on, under the name the
+// node has now. Taken for another node's by its name, the deploy would be
+// followed on a node that does not exist, and never ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_ends_its_own_deploy_left_running_under_an_earlier_name() {
+    let f = Fleets::sharing("1").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let upload_id = f.uploaded(home, &session).await;
+    let record = f.claimed_as(home, "an-earlier-name", &session, &upload_id).await;
+
+    let answer = f.deploy(home, &session, &upload_id).await;
+    assert!(answer.contains("interrupted") && answer.contains("aaaaa-aa"), "{answer}");
+    assert!(answer.contains("this server was stopped while the deploy ran"), "{answer}");
+    assert!(!answer.contains("in_progress"), "{answer}");
+    assert_eq!(f.running(), [0; NODES], "nothing ran");
+    // Shared as ended, and as this node's by the name it has.
+    let started = std::time::Instant::now();
+    loop {
+        let found = f.share(others[0]).find(&record.key, None, None).await.job;
+        let shared: Value =
+            found.map(|found| serde_json::from_slice(&found.bytes).unwrap()).unwrap();
+        if shared["end"]["Ran"]["output"]["status"] == "interrupted" {
+            assert_eq!(shared["node"], name(home), "{shared}");
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(5), "{shared}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 

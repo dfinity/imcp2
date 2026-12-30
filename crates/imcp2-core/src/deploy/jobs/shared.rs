@@ -516,6 +516,13 @@ impl Jobs {
     /// epoch), which brings back what it held then and not what was stored
     /// since. A result taken in from another node is that node's to publish.
     ///
+    /// Its own by the name it ran under, and, whatever that name was, an end
+    /// a start gave a deploy this disk says was running
+    /// ([`JobState::presumed`]): that is this disk's own, and a node's name
+    /// can change (turning a fleet on gives every node one). Passed over, it
+    /// would never be set against the record, and its upload would be
+    /// refused every later deploy ([`Jobs::unsettled`]).
+    ///
     /// A result the store gave no answer for is tried again, with growing
     /// pauses, for as long as it is kept here: a start can come before the
     /// node can seal anything, and the store can be out of reach for longer
@@ -528,7 +535,11 @@ impl Jobs {
         let ours: Vec<Arc<Job>> = self
             .jobs()
             .values()
-            .filter(|job| job.has_ended() && job.node().is_none_or(|node| node == own))
+            .filter(|job| {
+                let state = job.state();
+                state.end.is_some()
+                    && (state.presumed || state.node.as_ref().is_none_or(|node| *node == own))
+            })
             .cloned()
             .collect();
         if ours.is_empty() {
@@ -808,7 +819,12 @@ impl Jobs {
         if ended {
             return record.end.map(Began::Ended);
         }
-        let here = own && record.node.as_deref() == Some(shared.node().as_str());
+        // Its own by who stored it, which is the node's identity and stays
+        // what it is: the name a record gives is where calls for a deploy
+        // that runs are sent, and a node's name can change. A record this
+        // node stored under an earlier name is an earlier process's of its
+        // own, as one under its name is.
+        let here = own;
         if !here {
             let (node, view) = (record.node.clone(), view_of(&record));
             // A deploy that runs has its record written with each renewal of
@@ -840,9 +856,16 @@ impl Jobs {
     /// that was read, or over itself. Should the earlier process's own last
     /// word still be on its way, it is numbered after what was read, and is
     /// neither kept out by this end nor written over by it.
+    ///
+    /// And this node's under the name it has now, whatever name the process
+    /// that began the deploy had: what it publishes from here on names it so,
+    /// and it is published again with this node's other results.
     fn recovered(&self, job: &Arc<Job>, rev: u64) {
         let mut state = job.state();
         (state.rev, state.first_rev, state.rev_pinned) = (rev, rev, true);
+        if let Some(shared) = self.shared() {
+            state.node = Some(shared.node());
+        }
         drop(state);
         job.claimed.store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -2818,6 +2841,23 @@ mod tests {
         })
         .await;
         assert_eq!(store.job(&ended).unwrap()["end"]["Ran"]["output"]["status"], "deployed");
+    }
+
+    // A node's name changes when it joins a fleet. A deploy its earlier
+    // process left running under the old name is still its own to settle.
+    #[tokio::test]
+    async fn a_deploy_cut_off_is_settled_after_its_node_is_renamed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::default());
+        {
+            let jobs = Jobs::kept_in(dir.path()).unwrap();
+            jobs.shared_through(store.node("a", quick()));
+            let job = begun(&jobs, "s", "1");
+            jobs.save(&store_claimed(&jobs, job, "s").await).await.unwrap();
+        }
+        let later = Jobs::kept_in(dir.path()).unwrap();
+        later.shared_through(store.node("renamed", quick()));
+        settled("it is settled under the new name", || !later.unsettled("/b.tar.gz")).await;
     }
 
     // This disk can be behind the record: a deploy's result is published
