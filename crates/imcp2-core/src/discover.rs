@@ -3830,7 +3830,9 @@ mod tests {
             "https://hcv4s-uaaaa-aaabq-qaaba-cai.icp0.io/.well-known/ii-alternative-origins";
         const LISTED_APP: &str = "https://multidex.ai";
         const UNLISTED_APP: &str = "https://unlisted.example";
-        match reqwest::get(SERVED).await {
+        // The deadline the production client has: a stalled gateway is a blip too.
+        const CONTROL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+        match reqwest::Client::new().get(SERVED).timeout(CONTROL_TIMEOUT).send().await {
             Ok(control) if control.status().is_success() => {}
             _ => return,
         }
