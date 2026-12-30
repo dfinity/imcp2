@@ -1164,7 +1164,7 @@ pub async fn resolve_app_identity(
     // [`webfixture`]); compiled only into this crate's own test binary under
     // the `e2e` feature, and a no-op for any origin no fixture registered.
     #[cfg(all(test, feature = "e2e"))]
-    if let Some(fixture) = webfixture::app_identity(app_url) {
+    if let Some(fixture) = webfixture::app_identity(app_url, want_alt_origins) {
         return fixture;
     }
     let base = normalize(app_url);
@@ -2071,7 +2071,10 @@ pub(crate) mod webfixture {
     /// would let a fixture accept a configuration production refuses, and this
     /// is the branch that stops any site from claiming another app's identity
     /// and having the user's agent act as their principal there.
-    pub(crate) fn app_identity(app_url: &str) -> Option<Result<AppIdentity, String>> {
+    pub(crate) fn app_identity(
+        app_url: &str,
+        want_alt_origins: bool,
+    ) -> Option<Result<AppIdentity, String>> {
         let origin = key(app_url);
         let registry = sites().lock().expect("fixture registry");
         let site = registry.get(&origin)?;
@@ -2079,26 +2082,35 @@ pub(crate) mod webfixture {
             return Some(Err(format!("could not reach {origin}: {cause}")));
         }
         let declared = site.derivation_origin.clone();
-        // The authorization list is the declared origin's, read from where the
-        // real fetch reads it ([`alternative_origins_source`]). An origin no
-        // fixture registered authorizes nobody, exactly as an unreachable or
-        // absent `ii-alternative-origins` does.
+        // An origin's list, read from where the real fetch reads it
+        // ([`alternative_origins_source`]). An origin no fixture registered
+        // authorizes nobody, exactly as an unreachable or absent
+        // `ii-alternative-origins` does.
+        let listed_by = |d: &str| {
+            registry
+                .get(&key(&alternative_origins_source(d)))
+                .map(|site| site.alternative_origins.clone())
+                .unwrap_or_default()
+        };
         let alts = declared
             .as_deref()
             .filter(|d| !same_site(d, &origin))
-            .and_then(|d| registry.get(&key(&alternative_origins_source(d))))
-            .map(|declared_site| declared_site.alternative_origins.clone())
+            .map(listed_by)
             .unwrap_or_default();
         let (derivation_origin, source) =
             match decide_declared_origin(&origin, declared.as_deref(), &alts) {
                 Ok(decision) => decision,
                 Err(refusal) => return Some(Err(refusal)),
             };
+        // For display, the resolved origin's list, whether or not authorizing
+        // the declaration needed it.
+        let alternative_origins =
+            if want_alt_origins { listed_by(&derivation_origin) } else { Vec::new() };
         Some(Ok(AppIdentity {
             application_origin: origin,
             derivation_origin,
             derivation_origin_source: source,
-            alternative_origins: alts,
+            alternative_origins,
             // Probed only when the origin had to be ASSUMED, exactly as the real
             // resolution reports it; a registered origin stands in for a real
             // IC-served app, so the evidence is there when it is looked for.
@@ -3804,6 +3816,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    // Networked: the production fetch reads the list of a canister declared at its
+    // `ic0.app` address from `icp0.io`. MULTI/DEX's canister answers 400 on
+    // `ic0.app`, so asking the declared address itself would yield no list. The
+    // control request tells a network blip (skipped, so it doesn't fail CI) from a
+    // fetch that asked the wrong gateway.
+    #[tokio::test]
+    async fn a_canister_address_list_is_fetched_from_icp0_io_live() {
+        const DECLARED: &str = "https://hcv4s-uaaaa-aaabq-qaaba-cai.ic0.app";
+        const SERVED: &str =
+            "https://hcv4s-uaaaa-aaabq-qaaba-cai.icp0.io/.well-known/ii-alternative-origins";
+        const LISTED_APP: &str = "https://multidex.ai";
+        const UNLISTED_APP: &str = "https://unlisted.example";
+        match reqwest::get(SERVED).await {
+            Ok(control) if control.status().is_success() => {}
+            _ => return,
+        }
+        let alts = fetch_alternative_origins(DECLARED).await;
+        assert!(super::derivation_origin_authorized(LISTED_APP, DECLARED, &alts), "{alts:?}");
+        assert!(!super::derivation_origin_authorized(UNLISTED_APP, DECLARED, &alts), "{alts:?}");
     }
 
     // #3: the capability probe + data-access handle attach ONLY to the app's own

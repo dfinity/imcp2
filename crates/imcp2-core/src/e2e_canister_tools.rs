@@ -1882,6 +1882,15 @@ async fn a_canister_address_authorizes_by_its_icp0_io_list() {
     let identity = resolve_app_identity(LISTED_APP, true).await.unwrap();
     assert_eq!(identity.derivation_origin, declared);
     assert_eq!(identity.derivation_origin_source, DerivationSource::Declared);
+    // The canister's own address on another gateway needs no list to be
+    // authorized, and still shows it when asked to.
+    let own_address = format!("https://{canister}.icp.net");
+    serve(&own_address, Site::default().deriving_at(&declared));
+    for (want_alt_origins, shown) in [(true, vec![LISTED_APP.to_string()]), (false, vec![])] {
+        let identity = resolve_app_identity(&own_address, want_alt_origins).await.unwrap();
+        assert_eq!(identity.derivation_origin, declared);
+        assert_eq!(identity.alternative_origins, shown);
+    }
     for refused in [UNLISTED_APP, LEGACY_LISTED_APP] {
         let resolved = resolve_app_identity(refused, true).await;
         assert!(
