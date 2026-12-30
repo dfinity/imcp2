@@ -965,8 +965,10 @@ node's own bundle gone, a copy on another node is where it would run.
 holds. At a start, so that a deploy cut off with the process shows as `interrupted`, with the
 mapping its id store had. And when the canister shows a new epoch (design record 4.7), since a
 load brings back the records of the snapshot and not what was stored since. A result taken in
-from another node is that node's to publish: a result is a node's own by the name it ran under,
-and an end the start itself made (below) is its own under any name. One the canister gives no answer for is tried
+from another node is that node's to publish, and is marked as taken in on the disk that keeps
+it. Everything else a node keeps is its own, under whatever name it ran: a name is where calls
+are sent, and changes when a fleet is turned on. It goes out again under the name the node has
+now. One the canister gives no answer for is tried
 again with growing pauses, for as long as the node keeps it: a start can come before the node
 has a key to seal with. The results go one at a time, and the registry is held only for the one
 on its way: a server dropped meanwhile lets go of its directory once that one is answered.
@@ -1165,9 +1167,9 @@ bundles (`Uploads::kept_across_restarts`):
   until the write lands. That takes a node cut off from the canister from before the deploy
   ended and for most of the two minutes a lease stands: the end is tried again every 30 s at
   the most. The other holders are still told directly (`done`).
-- **Which of its ended results a node stores again** (at a start, after a snapshot load) goes by
-  the name they ran under. One from before the node was renamed stays on record as it was
-  stored, and is not stored again should a snapshot load drop it.
+- **A result taken in is kept within the bounds a deploy is begun within,** judged in the step
+  that takes its place in the registry: a deploy begun in the same moment may have taken the
+  last place there was, and the result is then answered from the record.
 - **New data in the canister:** canister ids and log tails, sealed, for a day. The privacy draft
   says so, pending sign-off.
 - **The pointer by what was asked is one user's.** On a server that takes uploads, what was
@@ -1488,7 +1490,9 @@ These are independent of routing, and needed for the sizes in question either wa
     sent; the lease a result on record still names is given up, at a start, by a look and by
     a claim; a withdrawal takes its pointer before the job can be claimed again, takes a claim
     that lands again amid it off whole, and gives up its job beside another claim's pointer;
-    the canister takes a call that leaves an over-full store no fuller;
+    the canister takes a call that leaves an over-full store no fuller; a node publishes its
+    own results again under whatever name it ran them, and not one it took in; a result is not
+    taken in over a deploy begun in the same moment;
   - *the lease of a deploy cut off* is given up with its end: by the look a call takes, where
     the claim of the same call finds the deploy, by the start that settles it (from the record
     where the disk is behind), and by the try that lands where one did not; over the fleet,
