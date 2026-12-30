@@ -649,11 +649,13 @@ impl<M: Memory + Clone> State<M> {
             return Ok(PutDeployRecordsOk { applied: false, outcomes, now_ns: env.now_ns });
         }
 
-        // What the call leaves stored, against the caps: only a call that
-        // adds is held to them, so one that releases or shrinks goes through
-        // on a store that a lowered cap left over it.
-        let mut after = self.deploy_stats.get().clone();
-        let mut grows = false;
+        // What the call leaves stored, against the caps: a call is held to
+        // a cap only in what it adds to on balance, all of its puts taken
+        // together. One that leaves the store no fuller goes through on a
+        // store that a lowered cap left over it, though one of its puts
+        // stores a record: it releases as much as it stores.
+        let before = self.deploy_stats.get().clone();
+        let mut after = before.clone();
         for ((step, stored), put) in steps.iter().zip(&arg.puts) {
             let held = stored.as_ref().map_or(0, |rec| rec.sealed.len() as u64);
             match step {
@@ -667,7 +669,6 @@ impl<M: Memory + Clone> State<M> {
                     }
                     after.bytes = after.bytes.saturating_sub(held) + new;
                     after.stored += 1;
-                    grows |= stored.is_none() || new > held;
                 }
                 Some(DeployStep::Remove) => {
                     after.records = after.records.saturating_sub(1);
@@ -677,7 +678,10 @@ impl<M: Memory + Clone> State<M> {
                 Some(DeployStep::Leave) | None => {}
             }
         }
-        if grows && (after.records > records_cap || after.bytes > bytes_cap) {
+        let over = |after: u64, before: u64, cap: u64| after > cap && after > before;
+        if over(after.records, before.records, records_cap)
+            || over(after.bytes, before.bytes, bytes_cap)
+        {
             self.update_deploy_stats(|stats| stats.refused += 1);
             return Err(PutDeployRecordsError::new(
                 PutDeployRecordsErrorCase::CapacityExceeded,

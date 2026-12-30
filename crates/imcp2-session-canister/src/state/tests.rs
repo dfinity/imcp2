@@ -2950,6 +2950,49 @@ mod deploy_records {
         assert_eq!(fx.deploy(2).unwrap().rev, 1);
     }
 
+    // A call is held to a cap in what it adds to on balance, all of its puts
+    // taken together. On a store a lowered cap left over it, a call that
+    // stores a record and releases as many, or more, leaves it no fuller and
+    // is taken; one that leaves it fuller is refused, whatever it releases.
+    #[test]
+    fn a_call_that_leaves_an_over_full_store_no_fuller_is_taken() {
+        let mut fx = Fx::new();
+        for n in 1..=10 {
+            assert!(fx.dput(node(1), dput(Create, n, 1)).0);
+        }
+        fx.update_config(ConfigPatch { max_deploy_records: Some(8), ..patch() }).unwrap();
+        // Two released and one stored: nine are left, over the cap still,
+        // and fewer than there were.
+        let fewer = vec![dput(Release, 1, 1), dput(Release, 2, 1), dput(Create, 11, 1)];
+        assert!(fx.dputs(node(1), fewer).expect("no fuller").applied);
+        assert_eq!(fx.status().deploy_records, Some(9));
+        // One released and one stored: as many as there were.
+        let as_many = vec![dput(Release, 3, 1), dput(Create, 12, 1)];
+        assert!(fx.dputs(node(1), as_many).expect("no fuller").applied);
+        // One released and two stored: fuller, and refused whole.
+        let more = vec![dput(Release, 4, 1), dput(Create, 13, 1), dput(Create, 14, 1)];
+        let full = fx.dputs(node(1), more).expect_err("fuller");
+        assert!(full.is(PutDeployRecordsErrorCase::CapacityExceeded), "{full:?}");
+        assert!(fx.deploy(4).is_some() && fx.deploy(13).is_none(), "none of it was applied");
+        assert_eq!(fx.status().deploy_records, Some(9));
+
+        // The same of bytes: a record grown as another is released by as
+        // much is no more bytes, on a store over its cap of them.
+        let big =
+            |mode, n, rev| DeployPut { sealed: dsealed(rev as u8, 1_000), ..dput(mode, n, rev) };
+        let mut fx = Fx::new();
+        assert!(fx.dputs(node(1), vec![big(Create, 1, 1), big(Create, 2, 1)]).unwrap().applied);
+        fx.update_config(ConfigPatch {
+            max_deploy_bytes: Some(MAX_DEPLOY_SEALED_LEN as u64),
+            ..patch()
+        })
+        .unwrap();
+        let bytes = fx.status().deploy_bytes;
+        let swapped = vec![dput(Release, 1, 1), big(Create, 3, 1)];
+        assert!(fx.dputs(node(1), swapped).expect("no more bytes").applied);
+        assert_eq!(fx.status().deploy_bytes, bytes);
+    }
+
     // The records are in stable memory like the rest: an upgrade keeps them with
     // their counts, and a snapshot load brings them back as they were, under a
     // new epoch, which is how a backend knows to store its own again.
