@@ -893,6 +893,10 @@ The same query reads the word that a deploy has used the call's upload up. A wor
 the nodes' own, and nothing takes it back, so the node keeps it and the call is refused before
 its upload is taken or an identity is asked for. One a replica withholds is caught by the claim.
 
+A call that is over begins nothing by its look: its time being up, or its having ended, is
+looked at before what the look found, and the clock is asked, not a timer alone. A call
+forwarded with no time left is so told to ask again, though its look was answered at once.
+
 | The record says | The call is |
 |---|---|
 | ended | answered with the result, which the node takes in and answers with from then on, while it has room for it: within the bounds it begins a deploy within (4096 jobs, 256 MiB of results, 128 jobs of one owner). Past them the call is answered from the record all the same, and nothing of the result is kept, so the results of every node's deploys do not fill the node that is asked for them. That its upload is used up is kept all the same, where the deploy succeeded. An end an earlier start gave a deploy (it is pinned to the revision that start read) is read again by consensus before it is kept: the process that ran the deploy may have said more since |
@@ -1027,7 +1031,9 @@ bundles (`Uploads::kept_across_restarts`):
   flushed to disk off that lock, by a thread of the store's own: flushed there, every other
   upload and a worker of the runtime would wait on the disk. The take of an upload waits for
   its own record to be on disk before the deploy has its bundle, so a host that goes down with
-  the deploy running comes back with it counted. A start, which holds up nothing, flushes each
+  the deploy running comes back with it counted. Where the disk will not flush it, the deploy
+  is not begun (`TakeError::NotRecorded`), and the upload is left as for a deploy that never
+  began. A start, which holds up nothing, flushes each
   record before it names it.
 - **A start holds again** each bundle with a record it can read and time left, with its count
   and its share of the budget (the newest first, should the budget have shrunk). One whose
@@ -1469,8 +1475,9 @@ These are independent of routing, and needed for the sizes in question either wa
     whatever another holder was spared; a start that cannot rewrite a bundle's record takes it
     away; a start publishes its successes with the word that their uploads are used up; a result
     numbered behind the store is published again after its number, and a pinned end is not; a
-    bundle's record is flushed off the store's lock, and a take let go of meanwhile leaves the
-    upload as it was;
+    bundle's record is flushed off the store's lock, and a take let go of meanwhile, or one
+    whose record the disk would not flush, leaves the upload as it was; a call that is over
+    is not served by a wait answered at once;
   - *the lease of a deploy cut off* is given up with its end: by the look a call takes, where
     the claim of the same call finds the deploy, by the start that settles it (from the record
     where the disk is behind), and by the try that lands where one did not; over the fleet,
