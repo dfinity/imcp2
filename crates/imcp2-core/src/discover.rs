@@ -1945,8 +1945,9 @@ fn probe_from_documents(
 #[cfg(all(test, feature = "e2e"))]
 pub(crate) mod webfixture {
     use super::{
-        decide_declared_origin, normalize, probe_from_documents, AppIdentity, DerivationSource,
-        FetchedDocument, ManifestProbe, ARCHITECTURE_PATH,
+        alternative_origins_source, decide_declared_origin, normalize, probe_from_documents,
+        same_site, AppIdentity, DerivationSource, FetchedDocument, ManifestProbe,
+        ARCHITECTURE_PATH,
     };
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
@@ -2078,13 +2079,14 @@ pub(crate) mod webfixture {
             return Some(Err(format!("could not reach {origin}: {cause}")));
         }
         let declared = site.derivation_origin.clone();
-        // The authorization list is served BY the declared origin. An origin no
+        // The authorization list is the declared origin's, read from where the
+        // real fetch reads it ([`alternative_origins_source`]). An origin no
         // fixture registered authorizes nobody, exactly as an unreachable or
         // absent `ii-alternative-origins` does.
         let alts = declared
             .as_deref()
-            .filter(|d| key(d) != origin)
-            .and_then(|d| registry.get(&key(d)))
+            .filter(|d| !same_site(d, &origin))
+            .and_then(|d| registry.get(&key(&alternative_origins_source(d))))
             .map(|declared_site| declared_site.alternative_origins.clone())
             .unwrap_or_default();
         let (derivation_origin, source) =
