@@ -1001,8 +1001,10 @@ its own clock) and a mode:
   other is answered with what the first stored. That is the whole of the claim.
 - **The caps refuse, and evict nothing.** A call that would add records or bytes past
   `max_deploy_records` or `max_deploy_bytes` is refused (`CapacityExceeded`, code 13), after the
-  records past their expiry have been removed within one purge batch. A call that only releases
-  or shrinks goes through, also on a store that a lowered cap left over it. Nothing is evicted
+  records past their expiry have been removed within one purge batch. A call is held to a cap
+  in what it adds to on balance, all of its puts together: one that leaves the store no fuller
+  goes through, also on a store that a lowered cap left over it, though one of its puts stores
+  a record. Nothing is evicted
   to make room: a deploy's record given up before its time would let the same call deploy again.
 - **Errors** (`PutDeployRecordsErrorCase`): `Unauthorized`, `InvalidArgument` (the number of
   puts, a key's length, the same key twice, the blob's length, `ttl_secs`), `CapacityExceeded`.

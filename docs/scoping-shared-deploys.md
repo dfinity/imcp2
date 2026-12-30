@@ -978,7 +978,7 @@ can be behind the canister: a result is published though its write to disk faile
 | The record holds | The node |
 |---|---|
 | the deploy's result, stored by this node | takes it as what the deploy came to, in memory and on disk, and publishes nothing. An end an earlier start made is taken with the revision it is pinned to, so what is published of it later is never stored over a later word of the process that ran the deploy |
-| a stub of that result (it was too large to share) | keeps the mapping its disk has, since the stub says how the deploy ended and no more, and leaves the stub. That end stays marked as the disk's reading: it is set against the record again at every later start and epoch, and never published over the stub. Where the stub says the deploy succeeded, the node keeps the word that the upload is used up |
+| a stub of that result (it was too large to share) | keeps the mapping its disk has, since the stub says how the deploy ended and no more, and leaves the stub. That end stays marked as the disk's reading: it is set against the record again at every later start and epoch, and never published over the stub. Where the stub says the deploy succeeded, the node keeps the word that the upload is used up. A result of the node's own, whole or a stub, that still names its deploy's lease (it was stored by a publish that took the end before the end itself was said, by a process that went in between) has that lease given up first, by the name and revision the record gives: nothing publishes that record again, and the lease would keep every other node from the session's next deploy until it lapsed. So it is by a look or a claim that comes across such a record |
 | the deploy, running | stores `interrupted` over that state at the revision read, as a node without its records does (above), and gives up the lease the record names. The deploy is the node's from then on under the name it has now |
 | nothing | publishes `interrupted` like any result. That end stays the disk's reading until the canister has taken it: another node can claim the deploy between the read and the publish. An end the canister then refuses is set against that node's record at the next turn, as below |
 | another node's result | takes it in the place it kept, as that node's: its earlier process recorded the call and went before it claimed the deploy, which the other node then claimed and ran. The same call is answered with it here, and an upload that deploy used up is known here to be used up |
@@ -1112,14 +1112,15 @@ bundles (`Uploads::kept_across_restarts`):
   publish of the job: the restart that ends an emergency rotation does that for every result
   the node holds (runbook 4.6). Until then a result is found by its own key and not by what
   was asked.
-- **A withdrawal gives up its job first, and its pointer only where no job stands under the
-  key:** in a call the canister applies only then (`Absent`). A pointer names a job by its key,
-  whoever claimed it. Once another node has claimed the job a withdrawal freed, the pointer is
-  how that node's deploy is found by what was asked, and it stays, in that pass and in every
-  later one. So it does where the claim being withdrawn lands once more, late, between the two
-  calls and stores the job again: the pass after takes both. Taken first, the pointer could be
-  stored again by such a claim, outlast the job, and be lost to a later pass by the deploy
-  another node had run under it meanwhile.
+- **A withdrawal takes its pointer first, and gives up the job only where no pointer stands:**
+  the job and its lease go in a call the canister applies only while nothing stands under what
+  was asked (`Absent`). While the job's record stands no other node can claim the job, so none
+  comes to run a deploy under a pointer of this claim's: it would find its deploy by a pointer
+  it does not own, and could not store again were this node to take it later, or its sealing
+  key to be retired. The claim being withdrawn can land once more between the two calls and
+  store the pointer anew: the second call then finds it, the job stays, and the withdrawal
+  goes round again. A pointer another claim stored is none of this one's, and the job goes all
+  the same.
 - **A pointer follows the claim that holds its job.** A claim that got no answer is given up,
   and its withdrawal takes the pointer by that claim's revision whenever it lands. When the
   same call has claimed the job again meanwhile, the pointer is stored again under the new
@@ -1484,7 +1485,10 @@ These are independent of routing, and needed for the sizes in question either wa
     is not served by a wait answered at once; an end published where nothing stood is settled
     once it is taken, and one refused there is set against the record again; a node goes on
     numbering after a record it ends by a look; a lease is watched from when its claim was
-    sent;
+    sent; the lease a result on record still names is given up, at a start, by a look and by
+    a claim; a withdrawal takes its pointer before the job can be claimed again, takes a claim
+    that lands again amid it off whole, and gives up its job beside another claim's pointer;
+    the canister takes a call that leaves an over-full store no fuller;
   - *the lease of a deploy cut off* is given up with its end: by the look a call takes, where
     the claim of the same call finds the deploy, by the start that settles it (from the record
     where the disk is behind), and by the try that lands where one did not; over the fleet,
