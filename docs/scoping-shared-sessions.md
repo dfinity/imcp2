@@ -946,7 +946,10 @@ every update (`backend.rs`, "Unauthorized callers"; the node's `Health::refused`
   at its end, and each carries the deploy's record. At 2000 cycles per ingress byte that is
   about 0.6 B cycles for a ten-minute deploy with a 10 KiB record (some 30 updates), and five
   times that with a 50 KiB one: between 1 T and 5 T a month at 50 such deploys a day. An
-  estimate, like the table. Lookups are queries, and free.
+  estimate, like the table. A call's first lookup is a query, and free. A read by consensus
+  (`get_deploy_records`, 4.11) is an update, and is not counted here: it carries keys and no
+  record, so it costs a small part of what one of the deploy's own updates does, and a node
+  makes one only in the cases 4.11 lists, not with every call.
 - **Provisioning:** 20 T to start, a 90-day freezing threshold, an alert below 3 T.
 
 <!-- TODO(reconcile): staging measurement. The cycles estimate is the plan's, made before any node ran against a canister; re-measure on the staging canister, including the canister_info probe, and replace the table. -->
@@ -1010,8 +1013,21 @@ its own clock) and a mode:
   puts, a key's length, the same key twice, the blob's length, `ttl_secs`), `CapacityExceeded`.
 
 **`get_deploy_records`** and its query twin take at most 8 keys and return, for each, the record
-within its time or `null`, with the epoch and `now_ns`. Nodes look up by the query, as a hint:
-what they act on is the answer to a put.
+within its time or `null`, with the epoch and `now_ns`. The two are used differently:
+
+- **The query is a hint**, one replica's word, and a call's first lookup. On it a node answers
+  with a result that opens, or says where a deploy runs. Whether a deploy begins is the answer
+  to a put.
+- **The update is a read by consensus**, for where a node would otherwise act on a hint alone
+  (`docs/scoping-shared-deploys.md` §7.10):
+  - before it tells a caller that an upload is held nowhere and must be sent again;
+  - before it ends a deploy that its own record shows running: at a start, for one its disk
+    says ran, and when a call finds one it no longer knows;
+  - before it keeps an end that an earlier start gave a deploy, which the process that ran
+    the deploy may have stored over since;
+  - before it takes a result it reads back as its own, with the revision the record stands
+    at;
+  - when a result it publishes again is refused for its revision.
 
 **What is not there:**
 

@@ -2,7 +2,7 @@
 //! canister as the store `imcp2_core::deploy::Jobs` shares its deploys
 //! through (`docs/scoping-shared-deploys.md` §7.10).
 //!
-//! Three kinds of record go there, each a sealed blob under a key that is a
+//! Four kinds of record go there, each a sealed blob under a key that is a
 //! digest, so the canister learns nothing of a session, a principal or a
 //! bundle from either:
 //!
@@ -11,6 +11,7 @@
 //! | job | the job's key | the job's record, as nodes hand it to each other |
 //! | asked | what was asked, whoever asked | the job's key |
 //! | lease | the session | the key of the job whose deploy holds it |
+//! | used up | the upload | the key of the job whose deploy used it up, by succeeding |
 //!
 //! Each is sealed under the deployment keyring for [`Purpose::DeployRecord`]
 //! and bound to its own canister key, so a record cannot be read back under
@@ -24,7 +25,9 @@
 //! keyring, so it was stored once, though a replica may hold an older state
 //! of it or withhold it. That is enough to answer a call with a result (a
 //! result does not change) or to say where a deploy runs, and never to begin
-//! one.
+//! one. Where a node would act on a lookup alone (end a deploy for every
+//! node, say that an upload is gone, take a result as its own) it reads by
+//! consensus first ([`Shared::read`]): the same lookup as an update call.
 //!
 //! **How old a record is** is the canister's to say, by its own clock: the
 //! time of the answer less the time the record was last written. A deploy

@@ -1305,7 +1305,7 @@ These are independent of routing, and needed for the sizes in question either wa
 | `src/shared/peer_tls.rs`, `src/shared/keys.rs` | The key derivation, the PKCS#8 and SPKI, the rustls configurations and verifiers |
 | `crates/imcp2-core/src/deploy/jobs.rs` | The deploys a node has begun, each by a digest of the session and the arguments; their results, on disk and as handed between nodes (§7.9) |
 | `crates/imcp2-core/src/deploy/jobs/shared.rs` | Sharing the deploys with the other nodes (§7.10): the `Shared` store an embedder provides, the claim, the lease and its renewal, publishing, what a record found there says of a deploy (`Began`), and a deploy whose node went silent |
-| `src/shared/deploy_records.rs` | The session canister as that store: the three kinds of record, their keys, sealing, the claim as one `put_deploy_records` call, lookups by query, a record's age |
+| `src/shared/deploy_records.rs` | The session canister as that store: the four kinds of record, their keys, sealing, the claim as one `put_deploy_records` call, lookups by query, reads by consensus, a record's age |
 | `crates/imcp2-session-api`, `crates/imcp2-session-canister` | The deploy-record methods, types, caps and storage (design record 4.11) |
 | `crates/imcp2-core/src/deploy/uploads.rs` | Tickets that name their node; ids read by their random part; receiving a copy without a ticket, pending until commit; holder states, pins, and what each holder remembers of the uploads it took; the events; bundles kept across a restart, each with a record beside it (§7.10) |
 | `src/main.rs`, `src/shared_setup.rs`, `src/metrics.rs` | The settings, the config check, the peer listener and the shutdown, the series' registration |
