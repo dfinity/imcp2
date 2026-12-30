@@ -553,7 +553,8 @@ impl Jobs {
     /// ([`JobState::presumed`]) would never be set against the record, with
     /// its upload refused every later deploy ([`Jobs::unsettled`]). A result
     /// taken in that names this node is its own too: it ran the deploy, and
-    /// was handed its result back.
+    /// was handed its result back. So is one it stored itself and read back
+    /// from the record, its disk lost ([`Self::own_again`]).
     ///
     /// A result the store gave no answer for is tried again, with growing
     /// pauses, for as long as it is kept here: a start can come before the
@@ -1024,6 +1025,27 @@ impl Jobs {
         }
         drop(state);
         job.claimed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Make `job` this node's own again: a result this node stored itself,
+    /// read back from the record (numbered `rev` there) by a process that no
+    /// longer had it, its disk lost. It came here as any result on record
+    /// does, and so as another node's ([`JobState::adopted`]); left as that
+    /// under a name this node had before, it would be published again by
+    /// nobody, after a snapshot load or a key retired
+    /// ([`Self::republish`]). Under the name the node has now, as its other
+    /// results are.
+    ///
+    /// And what this node numbers from here on comes after `rev`: published
+    /// again under a lower number, by a clock behind the one it was stored
+    /// by, the result would first be refused.
+    fn own_again(&self, job: &Arc<Job>, rev: u64) {
+        self.inner.last_rev.fetch_max(rev, std::sync::atomic::Ordering::SeqCst);
+        let mut state = job.state();
+        state.adopted = false;
+        if let Some(shared) = self.shared() {
+            state.node = Some(shared.node());
+        }
     }
 
     /// What the record `stored` under the key of `job`, as all of the store
@@ -1718,17 +1740,31 @@ impl Jobs {
                 // was taken in just now. A job the same call began here
                 // meanwhile is not that result, and is left to its own
                 // claim, which finds the same record.
-                if let Some(job) = self.get(&key).filter(|_| cut_off_here && taken_in == 1) {
-                    self.recovered(&job, stored.rev);
-                    // On this disk as this node's own, under the name it
-                    // has now: what was written as it was taken in said
-                    // neither.
-                    if let Err(e) = self.save(&job).await {
-                        tracing::warn!(%e, "a deploy ended here is on disk as another node's");
+                let kept = self.get(&key).filter(|_| taken_in == 1);
+                match kept {
+                    Some(job) if cut_off_here => {
+                        self.recovered(&job, stored.rev);
+                        // On this disk as this node's own, under the name
+                        // it has now: what was written as it was taken in
+                        // said neither.
+                        if let Err(e) = self.save(&job).await {
+                            tracing::warn!(%e, "a deploy ended here is on disk as another node's");
+                        }
+                        // An end, so tried until it is taken: no checkpoint
+                        // or renewal comes after it to carry what one try
+                        // lost.
+                        drop(self.publish_end(&job));
                     }
-                    // An end, so tried until it is taken: no checkpoint or
-                    // renewal comes after it to carry what one try lost.
-                    drop(self.publish_end(&job));
+                    // A result this node stored itself, and no longer had:
+                    // its own still, as one it never lost is, and on this
+                    // disk as that.
+                    Some(job) if stored.own => {
+                        self.own_again(&job, stored.rev);
+                        if let Err(e) = self.save(&job).await {
+                            tracing::warn!(%e, "a result of this node's is on disk as another's");
+                        }
+                    }
+                    _ => {}
                 }
             }
             return Some(began);
@@ -1946,7 +1982,23 @@ pub(crate) mod testing {
         }
 
         pub(crate) fn node(self: &Arc<Self>, name: &str, timing: ShareTiming) -> Arc<dyn Shared> {
-            Arc::new(Node { name: name.to_string(), store: self.clone(), timing })
+            self.node_as(name, name, timing)
+        }
+
+        /// The node `id`, under the name `name`: one renamed since it
+        /// stored what it did.
+        pub(crate) fn node_as(
+            self: &Arc<Self>,
+            name: &str,
+            id: &str,
+            timing: ShareTiming,
+        ) -> Arc<dyn Shared> {
+            Arc::new(Node {
+                name: name.to_string(),
+                id: id.to_string(),
+                store: self.clone(),
+                timing,
+            })
         }
     }
 
@@ -1964,7 +2016,11 @@ pub(crate) mod testing {
     }
 
     struct Node {
+        /// Where calls for its deploys are sent.
         name: String,
+        /// Who it is to the store: whose a record it stores is. Its name,
+        /// unless it was renamed ([`Store::node_as`]).
+        id: String,
         store: Arc<Store>,
         timing: ShareTiming,
     }
@@ -1973,7 +2029,7 @@ pub(crate) mod testing {
         /// The record of the job `key` as the store holds it.
         fn record(&self, key: &str) -> FoundRecord {
             let (owner, bytes, age, rev) = self.store.stored(&format!("job:{key}"))?;
-            Some(StoredRecord { bytes, own: owner == self.name, age, rev })
+            Some(StoredRecord { bytes, own: owner == self.id, age, rev })
         }
 
         fn up(&self) -> Result<(), String> {
@@ -1994,7 +2050,7 @@ pub(crate) mod testing {
 
         fn entry(&self, rev: u64, bytes: &[u8], ttl: Duration) -> Entry {
             Entry {
-                owner: self.name.clone(),
+                owner: self.id.clone(),
                 rev,
                 bytes: bytes.to_vec(),
                 written: Instant::now(),
@@ -2023,7 +2079,7 @@ pub(crate) mod testing {
             }
             // Unanswered, and not stored yet: the call is still on its way.
             if self.store.hold_claim.swap(false, SeqCst) {
-                let held = (self.name.clone(), record.clone(), lease.clone());
+                let held = (self.id.clone(), record.clone(), lease.clone());
                 *self.store.held_claim.lock().unwrap() = Some(held);
                 return Claimed::Unavailable("no answer in time".into());
             }
@@ -2038,7 +2094,7 @@ pub(crate) mod testing {
                     .map(|e| (e.owner.clone(), e.bytes.clone(), e.written.elapsed(), e.rev))
             };
             if let Some((owner, bytes, age, rev)) = live(&entries, &job) {
-                let own = owner == self.name;
+                let own = owner == self.id;
                 if !(own && takeover.job && record.rev >= rev) {
                     return Claimed::Began { record: bytes, own, age, rev };
                 }
@@ -2048,7 +2104,7 @@ pub(crate) mod testing {
                 return Claimed::UsedUp;
             }
             if let Some((owner, bytes, _, rev)) = live(&entries, &leased) {
-                let own = owner == self.name;
+                let own = owner == self.id;
                 if !(own && takeover.lease && lease.rev >= rev) {
                     let job = String::from_utf8(bytes).ok();
                     return Claimed::SessionBusy { job, own };
@@ -2070,7 +2126,7 @@ pub(crate) mod testing {
             self.takes_writes().map_err(NotPublished::Unanswered)?;
             // Unanswered, and not stored yet: the call is still on its way.
             if self.store.hold_publish.swap(false, SeqCst) {
-                let held = (self.name.clone(), record.clone(), lease);
+                let held = (self.id.clone(), record.clone(), lease);
                 *self.store.held_publish.lock().unwrap() = Some(held);
                 return Err(NotPublished::Unanswered("no answer in time".into()));
             }
@@ -2090,7 +2146,7 @@ pub(crate) mod testing {
                 .get(key)
                 .filter(|e| e.expires > now)
             {
-                Some(e) => e.owner == self.name && rev >= e.rev,
+                Some(e) => e.owner == self.id && rev >= e.rev,
                 None => true,
             };
             if !mine(&entries, &job, record.rev) {
@@ -2106,7 +2162,7 @@ pub(crate) mod testing {
                 }
                 LeaseOp::Release { session: lease, rev } | LeaseOp::ReleaseRef { lease, rev } => {
                     let key = format!("lease:{lease}");
-                    let named = |e: &Entry| e.owner == self.name && e.rev == *rev;
+                    let named = |e: &Entry| e.owner == self.id && e.rev == *rev;
                     if entries.get(&key).is_some_and(named) {
                         entries.remove(&key);
                     }
@@ -2140,14 +2196,14 @@ pub(crate) mod testing {
             // that is gone.
             let mut entries = self.store.entries();
             for stored in [format!("job:{key}"), format!("asked:{asked}")] {
-                let ours = |e: &Entry| e.owner == self.name && revs.contains(&e.rev);
+                let ours = |e: &Entry| e.owner == self.id && revs.contains(&e.rev);
                 if entries.get(&stored).is_some_and(ours) {
                     entries.remove(&stored);
                 }
             }
             if let Some((session, rev)) = lease {
                 let key = format!("lease:{session}");
-                if entries.get(&key).is_some_and(|e| e.owner == self.name && e.rev == rev) {
+                if entries.get(&key).is_some_and(|e| e.owner == self.id && e.rev == rev) {
                     entries.remove(&key);
                 }
             }
@@ -2159,7 +2215,7 @@ pub(crate) mod testing {
             self.takes_writes()?;
             let key = format!("lease:{lease}");
             let mut entries = self.store.entries();
-            if entries.get(&key).is_some_and(|e| e.owner == self.name && e.rev == rev) {
+            if entries.get(&key).is_some_and(|e| e.owner == self.id && e.rev == rev) {
                 entries.remove(&key);
             }
             self.store.writes.fetch_add(1, SeqCst);
@@ -4446,6 +4502,65 @@ mod tests {
         // Time enough for the other to have gone too, had it been sent.
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(store.job(&taken_in).is_none(), "and is the other node's to publish");
+    }
+
+    // A result this node stored itself is its own when it reads it back
+    // from the record too, its disk lost: it came here as any result on
+    // record does, and under the name the node had then. Left as another
+    // node's by that, it would be stored again by nobody after a snapshot
+    // load. A result another node stored is taken in as that node's, by
+    // the same way.
+    #[tokio::test]
+    async fn a_result_a_node_reads_back_from_the_record_is_its_own_under_any_name() {
+        let store = Arc::new(Store::default());
+        let (own, theirs) = {
+            let jobs = node(&store, "a");
+            let job = store_claimed(&jobs, begun(&jobs, "s", "1"), "s").await;
+            jobs.end(&job, ran("deployed")).await;
+            let c = node(&store, "c");
+            let theirs = store_claimed(&c, begun(&c, "t", "1"), "t").await;
+            c.end(&theirs, ran("failed")).await;
+            for key in [job.key(), theirs.key()] {
+                settled("the result is shared", || {
+                    store.job(key).is_some_and(|record| !record["end"].is_null())
+                })
+                .await;
+            }
+            (job.key().clone(), theirs.key().clone())
+        };
+        // Its own was numbered by a clock ahead of the one it has now.
+        let stored = format!("job:{}", own.as_str());
+        let (_, bytes) = store.held(&stored).unwrap();
+        let ahead = store.rev_of(&stored).unwrap() + 1_000_000_000_000_000;
+        store.put(&stored, "a", ahead, &bytes);
+        // The node is back with nothing on its disk, and under another name:
+        // who it is to the store is what it was.
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let jobs = Jobs::kept_in(dir.path()).unwrap();
+            jobs.shared_through(store.node_as("renamed", "a", quick()));
+            for key in [&own, &theirs] {
+                assert!(matches!(jobs.find_shared(key, None).await.own, Some(Began::Ended(_))));
+            }
+            let record = jobs.get(&own).expect("taken in").record();
+            assert!(!record.adopted, "its own");
+            assert_eq!(record.node.as_deref(), Some("renamed"), "under the name it has now");
+            assert!(jobs.next_rev() > ahead, "and numbered after what it stored before");
+            let record = jobs.get(&theirs).expect("taken in").record();
+            assert!(record.adopted, "the other node's");
+            assert_eq!(record.node.as_deref(), Some("c"));
+        }
+        // A snapshot load took the store back to before either was stored.
+        // The process that starts over that disk stores its own again.
+        let store = Arc::new(Store::default());
+        let jobs = Jobs::kept_in(dir.path()).unwrap();
+        jobs.shared_through(store.node_as("renamed", "a", quick()));
+        settled("its own result is stored again", || store.job(&own).is_some()).await;
+        assert_eq!(store.job(&own).unwrap()["node"], "renamed");
+        assert_eq!(store.job(&own).unwrap()["end"]["Ran"]["output"]["status"], "deployed");
+        // Time enough for the other to have gone too, had it been sent.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(store.job(&theirs).is_none(), "the other is that node's to publish");
     }
 
     // A result is taken in only within the bounds a deploy is begun within,
