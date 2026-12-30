@@ -968,7 +968,9 @@ load brings back the records of the snapshot and not what was stored since. A re
 from another node is that node's to publish, and is marked as taken in on the disk that keeps
 it. Everything else a node keeps is its own, under whatever name it ran: a name is where calls
 are sent, and changes when a fleet is turned on. It goes out again under the name the node has
-now. One the canister gives no answer for is tried
+now. So is a result the node stored itself and reads back from the canister, its disk lost: the
+canister says who stored a record, and one this node stored is kept as its own, not as one
+taken in. One the canister gives no answer for is tried
 again with growing pauses, for as long as the node keeps it: a start can come before the node
 has a key to seal with. The results go one at a time, and the registry is held only for the one
 on its way: a server dropped meanwhile lets go of its directory once that one is answered.
@@ -1492,7 +1494,8 @@ These are independent of routing, and needed for the sizes in question either wa
     that lands again amid it off whole, and gives up its job beside another claim's pointer;
     the canister takes a call that leaves an over-full store no fuller; a node publishes its
     own results again under whatever name it ran them, and not one it took in; a result is not
-    taken in over a deploy begun in the same moment;
+    taken in over a deploy begun in the same moment; a result a node stored and reads back
+    from the record is its own, under the name it has now;
   - *the lease of a deploy cut off* is given up with its end: by the look a call takes, where
     the claim of the same call finds the deploy, by the start that settles it (from the record
     where the disk is behind), and by the try that lands where one did not; over the fleet,
