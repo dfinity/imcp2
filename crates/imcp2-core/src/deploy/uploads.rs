@@ -186,6 +186,98 @@ struct Inner {
     /// each then has a record beside it ([`KeptUpload`]), written as its
     /// state changes.
     keep: bool,
+    /// What flushes those records to disk, off the store's lock.
+    flusher: Arc<Flusher>,
+}
+
+/// Flushes the records beside a store's bundles to disk, on a thread of its
+/// own and one at a time. A record is written and given its name under the
+/// store's lock, which is what orders it against every other change to the
+/// upload, its removal among them; flushing it there would hold every other
+/// upload, and the runtime's worker, for as long as the disk takes. What is
+/// flushed is whatever stands under the name by then: the same record or a
+/// later one.
+#[derive(Default)]
+struct Flusher {
+    /// The records written and not flushed yet.
+    unflushed: Mutex<BTreeSet<PathBuf>>,
+    /// Whether a thread is at it.
+    flushing: std::sync::atomic::AtomicBool,
+    /// How many records it has flushed, for a test to see that it did.
+    #[cfg(test)]
+    flushed: std::sync::atomic::AtomicUsize,
+}
+
+impl Flusher {
+    /// Flush the record at `path`, and the directory `dir` that names it,
+    /// soon. The thread writes nothing, so it holds nothing of the store's
+    /// hold on its directory: a store dropped meanwhile lets go of it at
+    /// once.
+    fn soon(self: &Arc<Self>, dir: &Path, path: PathBuf) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let unflushed = |this: &Self| {
+            let mut unflushed = this.unflushed.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *unflushed)
+        };
+        self.unflushed.lock().unwrap_or_else(|e| e.into_inner()).insert(path);
+        if self.flushing.swap(true, SeqCst) {
+            return;
+        }
+        let (this, dir) = (self.clone(), dir.to_path_buf());
+        let spawned = std::thread::Builder::new().name("upload-records".into()).spawn(move || {
+            loop {
+                let paths = unflushed(&this);
+                if !paths.is_empty() {
+                    if let Err(e) = flush(&dir, paths.iter()) {
+                        tracing::warn!(%e, "an upload's record could not be flushed to disk");
+                    }
+                    #[cfg(test)]
+                    this.flushed.fetch_add(paths.len(), SeqCst);
+                    continue;
+                }
+                this.flushing.store(false, SeqCst);
+                // One written since that look, by a writer that found this
+                // thread at it: taken up here, unless another thread has
+                // been started for it meanwhile.
+                let more = !this.unflushed.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+                if !more || this.flushing.swap(true, SeqCst) {
+                    return;
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            self.flushing.store(false, SeqCst);
+            tracing::warn!(%e, "no thread to flush an upload's record on");
+        }
+    }
+
+    /// Whether everything written has been flushed.
+    #[cfg(test)]
+    fn idle(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        !self.flushing.load(SeqCst)
+            && self.unflushed.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+}
+
+/// Flush the records at `paths`, then the directory `dir` that names them.
+/// One that is gone by now, its upload having left, has nothing to flush.
+fn flush<'a>(dir: &Path, paths: impl Iterator<Item = &'a PathBuf>) -> std::io::Result<()> {
+    let mut flushed = Ok(());
+    for path in paths {
+        match std::fs::File::open(path).and_then(|record| record.sync_all()) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => flushed = Err(e),
+        }
+    }
+    #[cfg(unix)]
+    {
+        flushed = flushed.and(std::fs::File::open(dir).and_then(|dir| dir.sync_all()));
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    flushed
 }
 
 impl Inner {
@@ -218,8 +310,13 @@ impl Inner {
             expires_at: unix_after(left),
             taken,
         };
-        let Err(e) = write_kept(&self.dir, key, &kept) else { return true };
+        // Written and named here, under the store's lock, and flushed to
+        // disk off it ([`Flusher`]).
         let stale = kept_path(&self.dir.join(key));
+        let Err(e) = write_kept(&self.dir, key, &kept, false) else {
+            self.flusher.soon(&self.dir, stale);
+            return true;
+        };
         let gone = match std::fs::remove_file(&stale) {
             Ok(()) => true,
             Err(e) => e.kind() == std::io::ErrorKind::NotFound,
@@ -1057,6 +1154,7 @@ impl Uploads {
                 patience: (UPLOAD_IDLE, UPLOAD_TIME),
                 state: Mutex::new(state),
                 keep,
+                flusher: Arc::default(),
                 lease: std::sync::OnceLock::new(),
                 stopping: CancellationToken::new(),
                 node: std::sync::OnceLock::new(),
@@ -1632,6 +1730,26 @@ impl Uploads {
             };
             Ok((taken, std::mem::take(lapsed)))
         })?;
+        let mut taken = taken;
+        if self.inner.keep {
+            // That the deploy has taken the upload is on disk before the
+            // deploy is handed its bundle: flushed here, off the store's
+            // lock, and waited for. A host that goes down with the deploy
+            // running then comes back with this deploy counted. Should
+            // this call be let go of meanwhile, the upload is left as it
+            // was, as for a deploy that never began.
+            let before = (taken.keep, taken.never_began, taken.spared);
+            taken.not_begun();
+            let (dir, record) =
+                (self.inner.dir.clone(), kept_path(&self.inner.dir.join(&taken.key)));
+            let flushing =
+                tokio::task::spawn_blocking(move || flush(&dir, std::iter::once(&record)));
+            let flushed = flushing.await;
+            (taken.keep, taken.never_began, taken.spared) = before;
+            if !matches!(flushed, Ok(Ok(()))) {
+                tracing::warn!(upload_id = taken.key, "an upload's record was not flushed to disk");
+            }
+        }
         if taken.holders.len() > 1 {
             if let Some(events) = self.inner.events.get() {
                 events.taken(&taken.key, session, &taken.holders, &taken.gone, taken.deploys);
@@ -2153,7 +2271,10 @@ fn remove_kept(dir: &Path) -> bool {
 }
 
 /// Write `kept` beside the bundle `key` under `dir`, whole or not at all.
-fn write_kept(dir: &Path, key: &str, kept: &KeptUpload) -> std::io::Result<()> {
+/// `flushed`: on disk before it takes its name, and the name after, for a
+/// caller that holds up nothing by it (a start). One that writes under the
+/// store's lock leaves the flushing to the store's own thread ([`Flusher`]).
+fn write_kept(dir: &Path, key: &str, kept: &KeptUpload, flushed: bool) -> std::io::Result<()> {
     let bytes = serde_json::to_vec(kept).map_err(std::io::Error::other)?;
     let path = kept_path(&dir.join(key));
     let partial = dir.join(format!("{key}.partial"));
@@ -2171,12 +2292,16 @@ fn write_kept(dir: &Path, key: &str, kept: &KeptUpload) -> std::io::Result<()> {
         // On disk before it takes the name: a host that goes down must not
         // come back with an empty record, or with the one before it, under
         // which a start would hold the bundle as it stood then.
-        file.sync_all()?;
+        if flushed {
+            file.sync_all()?;
+        }
     }
     std::fs::rename(&partial, &path)?;
     // And the name is the directory's to keep, as a job's record is.
     #[cfg(unix)]
-    std::fs::File::open(dir)?.sync_all()?;
+    if flushed {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
     Ok(())
 }
 
@@ -2254,6 +2379,7 @@ fn restore_kept(dir: &Path, max_total_bytes: u64) -> (Vec<(String, Upload)>, usi
                 expires_at: now + life.as_secs(),
                 taken: false,
             },
+            true,
         );
         if let Err(e) = rewritten {
             tracing::warn!(%e, upload = key, "the record of a bundle held again was not rewritten");
@@ -3601,6 +3727,7 @@ pub(crate) mod tests {
                 node: std::sync::OnceLock::new(),
                 events: std::sync::OnceLock::new(),
                 keep: inner.keep,
+                flusher: Arc::default(),
             }),
         }
     }
@@ -4022,6 +4149,63 @@ pub(crate) mod tests {
         std::fs::remove_dir(&partial).unwrap();
         assert_eq!(keeping(dir.path()).held().uploads, 0);
         assert!(!root.join(upload_key(&id)).exists(), "removed by the start");
+    }
+
+    // A bundle's record is written and named under the store's lock, and
+    // flushed to disk off it, by a thread of the store's own that is gone
+    // again once it has flushed what there was. The take of an upload waits
+    // for its own record to be on disk before the deploy has its bundle.
+    #[tokio::test]
+    async fn a_bundles_record_is_flushed_off_the_stores_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let uploads = keeping(dir.path());
+        let idle = |uploads: &Uploads| {
+            let flusher = uploads.inner.flusher.clone();
+            async move {
+                let started = Instant::now();
+                while !flusher.idle() {
+                    assert!(started.elapsed() < Duration::from_secs(5), "never flushed");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        };
+        let flushed = |uploads: &Uploads| {
+            uploads.inner.flusher.flushed.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let id = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
+        assert!(record_of(dir.path(), &id).exists(), "written by the time the upload is answered");
+        idle(&uploads).await;
+        let first = flushed(&uploads);
+        assert!(first >= 1, "and flushed by the store's thread");
+        // Taken, kept and taken again: each is on record at once, and the
+        // thread takes up whatever was written while it was at it.
+        for deploys in 1..=3 {
+            let mut taken = uploads.take(&id, "s").await.unwrap();
+            let on_record: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(record_of(dir.path(), &id)).unwrap())
+                    .unwrap();
+            assert_eq!(
+                (&on_record["deploys"], &on_record["taken"]),
+                (&deploys.into(), &true.into())
+            );
+            taken.keep();
+            drop(taken);
+        }
+        idle(&uploads).await;
+        assert!(flushed(&uploads) > first, "as each later record was");
+        // A take that is let go of while its record is flushed leaves the
+        // upload as it was, for the call that follows: as for a deploy that
+        // never began, and not used up by a deploy that never had it.
+        let let_go = tokio::time::timeout(Duration::ZERO, uploads.take(&id, "s")).await;
+        assert!(let_go.is_err(), "the take waits for its record to be on disk");
+        assert_eq!(uploads.held().uploads, 1, "still held");
+        let (deploys, spared) = uploads.counts_of(&id);
+        assert_eq!(deploys - spared, 3, "and that one is none of its five");
+        drop(uploads.take(&id, "s").await.expect("taken by the call that follows"));
+        // A store that keeps nothing has nothing to flush.
+        let (_other, plain) = store(limits(1 << 20, 1 << 20));
+        put(&plain, "s", bundle(10)).await.unwrap();
+        assert!(plain.inner.flusher.idle());
     }
 
     // A start that holds a bundle again says so beside it: no longer a

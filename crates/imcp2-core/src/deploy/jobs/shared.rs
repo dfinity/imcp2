@@ -353,6 +353,19 @@ pub enum Claim {
     Unavailable(String),
 }
 
+/// Whether a result's publish was refused for its number alone
+/// ([`Jobs::fell_behind`]).
+enum Behind {
+    /// It was: the node numbers after what the store holds from here on, and
+    /// the publish is to be made again.
+    Advanced,
+    /// It was refused for something else, which the same publish would meet
+    /// again.
+    No,
+    /// The store gave no answer: to ask again.
+    Unknown,
+}
+
 /// A deploy that was begun before, as its shared record shows it.
 pub enum Began {
     /// It has ended: its result.
@@ -587,9 +600,15 @@ impl Jobs {
                     job.claimed.store(true, SeqCst);
                     match jobs.publish(&job, With::Nothing).await {
                         Ok(()) => {}
-                        Err(NotPublished::Refused(e)) => {
-                            tracing::warn!(%e, "a deploy result kept here was not taken again");
-                        }
+                        // Refused for its number, where the store holds this
+                        // very result under a later one: tried again, after
+                        // that number. Anything else stands as it is.
+                        Err(NotPublished::Refused(e)) => match jobs.fell_behind(&job).await {
+                            Behind::Advanced | Behind::Unknown => unanswered.push(job),
+                            Behind::No => {
+                                tracing::warn!(%e, "a deploy result kept here was not taken again");
+                            }
+                        },
                         Err(NotPublished::Unanswered(_)) => unanswered.push(job),
                     }
                 }
@@ -603,6 +622,48 @@ impl Jobs {
                 pause = (pause * 2).min(Duration::from_secs(60));
             }
         });
+    }
+
+    /// Whether a publish of `job`, a result of this node's own, was refused
+    /// because the store holds the same deploy's record under a later number
+    /// than this process gave it, and if so go on numbering after that one.
+    ///
+    /// A result is written to disk before its last publish is numbered, so
+    /// the disk can be a number behind the store; and numbers follow the
+    /// clock, which can have been set back since the process that stored
+    /// the record. The start's own count ([`Jobs::kept_in`]) is then below
+    /// what the store holds, and the store refuses the result as going
+    /// back, though it is the same one. Left at that, a result sealed under
+    /// a key retired since would stay unreadable to every other node: the
+    /// publish a start makes is what seals it again.
+    ///
+    /// Only where what stands is this node's own, read by all of the store.
+    /// And never for an end pinned to the number its record was read at
+    /// ([`Self::recovered`]): that is the one result of this node's that
+    /// the store can hold a later word of (the end the process that ran the
+    /// deploy gave it), and it is refused so as to leave that word.
+    async fn fell_behind(&self, job: &Arc<Job>) -> Behind {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some(shared) = self.shared().cloned() else { return Behind::No };
+        let (rev, pinned) = {
+            let state = job.state();
+            (state.rev, state.rev_pinned)
+        };
+        if pinned {
+            return Behind::No;
+        }
+        let stored = match shared.read(job.key.as_str(), None).await {
+            Ok(found) => found.job,
+            Err(e) => {
+                tracing::warn!(%e, "what stands in the way of a deploy result is not known yet");
+                return Behind::Unknown;
+            }
+        };
+        let Some(stored) = stored.filter(|stored| stored.own && stored.rev >= rev) else {
+            return Behind::No;
+        };
+        self.inner.last_rev.fetch_max(stored.rev, SeqCst);
+        Behind::Advanced
     }
 
     /// Set the end a start gave `job` (a deploy an earlier process left
@@ -3961,5 +4022,65 @@ mod tests {
         let next = begun(&after, "s", "2");
         assert!(matches!(after.claim(&next, "s").await, Claim::Ours), "taken over, not refused");
         assert!(store.rev_of("lease:s").is_some_and(|rev| rev > ahead));
+    }
+
+    // The disk can be behind the store in number too. A result is written
+    // before its last publish is numbered, and a clock set back since leaves
+    // the start's own count below the store's. The store then refuses the
+    // result as going back, though what it holds is the same one. The start
+    // reads what stands, goes on after its number, and publishes again:
+    // that publish is what seals a result again after a key was retired.
+    // Not an end pinned to the number its record was read at: that one is
+    // refused so as to leave a later word of the deploy standing.
+    #[tokio::test]
+    async fn a_result_numbered_behind_the_store_is_published_again_after_its_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::default());
+        let (same, other) = {
+            let jobs = Jobs::kept_in(dir.path()).unwrap();
+            let ended = |attempt: &'static str| {
+                let jobs = jobs.clone();
+                async move {
+                    let job = begun(&jobs, "s", attempt);
+                    jobs.save(&job).await.unwrap();
+                    jobs.end(&job, ran("deployed")).await;
+                    job.key().clone()
+                }
+            };
+            (ended("1").await, ended("2").await)
+        };
+        // As an earlier process whose clock was an hour ahead published
+        // them, each under a number this disk never had. The second is, on
+        // this disk, an end a start gave a deploy cut off, pinned to the
+        // number it read; on the store, the later word of the process that
+        // ran the deploy.
+        let ahead = now_ns() + 3_600_000_000_000;
+        let on_disk = |key: &JobKey| -> serde_json::Value {
+            let path = dir.path().join(format!("{}.json", key.as_str()));
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+        };
+        let stored = |key: &JobKey| format!("job:{}", key.as_str());
+        let mut copy = on_disk(&same);
+        copy["log"] = serde_json::json!(["as published before"]);
+        store.put(&stored(&same), "a", ahead, &serde_json::to_vec(&copy).unwrap());
+        let mut later = on_disk(&other);
+        later["log"] = serde_json::json!(["a later word"]);
+        store.put(&stored(&other), "a", ahead, &serde_json::to_vec(&later).unwrap());
+        let mut pinned = on_disk(&other);
+        (pinned["rev"], pinned["pinned"]) = (5.into(), true.into());
+        let path = dir.path().join(format!("{}.json", other.as_str()));
+        std::fs::write(path, serde_json::to_vec(&pinned).unwrap()).unwrap();
+
+        let jobs = Jobs::kept_in(dir.path()).unwrap();
+        jobs.shared_through(store.node("a", quick()));
+        settled("published again, after the number that stood", || {
+            store.rev_of(&stored(&same)).is_some_and(|rev| rev > ahead)
+        })
+        .await;
+        assert_ne!(store.job(&same).unwrap()["log"], serde_json::json!(["as published before"]));
+        // Time enough for the other to have been tried again, had it been.
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert_eq!(store.rev_of(&stored(&other)), Some(ahead), "a later word is left as it is");
+        assert_eq!(store.job(&other).unwrap()["log"], serde_json::json!(["a later word"]));
     }
 }
