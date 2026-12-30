@@ -823,7 +823,11 @@ needs an identity of its own (runbook 3.2). A release names the revision it give
 removes that state alone, so one that lands late takes nothing a later claim stored.
 
 **Revisions.** A node numbers every record it shares, and every lease it claims, from one
-counter: the time in nanoseconds, and always greater than the last number it gave out. A job's
+counter: the time in nanoseconds, and always greater than the last number it gave out. A start
+begins that counter after the highest number its records on disk carry, and a node goes on
+after any number the canister shows it of a record of its own. A clock set back between two
+processes of a node then does not number a record below the state the canister holds of it,
+which the canister would refuse. A job's
 record gets a new number at each publish. A lease keeps the number of the claim that took it,
 through every renewal, so that number stands for the claim.
 
@@ -996,7 +1000,10 @@ whole while the word stands, whichever node stored it and whatever the claiming 
 
 - **What is kept** is the upload's key and a time: two hours, well past the time a copy can
   outlive the deploy, and 4096 of them at the most, the one soonest to lapse giving way. In a
-  file of its own beside the job records, so a start has it before it can ask anything.
+  file of its own beside the job records, so a start has it before it can ask anything, and
+  written by a task of its own, so a call that gives up or runs out of time does not leave it
+  in memory alone. A server's bundles are uploads from its start, so the results it publishes
+  then carry the word too.
 - **It is not a result.** It answers no call, is found by nothing that was asked, and takes no
   deploy's place in the registry.
 - **A deploy of such an upload** discards the bundle and is told what a call for any upload
@@ -1007,8 +1014,8 @@ finds: they belonged to the sessions and tickets of a process that is gone. With
 the session outlives the process, so a node with `IMCP2_DEPLOY_SHARED_RECORDS` on keeps its
 bundles (`Uploads::kept_across_restarts`):
 
-- **A record beside each bundle** (`<key>.json`), written whole and moved into place once the
-  bundle has arrived and been vetted, and again as its state changes (a copy committed, a deploy
+- **A record beside each bundle** (`<key>.json`), written whole, flushed to disk and moved into
+  place once the bundle has arrived and been vetted, and again as its state changes (a copy committed, a deploy
   taking it, kept after a deploy, its holders narrowed, and on a copy each `taken` and
   hand-back that moves its time and each count of deploys a holder gives). It holds a digest of
   the session, the
@@ -1024,7 +1031,10 @@ bundles (`Uploads::kept_across_restarts`):
   bundle whose deploy was running, and whose replacement lapsed meanwhile, is held again, as
   that deploy's end would have left it in a process that had not gone.) Everything else the store named is removed,
   as before: a bundle that never arrived whole, a copy not committed, one past its time or its
-  five deploys. Tickets are not kept.
+  five deploys. Tickets are not kept. A bundle held again gets its record written
+  anew, as no deploy's and for the wait that start gives it. A start that cannot write it takes
+  the old record away, so that no later start holds the bundle again by it, and does not hold
+  the bundle at all if it cannot do that either.
 - **Used up comes first.** A deploy that succeeds takes its upload's record away before its
   result is written, so a process that went between the two does not hold again a bundle its
   own records call used up. Should that record not be removable (a disk that takes no write),
@@ -1084,9 +1094,14 @@ bundles (`Uploads::kept_across_restarts`):
   publish of the job: the restart that ends an emergency rotation does that for every result
   the node holds (runbook 4.6). Until then a result is found by its own key and not by what
   was asked.
-- **A withdrawal takes its pointer first,** and gives up the job and its lease only once the
-  pointer is gone. While the job's record stands no other node can claim the job, so none
-  comes to hold a deploy under a pointer the withdrawal is still to take.
+- **A withdrawal gives up its job first, and its pointer only where no job stands under the
+  key:** in a call the canister applies only then (`Absent`). A pointer names a job by its key,
+  whoever claimed it. Once another node has claimed the job a withdrawal freed, the pointer is
+  how that node's deploy is found by what was asked, and it stays, in that pass and in every
+  later one. So it does where the claim being withdrawn lands once more, late, between the two
+  calls and stores the job again: the pass after takes both. Taken first, the pointer could be
+  stored again by such a claim, outlast the job, and be lost to a later pass by the deploy
+  another node had run under it meanwhile.
 - **A pointer follows the claim that holds its job.** A claim that got no answer is given up,
   and its withdrawal takes the pointer by that claim's revision whenever it lands. When the
   same call has claimed the job again meanwhile, the pointer is stored again under the new
@@ -1104,7 +1119,10 @@ bundles (`Uploads::kept_across_restarts`):
 - **A deploy that never began is still numbered** among an upload's deploys, so that what the
   holders tell each other of a deploy's number stays in order. Neither its holder nor a copy holds it against
   the upload's five: how many never began goes to the copies with how many took it, at each
-  `kept` and hand-back. A node from before this says the one count, and a copy then counts
+  `kept` and hand-back. What a holder takes in is how many were taken and how many of them
+  ran, the most either side knows of each. Two holders can each have taken the deploy of one
+  number, of which one ran and the other was kept from beginning by the first's claim: the
+  one that ran is counted, and is not taken back by the other's word. A node from before this says the one count, and a copy then counts
   them all. The number
   is a byte, so an upload is handed to a deploy 255 times at the most
   (`MAX_TAKES_PER_UPLOAD`), begun or not, and the last time uses it up: a count that stood
@@ -1436,6 +1454,12 @@ These are independent of routing, and needed for the sizes in question either wa
     anything begins, and the bundle goes from every node that held it;
   - *a renamed node:* a deploy cut off is settled after its node is renamed, and a node ends
     its own deploy left running under an earlier name, as its own under the name it has now;
+    - *from the review after those:* a withdrawal leaves its pointer to a job claimed meanwhile,
+    and a claim that lands again amid its withdrawal is taken off whole; a start numbers what
+    it shares after the numbers its records carry, and a node after its own records on the
+    store; the used-up word is written though its caller gave up; a deploy that ran is counted
+    whatever another holder was spared; a start that cannot rewrite a bundle's record takes it
+    away; a start publishes its successes with the word that their uploads are used up;
   - *the lease of a deploy cut off* is given up with its end: by the look a call takes, where
     the claim of the same call finds the deploy, by the start that settles it (from the record
     where the disk is behind), and by the try that lands where one did not; over the fleet,
@@ -1446,7 +1470,9 @@ These are independent of routing, and needed for the sizes in question either wa
   deploys racing for one claim over HTTP (the harness cannot take a deploy past its identity
   step, so the race is tested at the registry and at the store; for the same reason a claim
   refused for a used-up upload is tested there and through the tool, and over HTTP by the look
-  that comes before it), and the canister's methods in PocketIC.
+  that comes before it), a start that can neither rewrite nor remove a bundle's record (a store
+  makes its directory its own again at every start, so a test cannot keep it from both), that an
+  upload's record is flushed before it takes its name, and the canister's methods in PocketIC.
 - **The existing suites stay green with the settings unset** (no behaviour change).
 
 ## 14. Open questions
