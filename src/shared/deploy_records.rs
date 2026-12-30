@@ -41,7 +41,7 @@ use async_trait::async_trait;
 use candid::Principal;
 use imcp2_core::deploy::{
     Claimed, FoundRecord, FoundRecords, Lease, LeaseOp, NotPublished, ShareTiming, Shared,
-    SharedRecord, StoredRecord, Takeover, SHARED_RECORD_BYTES,
+    SharedRecord, StoredRecord, Takeover, SHARED_RECORD_BYTES, USED_UP_FOR,
 };
 use imcp2_session_api::{
     DeployPut, DeployPutMode, DeployRecord, PutDeployRecordsErrorCase, PutDeployRecordsOk,
@@ -83,6 +83,8 @@ pub(crate) enum Kind {
     Job,
     Asked,
     Lease,
+    /// The word that a deploy used an upload up, under the upload's key.
+    UsedUp,
 }
 
 impl Kind {
@@ -91,6 +93,7 @@ impl Kind {
             Self::Job => b"job",
             Self::Asked => b"asked",
             Self::Lease => b"lease",
+            Self::UsedUp => b"used-up",
         }
     }
 }
@@ -205,6 +208,18 @@ impl DeployShare {
             key: record_key(kind, name).to_vec(),
             mode: DeployPutMode::Release,
             rev,
+            ttl_secs: 0,
+            sealed: Vec::new(),
+        }
+    }
+
+    /// A put that stores nothing, and keeps its call from being applied
+    /// while there is a record of `kind` that `name` names.
+    fn absent(kind: Kind, name: &str) -> DeployPut {
+        DeployPut {
+            key: record_key(kind, name).to_vec(),
+            mode: DeployPutMode::Absent,
+            rev: 0,
             ttl_secs: 0,
             sealed: Vec::new(),
         }
@@ -429,7 +444,7 @@ impl Shared for DeployShare {
         let (job, leased) =
             (record_key(Kind::Job, &record.key), record_key(Kind::Lease, &lease.session));
         let puts = (|| {
-            Ok::<_, PutFailed>(vec![
+            let mut puts = vec![
                 self.put(
                     Kind::Job,
                     &record.key,
@@ -454,7 +469,13 @@ impl Shared for DeployShare {
                     lease.ttl,
                     lease.job.as_bytes(),
                 )?,
-            ])
+            ];
+            // None of the three is stored while a deploy has used the upload
+            // up: decided by the canister in the one step, so that no claim
+            // is taken beside that word, whichever node stored it and
+            // whatever this one has heard.
+            puts.extend(record.upload.as_deref().map(|upload| Self::absent(Kind::UsedUp, upload)));
+            Ok::<_, PutFailed>(puts)
         })();
         let answered = match puts {
             Ok(puts) => self.send_retrying(puts).await,
@@ -491,6 +512,11 @@ impl Shared for DeployShare {
             let record = self.open(&job, stored).unwrap_or_default();
             let (own, age) = (self.own(stored), age_of(stored, ok.now_ns));
             return Claimed::Began { record, own, age, rev: stored.rev };
+        }
+        // Then that the upload is used up, which is said of it whatever
+        // the session's lease says: there is nothing left to wait for.
+        if in_the_way(3).is_some() {
+            return Claimed::UsedUp;
         }
         if let Some(stored) = in_the_way(2) {
             let job = self.open(&leased, stored).and_then(|key| String::from_utf8(key).ok());
@@ -535,6 +561,20 @@ impl Shared for DeployShare {
             LeaseOp::Release { session, rev } => {
                 puts.push(Ok(Self::release(Kind::Lease, session, *rev)))
             }
+        }
+        // The word that the upload is used up goes with the result that
+        // says so, in the one step: stored where there is none, by whichever
+        // node says it first, and left as it is from then on. It names the
+        // job, for whoever reads the canister by hand.
+        if let (true, Some(upload)) = (record.used_up, &record.upload) {
+            puts.push(self.put(
+                Kind::UsedUp,
+                upload,
+                Keep,
+                record.rev,
+                USED_UP_FOR,
+                record.key.as_bytes(),
+            ));
         }
         let puts = puts.into_iter().collect::<Result<Vec<_>, _>>().map_err(unanswered)?;
         let ok = self.send(puts).await.map_err(unanswered)?;
@@ -601,7 +641,7 @@ impl Shared for DeployShare {
             .and_then(Option::as_ref)
             .map(|stored| self.agreed(&job_key, stored, now_ns));
         if job.is_some() || asked.is_none() {
-            return Ok(FoundRecords { job, asked: None });
+            return Ok(FoundRecords { job, ..Default::default() });
         }
         let Some(pointer) = read.get(1).and_then(Option::as_ref) else {
             return Ok(FoundRecords::default());
@@ -619,19 +659,30 @@ impl Shared for DeployShare {
         let (read, now_ns) = self.read_agreed(&[their_key]).await?;
         let theirs = read.first().and_then(Option::as_ref);
         Ok(FoundRecords {
-            job: None,
             asked: theirs.map(|stored| self.agreed(&their_key, stored, now_ns)),
+            ..Default::default()
         })
     }
 
-    async fn find(&self, key: &str, asked: Option<&str>) -> FoundRecords {
+    async fn find(&self, key: &str, asked: Option<&str>, upload: Option<&str>) -> FoundRecords {
         let job_key = record_key(Kind::Job, key);
         let mut keys = vec![job_key];
         keys.extend(asked.map(|asked| record_key(Kind::Asked, asked)));
+        // The word that the upload is used up, in the same read: last, so
+        // that the pointer keeps its place.
+        let word = upload.map(|upload| record_key(Kind::UsedUp, upload));
+        keys.extend(word);
         let (read, now_ns) = self.read(keys.clone()).await;
+        // One that opens is the nodes' own: a replica can withhold it, and
+        // cannot make one up.
+        let used_up = word.is_some_and(|word| {
+            read.last()
+                .and_then(Option::as_ref)
+                .is_some_and(|stored| self.open(&word, stored).is_some())
+        });
         let job = self.found(&job_key, read.first().and_then(Option::as_ref), now_ns);
         if job.is_some() || asked.is_none() {
-            return FoundRecords { job, asked: None };
+            return FoundRecords { job, asked: None, used_up };
         }
         // What was asked points to a job, under whatever session it began.
         let pointed = read
@@ -640,13 +691,14 @@ impl Shared for DeployShare {
             .and_then(|stored| self.open(&keys[1], stored))
             .and_then(|key| String::from_utf8(key).ok());
         let Some(pointed) = pointed.filter(|pointed| pointed != key) else {
-            return FoundRecords::default();
+            return FoundRecords { used_up, ..Default::default() };
         };
         let their_key = record_key(Kind::Job, &pointed);
         let (read, now_ns) = self.read(vec![their_key]).await;
         FoundRecords {
             job: None,
             asked: self.found(&their_key, read.first().and_then(Option::as_ref), now_ns),
+            used_up,
         }
     }
 }
@@ -668,6 +720,8 @@ mod tests {
             rev,
             ttl: HOUR,
             bytes: bytes.to_vec(),
+            upload: None,
+            used_up: false,
         }
     }
 
@@ -692,7 +746,7 @@ mod tests {
     /// What `share` finds under the job key `job`: the bytes, and whether
     /// they are its own.
     async fn found(share: &Arc<dyn Shared>, job: &str) -> Option<(Vec<u8>, bool)> {
-        held(share.find(job, None).await.job)
+        held(share.find(job, None, None).await.job)
     }
 
     fn held(record: FoundRecord) -> Option<(Vec<u8>, bool)> {
@@ -766,19 +820,19 @@ mod tests {
             Claimed::SessionBusy { own, .. } => assert!(own, "the node's own lease"),
             other => panic!("{other:?}"),
         }
-        assert!(b.find("j2", None).await.job.is_none());
+        assert!(b.find("j2", None, None).await.job.is_none());
         assert!(matches!(claimed(b, "t", "j3", 1).await, Claimed::Ours), "another session's");
 
         // Read by both, each told whether it is its own.
         assert_eq!(found(a, "j1").await, Some((b"j1".to_vec(), true)));
         assert_eq!(found(b, "j1").await, Some((b"j1".to_vec(), false)));
         // And by what was asked, under any other key.
-        let by_asked = b.find("another session's key", Some("asked for j1")).await;
+        let by_asked = b.find("another session's key", Some("asked for j1"), None).await;
         assert_eq!(
             (held(by_asked.job), held(by_asked.asked)),
             (None, Some((b"j1".to_vec(), false)))
         );
-        assert!(b.find("unknown", Some("asked for nothing")).await.asked.is_none());
+        assert!(b.find("unknown", Some("asked for nothing"), None).await.asked.is_none());
 
         // Published again by its node, with the lease given up: the newer
         // state is read, and the session is free for the other node.
@@ -796,7 +850,7 @@ mod tests {
         assert_eq!(found(a, "j2").await, Some((b"j2".to_vec(), false)));
         assert!(matches!(claimed(a, "s", "j4", 7).await, Claimed::SessionBusy { .. }));
         b.withdraw("j2", "asked for j2", 6..=6, Some(("s", 6))).await.unwrap();
-        assert!(a.find("j2", None).await.job.is_none());
+        assert!(a.find("j2", None, None).await.job.is_none());
         assert!(matches!(claimed(a, "s", "j4", 7).await, Claimed::Ours), "its lease went too");
     }
 
@@ -841,7 +895,7 @@ mod tests {
         }
         // The withdrawal of that claim itself takes both.
         a.withdraw("j2", "asked for j2", 9..=9, Some(("s", 9))).await.unwrap();
-        assert!(b.find("j2", None).await.job.is_none());
+        assert!(b.find("j2", None, None).await.job.is_none());
         assert!(matches!(claimed(b, "s", "j3", 11).await, Claimed::Ours));
     }
 
@@ -857,7 +911,7 @@ mod tests {
         assert!(matches!(claimed(a, "s", "j1", 3).await, Claimed::Ours));
         a.publish(&record("j1", 5, b"so far"), LeaseOp::Renew(lease("s", "j1", 3))).await.unwrap();
         a.withdraw("j1", "asked for j1", 3..=8, Some(("s", 3))).await.unwrap();
-        assert!(b.find("j1", None).await.job.is_none(), "under the number it stood at");
+        assert!(b.find("j1", None, None).await.job.is_none(), "under the number it stood at");
         assert!(matches!(claimed(b, "s", "j9", 9).await, Claimed::Ours), "and its lease");
 
         // What an earlier process left under the key, numbered before this
@@ -879,7 +933,7 @@ mod tests {
         let (a, b) = (&shares[0], &shares[1]);
         let pointed = |share: &Arc<dyn Shared>, asked: &'static str| {
             let share = share.clone();
-            async move { held(share.find("some other session's key", Some(asked)).await.asked) }
+            async move { held(share.find("some other session's key", Some(asked), None).await.asked) }
         };
         assert!(matches!(claimed(a, "s", "j1", 3).await, Claimed::Ours));
         assert_eq!(pointed(b, "asked for j1").await, Some((b"j1".to_vec(), false)));
@@ -910,7 +964,7 @@ mod tests {
         cluster.clock.advance(Duration::from_secs(121));
         assert!(matches!(claimed(b, "s", "j2", 2).await, Claimed::Ours), "lapsed, and taken");
         a.withdraw("j1", "asked for j1", 1..=1, Some(("s", 1))).await.unwrap();
-        assert!(b.find("j1", None).await.job.is_none(), "the unused job is off the record");
+        assert!(b.find("j1", None, None).await.job.is_none(), "the unused job is off the record");
         assert!(
             matches!(claimed(a, "s", "j3", 3).await, Claimed::SessionBusy { own: false, .. }),
             "and the lease is the other node's still"
@@ -930,7 +984,7 @@ mod tests {
                 ok.items.iter_mut().for_each(|item| *item = None);
             }
         });
-        assert!(a.find("j1", None).await.job.is_none(), "the replica withholds it");
+        assert!(a.find("j1", None, None).await.job.is_none(), "the replica withholds it");
         let read = a.read("j1", None).await.unwrap().job.expect("stored");
         assert_eq!((read.bytes, read.own, read.rev), (b"the result".to_vec(), true, 4));
         let read = b.read("j1", None).await.unwrap();
@@ -942,7 +996,7 @@ mod tests {
         let by_asked = b.read("a later session's key", Some("asked for j1")).await.unwrap();
         assert!(by_asked.job.is_none());
         assert_eq!(held(by_asked.asked), Some((b"the result".to_vec(), false)));
-        assert!(b.find("a later session's key", Some("asked for j1")).await.asked.is_none());
+        assert!(b.find("a later session's key", Some("asked for j1"), None).await.asked.is_none());
         cluster.canister.clear_query_hook();
         cluster.canister.set_down(true);
         a.read("j1", None).await.expect_err("no answer is not `none there`");
@@ -972,7 +1026,10 @@ mod tests {
         let (cluster, shares) = sharing(2).await;
         let a = &shares[0];
         unreadable(&cluster, 1, Kind::Job, "j1", 3).await;
-        assert!(a.find("j1", None).await.job.is_none(), "a hint that does not open is no hint");
+        assert!(
+            a.find("j1", None, None).await.job.is_none(),
+            "a hint that does not open is no hint"
+        );
         let read = a.read("j1", None).await.unwrap().job.expect("on record");
         assert_eq!((read.bytes, read.own, read.rev), (Vec::new(), false, 3));
         unreadable(&cluster, 1, Kind::Asked, "asked for j5", 4).await;
@@ -996,7 +1053,7 @@ mod tests {
         let (a, b) = (&shares[0], &shares[1]);
         let pointed = |share: &Arc<dyn Shared>, asked: &'static str| {
             let share = share.clone();
-            async move { held(share.find("a later session's key", Some(asked)).await.asked) }
+            async move { held(share.find("a later session's key", Some(asked), None).await.asked) }
         };
         unreadable(&cluster, 0, Kind::Asked, "asked for j1", 9).await;
         assert!(pointed(b, "asked for j1").await.is_none(), "nothing is found by it as it is");
@@ -1039,7 +1096,7 @@ mod tests {
         let (a, b) = (&shares[0], &shares[1]);
         let pointed = |share: &Arc<dyn Shared>, asked: &'static str| {
             let share = share.clone();
-            async move { held(share.find("a later session's key", Some(asked)).await.asked) }
+            async move { held(share.find("a later session's key", Some(asked), None).await.asked) }
         };
         let puts = || cluster.canister.calls(method::PUT_DEPLOY_RECORDS, CallMode::Update);
         // Both kept an hour from here, and the pointer with them: j1's.
@@ -1083,7 +1140,7 @@ mod tests {
         let (a, b) = (&shares[0], &shares[1]);
         let pointed = |share: &Arc<dyn Shared>, asked: &'static str| {
             let share = share.clone();
-            async move { held(share.find("a later session's key", Some(asked)).await.asked) }
+            async move { held(share.find("a later session's key", Some(asked), None).await.asked) }
         };
         // The first claim, stored and given up; then the same call again,
         // over what it left.
@@ -1145,7 +1202,7 @@ mod tests {
         // to is found by what was asked.
         assert!(matches!(claimed(b, "s", "j1", 6).await, Claimed::Ours));
         b.publish(&record("j1", 7, b"b's result"), released("s", 6)).await.unwrap();
-        let by_asked = a.find("a later session's key", Some("asked for j1")).await.asked;
+        let by_asked = a.find("a later session's key", Some("asked for j1"), None).await.asked;
         assert_eq!(held_record(by_asked), Some((b"b's result".to_vec(), false)));
     }
 
@@ -1186,7 +1243,7 @@ mod tests {
         // claim that stored it leaves it.
         a.publish(&ended, released("s", 5)).await.unwrap();
         a.withdraw("j1", "asked for j1", 1..=1, None).await.unwrap();
-        let by_asked = b.find("a later session's key", Some("asked for j1")).await.asked;
+        let by_asked = b.find("a later session's key", Some("asked for j1"), None).await.asked;
         assert_eq!(held(by_asked), Some((b"the end".to_vec(), false)));
 
         // A renewal is done all the same.
@@ -1252,7 +1309,7 @@ mod tests {
         assert!(matches!(claimed(a, "s", "j1", 1).await, Claimed::Ours));
         let age = |share: &Arc<dyn Shared>| {
             let share = share.clone();
-            async move { share.find("j1", None).await.job.expect("stored").age }
+            async move { share.find("j1", None, None).await.job.expect("stored").age }
         };
         assert_eq!(age(b).await, Duration::ZERO);
         cluster.clock.advance(Duration::from_secs(90));
@@ -1267,7 +1324,7 @@ mod tests {
         cluster.clock.advance(Duration::from_secs(5));
         assert_eq!(age(b).await, Duration::from_secs(5));
         // Found by what was asked, it is as old as the record itself.
-        let by_asked = b.find("another session's key", Some("asked for j1")).await;
+        let by_asked = b.find("another session's key", Some("asked for j1"), None).await;
         assert_eq!(by_asked.asked.expect("pointed to").age, Duration::from_secs(5));
     }
 
@@ -1326,7 +1383,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
         cluster.canister.clear_faults();
-        assert!(a.find("j2", None).await.job.is_none(), "nothing was stored");
+        assert!(a.find("j2", None, None).await.job.is_none(), "nothing was stored");
 
         // At a cap: the canister's own answer, at once.
         cluster
@@ -1369,7 +1426,10 @@ mod tests {
                 }
             }
         });
-        assert!(b.find("j1", None).await.job.is_none(), "another key's record does not open here");
+        assert!(
+            b.find("j1", None, None).await.job.is_none(),
+            "another key's record does not open here"
+        );
         cluster.canister.set_query_hook(|_, reply| {
             if let QueryReply::GetDeployRecords { reply: Ok(ok), .. } = reply {
                 for item in ok.items.iter_mut().flatten() {
@@ -1378,14 +1438,14 @@ mod tests {
                 }
             }
         });
-        assert!(b.find("j1", None).await.job.is_none(), "nor one changed");
+        assert!(b.find("j1", None, None).await.job.is_none(), "nor one changed");
         // A replica that withholds it says only that: nothing is decided.
         cluster.canister.set_query_hook(|_, reply| {
             if let QueryReply::GetDeployRecords { reply: Ok(ok), .. } = reply {
                 ok.items.iter_mut().for_each(|item| *item = None);
             }
         });
-        assert!(b.find("j1", None).await.job.is_none());
+        assert!(b.find("j1", None, None).await.job.is_none());
         match claimed(b, "u", "j1", 2).await {
             Claimed::Began { record, .. } => assert_eq!(record, b"j1", "the claim still finds it"),
             other => panic!("a withheld record let a deploy be claimed twice: {other:?}"),
@@ -1409,7 +1469,7 @@ mod tests {
         let a = cluster.node(0).shared.deploy_share("a");
         let b = cluster.node(1).shared.deploy_share("b");
         assert!(matches!(claimed(&a, "s", "j1", 1).await, Claimed::Ours));
-        assert!(b.find("j1", None).await.job.is_none());
+        assert!(b.find("j1", None, None).await.job.is_none());
         match claimed(&b, "t", "j2", 1).await {
             Claimed::Unavailable(why) => assert!(why.contains("no key to seal"), "{why}"),
             other => panic!("{other:?}"),
@@ -1434,7 +1494,7 @@ mod tests {
 
         cluster.canister.load_snapshot(snapshot);
         cluster.canister.tick();
-        assert!(shares[1].find("j1", None).await.job.is_none(), "gone with the load");
+        assert!(shares[1].find("j1", None, None).await.job.is_none(), "gone with the load");
         cluster.node(0).shared.inner().replicated_fetch().await.unwrap();
         assert_eq!(seen.load(SeqCst), 1, "told once, at the new epoch");
         cluster.node(0).shared.inner().replicated_fetch().await.unwrap();
@@ -1442,7 +1502,7 @@ mod tests {
 
         shares[0].publish(&record("j1", 2, b"again"), LeaseOp::Keep).await.unwrap();
         assert_eq!(found(&shares[1], "j1").await, Some((b"again".to_vec(), false)));
-        let by_asked = shares[1].find("another key", Some("asked for j1")).await;
+        let by_asked = shares[1].find("another key", Some("asked for j1"), None).await;
         assert!(by_asked.asked.is_some(), "the pointer is stored again with it");
     }
 
@@ -1455,8 +1515,71 @@ mod tests {
         let claimed = shares[0].claim(&long, &lease("s", "j1", 1), Takeover::default()).await;
         assert!(matches!(claimed, Claimed::Ours), "{claimed:?}");
         cluster.clock.advance(Duration::from_secs(MAX_DEPLOY_TTL - 1));
-        assert!(shares[0].find("j1", None).await.job.is_some());
+        assert!(shares[0].find("j1", None, None).await.job.is_some());
         cluster.clock.advance(Duration::from_secs(2));
-        assert!(shares[0].find("j1", None).await.job.is_none());
+        assert!(shares[0].find("j1", None, None).await.job.is_none());
+    }
+
+    // A deploy that succeeded used its upload up, and the word of that is
+    // stored with its result. No node then claims another deploy of the
+    // upload, under whatever job, though it never heard of the first: the
+    // canister refuses the claim whole. The call that succeeded still finds
+    // its deploy, another upload is claimed as ever, and once the word's
+    // time is up it is no bar.
+    #[tokio::test]
+    async fn a_claim_of_an_upload_a_deploy_used_up_is_refused() {
+        let (cluster, shares) = sharing(2).await;
+        let (a, b) = (&shares[0], &shares[1]);
+        let of = |job: &str, rev: u64, upload: &str| SharedRecord {
+            upload: Some(upload.to_string()),
+            ..record(job, rev, job.as_bytes())
+        };
+        let claim = |share: &Arc<dyn Shared>, record: SharedRecord| {
+            let (share, lease) = (share.clone(), lease("s", &record.key, record.rev));
+            async move { share.claim(&record, &lease, Takeover::default()).await }
+        };
+        let gives_up = |rev: u64| LeaseOp::Release { session: "s".to_string(), rev };
+        // A deploy of the upload that runs, and one that ends without
+        // succeeding, say nothing of it.
+        assert!(matches!(claim(a, of("j1", 1, "u1")).await, Claimed::Ours));
+        assert!(!b.find("j2", None, Some("u1")).await.used_up);
+        a.publish(&of("j1", 2, "u1"), gives_up(1)).await.unwrap();
+        assert!(!b.find("j2", None, Some("u1")).await.used_up);
+        assert_eq!(cluster.canister.status().deploy_records, Some(2), "record and pointer");
+
+        // The next one, on the other node, succeeds.
+        assert!(matches!(claim(b, of("j2", 3, "u1")).await, Claimed::Ours));
+        b.publish(&SharedRecord { used_up: true, ..of("j2", 4, "u1") }, gives_up(3)).await.unwrap();
+        assert_eq!(cluster.canister.status().deploy_records, Some(5), "and the word");
+        assert!(a.find("j3", None, Some("u1")).await.used_up);
+        assert!(!a.find("j3", None, Some("u2")).await.used_up, "another upload's is not there");
+        assert!(!a.find("j3", None, None).await.used_up, "and none is asked of no upload");
+
+        // A third deploy of it, claimed by the node that never heard.
+        let third = claim(a, of("j3", 5, "u1")).await;
+        assert!(matches!(third, Claimed::UsedUp), "{third:?}");
+        assert!(a.find("j3", None, None).await.job.is_none(), "nothing of the claim was stored");
+        assert_eq!(cluster.canister.status().deploy_records, Some(5));
+        // The call that succeeded is told of its deploy first.
+        let same = claim(a, of("j2", 6, "u1")).await;
+        assert!(matches!(same, Claimed::Began { own: false, .. }), "{same:?}");
+        // The result published again leaves the word as it is.
+        b.publish(&SharedRecord { used_up: true, ..of("j2", 7, "u1") }, LeaseOp::Keep)
+            .await
+            .unwrap();
+        assert_eq!(cluster.canister.status().deploy_records, Some(5));
+        // Another upload of the session is claimed as ever, and a deploy
+        // that names none is held to none.
+        assert!(matches!(claim(a, of("j4", 8, "u2")).await, Claimed::Ours));
+        a.publish(&of("j4", 9, "u2"), gives_up(8)).await.unwrap();
+        assert!(matches!(claim(a, record("j5", 10, b"j5")).await, Claimed::Ours));
+        a.publish(&record("j5", 11, b"j5"), gives_up(10)).await.unwrap();
+
+        // Kept for as long as a copy of the upload can outlive its deploy.
+        cluster.clock.advance(USED_UP_FOR - Duration::from_secs(1));
+        assert!(matches!(claim(a, of("j6", 12, "u1")).await, Claimed::UsedUp));
+        cluster.clock.advance(Duration::from_secs(2));
+        assert!(!a.find("j6", None, Some("u1")).await.used_up);
+        assert!(matches!(claim(a, of("j6", 13, "u1")).await, Claimed::Ours));
     }
 }

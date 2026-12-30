@@ -112,8 +112,9 @@ const USED_UP_FILE: &str = ".used-up";
 /// How long the word that an upload is used up is kept: well past the time
 /// a copy of an upload can outlive, on any node, the deploy that used it up
 /// (a bundle a deploy had taken is held again by a start for about half an
-/// hour at the most, and then waits minutes).
-const USED_UP_FOR: Duration = Duration::from_secs(2 * 60 * 60);
+/// hour at the most, and then waits minutes). Where deploys are shared, the
+/// store keeps the same word for as long ([`SharedRecord::used_up`]).
+pub const USED_UP_FOR: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// The most uploads known to be used up at once. Past it the one whose time
 /// is up soonest gives way: what is kept of each is a key and a time, held
@@ -566,6 +567,8 @@ struct Inner {
     /// Held while they are written to disk: one write at a time, each of
     /// the set as it stands when its turn comes.
     writing_used_up: tokio::sync::Mutex<()>,
+    /// Whether the bundles the jobs name are uploads ([`Jobs::of_uploads`]).
+    of_uploads: std::sync::atomic::AtomicBool,
 }
 
 /// A name of its own for each registry: random, so that two processes of one
@@ -709,6 +712,7 @@ impl Jobs {
                 last_rev: Default::default(),
                 used_up: Mutex::new(read_used_up(dir)),
                 writing_used_up: Default::default(),
+                of_uploads: Default::default(),
             }),
         })
     }
@@ -839,6 +843,15 @@ impl Jobs {
         aliases.insert(alias.clone(), job.key.clone());
         job.state().alias = Some(alias);
         None
+    }
+
+    /// Say that the bundles the deploys kept here name are uploads, each
+    /// used up by a deploy of it that succeeds. What the nodes share then
+    /// says so too, under the upload's own key ([`SharedRecord::upload`]):
+    /// a node that never heard of that deploy is refused its claim of
+    /// another one of the upload.
+    pub fn of_uploads(&self) {
+        self.inner.of_uploads.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Whether a deploy of `bundle` is known to have succeeded: an upload

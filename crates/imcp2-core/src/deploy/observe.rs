@@ -33,6 +33,9 @@ pub enum Claiming {
     /// Another node had begun it (or this one, under an earlier process):
     /// nothing ran, and the call was answered from that deploy.
     Begun,
+    /// A deploy had used the upload up, on whichever node: refused, as a
+    /// call for an upload that is gone is.
+    UsedUp,
     /// The session's lease was another deploy's: refused.
     SessionBusy,
     /// The claim could not be made (the store did not answer, or refused):
@@ -41,12 +44,14 @@ pub enum Claiming {
 }
 
 impl Claiming {
-    pub const ALL: [Self; 4] = [Self::Claimed, Self::Begun, Self::SessionBusy, Self::Unavailable];
+    pub const ALL: [Self; 5] =
+        [Self::Claimed, Self::Begun, Self::UsedUp, Self::SessionBusy, Self::Unavailable];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Claimed => "claimed",
             Self::Begun => "begun",
+            Self::UsedUp => "used_up",
             Self::SessionBusy => "session_busy",
             Self::Unavailable => "unavailable",
         }

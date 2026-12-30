@@ -120,6 +120,7 @@ pub use jobs::{
     Claimed, FoundRecord, FoundRecords, Jobs, Lease, LeaseOp, NotPublished, ShareTiming, Shared,
     SharedRecord, StoredRecord, Takeover, WeakJobs, CUT_OFF, DEFAULT_ANSWER_WITHIN,
     DEFAULT_MAX_DURATION, JOB_RECORD_TTL, MAX_ATTEMPTS, MAX_JOBS_PER_OWNER, SHARED_RECORD_BYTES,
+    USED_UP_FOR,
 };
 use jobs::{Found, Job, JobEnd, JobKey, JobView};
 pub use observe::{Claiming, DeployObserver, Ended, Refused};
@@ -521,6 +522,18 @@ fn given_ids(args: &DeployBundleArgs) -> BTreeMap<String, String> {
 
 /// The bundle `args` name, as this server names it: an upload by its key
 /// (what its id comes to, whichever nodes the id says hold it), or a path.
+/// What a call is told that names an upload this server does not hold for
+/// its session, or one a deploy has used up.
+fn no_such_upload(bundle: &str) -> String {
+    format!(
+        "no upload '{bundle}' for this session: it may have expired ({} minutes after the upload, \
+         or after the last deploy of it), been used up (by a deploy that succeeded, or by its \
+         {MAX_DEPLOYS_PER_UPLOAD}th deploy) or been replaced by a newer upload; call {UPLOAD_TOOL} \
+         and upload the archive again",
+        UPLOAD_TTL.as_secs() / 60
+    )
+}
+
 fn bundle_of(args: &DeployBundleArgs, uploads: bool) -> String {
     if uploads {
         upload_key(args.bundle_upload.as_deref().unwrap_or_default().trim()).to_string()
@@ -1057,6 +1070,9 @@ impl IcDeployTools {
     /// this the server remembers its deploys for as long as it lives.
     pub fn with_jobs(mut self, jobs: Jobs) -> Self {
         self.jobs = jobs;
+        if self.uploads.is_some() {
+            self.jobs.of_uploads();
+        }
         self
     }
 
@@ -1184,6 +1200,9 @@ impl IcDeployTools {
     /// Without this, it is the other way round and the tool is not listed.
     pub fn with_uploads(mut self, uploads: Uploads, upload_url: String) -> Self {
         self.uploads = Some((uploads, upload_url));
+        // What the deploys kept name are uploads from here on, each used up
+        // by a deploy of it that succeeds.
+        self.jobs.of_uploads();
         self
     }
 
@@ -1354,7 +1373,12 @@ impl IcDeployTools {
         let mut unkept = None;
         if self.jobs.is_shared() && self.jobs.get(&own).is_none() {
             let wait = self.jobs.share_timing().wait;
-            let looking = self.jobs.find_shared(&own, Some(&asked));
+            // And whether a deploy has used the upload up, which this node
+            // may never have heard (it was down as another node deployed a
+            // copy): kept by the look, so that the deploy below finds the
+            // upload gone before it takes it.
+            let upload = self.has_uploads().then(|| bundle_of(&args, true));
+            let looking = self.jobs.find_shared_of(&own, Some(&asked), upload.as_deref());
             // Under the call's own time and its end too, as everything a
             // call waits on is. A look given up for its own bound (`wait`)
             // lets the call go on, and the claim says whether a deploy
@@ -1675,7 +1699,8 @@ impl IcDeployTools {
         // another key, and finds the result by the pointer. It is taken in
         // by the look, and the caller then finds this server knows what was
         // asked ([`Self::follows`]), with no holder of the upload to ask.
-        let looking = self.jobs.find_shared(&own, Some(&asked));
+        let upload = self.has_uploads().then(|| bundle_of(&args, true));
+        let looking = self.jobs.find_shared_of(&own, Some(&asked), upload.as_deref());
         let found = tokio::time::timeout(wait, looking).await.ok()?;
         // A result under another session that this server had no room to
         // take in is on the record still, and the caller's if the alias it
@@ -1891,7 +1916,7 @@ impl IcDeployTools {
         let hand_back = HandBack::default();
         let (source, (limits, plugins), mut upload) = match &self.uploads {
             None => (
-                BundleSource::Path(Utf8PathBuf::from(bundle)),
+                BundleSource::Path(Utf8PathBuf::from(bundle.clone())),
                 (BundleLimits::LOCAL, AllowedPlugins::Any),
                 None,
             ),
@@ -2007,14 +2032,7 @@ impl IcDeployTools {
                                 None => return interrupted_before_it_began(),
                             }
                         }
-                        return rejected(format!(
-                            "no upload '{bundle}' for this session: it may have expired ({} \
-                             minutes after the upload, or after the last deploy of it), been \
-                             used up (by a deploy that succeeded, or by its {MAX_DEPLOYS_PER_UPLOAD}th \
-                             deploy) or been replaced by a newer upload; call {UPLOAD_TOOL} and \
-                             upload the archive again",
-                            UPLOAD_TTL.as_secs() / 60
-                        ));
+                        return rejected(no_such_upload(&bundle));
                     }
                     Err(TakeError::NoRoom) => {
                         let why = format!(
@@ -2120,6 +2138,7 @@ impl IcDeployTools {
             observer.claimed(match &claimed {
                 Claim::Ours => Claiming::Claimed,
                 Claim::Began(_) => Claiming::Begun,
+                Claim::UsedUp => Claiming::UsedUp,
                 Claim::SessionBusy => Claiming::SessionBusy,
                 Claim::Unavailable(_) => Claiming::Unavailable,
             });
@@ -2140,6 +2159,19 @@ impl IcDeployTools {
                 spare(&mut upload);
                 drop((upload, claim));
                 return (Some(began_elsewhere(began)), Told::Nothing);
+            }
+            // A deploy of this upload succeeded on a node this one never
+            // heard it from (it was down as that node deployed a copy, and
+            // holds its own bundle again since). The upload is used up: the
+            // bundle held here goes, with the word of it to the other
+            // holders, and the call is told what a call for any upload that
+            // is gone is.
+            Claim::UsedUp => {
+                if let Some(upload) = &upload {
+                    let _ = upload.used_up();
+                }
+                drop((upload, claim));
+                return rejected(no_such_upload(&bundle));
             }
             Claim::SessionBusy => {
                 spare(&mut upload);
@@ -4469,5 +4501,106 @@ mod tests {
         let Some(JobEnd::Refused(why)) = &refused.end else { panic!("{:?}", refused.end) };
         assert!(why.contains("nope") && why.contains("used the upload up"), "{why}");
         assert_eq!(uploads.held().uploads, 0);
+    }
+
+    // A node that kept its bundle across a restart does not deploy an upload
+    // another node deployed while it was down. The node stopped holding the
+    // upload; a copy of it was deployed elsewhere, and succeeded; the node is
+    // back, holds its bundle again, and has heard nothing of that deploy.
+    // Asked for another deploy of the upload (the next attempt), it is
+    // refused as any call for an upload that is gone is, runs nothing, and
+    // lets the bundle go. By the look a call takes first where the replica
+    // shows the word, and by the claim where it does not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_back_with_its_bundle_deploys_no_upload_another_node_used_up() {
+        use std::sync::atomic::Ordering::SeqCst;
+        for by_the_look in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(jobs::shared::testing::Store::default());
+            // One process of the node `name`, over its own directory, as a
+            // server that shares its deploys starts: its uploads kept.
+            let process = |name: &str| {
+                let home = dir.path().join(name);
+                let (tools, tally) = deploying(&home);
+                let jobs = Jobs::kept_in(&home.join("deploys/jobs")).unwrap();
+                jobs.shared_through(store.node(name, jobs::shared::testing::quick()));
+                let uploads = Uploads::kept_across_restarts(
+                    home.join("deploys/uploads"),
+                    BundleLimits::new(1 << 20, 1 << 20),
+                    1 << 26,
+                );
+                let url = "https://mcp.example/deploy/upload".to_string();
+                // Given its registry and its uploads in either order.
+                let tools = match name {
+                    "a" => tools.with_jobs(jobs).with_uploads(uploads.clone(), url),
+                    _ => tools.with_uploads(uploads.clone(), url).with_jobs(jobs),
+                };
+                (tools, uploads, tally)
+            };
+            let id = {
+                let (_a, uploads, _) = process("a");
+                let bundle = app_bundle();
+                let ticket = uploads.mint("s").await.ticket;
+                uploads
+                    .receive(&ticket, Some(bundle.len() as u64), std::io::Cursor::new(bundle))
+                    .await
+                    .unwrap()
+                    .upload_id
+            };
+            let call = |attempt: u8| {
+                serde_json::json!({
+                    "bundle_upload": id, "environment": "ic", "no_create": true, "attempt": attempt,
+                })
+            };
+            // While the node is down, another deploys its copy of the upload,
+            // and succeeds: on record as its run leaves it.
+            {
+                let (b, _, _) = process("b");
+                let asked = asked(&args(call(1)), 1, true);
+                let key = job_key("s", &asked);
+                let found = b.jobs.find_or_begin(
+                    key,
+                    "s",
+                    &asked,
+                    upload_key(&id),
+                    "ic",
+                    1,
+                    BTreeMap::new(),
+                );
+                let Found::Begun(job) = found else { panic!("known") };
+                assert!(matches!(b.jobs.claim(&job, "s").await, Claim::Ours));
+                let output = serde_json::json!({ "status": "deployed" });
+                b.jobs.end(&job, JobEnd::Ran { output, is_error: false }).await;
+            }
+            assert!(store.used_up(upload_key(&id)), "the word is on record");
+
+            // Back: the bundle is held again, and nothing here says that a
+            // deploy used it up.
+            let (a, uploads, tally) = process("a");
+            assert_eq!(uploads.held().uploads, 1, "held again");
+            assert!(!a.jobs.used_up(upload_key(&id)));
+            store.withheld.store(!by_the_look, SeqCst);
+            let asked = asked(&args(call(2)), 2, true);
+            let found = a
+                .jobs
+                .find_shared_of(&job_key("s", &asked), Some(&asked), Some(upload_key(&id)))
+                .await;
+            assert_eq!(found.used_up, by_the_look);
+            let refused = deployed(&a, "s", call(2)).await;
+            match &refused.end {
+                Some(JobEnd::Refused(why)) => {
+                    assert!(why.contains("no upload") && why.contains("used up"), "{why}");
+                }
+                other => panic!("an upload another node used up was deployed again: {other:?}"),
+            }
+            assert_eq!(uploads.held().uploads, 0, "and the bundle is gone");
+            assert!(a.jobs.used_up(upload_key(&id)), "known here from now on");
+            let told = tally.0.lock().unwrap().clone();
+            assert!(!told.iter().any(|told| told.starts_with("ended:failed")), "{told:?}");
+            // Refused by the look before anything was claimed, or by the
+            // claim itself.
+            let claimed = told.iter().any(|told| told == "claim:used_up");
+            assert_eq!(claimed, !by_the_look, "{told:?}");
+        }
     }
 }

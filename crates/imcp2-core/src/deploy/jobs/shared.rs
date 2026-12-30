@@ -114,6 +114,15 @@ pub struct SharedRecord {
     pub ttl: Duration,
     /// The record, at most [`SHARED_RECORD_BYTES`]: opaque to the store.
     pub bytes: Vec<u8>,
+    /// The upload the deploy takes, by its key, where it takes one
+    /// ([`Jobs::of_uploads`]). A claim is refused once a deploy has used
+    /// that upload up, under whatever job and on whichever node.
+    pub upload: Option<String>,
+    /// Whether this is the record of a deploy that used its upload up, by
+    /// succeeding. The store then keeps the word of that under the upload's
+    /// own key, for [`USED_UP_FOR`]: stored where there is none, and never
+    /// replaced or removed, since it does not stop being so.
+    pub used_up: bool,
 }
 
 /// A session's lease: that a deploy of it runs, and which.
@@ -152,6 +161,10 @@ pub enum Claimed {
     /// long ago it was last written by the store's clock, and what that
     /// state of it is numbered.
     Began { record: Vec<u8>, own: bool, age: Duration, rev: u64 },
+    /// A deploy has used the upload up ([`SharedRecord::used_up`]): said
+    /// after a record of the job itself, which answers the same call, and
+    /// before the session's lease. Nothing was stored.
+    UsedUp,
     /// The session's lease is held: by which job, if that can be read, and
     /// whether this node holds it.
     SessionBusy { job: Option<String>, own: bool },
@@ -186,7 +199,9 @@ pub trait Shared: Send + Sync + 'static {
     /// Store `record` under its key, a pointer to it under what was asked,
     /// and `lease`, all three or none: the record and the lease only where
     /// there is none (or, with `takeover`, where this node's own stands), the
-    /// pointer unless there is one.
+    /// pointer unless there is one. And none of them where a deploy has used
+    /// the record's upload up ([`SharedRecord::upload`]): in the same step,
+    /// so that no claim is stored beside that word.
     async fn claim(&self, record: &SharedRecord, lease: &Lease, takeover: Takeover) -> Claimed;
 
     /// Replace this node's record of the job with `record`, where the one
@@ -194,6 +209,8 @@ pub trait Shared: Send + Sync + 'static {
     /// both or neither. A lease to give up that is not the one named (it
     /// lapsed and another node took it, or this node took it anew for a
     /// later deploy) is given up already: the record is stored all the same.
+    /// With them, where the record says so ([`SharedRecord::used_up`]), the
+    /// word that its upload is used up.
     async fn publish(&self, record: &SharedRecord, lease: LeaseOp) -> Result<(), NotPublished>;
 
     /// Remove this node's record of the job `key`, and its pointer under
@@ -212,8 +229,9 @@ pub trait Shared: Send + Sync + 'static {
 
     /// The record of the job `key` as one replica has it; and, where there
     /// is none and `asked` is given, the record of the job the pointer under
-    /// `asked` names. A hint.
-    async fn find(&self, key: &str, asked: Option<&str>) -> FoundRecords;
+    /// `asked` names. And whether a deploy has used `upload` up, where one
+    /// is given. A hint.
+    async fn find(&self, key: &str, asked: Option<&str>, upload: Option<&str>) -> FoundRecords;
 
     /// What [`Self::find`] reads, as the store holds it, agreed by all of
     /// it: what a node acts on where a hint is not enough. A record that is
@@ -268,6 +286,10 @@ pub struct FoundRecords {
     /// The record of the job that what was asked points to, where the job's
     /// own key holds none.
     pub asked: FoundRecord,
+    /// Whether the word that a deploy used the upload up is there, for the
+    /// upload asked about. Only ever a yes: the word is the store's own,
+    /// sealed as every record is, and nothing takes it back.
+    pub used_up: bool,
 }
 
 /// What [`Jobs::find_shared`] found of a deploy this registry did not know.
@@ -284,6 +306,9 @@ pub struct FoundShared {
     /// what it came to. The caller's own if their principal gives that
     /// alias, and theirs to be answered with then; nothing of it is kept.
     pub unkept: Option<(Option<String>, JobEnd)>,
+    /// A deploy has used the upload asked about up: this registry knows it
+    /// from now on ([`Jobs::used_up`]).
+    pub used_up: bool,
 }
 
 /// Whether a deploy was begun before, by what all of the store holds
@@ -310,6 +335,10 @@ pub enum Claim {
     Ours,
     /// It was begun before: nothing runs.
     Began(Began),
+    /// A deploy of the upload succeeded, on whichever node, and used it up:
+    /// nothing runs, and this node knows it from now on
+    /// ([`Jobs::used_up`]).
+    UsedUp,
     /// Another deploy of the session runs, on this node or another.
     SessionBusy,
     /// The claim could not be made: nothing runs.
@@ -747,11 +776,18 @@ impl Jobs {
             }
             None => JOB_RECORD_TTL + DEFAULT_MAX_DURATION,
         };
+        // An upload is used up by a deploy of it that succeeded: said with
+        // that deploy's result, every time it is published.
+        let of_uploads = self.inner.of_uploads.load(std::sync::atomic::Ordering::SeqCst);
+        let upload = of_uploads.then(|| record.bundle.clone());
+        let used_up = of_uploads && matches!(record.end, Some(JobEnd::Ran { is_error: false, .. }));
         Some(SharedRecord {
             key: record.key.clone(),
             asked: record.asked.clone(),
             rev: record.rev,
             ttl,
+            upload,
+            used_up,
             bytes: shared_form(record),
         })
     }
@@ -971,6 +1007,13 @@ impl Jobs {
                         Some(began) => return Claim::Began(began),
                     }
                 }
+                // The word is kept here before the claim is answered: no
+                // call sees the refusal and then finds the upload free on
+                // this node.
+                Claimed::UsedUp => {
+                    self.use_up(&job.bundle).await;
+                    return Claim::UsedUp;
+                }
                 Claimed::SessionBusy { job: holder, own } => {
                     // A lease of this node's own whose deploy is not running
                     // here is one it failed to give up.
@@ -1152,12 +1195,17 @@ impl Jobs {
 
     /// Publish the end of `job`, with its lease given up, until the store
     /// has taken it, refused it, or the job is kept no more: on a task of
-    /// its own, tried again with growing pauses.
+    /// its own, tried again with growing pauses, none longer than a lease
+    /// goes between renewals. The lease stands until this lands or it
+    /// lapses, and with a result that used the upload up goes the word of
+    /// that: tried that often, it is on record before the lease has lapsed
+    /// unless the store stays out of reach for most of a lease's time.
     fn publish_end(&self, job: &Arc<Job>) -> tokio::task::JoinHandle<()> {
         // A weak hold: tried for as long as the result is kept, this must
         // not keep the registry, and the lock on its directory, past a
         // server that was dropped with a result still unsaid.
         let (weak, job) = (self.downgrade(), job.clone());
+        let longest = self.share_timing().renew_every.max(Duration::from_secs(1));
         tokio::spawn(async move {
             let mut pause = Duration::from_secs(1);
             loop {
@@ -1184,7 +1232,7 @@ impl Jobs {
                 }
                 drop(jobs);
                 tokio::time::sleep(pause).await;
-                pause = (pause * 2).min(Duration::from_secs(60));
+                pause = (pause * 2).min(longest);
             }
         })
     }
@@ -1258,15 +1306,43 @@ impl Jobs {
     /// read, or nothing shared: the call then goes on as it would have, and
     /// whether a deploy begins is the claim's to say.
     pub async fn find_shared(&self, key: &JobKey, asked: Option<&str>) -> FoundShared {
+        self.find_shared_of(key, asked, None).await
+    }
+
+    /// [`Self::find_shared`], for a call that would deploy `upload`: whether
+    /// a deploy has used that upload up is read with the rest, and kept
+    /// ([`Self::use_up`]) where it has. The word can be acted on as it is
+    /// read: it is the nodes' own, and nothing takes it back. Not finding it
+    /// says nothing, and the claim is what holds a deploy to it.
+    pub async fn find_shared_of(
+        &self,
+        key: &JobKey,
+        asked: Option<&str>,
+        upload: Option<&str>,
+    ) -> FoundShared {
         let Some(shared) = self.shared().cloned() else { return FoundShared::default() };
-        let found = shared.find(key.as_str(), asked).await;
-        let own = self.took_in(&shared, found.job, Some(key)).await;
+        let found = shared.find(key.as_str(), asked, upload).await;
+        let used_up = found.used_up && upload.is_some();
+        if let (true, Some(upload)) = (used_up, upload) {
+            self.use_up(upload).await;
+        }
+        FoundShared { used_up, ..self.found_shared(&shared, key, found).await }
+    }
+
+    /// What `found` says of the deploy `key` names ([`Self::find_shared`]).
+    async fn found_shared(
+        &self,
+        shared: &Arc<dyn Shared>,
+        key: &JobKey,
+        found: FoundRecords,
+    ) -> FoundShared {
+        let own = self.took_in(shared, found.job, Some(key)).await;
         // Only a result can be another session's to read: a deploy that runs
         // is followed by the session that began it.
         let named = named_by(&found.asked);
         let theirs = match own {
             Some(_) => None,
-            None => self.took_in(&shared, found.asked, None).await,
+            None => self.took_in(shared, found.asked, None).await,
         };
         let Some(Began::Ended(end) | Began::CutOff(end)) = theirs else {
             return FoundShared { own, ..Default::default() };
@@ -1275,11 +1351,11 @@ impl Jobs {
         // came to goes to whoever asked, with the alias to tell whose it is.
         match named {
             Some((key, _)) if self.get(&key).is_some() => {
-                FoundShared { own, asked: true, unkept: None }
+                FoundShared { own, asked: true, ..Default::default() }
             }
             named => {
                 let alias = named.and_then(|(_, alias)| alias);
-                FoundShared { own, asked: false, unkept: Some((alias, end)) }
+                FoundShared { own, unkept: Some((alias, end)), ..Default::default() }
             }
         }
     }
@@ -1523,6 +1599,11 @@ pub(crate) mod testing {
             Some((entry.owner.clone(), entry.bytes.clone(), entry.written.elapsed(), entry.rev))
         }
 
+        /// Whether the word that a deploy used `upload` up is stored.
+        pub(crate) fn used_up(&self, upload: &str) -> bool {
+            self.stored(&format!("used:{upload}")).is_some()
+        }
+
         /// The number the live entry under `key` is stored with.
         pub(crate) fn rev_of(&self, key: &str) -> Option<u64> {
             self.stored(key).map(|(.., rev)| rev)
@@ -1689,6 +1770,10 @@ pub(crate) mod testing {
                     return Claimed::Began { record: bytes, own, age, rev };
                 }
             }
+            let used = record.upload.as_ref().map(|upload| format!("used:{upload}"));
+            if used.is_some_and(|used| live(&entries, &used).is_some()) {
+                return Claimed::UsedUp;
+            }
             if let Some((owner, bytes, _, rev)) = live(&entries, &leased) {
                 let own = owner == self.name;
                 if !(own && takeover.lease && lease.rev >= rev) {
@@ -1756,6 +1841,15 @@ pub(crate) mod testing {
                 LeaseOp::Keep => {}
             }
             entries.insert(job, self.entry(record.rev, &record.bytes, record.ttl));
+            // The word that the upload is used up: stored where there is
+            // none, and left as it is where there is.
+            if let (true, Some(upload)) = (record.used_up, &record.upload) {
+                let used = format!("used:{upload}");
+                if entries.get(&used).is_none_or(|e| e.expires <= now) {
+                    let word = self.entry(record.rev, record.key.as_bytes(), USED_UP_FOR);
+                    entries.insert(used, word);
+                }
+            }
             self.store.writes.fetch_add(1, SeqCst);
             Ok(())
         }
@@ -1785,10 +1879,11 @@ pub(crate) mod testing {
             Ok(())
         }
 
-        async fn find(&self, key: &str, asked: Option<&str>) -> FoundRecords {
+        async fn find(&self, key: &str, asked: Option<&str>, upload: Option<&str>) -> FoundRecords {
             if self.up().is_err() || self.store.withheld.load(SeqCst) {
                 return FoundRecords::default();
             }
+            let used_up = upload.is_some_and(|upload| self.store.used_up(upload));
             // What a replica shows in place of the record, where a test has
             // one lag behind.
             let read = |key: &str| {
@@ -1804,7 +1899,7 @@ pub(crate) mod testing {
                     .and_then(|pointed| read(&pointed)),
                 _ => None,
             };
-            FoundRecords { job, asked }
+            FoundRecords { job, asked, used_up }
         }
 
         async fn read(&self, key: &str, asked: Option<&str>) -> Result<FoundRecords, String> {
@@ -1820,7 +1915,7 @@ pub(crate) mod testing {
                     .and_then(|pointed| self.record(&pointed)),
                 _ => None,
             };
-            Ok(FoundRecords { job, asked })
+            Ok(FoundRecords { job, asked, used_up: false })
         }
     }
 }
@@ -3442,5 +3537,97 @@ mod tests {
         jobs.publish_soon(&job);
         assert!(jobs.find_shared(job.key(), Some(&wanted("1"))).await.own.is_none());
         jobs.end(&job, ran("deployed")).await;
+    }
+
+    /// A registry whose jobs name uploads, sharing through `store` as `name`.
+    fn of_uploads(store: &Arc<Store>, name: &str) -> Jobs {
+        let jobs = Jobs::new();
+        jobs.of_uploads();
+        jobs.shared_through(store.node(name, quick()));
+        jobs
+    }
+
+    // A deploy that succeeds uses its upload up, and says so on record with
+    // its result. A node that never heard of that deploy (it was down as
+    // another node deployed a copy) then claims no other deploy of the
+    // upload, under whatever job: the claim is refused in the step that
+    // would have stored it, and the node knows the upload is used up from
+    // then on. A lookup says so before that, where the replica asked shows
+    // the word. The same call as the one that succeeded is still answered
+    // with its result, and a deploy that did not succeed says nothing.
+    #[tokio::test]
+    async fn a_deploy_of_an_upload_another_node_used_up_is_not_claimed() {
+        let store = Arc::new(Store::default());
+        let (a, b) = (of_uploads(&store, "a"), of_uploads(&store, "b"));
+        let failed =
+            JobEnd::Ran { output: serde_json::json!({ "status": "failed" }), is_error: true };
+        let first = store_claimed(&b, begun(&b, "s", "1"), "s").await;
+        b.end(&first, failed).await;
+        settled("the first deploy's end is on record", || store.lease_of("s").is_none()).await;
+        assert!(!store.used_up("/b.tar.gz"), "a deploy that did not succeed used nothing up");
+        let second = store_claimed(&b, begun(&b, "s", "2"), "s").await;
+        assert!(!store.used_up("/b.tar.gz"), "nor does one that runs");
+        b.end(&second, ran("deployed")).await;
+        settled("the word is on record with the result", || store.used_up("/b.tar.gz")).await;
+        assert_eq!(store.lease_of("s"), None, "in the step that gave the lease up");
+
+        // The node that never heard: told by the look, which keeps the word.
+        assert!(!a.used_up("/b.tar.gz"));
+        let third = key("s", "3");
+        assert!(!a.find_shared(&third, None).await.used_up, "asked of no upload");
+        assert!(!a.find_shared_of(&third, None, Some("/other.tar.gz")).await.used_up);
+        assert!(!a.used_up("/b.tar.gz"));
+        let found = a.find_shared_of(&third, Some(&wanted("3")), Some("/b.tar.gz")).await;
+        assert!(found.used_up && found.own.is_none());
+        assert!(a.used_up("/b.tar.gz"), "kept from then on");
+
+        // A node whose look showed nothing is held to it by the claim.
+        let c = of_uploads(&store, "c");
+        store.withheld.store(true, SeqCst);
+        assert!(!c.find_shared_of(&third, None, Some("/b.tar.gz")).await.used_up);
+        assert!(!c.used_up("/b.tar.gz"));
+        let job = begun(&c, "s", "3");
+        assert!(matches!(c.claim(&job, "s").await, Claim::UsedUp));
+        assert!(c.used_up("/b.tar.gz"), "and knows it from then on");
+        assert!(store.job(job.key()).is_none(), "nothing of the claim was stored");
+        assert_eq!(store.lease_of("s"), None);
+        // The call that succeeded is answered with its result, as ever.
+        let same = begun(&c, "s", "2");
+        match c.claim(&same, "s").await {
+            Claim::Began(Began::Ended(end)) => assert_eq!(status_of(&end), "deployed"),
+            _ => panic!("the deploy that used the upload up was not found by its own call"),
+        }
+        // A registry whose bundles are no uploads says nothing of them, and
+        // is held to nothing.
+        let plain = Jobs::new();
+        plain.shared_through(store.node("d", quick()));
+        let job = begun(&plain, "s", "4");
+        assert!(matches!(plain.claim(&job, "s").await, Claim::Ours));
+    }
+
+    // The end of a deploy is tried again at least as often as its lease is
+    // renewed, for as long as the store does not take it: the lease stands
+    // until the end lands or it lapses, and with a result that used the
+    // upload up goes the word of that. Here the store takes nothing for
+    // seventy seconds from the end, and has the result within one renewal
+    // of taking writes again.
+    #[tokio::test(start_paused = true)]
+    async fn an_end_the_store_did_not_take_is_tried_again_within_a_renewal() {
+        let store = Arc::new(Store::default());
+        let jobs = Jobs::new();
+        jobs.of_uploads();
+        let timing = ShareTiming::default();
+        jobs.shared_through(store.node("a", timing));
+        let job = store_claimed(&jobs, begun(&jobs, "s", "1"), "s").await;
+        store.writes_down.store(true, SeqCst);
+        let ended = tokio::time::Instant::now();
+        jobs.end(&job, ran("deployed")).await;
+        let back = ended + Duration::from_secs(70);
+        tokio::time::sleep_until(back).await;
+        assert!(!store.used_up("/b.tar.gz"), "nothing was taken meanwhile");
+        store.writes_down.store(false, SeqCst);
+        tokio::time::sleep_until(back + timing.renew_every + Duration::from_secs(1)).await;
+        assert!(store.used_up("/b.tar.gz"), "tried again within a renewal");
+        assert_eq!(store.lease_of("s"), None, "and the lease given up with it");
     }
 }

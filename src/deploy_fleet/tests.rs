@@ -2939,6 +2939,8 @@ impl Fleets {
             rev,
             ttl: Duration::from_secs(3_600),
             bytes: serde_json::to_vec(&record).unwrap(),
+            upload: Some(upload_key(upload_id).to_string()),
+            used_up: status == Some("deployed"),
         }
     }
 
@@ -3437,7 +3439,7 @@ async fn a_node_back_without_its_records_answers_its_deploy_as_cut_off() {
     // Shared as ended, for every node to read.
     let started = std::time::Instant::now();
     loop {
-        let found = f.share(others[2]).find(&record.key, None).await.job;
+        let found = f.share(others[2]).find(&record.key, None, None).await.job;
         let shared: Value =
             found.map(|found| serde_json::from_slice(&found.bytes).unwrap()).unwrap();
         if shared["end"]["Ran"]["output"]["status"] == "interrupted" {
