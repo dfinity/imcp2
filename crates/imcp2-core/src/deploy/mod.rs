@@ -1383,20 +1383,13 @@ impl IcDeployTools {
             // call waits on is. A look given up for its own bound (`wait`)
             // lets the call go on, and the claim says whether a deploy
             // begins. One the call's time or its end cut short begins
-            // nothing: the caller is told to ask again.
-            let gone = client_gone(&ctx);
-            let client_gone = async {
-                match &gone {
-                    Some(gone) => gone.cancelled().await,
-                    None => std::future::pending().await,
-                }
+            // nothing: the caller is told to ask again. So is a call that
+            // came with no time left, though its look was answered at once.
+            let looking = tokio::time::timeout(wait, looking);
+            let Some(found) = while_called(call_over(&ctx), deadline, looking).await else {
+                return Ok(err(WHERE_IT_RUNS.into()));
             };
-            let found = tokio::select! {
-                found = tokio::time::timeout(wait, looking) => found.unwrap_or_default(),
-                _ = ctx.ct.cancelled() => return Ok(err(WHERE_IT_RUNS.into())),
-                () = client_gone => return Ok(err(WHERE_IT_RUNS.into())),
-                () = tokio::time::sleep_until(deadline) => return Ok(err(WHERE_IT_RUNS.into())),
-            };
+            let found = found.unwrap_or_default();
             unkept = found.unkept;
             match found.own {
                 Some(
@@ -1422,19 +1415,8 @@ impl IcDeployTools {
         // from the record then, and kept nowhere here. Anybody else's is
         // nothing of theirs, and the call goes on.
         if let (Some((alias, end)), Some(lands)) = (unkept, lands.as_ref()) {
-            let gone = client_gone(&ctx);
-            let client_gone = async {
-                match &gone {
-                    Some(gone) => gone.cancelled().await,
-                    None => std::future::pending().await,
-                }
-            };
-            let theirs = tokio::select! {
-                theirs = self.is_the_alias_of(&sid, &asked, lands, alias.as_deref()) => Some(theirs),
-                _ = ctx.ct.cancelled() => None,
-                () = client_gone => None,
-                () = tokio::time::sleep_until(deadline) => None,
-            };
+            let asking = self.is_the_alias_of(&sid, &asked, lands, alias.as_deref());
+            let theirs = while_called(call_over(&ctx), deadline, asking).await;
             match theirs {
                 Some(Ok(true)) => return Ok(answer_with(end)),
                 Some(Ok(false)) => {}
@@ -1447,19 +1429,8 @@ impl IcDeployTools {
         {
             // Ended with the call, however the transport says the call is
             // over: the waits here are on the network.
-            let gone = client_gone(&ctx);
-            let client_gone = async {
-                match &gone {
-                    Some(gone) => gone.cancelled().await,
-                    None => std::future::pending().await,
-                }
-            };
-            let theirs = tokio::select! {
-                theirs = self.begun_by_the_user_of(&sid, &asked, &lands) => Some(theirs),
-                _ = ctx.ct.cancelled() => None,
-                () = client_gone => None,
-                () = tokio::time::sleep_until(deadline) => None,
-            };
+            let asking = self.begun_by_the_user_of(&sid, &asked, &lands);
+            let theirs = while_called(call_over(&ctx), deadline, asking).await;
             match theirs {
                 Some(Ok(Some(job))) => {
                     self.jobs.found_as(own, &job);
@@ -2489,6 +2460,45 @@ async fn until<T>(
     tokio::select! {
         biased;
         _ = stop.cancelled() => None,
+        out = work => Some(out),
+    }
+}
+
+/// Done when the call `ctx` is of is over, however the transport says so:
+/// cancelled, or its client gone.
+async fn call_over(ctx: &RequestContext<RoleServer>) {
+    match client_gone(ctx) {
+        Some(gone) => tokio::select! {
+            _ = ctx.ct.cancelled() => {}
+            () = gone.cancelled() => {}
+        },
+        None => ctx.ct.cancelled().await,
+    }
+}
+
+/// What `work` comes to for a call, unless the call is over first: it has
+/// `ended`, or `deadline`, the time it was given, has passed. `None` then,
+/// whatever the work had come to: the call's end is looked at first, in
+/// this order, so a call that is over is not served by a wait that happened
+/// to be answered in the same moment. Chosen between at random, a call that
+/// came with no time left could go on to begin a deploy it has no time to
+/// answer for.
+async fn while_called<T>(
+    ended: impl std::future::Future<Output = ()>,
+    deadline: tokio::time::Instant,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    // Asked of the clock, not of a timer alone: one set for a moment that
+    // has only just passed is not done until its next tick.
+    let out_of_time = async {
+        if tokio::time::Instant::now() < deadline {
+            tokio::time::sleep_until(deadline).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = ended => None,
+        () = out_of_time => None,
         out = work => Some(out),
     }
 }
@@ -4601,5 +4611,26 @@ mod tests {
             let claimed = told.iter().any(|told| told == "claim:used_up");
             assert_eq!(claimed, !by_the_look, "{told:?}");
         }
+    }
+
+    // A call that is over is not served by a wait that was answered in the
+    // same moment: its time being up, or its having ended, is looked at
+    // first. A call forwarded with no time left then begins nothing, though
+    // the look it takes first is answered at once.
+    #[tokio::test]
+    async fn a_call_that_is_over_is_not_served_by_a_wait_answered_at_once() {
+        let now = tokio::time::Instant::now();
+        let later = now + std::time::Duration::from_secs(3_600);
+        let (never, done) = (std::future::pending::<()>, std::future::ready::<()>);
+        // Often enough that a choice made at random would show.
+        for _ in 0..200 {
+            assert_eq!(
+                while_called(never(), now, std::future::ready(1)).await,
+                None,
+                "out of time"
+            );
+            assert_eq!(while_called(done(()), later, std::future::ready(1)).await, None, "ended");
+        }
+        assert_eq!(while_called(never(), later, std::future::ready(1)).await, Some(1));
     }
 }

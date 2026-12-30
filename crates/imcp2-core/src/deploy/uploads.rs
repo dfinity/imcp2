@@ -206,6 +206,9 @@ struct Flusher {
     /// How many records it has flushed, for a test to see that it did.
     #[cfg(test)]
     flushed: std::sync::atomic::AtomicUsize,
+    /// A disk that takes no flush, for a test.
+    #[cfg(test)]
+    failing: std::sync::atomic::AtomicBool,
 }
 
 impl Flusher {
@@ -1737,18 +1740,36 @@ impl Uploads {
             // lock, and waited for. A host that goes down with the deploy
             // running then comes back with this deploy counted. Should
             // this call be let go of meanwhile, the upload is left as it
-            // was, as for a deploy that never began.
+            // was, as for a deploy that never began. So it is where the
+            // record could not be flushed: the deploy is not begun on the
+            // word of a record that may not outlast the host.
             let before = (taken.keep, taken.never_began, taken.spared);
             taken.not_begun();
             let (dir, record) =
                 (self.inner.dir.clone(), kept_path(&self.inner.dir.join(&taken.key)));
-            let flushing =
-                tokio::task::spawn_blocking(move || flush(&dir, std::iter::once(&record)));
-            let flushed = flushing.await;
-            (taken.keep, taken.never_began, taken.spared) = before;
-            if !matches!(flushed, Ok(Ok(()))) {
-                tracing::warn!(upload_id = taken.key, "an upload's record was not flushed to disk");
+            #[cfg(test)]
+            let failing = self.inner.flusher.failing.load(std::sync::atomic::Ordering::SeqCst);
+            #[cfg(not(test))]
+            let failing = false;
+            let flushing = tokio::task::spawn_blocking(move || match failing {
+                true => Err(std::io::Error::other("the disk takes no flush")),
+                false => flush(&dir, std::iter::once(&record)),
+            });
+            let flushed = match flushing.await {
+                Ok(flushed) => flushed,
+                Err(e) => Err(std::io::Error::other(e)),
+            };
+            if let Err(e) = flushed {
+                tracing::error!(
+                    upload_id = taken.key,
+                    %e,
+                    "that a deploy takes an upload could not be flushed to disk: not begun"
+                );
+                // Handed back as it stands: kept, and none of its five.
+                drop(taken);
+                return Err(TakeError::NotRecorded);
             }
+            (taken.keep, taken.never_began, taken.spared) = before;
         }
         if taken.holders.len() > 1 {
             if let Some(events) = self.inner.events.get() {
@@ -4201,6 +4222,16 @@ pub(crate) mod tests {
         assert_eq!(uploads.held().uploads, 1, "still held");
         let (deploys, spared) = uploads.counts_of(&id);
         assert_eq!(deploys - spared, 3, "and that one is none of its five");
+        // Nor is a take one whose record the disk would not flush: the
+        // deploy is not begun, and the upload is left for the call that
+        // follows, with that one counted as none of its five either.
+        let failing = &uploads.inner.flusher.failing;
+        failing.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(uploads.take(&id, "s").await, Err(TakeError::NotRecorded)));
+        failing.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(uploads.held().uploads, 1, "still held");
+        let (deploys, spared) = uploads.counts_of(&id);
+        assert_eq!(deploys - spared, 3);
         drop(uploads.take(&id, "s").await.expect("taken by the call that follows"));
         // A store that keeps nothing has nothing to flush.
         let (_other, plain) = store(limits(1 << 20, 1 << 20));
