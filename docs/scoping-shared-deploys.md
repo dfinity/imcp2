@@ -827,7 +827,10 @@ counter: the time in nanoseconds, and always greater than the last number it gav
 begins that counter after the highest number its records on disk carry, and a node goes on
 after any number the canister shows it of a record of its own. A clock set back between two
 processes of a node then does not number a record below the state the canister holds of it,
-which the canister would refuse. A job's
+which the canister would refuse. The disk can still be a number behind: a result is written
+before its last publish is numbered. So a result a start publishes again and has refused is
+read by consensus, and published once more after the number that stands. Not an end pinned to
+the revision it was read at: that one is refused so as to leave a later word standing. A job's
 record gets a new number at each publish. A lease keeps the number of the claim that took it,
 through every renewal, so that number stands for the claim.
 
@@ -1014,13 +1017,18 @@ finds: they belonged to the sessions and tickets of a process that is gone. With
 the session outlives the process, so a node with `IMCP2_DEPLOY_SHARED_RECORDS` on keeps its
 bundles (`Uploads::kept_across_restarts`):
 
-- **A record beside each bundle** (`<key>.json`), written whole, flushed to disk and moved into
-  place once the bundle has arrived and been vetted, and again as its state changes (a copy committed, a deploy
+- **A record beside each bundle** (`<key>.json`), written whole and moved into place once the
+  bundle has arrived and been vetted, and again as its state changes (a copy committed, a deploy
   taking it, kept after a deploy, its holders narrowed, and on a copy each `taken` and
   hand-back that moves its time and each count of deploys a holder gives). It holds a digest of
   the session, the
-  size, the holders, how many deploys have taken the upload, and when it lapses. It names no
-  session: the store keeps uploads by that digest.
+  size, the holders, how many deploys have taken the upload, and when it lapses. It names no session: the store keeps uploads by that digest. It is written and
+  named under the store's lock, which orders it against every other change to the upload, and
+  flushed to disk off that lock, by a thread of the store's own: flushed there, every other
+  upload and a worker of the runtime would wait on the disk. The take of an upload waits for
+  its own record to be on disk before the deploy has its bundle, so a host that goes down with
+  the deploy running comes back with it counted. A start, which holds up nothing, flushes each
+  record before it names it.
 - **A start holds again** each bundle with a record it can read and time left, with its count
   and its share of the budget (the newest first, should the budget have shrunk). One whose
   deploy was running when the process went is held as that deploy's end would have left it:
@@ -1459,7 +1467,10 @@ These are independent of routing, and needed for the sizes in question either wa
     it shares after the numbers its records carry, and a node after its own records on the
     store; the used-up word is written though its caller gave up; a deploy that ran is counted
     whatever another holder was spared; a start that cannot rewrite a bundle's record takes it
-    away; a start publishes its successes with the word that their uploads are used up;
+    away; a start publishes its successes with the word that their uploads are used up; a result
+    numbered behind the store is published again after its number, and a pinned end is not; a
+    bundle's record is flushed off the store's lock, and a take let go of meanwhile leaves the
+    upload as it was;
   - *the lease of a deploy cut off* is given up with its end: by the look a call takes, where
     the claim of the same call finds the deploy, by the start that settles it (from the record
     where the disk is behind), and by the try that lands where one did not; over the fleet,
