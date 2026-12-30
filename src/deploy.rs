@@ -389,6 +389,12 @@ impl Deploys {
         // begun, each with its result, and each one it was stopped in ended
         // now, with the canisters it had recorded.
         let jobs = imcp2_core::deploy::Jobs::kept_in(&dir.join("jobs"))?;
+        // What its deploys name are uploads, said before anything of them
+        // is shared: a start publishes the results it kept as soon as it is
+        // given where to (`Self::share_through`), which can be before the
+        // first router is built, and a success published then must carry
+        // the word that its upload is used up.
+        jobs.of_uploads();
         let cut_off = imcp2_core::deploy::prune_abandoned_deploys(&dir);
         if cut_off > 0 {
             tracing::info!(
