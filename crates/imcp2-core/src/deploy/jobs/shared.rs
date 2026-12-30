@@ -1028,8 +1028,9 @@ impl Jobs {
     }
 
     /// Make `job` this node's own again: a result this node stored itself,
-    /// read back from the record (numbered `rev` there) by a process that no
-    /// longer had it, its disk lost. It came here as any result on record
+    /// read back from the record (numbered `rev` there, by what all of the
+    /// store holds) by a process that no longer had it, its disk lost. It
+    /// came here as any result on record
     /// does, and so as another node's ([`JobState::adopted`]); left as that
     /// under a name this node had before, it would be published again by
     /// nobody, after a snapshot load or a key retired
@@ -1757,11 +1758,29 @@ impl Jobs {
                     }
                     // A result this node stored itself, and no longer had:
                     // its own still, as one it never lost is, and on this
-                    // disk as that.
+                    // disk as that. Who stored a record, and what it is
+                    // numbered, are the store's to say, and a hint gives one
+                    // replica's word for both: nothing in what was sealed
+                    // vouches for either. A replica could number the record
+                    // past every other, and nothing this node numbered
+                    // after it would then tell one claim from the next. So
+                    // both are read by consensus first; with no answer, the
+                    // result stays as it was taken in.
                     Some(job) if stored.own => {
-                        self.own_again(&job, stored.rev);
-                        if let Err(e) = self.save(&job).await {
-                            tracing::warn!(%e, "a result of this node's is on disk as another's");
+                        let rev = match confirmed {
+                            true => Some(stored.rev),
+                            false => match shared.read(&record.key, None).await {
+                                Ok(FoundRecords { job: Some(read), .. }) if read.own => {
+                                    Some(read.rev)
+                                }
+                                _ => None,
+                            },
+                        };
+                        if let Some(rev) = rev {
+                            self.own_again(&job, rev);
+                            if let Err(e) = self.save(&job).await {
+                                tracing::warn!(%e, "a result of this node's is on disk as another's");
+                            }
                         }
                     }
                     _ => {}
@@ -1875,6 +1894,8 @@ pub(crate) mod testing {
         pub(crate) withheld: AtomicBool,
         /// No write is taken, while reads are answered.
         pub(crate) writes_down: AtomicBool,
+        /// No read by consensus is answered, while a hint is.
+        pub(crate) reads_down: AtomicBool,
         /// The next publish gets no answer, and is stored only when the test
         /// lets it land ([`Self::land_publish`]): a call still on its way.
         pub(crate) hold_publish: AtomicBool,
@@ -2247,6 +2268,9 @@ pub(crate) mod testing {
 
         async fn read(&self, key: &str, asked: Option<&str>) -> Result<FoundRecords, String> {
             self.up()?;
+            if self.store.reads_down.load(SeqCst) {
+                return Err("no answer in time".into());
+            }
             self.store.reads.fetch_add(1, SeqCst);
             let job = self.record(key);
             let asked = match (&job, asked) {
@@ -4561,6 +4585,66 @@ mod tests {
         // Time enough for the other to have gone too, had it been sent.
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(store.job(&theirs).is_none(), "the other is that node's to publish");
+    }
+
+    // Who stored a record, and what it is numbered, are read by consensus
+    // before a result is made this node's own by them: a hint is one
+    // replica's word, and nothing in what was sealed vouches for either. A
+    // replica that gave a number past every other would have this node
+    // number everything after it alike, and one claim would no longer be
+    // told from the next. With no answer, the result stays as it was taken
+    // in.
+    #[tokio::test]
+    async fn a_result_is_this_nodes_own_by_what_the_store_holds_and_not_by_a_hint() {
+        let store = Arc::new(Store::default());
+        let (own, theirs) = {
+            let jobs = node(&store, "a");
+            let job = store_claimed(&jobs, begun(&jobs, "s", "1"), "s").await;
+            jobs.end(&job, ran("deployed")).await;
+            let c = node(&store, "c");
+            let theirs = store_claimed(&c, begun(&c, "t", "1"), "t").await;
+            c.end(&theirs, ran("failed")).await;
+            for key in [job.key(), theirs.key()] {
+                settled("the result is shared", || {
+                    store.job(key).is_some_and(|record| !record["end"].is_null())
+                })
+                .await;
+            }
+            (job.key().clone(), theirs.key().clone())
+        };
+        // A replica shows both as this node's, numbered past every other.
+        let lying = |key: &JobKey| {
+            let (_, bytes) = store.held(&format!("job:{}", key.as_str())).unwrap();
+            let shown = StoredRecord { bytes, own: true, age: Duration::ZERO, rev: u64::MAX };
+            store.stale.lock().unwrap().insert(key.as_str().to_string(), shown);
+        };
+        lying(&own);
+        lying(&theirs);
+        let stored = store.rev_of(&format!("job:{}", own.as_str())).unwrap();
+
+        let jobs = Jobs::new();
+        jobs.shared_through(store.node_as("renamed", "a", quick()));
+        for key in [&own, &theirs] {
+            assert!(matches!(jobs.find_shared(key, None).await.own, Some(Began::Ended(_))));
+        }
+        let record = jobs.get(&own).expect("taken in").record();
+        assert!(!record.adopted, "its own, by what the store holds");
+        let record = jobs.get(&theirs).expect("taken in").record();
+        assert!(record.adopted, "another node's, whatever a replica says");
+        assert_eq!(record.node.as_deref(), Some("c"));
+        let next = jobs.next_rev();
+        assert!(next > stored, "numbered after what the store holds");
+        assert!(next < u64::MAX, "and not by a replica's word");
+
+        // With no answer by consensus, a result stays as it was taken in.
+        let jobs = Jobs::new();
+        jobs.shared_through(store.node_as("renamed", "a", quick()));
+        store.reads_down.store(true, SeqCst);
+        assert!(matches!(jobs.find_shared(&own, None).await.own, Some(Began::Ended(_))));
+        let record = jobs.get(&own).expect("taken in").record();
+        assert!(record.adopted, "not its own on a replica's word");
+        assert_eq!(record.node.as_deref(), Some("a"));
+        assert!(jobs.next_rev() < u64::MAX);
     }
 
     // A result is taken in only within the bounds a deploy is begun within,
