@@ -570,7 +570,9 @@ impl<M: Memory + Clone> State<M> {
                 return Err(invalid(format!("puts[{i}].key: the same key twice in one call")));
             }
             keys.push(key);
-            if put.mode == DeployPutMode::Release {
+            // Neither stores anything: their `ttl_secs` and `sealed` are not
+            // read.
+            if matches!(put.mode, DeployPutMode::Release | DeployPutMode::Absent) {
                 continue;
             }
             // At least the envelope's header, as for a session: the key id
@@ -612,8 +614,13 @@ impl<M: Memory + Clone> State<M> {
             let same =
                 live.is_some_and(|rec| own && rec.rev == put.rev && rec.sealed == put.sealed);
             let step = match (put.mode, live) {
-                (DeployPutMode::Release, None) => Some(DeployStep::Leave),
+                (DeployPutMode::Release | DeployPutMode::Absent, None) => Some(DeployStep::Leave),
                 (_, None) => Some(DeployStep::Store),
+                // A put that only checks: any record under its key, whoever
+                // stored it and at whatever revision, keeps the call from
+                // being applied. It has no retry to tell apart, since it
+                // stores nothing.
+                (DeployPutMode::Absent, Some(_)) => None,
                 (DeployPutMode::Keep, Some(_)) => Some(DeployStep::Leave),
                 (DeployPutMode::Create, Some(_)) => same.then_some(DeployStep::Leave),
                 // The same revision again stores the record again: that is

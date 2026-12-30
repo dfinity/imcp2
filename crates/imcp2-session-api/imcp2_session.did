@@ -198,6 +198,9 @@ type DeployPutMode = variant {
   Release;                      // remove the caller's own if its rev is exactly this one; never
                                 // a conflict: another rev, another owner's or none is left as
                                 // it is; ttl_secs and sealed are not read
+  Absent;                       // store nothing: the call is applied only if there is no record
+                                // under the key; one there, anybody's, is a conflict; rev,
+                                // ttl_secs and sealed are not read
 };
 type DeployPut = record {
   key : DeployKey;

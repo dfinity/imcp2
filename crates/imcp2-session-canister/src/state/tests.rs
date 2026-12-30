@@ -2637,7 +2637,7 @@ fn mirrors_fed_only_by_pages_converge() {
 
 mod deploy_records {
     use super::*;
-    use DeployPutMode::{Create, Keep, Release, Update};
+    use DeployPutMode::{Absent, Create, Keep, Release, Update};
 
     // Of two backends that create under one key, the first stores and the second
     // is answered with what the first stored. The first's own put, sent again as
@@ -2668,6 +2668,46 @@ mod deploy_records {
         assert_eq!(fx.dput(node(2), dput(Keep, 1, 2)), (true, Some(first.clone())), "no conflict");
         assert_eq!(fx.dput(node(1), dput(Keep, 1, 3)), (true, Some(first.clone())));
         assert_eq!(fx.deploy(1), Some(first));
+    }
+
+    // A put that only checks stores nothing, and is applied only where there
+    // is no record under its key: the caller's own is in its way as another
+    // backend's is. In a call with others it is what they depend on. None of
+    // them is applied over a record it finds, and all of them are where it
+    // finds none, one past its expiry counting as none.
+    #[test]
+    fn a_put_that_only_checks_stores_nothing_and_keeps_its_call_from_a_record() {
+        let mut fx = Fx::new();
+        // Neither its time nor its bytes are read.
+        let absent = |n| DeployPut { ttl_secs: 0, sealed: Vec::new(), ..dput(Absent, n, 0) };
+        assert_eq!(fx.dput(node(1), absent(1)), (true, None));
+        assert_eq!(fx.deploy(1), None, "it stores nothing");
+        let status = fx.status();
+        assert_eq!((status.deploy_records, status.counters.deploy_stored), (Some(0), Some(0)));
+
+        fx.dput(node(2), DeployPut { ttl_secs: 60, ..dput(Keep, 1, 4) });
+        let found = fx.deploy(1).unwrap();
+        assert_eq!(fx.dput(node(1), absent(1)), (false, Some(found.clone())));
+        assert_eq!(fx.dput(node(2), absent(1)), (false, Some(found.clone())), "its own too");
+        // With others in one call: none of it is applied.
+        let batch = vec![dput(Create, 2, 1), dput(Create, 3, 1), absent(1)];
+        let ok = fx.dputs(node(1), batch.clone()).unwrap();
+        assert!(!ok.applied);
+        assert_eq!(
+            ok.outcomes,
+            vec![
+                DeployPutOutcome { conflict: false, existing: None },
+                DeployPutOutcome { conflict: false, existing: None },
+                DeployPutOutcome { conflict: true, existing: Some(found.clone()) },
+            ]
+        );
+        assert_eq!((fx.deploy(2), fx.deploy(3)), (None, None));
+        assert_eq!(fx.deploy(1), Some(found), "and what it found is as it was");
+        // Past its expiry that record is none, purged or not.
+        fx.advance(60);
+        assert!(fx.dputs(node(1), batch).unwrap().applied);
+        assert!(fx.deploy(2).is_some() && fx.deploy(3).is_some());
+        assert_eq!(fx.deploy(1), None);
     }
 
     // A record is its owner's to replace, and never backward: a revision that is
@@ -2886,6 +2926,8 @@ mod deploy_records {
         assert_eq!(fx.status().counters.deploy_refused, Some(1));
         // Its own records it still replaces, and releases.
         assert!(fx.dput(node(1), dput(Update, 2, 2)).0);
+        // And a put that only checks adds nothing to be held to the cap.
+        assert!(fx.dput(node(1), dput(Absent, 9, 0)).0);
         // The first has lapsed: the put that needs the room removes it.
         fx.advance(60);
         assert!(fx.dput(node(1), dput(Create, 3, 1)).0);
@@ -2965,7 +3007,8 @@ mod deploy_records {
                     let caller = node(1 + rng.below(2) as u8);
                     let puts: Vec<DeployPut> = (0..1 + rng.below(3))
                         .map(|i| {
-                            let mode = [Create, Keep, Update, Release][rng.below(4) as usize];
+                            let mode =
+                                [Create, Keep, Update, Release, Absent][rng.below(5) as usize];
                             let ttl_secs = if rng.chance(50) { 30 + rng.below(90) } else { DAY };
                             let rev = rng.below(6);
                             // Distinct keys within a call.
@@ -2990,6 +3033,7 @@ mod deploy_records {
                                 (_, None) | (Keep, Some(_)) | (Release, Some(_)) => true,
                                 (Create, Some(_)) => same,
                                 (Update, Some(h)) => own && put.rev >= h.rev,
+                                (Absent, Some(_)) => false,
                             }
                         })
                         .collect();
@@ -3007,11 +3051,14 @@ mod deploy_records {
                         );
                         if !all {
                             *seen.entry("conflicts").or_default() += u64::from(!verdict);
+                            if put.mode == Absent && !verdict {
+                                *seen.entry("kept_out_by_a_check").or_default() += 1;
+                            }
                             continue;
                         }
                         let own = held.as_ref().is_some_and(|h| h.owner == caller);
                         let stores = match (put.mode, &held) {
-                            (Release, _) => false,
+                            (Release | Absent, _) => false,
                             (_, None) => true,
                             (Update, Some(h)) => own && put.rev >= h.rev,
                             _ => false,
@@ -3090,6 +3137,7 @@ mod deploy_records {
             "released",
             "left_by_a_release",
             "conflicts",
+            "kept_out_by_a_check",
             "taken_over",
             "purged",
             "restored",

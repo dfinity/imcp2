@@ -587,6 +587,12 @@ pub enum DeployPutMode {
     /// another `rev` (its owner stored it anew since), another owner's, or
     /// none, is left as it is, and the answer shows what stood there.
     Release,
+    /// Store nothing: the call is applied only if there is no record under
+    /// this key. One there, the caller's own or another's, is a conflict,
+    /// and the answer shows it. `rev`, `ttl_secs` and `sealed` are not read.
+    /// It is how a call is made to depend on something not having happened:
+    /// a deploy is claimed only while no deploy has used its upload up.
+    Absent,
 }
 
 /// One put of a `put_deploy_records` call (`DeployPut`).
