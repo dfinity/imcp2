@@ -652,6 +652,7 @@ impl Jobs {
         }
         let (mut jobs, mut aliases) = (HashMap::new(), HashMap::new());
         let mut retained = 0;
+        let mut numbered = 0u64;
         for entry in std::fs::read_dir(dir)?.flatten() {
             let path = entry.path();
             if entry.file_name() == LOCK_FILE || entry.file_name() == USED_UP_FILE {
@@ -699,6 +700,11 @@ impl Jobs {
                 let _ = std::fs::remove_file(&path);
                 continue;
             }
+            // The highest number an earlier process gave a record or a
+            // lease, as far as this disk has it: what this one shares is
+            // numbered after it.
+            let leased = record.lease.as_ref().map_or(0, |(_, rev)| *rev);
+            numbered = numbered.max(record.rev).max(leased);
             let bytes = record_bytes(&record);
             let job = Job::from_record(record);
             job.bytes.store(bytes, std::sync::atomic::Ordering::SeqCst);
@@ -723,7 +729,11 @@ impl Jobs {
                 adopting: Default::default(),
                 shared: Default::default(),
                 boot: Boot::default(),
-                last_rev: Default::default(),
+                // Numbers follow the clock, and a clock can have been set
+                // back since the process that wrote these records: begun at
+                // zero, this one would number a record below the state the
+                // store holds of it, and the store would refuse it.
+                last_rev: numbered.into(),
                 used_up: Mutex::new(read_used_up(dir)),
                 writing_used_up: Default::default(),
                 of_uploads: Default::default(),
@@ -913,17 +923,29 @@ impl Jobs {
             used_up.insert(bundle.to_string(), now.saturating_add(USED_UP_FOR.as_secs()));
         }
         let Some(dir) = self.inner.dir.clone() else { return };
-        // One write at a time, of the set as it stands when the write's
-        // turn comes, not as it stood when this word was added: two that
-        // come at once would otherwise share one file to write to, and the
-        // one written last could be the older, without the other's word.
-        let _writing = self.inner.writing_used_up.lock().await;
-        let kept = self.inner.used_up.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        match tokio::task::spawn_blocking(move || write_used_up(&dir, &kept)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::warn!(%e, "that an upload is used up is kept in memory alone"),
-            Err(e) => tracing::warn!(%e, "writing the used-up uploads panicked"),
-        }
+        // On a task of its own: whoever keeps the word may be a call under
+        // a deadline, or one its client gives up. Dropped while it waited
+        // for its turn, it would leave the word in memory alone, where no
+        // later call writes it (it is there already); dropped while the
+        // write ran, it would let the next write begin beside that one.
+        let jobs = self.clone();
+        let writing = tokio::spawn(async move {
+            // One write at a time, of the set as it stands when the write's
+            // turn comes, not as it stood when this word was added: two
+            // that come at once would otherwise share one file to write to,
+            // and the one written last could be the older, without the
+            // other's word.
+            let _writing = jobs.inner.writing_used_up.lock().await;
+            let kept = jobs.inner.used_up.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            match tokio::task::spawn_blocking(move || write_used_up(&dir, &kept)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    tracing::warn!(%e, "that an upload is used up is kept in memory alone")
+                }
+                Err(e) => tracing::warn!(%e, "writing the used-up uploads panicked"),
+            }
+        });
+        let _ = writing.await;
     }
 
     /// Whether what this registry says of a deploy of `bundle` may be less

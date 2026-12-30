@@ -1792,14 +1792,23 @@ impl Uploads {
     /// on the node that says so ([`Self::counts_of`]). Without that a copy
     /// would count each of them as one of the five the upload gets, and
     /// refuse an upload that was asked for five times and never deployed.
-    /// Neither count goes down, and no more are spared than were taken.
+    ///
+    /// What is taken in is how many deploys were taken and how many of them
+    /// ran, the most either side knows of each: neither goes down. How many
+    /// were spared follows from the two. Two holders can each have taken
+    /// the deploy of one number (neither had heard of the other's), of
+    /// which one ran and the other was kept from beginning by the first's
+    /// claim: the one that ran is counted, and is not taken back by the
+    /// other's word that its own never began.
     pub fn note_counts(&self, key: &str, deploys: u8, spared: u8) {
         let key = upload_key(key);
         self.locked(|state, _| {
             if let Some(upload) = state.uploads.get_mut(key) {
                 let before = (upload.deploys, upload.spared);
+                let ran = upload.deploys.saturating_sub(upload.spared);
+                let ran = ran.max(deploys.saturating_sub(spared));
                 upload.deploys = upload.deploys.max(deploys);
-                upload.spared = upload.spared.max(spared).min(upload.deploys);
+                upload.spared = upload.deploys.saturating_sub(ran);
                 if (upload.deploys, upload.spared) != before {
                     self.inner.record(key, upload, false);
                 }
@@ -2157,9 +2166,18 @@ fn write_kept(dir: &Path, key: &str, kept: &KeptUpload) -> std::io::Result<()> {
     }
     {
         use std::io::Write;
-        options.open(&partial)?.write_all(&bytes)?;
+        let mut file = options.open(&partial)?;
+        file.write_all(&bytes)?;
+        // On disk before it takes the name: a host that goes down must not
+        // come back with an empty record, or with the one before it, under
+        // which a start would hold the bundle as it stood then.
+        file.sync_all()?;
     }
-    std::fs::rename(&partial, &path)
+    std::fs::rename(&partial, &path)?;
+    // And the name is the directory's to keep, as a job's record is.
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
 }
 
 /// Read what an earlier process left under `dir`: the bundles to hold again,
@@ -2217,8 +2235,13 @@ fn restore_kept(dir: &Path, max_total_bytes: u64) -> (Vec<(String, Upload)>, usi
             Upload::new(kept.owner, path, kept.bytes, Instant::now() + life, kept.generation);
         upload.holders = kept.holders;
         (upload.deploys, upload.spared) = (kept.deploys, kept.spared);
-        // No longer taken, on record too.
-        let _ = write_kept(
+        // No longer taken, on record too. A record that cannot be written
+        // takes the one before it away, as wherever a bundle's record is
+        // written: left there, it says the bundle is a deploy's still, with
+        // the time that deploy had, and a start after this one would hold
+        // the bundle again past the wait this one gives it. If that one
+        // cannot be removed either, the bundle is not held at all.
+        let rewritten = write_kept(
             dir,
             &key,
             &KeptUpload {
@@ -2232,6 +2255,13 @@ fn restore_kept(dir: &Path, max_total_bytes: u64) -> (Vec<(String, Upload)>, usi
                 taken: false,
             },
         );
+        if let Err(e) = rewritten {
+            tracing::warn!(%e, upload = key, "the record of a bundle held again was not rewritten");
+            if !remove_kept(&dir.join(&key)) {
+                bytes -= upload.bytes;
+                continue;
+            }
+        }
         held.push((key, upload));
     }
     // The rest of what a store names goes, and nothing else: bundles not held
@@ -3121,17 +3151,47 @@ pub(crate) mod tests {
         let taken = copy.take(&theirs, "s").await.expect("deployed once, and so far only");
         assert!(!taken.is_last());
         drop(taken);
-        // Neither count goes down, and no more are spared than were taken.
+        // How many were taken never goes down, nor how many of them ran,
+        // and no more are spared than were taken.
         let (_dir, other) = store(limits(1 << 20, 1 << 20));
         let id = put(&other, "s", bundle(10)).await.unwrap().upload_id;
         other.note_counts(&id, 3, 9);
         assert_eq!(other.counts_of(&id), (3, 3));
         other.note_counts(&id, 2, 1);
-        assert_eq!(other.counts_of(&id), (3, 3));
+        assert_eq!(other.counts_of(&id), (3, 2), "one of them ran");
+        other.note_counts(&id, 3, 3);
+        assert_eq!(other.counts_of(&id), (3, 2), "and that is not taken back");
         // Told the one count alone, as a node from before this says it, a
         // copy counts every one.
         other.note_deploys(&id, MAX_DEPLOYS_PER_UPLOAD + 3);
         assert!(other.take(&id, "s").await.is_err());
+    }
+
+    // Two holders can each take the deploy of one number, neither having
+    // heard of the other's. One runs. The other is kept from beginning by
+    // the first's claim, and never began. Whichever of them hears the
+    // other's counts, the deploy that ran is one of the five the upload
+    // gets: it is not taken back by the word that the other never began.
+    #[tokio::test]
+    async fn a_deploy_that_ran_is_counted_whatever_another_holder_was_spared() {
+        // The holder whose deploy ran, told of the one that never began.
+        let (_dir, ran) = store(limits(1 << 20, 1 << 20));
+        let id = put(&ran, "s", bundle(10)).await.unwrap().upload_id;
+        let mut taken = ran.take(&id, "s").await.unwrap();
+        taken.keep();
+        drop(taken);
+        assert_eq!(ran.counts_of(&id), (1, 0));
+        ran.note_counts(&id, 1, 1);
+        assert_eq!(ran.counts_of(&id), (1, 0), "its own deploy ran");
+        // The holder whose deploy never began, told of the one that ran.
+        let (_dir, spared) = store(limits(1 << 20, 1 << 20));
+        let id = put(&spared, "s", bundle(10)).await.unwrap().upload_id;
+        let mut taken = spared.take(&id, "s").await.unwrap();
+        taken.not_begun();
+        drop(taken);
+        assert_eq!(spared.counts_of(&id), (1, 1));
+        spared.note_counts(&id, 1, 0);
+        assert_eq!(spared.counts_of(&id), (1, 0), "one deploy of it ran, on the other holder");
     }
 
     // A holder that hands the upload back while a deploy here has it taken
@@ -3962,6 +4022,37 @@ pub(crate) mod tests {
         std::fs::remove_dir(&partial).unwrap();
         assert_eq!(keeping(dir.path()).held().uploads, 0);
         assert!(!root.join(upload_key(&id)).exists(), "removed by the start");
+    }
+
+    // A start that holds a bundle again says so beside it: no longer a
+    // deploy's, and for the wait that start gives it. A record it cannot
+    // write takes the one before it away here too. Left there, that one
+    // says the bundle is a deploy's still, with the time that deploy had,
+    // and a start after this one would hold the bundle again by it, past
+    // the wait it was given.
+    #[tokio::test]
+    async fn a_start_that_cannot_rewrite_a_bundles_record_takes_it_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("uploads");
+        let id = {
+            let uploads = keeping(dir.path());
+            let id = put(&uploads, "s", bundle(10)).await.unwrap().upload_id;
+            // The process goes with a deploy running.
+            std::mem::forget(uploads.take(&id, "s").await.unwrap());
+            id
+        };
+        let record = record_of(dir.path(), &id);
+        assert!(record.exists(), "it says a deploy has the bundle");
+        // In the way of where a record is written before it is moved into
+        // place.
+        let partial = root.join(format!("{}.partial", upload_key(&id)));
+        std::fs::create_dir(&partial).unwrap();
+        let first = keeping(dir.path());
+        assert_eq!(first.held().uploads, 1, "held again all the same");
+        assert!(!record.exists(), "and what said a deploy had it is gone");
+        drop(first);
+        std::fs::remove_dir(&partial).unwrap();
+        assert_eq!(keeping(dir.path()).held().uploads, 0, "a start after that holds it no more");
     }
 
     // A record that can be neither written nor taken away leaves the one

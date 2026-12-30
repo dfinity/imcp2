@@ -1043,6 +1043,12 @@ impl Jobs {
                 }
                 Claimed::Began { record, own, age, rev } => {
                     holds_none(job);
+                    // Its own, numbered by a process whose clock may have
+                    // been ahead of this one's: what this node stores over
+                    // it is numbered after it.
+                    if own {
+                        self.inner.last_rev.fetch_max(rev, SeqCst);
+                    }
                     let stored = StoredRecord { bytes: record, own, age, rev };
                     match self.stands_for(&shared, job, stored).await {
                         // Left by this process, which knows no such deploy:
@@ -1948,18 +1954,25 @@ pub(crate) mod testing {
             lease: Option<(&str, u64)>,
         ) -> Result<(), String> {
             self.takes_writes()?;
+            let now = Instant::now();
             let mut entries = self.store.entries();
-            for stored in [format!("job:{key}"), format!("asked:{asked}")] {
-                let ours = |e: &Entry| e.owner == self.name && revs.contains(&e.rev);
-                if entries.get(&stored).is_some_and(ours) {
-                    entries.remove(&stored);
-                }
+            let ours = |e: &Entry| e.owner == self.name && revs.contains(&e.rev);
+            let (job, pointer) = (format!("job:{key}"), format!("asked:{asked}"));
+            if entries.get(&job).is_some_and(ours) {
+                entries.remove(&job);
             }
             if let Some((session, rev)) = lease {
                 let key = format!("lease:{session}");
                 if entries.get(&key).is_some_and(|e| e.owner == self.name && e.rev == rev) {
                     entries.remove(&key);
                 }
+            }
+            // The pointer goes only where no job stands under the key then:
+            // one that does (another node's claim of the job this freed) is
+            // found by it.
+            let stands = entries.get(&job).is_some_and(|e| e.expires > now);
+            if !stands && entries.get(&pointer).is_some_and(ours) {
+                entries.remove(&pointer);
             }
             self.store.writes.fetch_add(1, SeqCst);
             Ok(())
@@ -3842,5 +3855,111 @@ mod tests {
             later.shared_through(store.node("a", leased_long()));
             settled("the lease is given up by the start", || store.lease_of("s").is_none()).await;
         }
+    }
+
+    // Numbers follow the clock, and a clock can have been set back between
+    // two processes of a node. The process that starts numbers what it
+    // shares after every number its records carry, so a result it publishes
+    // again is taken over the state the store holds of it. Begun from the
+    // clock alone, it would number the result below that state, and the
+    // store would refuse it for good.
+    #[tokio::test]
+    async fn a_start_numbers_what_it_shares_after_the_numbers_its_records_carry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::default());
+        let key = {
+            let jobs = Jobs::kept_in(dir.path()).unwrap();
+            let job = begun(&jobs, "s", "1");
+            jobs.save(&job).await.unwrap();
+            jobs.end(&job, ran("deployed")).await;
+            job.key().clone()
+        };
+        // As an earlier process whose clock was an hour ahead left things:
+        // the result on this disk under a number that far ahead, and on the
+        // store the state before it, the deploy running, under the same.
+        let ahead = now_ns() + 3_600_000_000_000;
+        let path = dir.path().join(format!("{}.json", key.as_str()));
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        record["rev"] = ahead.into();
+        std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        let (mut running, stored) = (record.clone(), format!("job:{}", key.as_str()));
+        (running["end"], running["ended_at"]) = (serde_json::Value::Null, serde_json::Value::Null);
+        store.put(&stored, "a", ahead, &serde_json::to_vec(&running).unwrap());
+
+        let jobs = Jobs::kept_in(dir.path()).unwrap();
+        jobs.shared_through(store.node("a", quick()));
+        settled("the result is stored over the state before it", || {
+            store.job(&key).is_some_and(|record| !record["end"].is_null())
+        })
+        .await;
+        assert!(store.rev_of(&stored).is_some_and(|rev| rev > ahead), "numbered after it");
+    }
+
+    // The word that an upload is used up is written though whoever kept it
+    // gave up waiting: a call under a deadline, or one its client let go
+    // of. It is in memory by then, where no later call writes it (it is
+    // there already), so left unwritten it would be gone with the process.
+    #[tokio::test]
+    async fn the_word_that_an_upload_is_used_up_is_written_though_its_caller_gave_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs = Jobs::kept_in(dir.path()).unwrap();
+        let written = || {
+            std::fs::read_to_string(dir.path().join(USED_UP_FILE))
+                .is_ok_and(|words| words.contains("/b.tar.gz"))
+        };
+        // Another write has the turn.
+        let turn = jobs.inner.writing_used_up.lock().await;
+        let kept = tokio::time::timeout(Duration::from_millis(50), jobs.use_up("/b.tar.gz")).await;
+        assert!(kept.is_err(), "its caller gave up while it waited for its turn");
+        assert!(jobs.used_up("/b.tar.gz") && !written());
+        drop(turn);
+        settled("written all the same", written).await;
+        // Kept a second time, there is nothing more to write: the first
+        // one's write is what a start has.
+        jobs.use_up("/b.tar.gz").await;
+        drop(jobs);
+        settled("the registry lets go of its directory", || Jobs::kept_in(dir.path()).is_ok())
+            .await;
+        assert!(Jobs::kept_in(dir.path()).unwrap().used_up("/b.tar.gz"));
+    }
+
+    // And after a number the store shows it of a record of its own, where
+    // its disk has none: the clock of the process that stored the record was
+    // ahead of this one's. Here that process went in a deploy, and left its
+    // session's lease standing under such a number too. This one ends the
+    // deploy, and takes that lease over for the session's next deploy: with
+    // a number after the one it was shown, not one from its own clock, which
+    // the store would refuse as going back.
+    #[tokio::test]
+    async fn a_node_numbers_what_it_stores_after_its_own_records_on_the_store() {
+        let store = Arc::new(Store::default());
+        let ahead = now_ns() + 3_600_000_000_000;
+        {
+            let before = Jobs::new();
+            before.shared_through(store.node("a", leased_long()));
+            let job = store_claimed(&before, begun(&before, "s", "1"), "s").await;
+            // As a process whose clock was an hour ahead stored them, the
+            // record naming no lease (a node from before records did).
+            let stored = format!("job:{}", job.key().as_str());
+            let mut record: serde_json::Value =
+                serde_json::from_slice(&store.held(&stored).unwrap().1).unwrap();
+            record.as_object_mut().unwrap().remove("lease");
+            record["rev"] = ahead.into();
+            store.put(&stored, "a", ahead, &serde_json::to_vec(&record).unwrap());
+            let lease = store.held("lease:s").unwrap().1;
+            store.put("lease:s", "a", ahead, &lease);
+        }
+        let after = Jobs::new();
+        after.shared_through(store.node("a", leased_long()));
+        let job = begun(&after, "s", "1");
+        let Claim::Began(Began::CutOff(end)) = after.claim(&job, "s").await else {
+            panic!("the deploy an earlier process left running was not found cut off");
+        };
+        after.end(&job, end).await;
+        assert_eq!(store.lease_of("s").as_deref(), Some("a"), "the lease it names nowhere stands");
+        let next = begun(&after, "s", "2");
+        assert!(matches!(after.claim(&next, "s").await, Claim::Ours), "taken over, not refused");
+        assert!(store.rev_of("lease:s").is_some_and(|rev| rev > ahead));
     }
 }
