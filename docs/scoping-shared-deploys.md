@@ -825,7 +825,9 @@ removes that state alone, so one that lands late takes nothing a later claim sto
 **Revisions.** A node numbers every record it shares, and every lease it claims, from one
 counter: the time in nanoseconds, and always greater than the last number it gave out. A start
 begins that counter after the highest number its records on disk carry, and a node goes on
-after any number the canister shows it of a record of its own. A clock set back between two
+after the number of any record of its own that it ends as cut off, by whichever way it comes
+to: a lease it then claims is numbered after any that the earlier process held, so a renewal
+of that process's still on its way cannot store over it. A clock set back between two
 processes of a node then does not number a record below the state the canister holds of it,
 which the canister would refuse. The disk can still be a number behind: a result is written
 before its last publish is numbered. So a result a start publishes again and has refused is
@@ -864,7 +866,9 @@ others: the new claim's record and lease stay.
 - **A node that cannot renew stops its own deploy.** A renewal that gets no answer is tried again
   every 5 s. With none taken for 75 s, counted from when the last one that succeeded was sent,
   the node interrupts the deploy (`imcp2_deploy_lease_lost_total`), which ends within
-  `STOP_GRACE` (20 s): before the 120 s the lease stands. Whichever node takes the lease next is
+  `STOP_GRACE` (20 s): before the 120 s the lease stands. The first count runs from when the
+  claim was sent, not from when its answer was acted on: a claim can be long in the answering,
+  and the process can have stood still since. One already 75 s old by then begins no deploy. Whichever node takes the lease next is
   then the only one deploying for the session.
 - **A renewal the canister refuses stops it at once.** That answer means the lease lapsed and is
   another node's: this process stood still for longer than a lease stands.
@@ -976,7 +980,7 @@ can be behind the canister: a result is published though its write to disk faile
 | the deploy's result, stored by this node | takes it as what the deploy came to, in memory and on disk, and publishes nothing. An end an earlier start made is taken with the revision it is pinned to, so what is published of it later is never stored over a later word of the process that ran the deploy |
 | a stub of that result (it was too large to share) | keeps the mapping its disk has, since the stub says how the deploy ended and no more, and leaves the stub. That end stays marked as the disk's reading: it is set against the record again at every later start and epoch, and never published over the stub. Where the stub says the deploy succeeded, the node keeps the word that the upload is used up |
 | the deploy, running | stores `interrupted` over that state at the revision read, as a node without its records does (above), and gives up the lease the record names. The deploy is the node's from then on under the name it has now |
-| nothing | publishes `interrupted` like any result |
+| nothing | publishes `interrupted` like any result. That end stays the disk's reading until the canister has taken it: another node can claim the deploy between the read and the publish. An end the canister then refuses is set against that node's record at the next turn, as below |
 | another node's result | takes it in the place it kept, as that node's: its earlier process recorded the call and went before it claimed the deploy, which the other node then claimed and ran. The same call is answered with it here, and an upload that deploy used up is known here to be used up |
 | anything else of another node's (its deploy runs, a stub, a record that cannot be read) | gives up the place it kept. Calls are answered from the record, as for any deploy another node runs. A stub that says the deploy succeeded carries no result to take, but its upload is used up: the node keeps that word first, so that at no moment is the upload free to be taken |
 | another node's record, where the disk records a canister as created | keeps what the disk has, the one trace of that canister, marked as above and published nowhere, and keeps the word that the upload is used up where the deploy on record succeeded |
@@ -1477,7 +1481,10 @@ These are independent of routing, and needed for the sizes in question either wa
     numbered behind the store is published again after its number, and a pinned end is not; a
     bundle's record is flushed off the store's lock, and a take let go of meanwhile, or one
     whose record the disk would not flush, leaves the upload as it was; a call that is over
-    is not served by a wait answered at once;
+    is not served by a wait answered at once; an end published where nothing stood is settled
+    once it is taken, and one refused there is set against the record again; a node goes on
+    numbering after a record it ends by a look; a lease is watched from when its claim was
+    sent;
   - *the lease of a deploy cut off* is given up with its end: by the look a call takes, where
     the claim of the same call finds the deploy, by the start that settles it (from the record
     where the disk is behind), and by the try that lands where one did not; over the fleet,
