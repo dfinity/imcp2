@@ -287,6 +287,11 @@ struct JobState {
     /// and the number that claim gave the lease. In memory alone: nothing of
     /// a session is written.
     lease: Option<(String, u64)>,
+    /// It was taken in from another node ([`Jobs::adopt`]), which ran its
+    /// deploy: that node's to publish, not this one's. Whatever else is
+    /// kept here is this node's own, under whatever name it ran: a node's
+    /// name is where calls are sent, and can change.
+    adopted: bool,
     /// When the claim that took that lease was sent: the store counts the
     /// lease from when the claim reached it, which is no earlier, and so
     /// does whatever watches over its renewal ([`Jobs::hold_lease`]).
@@ -432,6 +437,7 @@ impl Job {
             presumed: state.presumed,
             partial: false,
             lease: state.lease_ref.clone(),
+            adopted: state.adopted,
         }
     }
 
@@ -472,6 +478,7 @@ impl Job {
                 settled: false,
                 may_land_until: None,
                 lease: None,
+                adopted: record.adopted,
                 claimed_at: None,
                 lease_ref: record.lease,
             }),
@@ -538,6 +545,10 @@ struct Record {
     /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lease: Option<(String, u64)>,
+    /// Taken in from the node that ran its deploy ([`JobState::adopted`]):
+    /// said of what is kept here, and never of what is handed on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    adopted: bool,
 }
 
 fn now() -> u64 {
@@ -588,6 +599,10 @@ struct Inner {
     writing_used_up: tokio::sync::Mutex<()>,
     /// Whether the bundles the jobs name are uploads ([`Jobs::of_uploads`]).
     of_uploads: std::sync::atomic::AtomicBool,
+    /// Run once, just before a result taken in takes its place: for a test
+    /// to begin a deploy in that moment.
+    #[cfg(test)]
+    before_adopting: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// A name of its own for each registry: random, so that two processes of one
@@ -742,6 +757,8 @@ impl Jobs {
                 used_up: Mutex::new(read_used_up(dir)),
                 writing_used_up: Default::default(),
                 of_uploads: Default::default(),
+                #[cfg(test)]
+                before_adopting: Default::default(),
             }),
         })
     }
@@ -1171,10 +1188,9 @@ impl Jobs {
         })
     }
 
-    /// Whether a result of `owner`'s may be taken in within the bounds a
-    /// deploy is begun within ([`Self::find_or_begin`]).
-    fn has_room_for(&self, owner: &str) -> bool {
-        let jobs = self.jobs();
+    /// Whether a result of `owner`'s may be taken in among `jobs`, within
+    /// the bounds a deploy is begun within ([`Self::find_or_begin`]).
+    fn has_room_for(&self, jobs: &HashMap<JobKey, Arc<Job>>, owner: &str) -> bool {
         let retained = self.inner.retained.load(std::sync::atomic::Ordering::SeqCst);
         jobs.len() < MAX_JOBS
             && retained < MAX_RETAINED_BYTES
@@ -1206,9 +1222,16 @@ impl Jobs {
             if !ended || lapsed || !named || known {
                 continue;
             }
-            if within_bounds && !self.has_room_for(&record.owner) {
+            // Passed over early where there is no room, before anything is
+            // made for it. Whether it is taken in is said again below, in
+            // the step that takes its place.
+            if within_bounds && !self.has_room_for(&self.jobs(), &record.owner) {
                 continue;
             }
+            // Another node's, by how it came here: said of it on this disk
+            // too, so that a later process does not publish it as its own.
+            let mut record = record;
+            record.adopted = true;
             // Its place is taken first, with nothing yet to read in it: a
             // call for the same deploy that comes meanwhile follows this job
             // and begins no other, so nothing else writes under the key. The
@@ -1221,12 +1244,24 @@ impl Jobs {
             let job = Arc::new(Job::from_record(hidden));
             let saving = job.saving.lock().await;
             let alias = job.state().alias.clone();
+            #[cfg(test)]
+            if let Some(meanwhile) = self.inner.before_adopting.lock().unwrap().take() {
+                meanwhile();
+            }
             {
                 let mut aliases = self.aliases();
                 let mut jobs = self.jobs();
                 // A deploy begun under the key meanwhile is the one that
                 // stands.
                 if jobs.contains_key(&job.key) {
+                    continue;
+                }
+                // And one begun meanwhile may have taken the last place
+                // there was, the registry's or its owner's: judged here,
+                // with the place taken in the same step, since nothing
+                // keeps a deploy from beginning while a result is taken in.
+                // Left out, the result is answered from the record.
+                if within_bounds && !self.has_room_for(&jobs, &job.owner) {
                     continue;
                 }
                 jobs.insert(job.key.clone(), job.clone());
@@ -1329,8 +1364,10 @@ fn handed_log(log: Vec<String>) -> Vec<String> {
 /// record and in the result it carries.
 fn handed(mut record: Record) -> Record {
     // What a start made of it is this node's to set against the shared
-    // record: to another node it is a result like any other.
+    // record: to another node it is a result like any other. Nor does it
+    // go on as one taken in: whoever takes it in says so for itself.
     record.presumed = false;
+    record.adopted = false;
     record.log = handed_log(std::mem::take(&mut record.log));
     if let Some(JobEnd::Ran { output, .. }) = &mut record.end {
         let log = output.get("log").cloned().and_then(|log| serde_json::from_value(log).ok());

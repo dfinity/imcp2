@@ -543,12 +543,17 @@ impl Jobs {
     /// epoch), which brings back what it held then and not what was stored
     /// since. A result taken in from another node is that node's to publish.
     ///
-    /// Its own by the name it ran under, and, whatever that name was, an end
-    /// a start gave a deploy this disk says was running
-    /// ([`JobState::presumed`]): that is this disk's own, and a node's name
-    /// can change (turning a fleet on gives every node one). Passed over, it
-    /// would never be set against the record, and its upload would be
-    /// refused every later deploy ([`Jobs::unsettled`]).
+    /// Its own is whatever it did not take in from another node
+    /// ([`JobState::adopted`]), under whatever name it ran: a node's name is
+    /// where calls are sent, and can change (turning a fleet on gives every
+    /// node one). Gone by the name alone, the results it ran under an
+    /// earlier one would be stored again by nobody after a snapshot load,
+    /// and sealed again by nobody after a key was retired; and an end a
+    /// start gave a deploy this disk says was running
+    /// ([`JobState::presumed`]) would never be set against the record, with
+    /// its upload refused every later deploy ([`Jobs::unsettled`]). A result
+    /// taken in that names this node is its own too: it ran the deploy, and
+    /// was handed its result back.
     ///
     /// A result the store gave no answer for is tried again, with growing
     /// pauses, for as long as it is kept here: a start can come before the
@@ -564,8 +569,8 @@ impl Jobs {
             .values()
             .filter(|job| {
                 let state = job.state();
-                state.end.is_some()
-                    && (state.presumed || state.node.as_ref().is_none_or(|node| *node == own))
+                let named = state.node.as_ref().is_none_or(|node| *node == own);
+                state.end.is_some() && (state.presumed || !state.adopted || named)
             })
             .cloned()
             .collect();
@@ -609,6 +614,13 @@ impl Jobs {
                         }
                     }
                     job.claimed.store(true, SeqCst);
+                    // Its own, and so this node's under the name it has now.
+                    {
+                        let mut state = job.state();
+                        if !state.adopted {
+                            state.node = jobs.shared().map(|shared| shared.node());
+                        }
+                    }
                     match jobs.publish(&job, With::Nothing).await {
                         Ok(()) if unclaimed => {
                             {
@@ -805,6 +817,7 @@ impl Jobs {
                     // publish, and the user's it is theirs by.
                     if !stored.own {
                         state.node = record.node;
+                        state.adopted = true;
                     }
                     if let (None, Some(alias)) = (&state.alias, alias) {
                         aliases.entry(alias.clone()).or_insert_with(|| job.key.clone());
@@ -1004,6 +1017,8 @@ impl Jobs {
         self.inner.last_rev.fetch_max(rev, std::sync::atomic::Ordering::SeqCst);
         let mut state = job.state();
         (state.rev, state.first_rev, state.rev_pinned) = (rev, rev, true);
+        // Its own, however its record came to be kept here.
+        state.adopted = false;
         if let Some(shared) = self.shared() {
             state.node = Some(shared.node());
         }
@@ -1066,10 +1081,13 @@ impl Jobs {
             // the deploy.
             Began::Ended(_) => {
                 let mut state = job.state();
-                state.node = ran_by;
+                (state.node, state.adopted) = (ran_by, !stored.own);
                 (state.rev, state.rev_pinned) = (stored.rev, record.pinned);
             }
-            _ => job.state().node = ran_by,
+            _ => {
+                let mut state = job.state();
+                (state.node, state.adopted) = (ran_by, !stored.own);
+            }
         }
         if succeeded {
             self.use_up(&bundle).await;
@@ -1702,6 +1720,12 @@ impl Jobs {
                 // claim, which finds the same record.
                 if let Some(job) = self.get(&key).filter(|_| cut_off_here && taken_in == 1) {
                     self.recovered(&job, stored.rev);
+                    // On this disk as this node's own, under the name it
+                    // has now: what was written as it was taken in said
+                    // neither.
+                    if let Err(e) = self.save(&job).await {
+                        tracing::warn!(%e, "a deploy ended here is on disk as another node's");
+                    }
                     // An end, so tried until it is taken: no checkpoint or
                     // renewal comes after it to carry what one try lost.
                     drop(self.publish_end(&job));
@@ -4382,5 +4406,76 @@ mod tests {
             .await;
             assert!(matches!(b.claim(&next, "s").await, Claim::Ours), "the session is free");
         }
+    }
+
+    // A node's own results are its own under whatever name it ran them: a
+    // name is where calls are sent, and changes when a fleet is turned on.
+    // What it publishes again at a start (after a snapshot load took the
+    // store back, or to seal its results again after a key was retired) is
+    // everything it did not take in from another node. Gone by the name
+    // alone, the results it ran under an earlier one would be stored again
+    // by nobody. A result it took in is the other node's to publish.
+    #[tokio::test]
+    async fn a_node_publishes_its_own_results_again_under_whatever_name_it_ran_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let (own, taken_in) = {
+            let store = Arc::new(Store::default());
+            let jobs = Jobs::kept_in(dir.path()).unwrap();
+            jobs.shared_through(store.node("a", quick()));
+            let job = store_claimed(&jobs, begun(&jobs, "s", "1"), "s").await;
+            jobs.end(&job, ran("deployed")).await;
+            // And a result another node ran, taken in from it.
+            let c = node(&store, "c");
+            let theirs = store_claimed(&c, begun(&c, "t", "1"), "t").await;
+            c.end(&theirs, ran("failed")).await;
+            settled("the other node's result is shared", || {
+                store.job(theirs.key()).is_some_and(|record| !record["end"].is_null())
+            })
+            .await;
+            assert_eq!(jobs.adopt(vec![store.job(theirs.key()).unwrap()]).await, 1);
+            (job.key().clone(), theirs.key().clone())
+        };
+        // Back under another name, on a store that holds neither: as after
+        // a snapshot load took it back to before they were stored.
+        let store = Arc::new(Store::default());
+        let jobs = Jobs::kept_in(dir.path()).unwrap();
+        jobs.shared_through(store.node("renamed", quick()));
+        settled("its own result is stored again", || store.job(&own).is_some()).await;
+        assert_eq!(store.job(&own).unwrap()["node"], "renamed", "under the name it has now");
+        assert!(jobs.get(&taken_in).is_some(), "the other is kept here to answer with");
+        // Time enough for the other to have gone too, had it been sent.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(store.job(&taken_in).is_none(), "and is the other node's to publish");
+    }
+
+    // A result is taken in only within the bounds a deploy is begun within,
+    // and that is judged in the step that takes its place: nothing keeps a
+    // deploy from beginning while a result is taken in, and one begun in
+    // that moment may have taken the last place its owner had. Judged
+    // before, the result would be kept past the bound.
+    #[tokio::test]
+    async fn a_result_is_not_taken_in_over_a_deploy_begun_in_the_same_moment() {
+        let jobs = Jobs::new();
+        for n in 0..MAX_JOBS_PER_OWNER - 1 {
+            begun(&jobs, "s", &n.to_string());
+        }
+        // A result of the same owner's, as the record the nodes share
+        // holds it.
+        let result = {
+            let other = Jobs::new();
+            let job = begun(&other, "s", "elsewhere");
+            other.end(&job, ran("deployed")).await;
+            serde_json::to_value(job.record()).unwrap()
+        };
+        // The owner's last place goes to a deploy begun as the result is
+        // about to take it.
+        let meanwhile = jobs.clone();
+        *jobs.inner.before_adopting.lock().unwrap() = Some(Box::new(move || {
+            begun(&meanwhile, "s", "the last place");
+        }));
+        assert_eq!(jobs.adopt_if_room(vec![result.clone()]).await, 0, "left on the record");
+        assert_eq!(jobs.len(), MAX_JOBS_PER_OWNER);
+        // What a node hands on with an upload is held to no such bound.
+        assert_eq!(jobs.adopt(vec![result]).await, 1);
     }
 }
