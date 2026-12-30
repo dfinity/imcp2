@@ -1853,11 +1853,11 @@ async fn candid_methods_read_one_commented_method_without_the_whole_interface() 
 }
 
 // A derivation origin on a canister's gateway address is authorized by the list
-// Internet Identity would read: one served only on `icp0.io` authorizes the
+// on the canister's `icp.net` address: one served only there authorizes the
 // frontends it names and no other, and one served only on `ic0.app` authorizes
 // nobody. Needs no replica, so it runs without the PocketIC server too.
 #[tokio::test]
-async fn a_canister_address_authorizes_by_its_icp0_io_list() {
+async fn a_canister_address_authorizes_by_its_icp_net_list() {
     use crate::discover::{
         resolve_app_identity,
         webfixture::{serve, Site},
@@ -1868,12 +1868,12 @@ async fn a_canister_address_authorizes_by_its_icp0_io_list() {
     const LEGACY_LISTED_APP: &str = "https://legacy-listed.gateway-list.test";
     // Registered on one gateway domain each; the fixture registry is shared by
     // every test, so no other test may register these canisters.
-    let canister = Principal::from_slice(b"on-icp0io");
+    let canister = Principal::from_slice(b"on-icpnet");
     let legacy_canister = Principal::from_slice(b"on-ic0app");
     let declared = format!("https://{canister}.ic0.app");
     let legacy_declared = format!("https://{legacy_canister}.ic0.app");
 
-    serve(&format!("https://{canister}.icp0.io"), Site::default().authorizing(&[LISTED_APP]));
+    serve(&format!("https://{canister}.icp.net"), Site::default().authorizing(&[LISTED_APP]));
     serve(&legacy_declared, Site::default().authorizing(&[LEGACY_LISTED_APP]));
     serve(LISTED_APP, Site::default().deriving_at(&declared));
     serve(UNLISTED_APP, Site::default().deriving_at(&declared));
@@ -1884,7 +1884,7 @@ async fn a_canister_address_authorizes_by_its_icp0_io_list() {
     assert_eq!(identity.derivation_origin_source, DerivationSource::Declared);
     // The canister's own address on another gateway needs no list to be
     // authorized, and still shows it when asked to.
-    let own_address = format!("https://{canister}.icp.net");
+    let own_address = format!("https://{canister}.icp0.io");
     serve(&own_address, Site::default().deriving_at(&declared));
     for (want_alt_origins, shown) in [(true, vec![LISTED_APP.to_string()]), (false, vec![])] {
         let identity = resolve_app_identity(&own_address, want_alt_origins).await.unwrap();

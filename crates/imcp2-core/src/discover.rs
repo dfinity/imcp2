@@ -741,14 +741,14 @@ fn same_site(a: &str, b: &str) -> bool {
 }
 
 /// The origin to read `origin`'s `/.well-known/ii-alternative-origins` from: for a
-/// canister's gateway address its `icp0.io` one, where Internet Identity reads it
-/// too, and otherwise `origin` itself. A canister need not be served on all the
+/// canister's gateway address its `icp.net` one, the default gateway domain for
+/// canisters, and otherwise `origin` itself. A canister need not be served on all the
 /// gateway domains — `ic0.app` answers 400 for some — while `ic0.app` is the
 /// canonical form an app declares, so the declared address may be one that cannot
 /// serve the list. The canister that answers is the same one either way.
 fn alternative_origins_source(origin: &str) -> String {
     match gateway_canister(origin) {
-        Some(canister) => format!("https://{canister}.icp0.io"),
+        Some(canister) => format!("https://{canister}.icp.net"),
         None => origin.to_string(),
     }
 }
@@ -3380,13 +3380,13 @@ mod tests {
         assert!(!derivation_origin_authorized("https://nns.icp0.io", "https://nns.ic0.app", &[]));
     }
 
-    // The list is read where Internet Identity reads it: a canister's gateway
-    // address may not serve it on `ic0.app`, the canonical form apps declare. Any
-    // other origin is asked itself.
+    // A canister's list is read from `icp.net`: its gateway address may not serve
+    // it on `ic0.app`, the canonical form apps declare. Any other origin is asked
+    // itself.
     #[test]
-    fn alternative_origins_are_read_from_icp0_io_for_a_canister_address() {
+    fn alternative_origins_are_read_from_icp_net_for_a_canister_address() {
         use super::alternative_origins_source;
-        let served = "https://6rhur-lyaaa-aaaao-qqoyq-cai.icp0.io";
+        let served = "https://6rhur-lyaaa-aaaao-qqoyq-cai.icp.net";
         for gateway in ["ic0.app", "icp0.io", "icp.net"] {
             let declared = format!("https://6rhur-lyaaa-aaaao-qqoyq-cai.{gateway}");
             assert_eq!(alternative_origins_source(&declared), served);
@@ -3819,15 +3819,15 @@ mod tests {
     }
 
     // Networked: the production fetch reads the list of a canister declared at its
-    // `ic0.app` address from `icp0.io`. MULTI/DEX's canister answers 400 on
+    // `ic0.app` address from `icp.net`. MULTI/DEX's canister answers 400 on
     // `ic0.app`, so asking the declared address itself would yield no list. The
     // control request tells a network blip (skipped, so it doesn't fail CI) from a
     // fetch that asked the wrong gateway.
     #[tokio::test]
-    async fn a_canister_address_list_is_fetched_from_icp0_io_live() {
+    async fn a_canister_address_list_is_fetched_from_icp_net_live() {
         const DECLARED: &str = "https://hcv4s-uaaaa-aaabq-qaaba-cai.ic0.app";
         const SERVED: &str =
-            "https://hcv4s-uaaaa-aaabq-qaaba-cai.icp0.io/.well-known/ii-alternative-origins";
+            "https://hcv4s-uaaaa-aaabq-qaaba-cai.icp.net/.well-known/ii-alternative-origins";
         const LISTED_APP: &str = "https://multidex.ai";
         const UNLISTED_APP: &str = "https://unlisted.example";
         // The deadline the production client has: a stalled gateway is a blip too.
