@@ -587,9 +587,14 @@ impl Jobs {
                     // left running is set against the record first: what
                     // that process published may be newer than this disk.
                     let presumed = job.state().presumed;
+                    // Nothing was on record of it when the record was asked:
+                    // its end is this disk's reading still, until the store
+                    // has taken it.
+                    let mut unclaimed = false;
                     if let (true, Some(shared)) = (presumed, jobs.shared().cloned()) {
                         match jobs.settle(&shared, &job).await {
                             Settled::Publish => {}
+                            Settled::Absent => unclaimed = true,
                             Settled::Kept => continue,
                             Settled::Unanswered => {
                                 unanswered.push(job);
@@ -599,7 +604,24 @@ impl Jobs {
                     }
                     job.claimed.store(true, SeqCst);
                     match jobs.publish(&job, With::Nothing).await {
+                        Ok(()) if unclaimed => {
+                            {
+                                let mut state = job.state();
+                                (state.presumed, state.settled) = (false, true);
+                            }
+                            jobs.settled(&job).await;
+                        }
                         Ok(()) => {}
+                        // Another node claimed the deploy between the look
+                        // that found nothing and this: what stands now is
+                        // that node's, and this end is set against it like
+                        // any other, at the next turn. Kept as it was, it
+                        // would answer every later call here with a deploy
+                        // cut off, beside the one that node ran.
+                        Err(NotPublished::Refused(_)) if unclaimed => {
+                            job.claimed.store(false, SeqCst);
+                            unanswered.push(job);
+                        }
                         // Refused for its number, where the store holds this
                         // very result under a later one: tried again, after
                         // that number. Anything else stands as it is.
@@ -684,7 +706,10 @@ impl Jobs {
     ///   over, at the number it was read at ([`Self::recovered`]): the
     ///   earlier process's own last word, should it still be on its way, is
     ///   then neither kept out nor written over.
-    /// - With nothing on record, the end is published like any result.
+    /// - With nothing on record, the end is published like any result, and
+    ///   is this disk's reading until the store has taken it: another node
+    ///   can claim the deploy between the look and the publish, and the end
+    ///   is then set against that node's record at the next turn.
     /// - Anything else of another node's (its deploy runs, or the record is
     ///   a stub, or cannot be read) leaves this disk's reading a place kept
     ///   and nothing more: it is given up, so that calls are answered from
@@ -708,14 +733,11 @@ impl Jobs {
                 return Settled::Unanswered;
             }
         };
-        let Some(stored) = stored else {
-            {
-                let mut state = job.state();
-                (state.presumed, state.settled) = (false, true);
-            }
-            self.settled(job).await;
-            return Settled::Publish;
-        };
+        // Nothing there now, which is not to say nothing will be by the
+        // time this end is published: another node can claim the deploy in
+        // between. The end stays this disk's reading until the store has
+        // taken it ([`Settled::Absent`]).
+        let Some(stored) = stored else { return Settled::Absent };
         let on_record = serde_json::from_slice::<Record>(&stored.bytes).ok();
         // The lease the deploy held, by its record: this disk can be behind
         // that (the process went between its claim and its next write here).
@@ -935,7 +957,15 @@ impl Jobs {
     /// And this node's under the name it has now, whatever name the process
     /// that began the deploy had: what it publishes from here on names it so,
     /// and it is published again with this node's other results.
+    ///
+    /// And what this node numbers from here on comes after `rev`. The
+    /// process that stored the record may have numbered by a clock ahead of
+    /// this one's, and its lease by a number no later. A lease this node
+    /// claimed under a lower number could be stored over by a renewal of
+    /// that process's still on its way, and the deploy holding it would be
+    /// interrupted.
     fn recovered(&self, job: &Arc<Job>, rev: u64) {
+        self.inner.last_rev.fetch_max(rev, std::sync::atomic::Ordering::SeqCst);
         let mut state = job.state();
         (state.rev, state.first_rev, state.rev_pinned) = (rev, rev, true);
         if let Some(shared) = self.shared() {
@@ -1086,6 +1116,9 @@ impl Jobs {
             };
             // A claim that stored nothing holds no lease to name.
             let holds_none = |job: &Job| job.state().lease_ref = None;
+            // From when it is sent: the store counts the lease from when
+            // the claim reached it, which is no earlier.
+            job.state().claimed_at = Some(Instant::now());
             match shared.claim(&record, &lease, takeover).await {
                 Claimed::Ours => {
                     holds(job);
@@ -1104,12 +1137,6 @@ impl Jobs {
                 }
                 Claimed::Began { record, own, age, rev } => {
                     holds_none(job);
-                    // Its own, numbered by a process whose clock may have
-                    // been ahead of this one's: what this node stores over
-                    // it is numbered after it.
-                    if own {
-                        self.inner.last_rev.fetch_max(rev, SeqCst);
-                    }
                     let stored = StoredRecord { bytes: record, own, age, rev };
                     match self.stands_for(&shared, job, stored).await {
                         // Left by this process, which knows no such deploy:
@@ -1162,12 +1189,32 @@ impl Jobs {
             return LeaseHold(None);
         }
         let timing = shared.timing();
+        // The lease stands from when its claim was sent, not from when its
+        // answer is acted on: the claim can have been long in the answering
+        // (it is sent again while it gets none), and the process can have
+        // stood still since. Counted from here, a lease already that old
+        // would be given the whole time over again, and its deploy could
+        // run on past the lease.
+        let claimed = job.state().claimed_at.unwrap_or_else(Instant::now);
+        if claimed.elapsed() >= timing.give_up_after {
+            // Too old to begin under: the lease may lapse before a renewal
+            // can be known to have been taken. The deploy is stopped before
+            // it creates anything.
+            tracing::error!(
+                job = job.key.as_str(),
+                "a deploy's claim was too long in the answering: the deploy is not begun"
+            );
+            job.lost_lease.store(true, std::sync::atomic::Ordering::SeqCst);
+            job.stop.cancel();
+            return LeaseHold(None);
+        }
         let done = CancellationToken::new();
         let (jobs, job, over) = (self.clone(), job.clone(), done.clone());
         tokio::spawn(async move {
-            // The claim has just been taken.
-            let mut renewed = Instant::now();
-            let mut pause = timing.renew_every;
+            let mut renewed = claimed;
+            // The first renewal comes as long after the claim as any does
+            // after the one before it.
+            let mut pause = timing.renew_every.saturating_sub(renewed.elapsed());
             loop {
                 tokio::select! {
                     _ = over.cancelled() => return,
@@ -1658,6 +1705,10 @@ fn created_nothing(job: &Job) -> bool {
 enum Settled {
     /// To be published: nothing on record is newer than it.
     Publish,
+    /// Nothing was on record: to be published, and settled only once the
+    /// store has taken it. Refused, it lost to a claim made since, and is
+    /// set against the record again.
+    Absent,
     /// Not published: what stands on record is kept.
     Kept,
     /// The store gave no answer: to be tried again.
@@ -2561,6 +2612,8 @@ mod tests {
 
         let next = begun(&a, "s", "2");
         assert!(matches!(a.claim(&next, "s").await, Claim::Ours), "its own to take");
+        // Held from the claim on, as a deploy holds it.
+        let hold = a.hold_lease(&next);
         let taken_at = store.rev_of("lease:s").unwrap();
         assert!(taken_at > claimed_at);
         settled("the first deploy's end is shared", || {
@@ -2571,7 +2624,6 @@ mod tests {
         let other = begun(&b, "s", "3");
         assert!(matches!(b.claim(&other, "s").await, Claim::SessionBusy));
         // And a renewal keeps it under that number.
-        let hold = a.hold_lease(&next);
         tokio::time::sleep(quick().renew_every * 3).await;
         assert_eq!(store.rev_of("lease:s"), Some(taken_at));
         assert!(!next.stop().is_cancelled());
@@ -4082,5 +4134,126 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1_500)).await;
         assert_eq!(store.rev_of(&stored(&other)), Some(ahead), "a later word is left as it is");
         assert_eq!(store.job(&other).unwrap()["log"], serde_json::json!(["a later word"]));
+    }
+
+    // Nothing on record now is not nothing by the time an end is published:
+    // another node can claim the deploy in between. The end a start gave a
+    // deploy stays this disk's reading until the store has taken it. One
+    // the store refuses, the deploy being another node's by then, is set
+    // against that node's record like any other: here a place kept and no
+    // more, which is given up. Taken for settled at the look, it would have
+    // answered every later call here with a deploy cut off, beside the one
+    // the other node ran.
+    #[tokio::test]
+    async fn an_end_published_where_nothing_stood_is_settled_once_it_is_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::default());
+        let key = {
+            let jobs = Jobs::kept_in(dir.path()).unwrap();
+            let job = begun(&jobs, "s", "1");
+            jobs.save(&job).await.unwrap();
+            job.key().clone()
+        };
+        // Back: nothing is on record of the deploy, and its end is on its
+        // way to the store, slow to answer.
+        let gate = store.gate_publishes();
+        let later = Jobs::kept_in(dir.path()).unwrap();
+        later.shared_through(store.node("a", quick()));
+        settled("the end is on its way", || store.waiting.load(SeqCst) == 1).await;
+        assert!(later.unsettled("/b.tar.gz"), "this disk's reading still");
+        // Meanwhile the same call reaches another node, which claims it.
+        let b = node(&store, "b");
+        assert!(matches!(b.claim(&begun(&b, "s", "1"), "s").await, Claim::Ours));
+        gate.add_permits(8);
+        settled("the place kept is given up", || later.get(&key).is_none()).await;
+        assert!(!later.unsettled("/b.tar.gz"));
+        assert_eq!(store.job(&key).unwrap()["node"], "b", "and the record is the other node's");
+
+        // Where the store takes the end, it is settled then, and kept.
+        let other = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::default());
+        let key = {
+            let jobs = Jobs::kept_in(other.path()).unwrap();
+            let job = begun(&jobs, "s", "1");
+            jobs.save(&job).await.unwrap();
+            job.key().clone()
+        };
+        let gate = store.gate_publishes();
+        let later = Jobs::kept_in(other.path()).unwrap();
+        later.shared_through(store.node("a", quick()));
+        settled("the end is on its way", || store.waiting.load(SeqCst) == 1).await;
+        assert!(later.unsettled("/b.tar.gz"));
+        gate.add_permits(8);
+        settled("settled once the store has it", || !later.unsettled("/b.tar.gz")).await;
+        assert_eq!(store.job(&key).unwrap()["end"]["Ran"]["output"]["status"], "interrupted");
+        assert!(later.get(&key).is_some());
+    }
+
+    // The number read of a record of this node's own is one it goes on
+    // after, by whichever way it comes to end that deploy: here by the look
+    // a call takes, with nothing on its disk. The process that stored the
+    // record numbered by a clock an hour ahead, and left its session's
+    // lease under such a number. Taken over under a lower one, the lease
+    // could be stored over by a renewal of that process still on its way.
+    #[tokio::test]
+    async fn a_node_goes_on_numbering_after_a_record_it_ends_by_a_look() {
+        let store = Arc::new(Store::default());
+        let ahead = now_ns() + 3_600_000_000_000;
+        let key = {
+            let before = Jobs::new();
+            before.shared_through(store.node("a", leased_long()));
+            let job = store_claimed(&before, begun(&before, "s", "1"), "s").await;
+            let stored = format!("job:{}", job.key().as_str());
+            let mut record: serde_json::Value =
+                serde_json::from_slice(&store.held(&stored).unwrap().1).unwrap();
+            record.as_object_mut().unwrap().remove("lease");
+            record["rev"] = ahead.into();
+            store.put(&stored, "a", ahead, &serde_json::to_vec(&record).unwrap());
+            let lease = store.held("lease:s").unwrap().1;
+            store.put("lease:s", "a", ahead, &lease);
+            job.key().clone()
+        };
+        let after = Jobs::new();
+        after.shared_through(store.node("a", leased_long()));
+        assert!(matches!(after.find_shared(&key, None).await.own, Some(Began::CutOff(_))));
+        let next = begun(&after, "s", "2");
+        assert!(matches!(after.claim(&next, "s").await, Claim::Ours), "taken over, not refused");
+        assert!(store.rev_of("lease:s").is_some_and(|rev| rev > ahead));
+    }
+
+    // A lease stands from when its claim was sent, and what watches over
+    // its renewal counts from then: the claim can have been long in the
+    // answering, and the process can have stood still since. Counted from
+    // when the watch begins, a claim already that old would be given the
+    // whole time over again, and its deploy could run on past the lease.
+    #[tokio::test]
+    async fn a_lease_is_watched_from_when_its_claim_was_sent() {
+        let store = Arc::new(Store::default());
+        let jobs = node(&store, "a");
+        let timing = quick();
+        let aged = |job: &Arc<Job>, by: Duration| {
+            let sent = Instant::now().checked_sub(by).expect("a clock that old");
+            job.state().claimed_at = Some(sent);
+        };
+        // Claimed most of that time ago, with no renewal taken since: the
+        // deploy is stopped once the time is up from the claim.
+        let job = store_claimed(&jobs, begun(&jobs, "s", "1"), "s").await;
+        aged(&job, timing.give_up_after - Duration::from_millis(50));
+        store.writes_down.store(true, SeqCst);
+        let hold = jobs.hold_lease(&job);
+        assert!(!job.lost_lease(), "not yet");
+        tokio::time::sleep(timing.give_up_after / 2).await;
+        assert!(
+            job.lost_lease() && job.stop().is_cancelled(),
+            "from the claim, not from the watch"
+        );
+        drop(hold);
+        store.writes_down.store(false, SeqCst);
+        // Claimed longer ago than that already: not begun at all.
+        let job = store_claimed(&jobs, begun(&jobs, "t", "1"), "t").await;
+        aged(&job, timing.give_up_after + Duration::from_millis(50));
+        let hold = jobs.hold_lease(&job);
+        assert!(job.lost_lease() && job.stop().is_cancelled(), "too old to begin under");
+        drop(hold);
     }
 }

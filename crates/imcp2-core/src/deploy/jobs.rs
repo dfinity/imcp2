@@ -287,6 +287,10 @@ struct JobState {
     /// and the number that claim gave the lease. In memory alone: nothing of
     /// a session is written.
     lease: Option<(String, u64)>,
+    /// When the claim that took that lease was sent: the store counts the
+    /// lease from when the claim reached it, which is no earlier, and so
+    /// does whatever watches over its renewal ([`Jobs::hold_lease`]).
+    claimed_at: Option<Instant>,
     /// That lease as the store names it ([`Shared::lease_ref`]), and its
     /// number: written with the record and shared with it, from the claim
     /// until the lease has been given up. By it a later process of this node
@@ -468,6 +472,7 @@ impl Job {
                 settled: false,
                 may_land_until: None,
                 lease: None,
+                claimed_at: None,
                 lease_ref: record.lease,
             }),
             changed,
