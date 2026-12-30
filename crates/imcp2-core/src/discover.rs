@@ -463,19 +463,28 @@ struct AltOrigins {
     alternative_origins: Vec<String>,
 }
 
+/// The most entries Internet Identity accepts in an `ii-alternative-origins` list
+/// (its `MAX_ALTERNATIVE_ORIGINS`). A longer list is not a list it can use.
+const MAX_ALTERNATIVE_ORIGINS: usize = 100;
+
+/// The origins an `ii-alternative-origins` document lists, under Internet
+/// Identity's rules: a document that does not parse, or that has more than
+/// [`MAX_ALTERNATIVE_ORIGINS`] entries, lists none, and an entry counts only if it
+/// is written as a bare https origin. An entry that would have to be rewritten into
+/// one (a path, a trailing slash, an explicit default port, an uppercase or missing
+/// scheme or host) is dropped, not repaired: Internet Identity refuses it at
+/// sign-in, so honouring it here would authorize what the browser does not.
 fn parse_alternative_origins(text: &str) -> Vec<String> {
-    serde_json::from_str::<AltOrigins>(text)
-        .map(|a| {
-            // Fail-closed: normalize each entry to a bare origin (as the doc
-            // promises) and drop anything that isn't a valid https origin,
-            // rather than surfacing arbitrary sanitized strings.
-            a.alternative_origins
-                .iter()
-                .filter_map(|s| normalize_origin(s))
-                .take(MAX_MANIFEST_CANISTERS)
-                .collect()
-        })
-        .unwrap_or_default()
+    let Ok(list) = serde_json::from_str::<AltOrigins>(text) else {
+        return Vec::new();
+    };
+    if list.alternative_origins.len() > MAX_ALTERNATIVE_ORIGINS {
+        return Vec::new();
+    }
+    list.alternative_origins
+        .into_iter()
+        .filter(|entry| normalize_origin(entry).as_ref() == Some(entry))
+        .collect()
 }
 
 /// Where a resolved derivation origin came from.
@@ -756,8 +765,8 @@ fn alternative_origins_source(origin: &str) -> String {
 /// Fetch and parse an origin's `/.well-known/ii-alternative-origins`, from where
 /// [`alternative_origins_source`] says it is served, using an SSRF-pinned client
 /// for THAT host (it is resolved and address-pinned independently, since it may be
-/// a different host than the app URL). Empty on any failure (unreachable,
-/// non-success, unparseable, or SSRF refusal), which authorizes nothing.
+/// a different host than the app URL). Empty on any failure (an SSRF refusal, or
+/// whatever [`read_alternative_origins`] does not accept), which authorizes nothing.
 async fn fetch_alternative_origins(origin: &str) -> Vec<String> {
     let (url, pinned) = match resolve_public_url(&alternative_origins_source(origin)).await {
         Ok(v) => v,
@@ -768,26 +777,31 @@ async fn fetch_alternative_origins(origin: &str) -> Vec<String> {
         Ok(c) => c,
         Err(_) => return Vec::new(),
     };
-    let origin = url.origin().ascii_serialization();
-    match client.get(format!("{origin}/.well-known/ii-alternative-origins")).send().await {
-        Ok(resp) if resp.status().is_success() => {
-            // This list AUTHORIZES: a cross-origin derivation-origin claim is
-            // accepted only because the declared origin names the app back here.
-            // A redirect target's answer is not that origin's statement, so it
-            // cannot grant the claim (per review). Empty is the fail-closed
-            // value every other failure here already returns.
-            if !answered_by(&resp, &origin) {
-                tracing::warn!(
-                    probed = %origin,
-                    served_from = %resp.url().origin().ascii_serialization(),
-                    "ignoring an ii-alternative-origins list served by a redirect target rather than the probed origin"
-                );
-                return Vec::new();
-            }
-            parse_alternative_origins(&read_capped(resp, MAX_META_BYTES).await)
-        }
-        _ => Vec::new(),
+    read_alternative_origins(&client, &url.origin().ascii_serialization()).await
+}
+
+/// Read the list `origin` serves at `/.well-known/ii-alternative-origins`. This
+/// list AUTHORIZES: a cross-origin derivation-origin claim is accepted only because
+/// the declared origin names the app back here. So, as in Internet Identity, only a
+/// 200 from that very URL counts: a redirect target's answer is not that origin's
+/// statement, wherever it points. Empty for anything else.
+async fn read_alternative_origins(client: &reqwest::Client, origin: &str) -> Vec<String> {
+    let list_url = format!("{origin}/.well-known/ii-alternative-origins");
+    let Ok(resp) = client.get(&list_url).send().await else {
+        return Vec::new();
+    };
+    if resp.url().as_str() != list_url {
+        tracing::warn!(
+            probed = %list_url,
+            served_from = %resp.url().origin().ascii_serialization(),
+            "ignoring an ii-alternative-origins list served by a redirect target"
+        );
+        return Vec::new();
     }
+    if resp.status() != reqwest::StatusCode::OK {
+        return Vec::new();
+    }
+    parse_alternative_origins(&read_capped(resp, MAX_META_BYTES).await)
 }
 
 /// Whether a header map carries the IC HTTP gateway's `x-ic-canister-id` with a
@@ -3269,8 +3283,9 @@ mod tests {
         assert_eq!(declared_derivation_origin("<!doctype html>"), None);
     }
 
-    // ii-alternative-origins parsing is tolerant and bounded, and sanitizes
-    // entries; a non-conforming body yields an empty list.
+    // ii-alternative-origins parsing follows Internet Identity: only entries
+    // written as bare https origins count, an over-long list counts for nothing,
+    // and a non-conforming body yields an empty list.
     #[test]
     fn parse_alternative_origins_reads_the_list() {
         let body = r#"{"alternativeOrigins":["https://multidex.ai","https://hcv4s-uaaaa-aaabq-qaaba-cai.icp0.io"]}"#;
@@ -3280,15 +3295,44 @@ mod tests {
         );
         assert!(parse_alternative_origins("<!doctype html>").is_empty());
         assert!(parse_alternative_origins(r#"{"other":1}"#).is_empty());
-        // Fail-closed + normalize: a path is reduced to the bare origin, and a
-        // non-https / unparseable entry is dropped rather than surfaced.
+        // An entry is dropped, never repaired, and takes no other entry with it.
+        for not_bare in [
+            "https://a.example/",
+            "https://a.example/some/path",
+            "https://a.example?query",
+            "https://a.example#fragment",
+            "https://a.example:443",
+            "https://user@a.example",
+            "https://A.example",
+            "HTTPS://a.example",
+            " https://a.example",
+            "a.example",
+            "http://a.example",
+            "ftp://a.example",
+            "not a url",
+            "",
+            "https://hcv4s-uaaaa-aaabq-qaaba-cai.icp0.io/path",
+        ] {
+            let body = serde_json::json!({
+                "alternativeOrigins": [not_bare, "https://b.example:8443"],
+            });
+            assert_eq!(
+                parse_alternative_origins(&body.to_string()),
+                vec!["https://b.example:8443"],
+                "{not_bare:?}"
+            );
+        }
+        // At the limit the whole list counts; past it, none of it does.
+        let listing = |count: usize| {
+            let origins: Vec<String> =
+                (0..count).map(|n| format!("https://a{n}.example")).collect();
+            serde_json::json!({ "alternativeOrigins": origins }).to_string()
+        };
         assert_eq!(
-            parse_alternative_origins(
-                r#"{"alternativeOrigins":["https://a.example/some/path","http://insecure.example","ftp://x","not a url"]}"#
-            ),
-            // Path reduced to bare origin; http:// / non-https / unparseable dropped.
-            vec!["https://a.example"]
+            parse_alternative_origins(&listing(MAX_ALTERNATIVE_ORIGINS)).len(),
+            MAX_ALTERNATIVE_ORIGINS
         );
+        assert!(parse_alternative_origins(&listing(MAX_ALTERNATIVE_ORIGINS + 1)).is_empty());
     }
 
     // A cross-origin derivation_origin declaration is honored ONLY when the
@@ -3713,8 +3757,8 @@ mod tests {
 
     // A loopback stand-in for an app's web server, so a test doesn't depend on
     // what any live site happens to serve. It answers each request by its path
-    // from `routes` (status, body), answers anything else with a 404, and
-    // returns the origin to probe.
+    // from `routes` (status, body; a 3xx also sends its body as the `Location`),
+    // answers anything else with a 404, and returns the origin to probe.
     fn serve_paths(routes: Vec<(&'static str, u16, String)>) -> String {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
@@ -3735,8 +3779,13 @@ mod tests {
                     .iter()
                     .find(|(p, ..)| *p == path)
                     .map_or((404, ""), |(_, status, body)| (*status, body.as_str()));
+                let location = if (300..400).contains(&status) {
+                    format!("location: {body}\r\n")
+                } else {
+                    String::new()
+                };
                 let head = format!(
-                    "HTTP/1.1 {status} {}\r\ncontent-type: text/html\r\ncontent-length: {}\r\n\
+                    "HTTP/1.1 {status} {}\r\n{location}content-type: text/html\r\ncontent-length: {}\r\n\
                      connection: close\r\n\r\n",
                     if status == 200 { "OK" } else { "Not Found" },
                     body.len()
@@ -3752,6 +3801,22 @@ mod tests {
 
     fn loopback_client() -> reqwest::Client {
         reqwest::Client::builder().no_proxy().build().expect("client")
+    }
+
+    // Only a 200 from the list's own URL authorizes, as in Internet Identity: a
+    // redirect is not followed to a list, not even within the same origin.
+    #[tokio::test]
+    async fn only_a_direct_200_lists_alternative_origins() {
+        const LIST_PATH: &str = "/.well-known/ii-alternative-origins";
+        let list = r#"{"alternativeOrigins":["https://a.example"]}"#.to_string();
+        let served = |routes| async move {
+            super::read_alternative_origins(&loopback_client(), &serve_paths(routes)).await
+        };
+        assert_eq!(served(vec![(LIST_PATH, 200, list.clone())]).await, vec!["https://a.example"]);
+        assert!(served(vec![(LIST_PATH, 203, list.clone())]).await.is_empty());
+        assert!(served(vec![(LIST_PATH, 404, list.clone())]).await.is_empty());
+        let redirected = vec![(LIST_PATH, 302, "/moved".to_string()), ("/moved", 200, list)];
+        assert!(served(redirected).await.is_empty());
     }
 
     // An app whose SPA serves its index.html for every path, the Layer 5 one
