@@ -463,19 +463,28 @@ struct AltOrigins {
     alternative_origins: Vec<String>,
 }
 
+/// The most entries Internet Identity accepts in an `ii-alternative-origins` list
+/// (its `MAX_ALTERNATIVE_ORIGINS`). A longer list is not a list it can use.
+const MAX_ALTERNATIVE_ORIGINS: usize = 100;
+
+/// The origins an `ii-alternative-origins` document lists, under Internet
+/// Identity's rules: a document that does not parse, or that has more than
+/// [`MAX_ALTERNATIVE_ORIGINS`] entries, lists none, and an entry counts only if it
+/// is written as a bare https origin. An entry that would have to be rewritten into
+/// one (a path, a trailing slash, an explicit default port, an uppercase or missing
+/// scheme or host) is dropped, not repaired: Internet Identity refuses it at
+/// sign-in, so honouring it here would authorize what the browser does not.
 fn parse_alternative_origins(text: &str) -> Vec<String> {
-    serde_json::from_str::<AltOrigins>(text)
-        .map(|a| {
-            // Fail-closed: normalize each entry to a bare origin (as the doc
-            // promises) and drop anything that isn't a valid https origin,
-            // rather than surfacing arbitrary sanitized strings.
-            a.alternative_origins
-                .iter()
-                .filter_map(|s| normalize_origin(s))
-                .take(MAX_MANIFEST_CANISTERS)
-                .collect()
-        })
-        .unwrap_or_default()
+    let Ok(list) = serde_json::from_str::<AltOrigins>(text) else {
+        return Vec::new();
+    };
+    if list.alternative_origins.len() > MAX_ALTERNATIVE_ORIGINS {
+        return Vec::new();
+    }
+    list.alternative_origins
+        .into_iter()
+        .filter(|entry| normalize_origin(entry).as_ref() == Some(entry))
+        .collect()
 }
 
 /// Where a resolved derivation origin came from.
@@ -717,13 +726,49 @@ pub struct AppIdentity {
     pub application_is_ic: Option<bool>,
 }
 
-/// Fetch and parse an origin's `/.well-known/ii-alternative-origins`, using an
-/// SSRF-pinned client for THAT origin's own host (the origin is resolved and
-/// address-pinned independently, since it may be a different host than the app
-/// URL). Empty on any failure (unreachable, non-success, unparseable, or SSRF
-/// refusal) — this list is informational, so it fails soft.
+/// The canister id of an origin on one of the official canister gateway domains,
+/// `https://<canister id>.{ic0.app,icp0.io,icp.net}`; `None` for any other origin.
+/// Strict on purpose: only https on the default port, and only a single label that
+/// parses as a principal, so a named host (`nns.ic0.app`) or a lookalike domain is
+/// never taken for a canister's address.
+fn gateway_canister(origin: &str) -> Option<Principal> {
+    let host = origin.strip_prefix("https://")?;
+    let label = [".ic0.app", ".icp0.io", ".icp.net"]
+        .into_iter()
+        .find_map(|gateway| host.strip_suffix(gateway))?;
+    Principal::from_text(label).ok()
+}
+
+/// Whether two origins are the same site to Internet Identity: equal, or the
+/// addresses of one canister on two of the official gateway domains, which
+/// Internet Identity derives the same principals for. Origins of different
+/// canisters, and any other two different origins, are never the same site: this
+/// is narrower than Internet Identity, which also equates named hosts
+/// (`nns.icp0.io` and `nns.ic0.app`) and `.raw` ones.
+fn same_site(a: &str, b: &str) -> bool {
+    a == b || gateway_canister(a).is_some_and(|canister| gateway_canister(b) == Some(canister))
+}
+
+/// The origin to read `origin`'s `/.well-known/ii-alternative-origins` from: for a
+/// canister's gateway address its `icp.net` one, the default gateway domain for
+/// canisters, and otherwise `origin` itself. A canister need not be served on all the
+/// gateway domains — `ic0.app` answers 400 for some — while `ic0.app` is the
+/// canonical form an app declares, so the declared address may be one that cannot
+/// serve the list. The canister that answers is the same one either way.
+fn alternative_origins_source(origin: &str) -> String {
+    match gateway_canister(origin) {
+        Some(canister) => format!("https://{canister}.icp.net"),
+        None => origin.to_string(),
+    }
+}
+
+/// Fetch and parse an origin's `/.well-known/ii-alternative-origins`, from where
+/// [`alternative_origins_source`] says it is served, using an SSRF-pinned client
+/// for THAT host (it is resolved and address-pinned independently, since it may be
+/// a different host than the app URL). Empty on any failure (an SSRF refusal, or
+/// whatever [`read_alternative_origins`] does not accept), which authorizes nothing.
 async fn fetch_alternative_origins(origin: &str) -> Vec<String> {
-    let (url, pinned) = match resolve_public_url(origin).await {
+    let (url, pinned) = match resolve_public_url(&alternative_origins_source(origin)).await {
         Ok(v) => v,
         Err(_) => return Vec::new(),
     };
@@ -732,26 +777,31 @@ async fn fetch_alternative_origins(origin: &str) -> Vec<String> {
         Ok(c) => c,
         Err(_) => return Vec::new(),
     };
-    let origin = url.origin().ascii_serialization();
-    match client.get(format!("{origin}/.well-known/ii-alternative-origins")).send().await {
-        Ok(resp) if resp.status().is_success() => {
-            // This list AUTHORIZES: a cross-origin derivation-origin claim is
-            // accepted only because the declared origin names the app back here.
-            // A redirect target's answer is not that origin's statement, so it
-            // cannot grant the claim (per review). Empty is the fail-closed
-            // value every other failure here already returns.
-            if !answered_by(&resp, &origin) {
-                tracing::warn!(
-                    probed = %origin,
-                    served_from = %resp.url().origin().ascii_serialization(),
-                    "ignoring an ii-alternative-origins list served by a redirect target rather than the probed origin"
-                );
-                return Vec::new();
-            }
-            parse_alternative_origins(&read_capped(resp, MAX_META_BYTES).await)
-        }
-        _ => Vec::new(),
+    read_alternative_origins(&client, &url.origin().ascii_serialization()).await
+}
+
+/// Read the list `origin` serves at `/.well-known/ii-alternative-origins`. This
+/// list AUTHORIZES: a cross-origin derivation-origin claim is accepted only because
+/// the declared origin names the app back here. So, as in Internet Identity, only a
+/// 200 from that very URL counts: a redirect target's answer is not that origin's
+/// statement, wherever it points. Empty for anything else.
+async fn read_alternative_origins(client: &reqwest::Client, origin: &str) -> Vec<String> {
+    let list_url = format!("{origin}/.well-known/ii-alternative-origins");
+    let Ok(resp) = client.get(&list_url).send().await else {
+        return Vec::new();
+    };
+    if resp.url().as_str() != list_url {
+        tracing::warn!(
+            probed = %list_url,
+            served_from = %resp.url().origin().ascii_serialization(),
+            "ignoring an ii-alternative-origins list served by a redirect target"
+        );
+        return Vec::new();
     }
+    if resp.status() != reqwest::StatusCode::OK {
+        return Vec::new();
+    }
+    parse_alternative_origins(&read_capped(resp, MAX_META_BYTES).await)
 }
 
 /// Whether a header map carries the IC HTTP gateway's `x-ic-canister-id` with a
@@ -810,7 +860,9 @@ fn answered_by(resp: &reqwest::Response, expected_origin: &str) -> bool {
 /// (dfinity/internet-identity `validateDerivationOrigin`). A cross-origin claim is
 /// honored ONLY when the DECLARED origin itself lists the application origin in
 /// `declared_alt_origins` (its own `ii-alternative-origins`); a self-declaration
-/// (`declared == application_origin`) needs no cross-origin trust.
+/// (`declared` is the application origin) needs no cross-origin trust. Origins are
+/// compared by [`same_site`]: exactly, except that one canister's gateway addresses
+/// count as one origin, as they do for Internet Identity.
 ///
 /// Trusting the `derivation_origin` a site declares about itself — without this
 /// gate — let ANY site claim another app's identity and make the user's agent act
@@ -822,7 +874,8 @@ fn derivation_origin_authorized(
     declared: &str,
     declared_alt_origins: &[String],
 ) -> bool {
-    declared == application_origin || declared_alt_origins.iter().any(|o| o == application_origin)
+    same_site(declared, application_origin)
+        || declared_alt_origins.iter().any(|o| same_site(o, application_origin))
 }
 
 /// The `(derivation_origin, source)` a manifest resolves to, given the parsed
@@ -1074,7 +1127,7 @@ async fn resolve_declared_origin(
     // The declared origin's ii-alternative-origins is the authorization list, and
     // only a CROSS-origin claim needs it — no declaration and a self-declaration
     // authorize without a fetch. Fetched once here, reused for the display list.
-    let cross_origin = declared.as_deref().is_some_and(|d| d != application_origin);
+    let cross_origin = declared.as_deref().is_some_and(|d| !same_site(d, application_origin));
     let alts = if cross_origin {
         fetch_alternative_origins(declared.as_deref().unwrap_or_default()).await
     } else {
@@ -1125,7 +1178,7 @@ pub async fn resolve_app_identity(
     // [`webfixture`]); compiled only into this crate's own test binary under
     // the `e2e` feature, and a no-op for any origin no fixture registered.
     #[cfg(all(test, feature = "e2e"))]
-    if let Some(fixture) = webfixture::app_identity(app_url) {
+    if let Some(fixture) = webfixture::app_identity(app_url, want_alt_origins) {
         return fixture;
     }
     let base = normalize(app_url);
@@ -1906,8 +1959,9 @@ fn probe_from_documents(
 #[cfg(all(test, feature = "e2e"))]
 pub(crate) mod webfixture {
     use super::{
-        decide_declared_origin, normalize, probe_from_documents, AppIdentity, DerivationSource,
-        FetchedDocument, ManifestProbe, ARCHITECTURE_PATH,
+        alternative_origins_source, decide_declared_origin, normalize, probe_from_documents,
+        same_site, AppIdentity, DerivationSource, FetchedDocument, ManifestProbe,
+        ARCHITECTURE_PATH,
     };
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
@@ -2031,7 +2085,10 @@ pub(crate) mod webfixture {
     /// would let a fixture accept a configuration production refuses, and this
     /// is the branch that stops any site from claiming another app's identity
     /// and having the user's agent act as their principal there.
-    pub(crate) fn app_identity(app_url: &str) -> Option<Result<AppIdentity, String>> {
+    pub(crate) fn app_identity(
+        app_url: &str,
+        want_alt_origins: bool,
+    ) -> Option<Result<AppIdentity, String>> {
         let origin = key(app_url);
         let registry = sites().lock().expect("fixture registry");
         let site = registry.get(&origin)?;
@@ -2039,25 +2096,35 @@ pub(crate) mod webfixture {
             return Some(Err(format!("could not reach {origin}: {cause}")));
         }
         let declared = site.derivation_origin.clone();
-        // The authorization list is served BY the declared origin. An origin no
-        // fixture registered authorizes nobody, exactly as an unreachable or
-        // absent `ii-alternative-origins` does.
+        // An origin's list, read from where the real fetch reads it
+        // ([`alternative_origins_source`]). An origin no fixture registered
+        // authorizes nobody, exactly as an unreachable or absent
+        // `ii-alternative-origins` does.
+        let listed_by = |d: &str| {
+            registry
+                .get(&key(&alternative_origins_source(d)))
+                .map(|site| site.alternative_origins.clone())
+                .unwrap_or_default()
+        };
         let alts = declared
             .as_deref()
-            .filter(|d| key(d) != origin)
-            .and_then(|d| registry.get(&key(d)))
-            .map(|declared_site| declared_site.alternative_origins.clone())
+            .filter(|d| !same_site(d, &origin))
+            .map(listed_by)
             .unwrap_or_default();
         let (derivation_origin, source) =
             match decide_declared_origin(&origin, declared.as_deref(), &alts) {
                 Ok(decision) => decision,
                 Err(refusal) => return Some(Err(refusal)),
             };
+        // For display, the resolved origin's list, whether or not authorizing
+        // the declaration needed it.
+        let alternative_origins =
+            if want_alt_origins { listed_by(&derivation_origin) } else { Vec::new() };
         Some(Ok(AppIdentity {
             application_origin: origin,
             derivation_origin,
             derivation_origin_source: source,
-            alternative_origins: alts,
+            alternative_origins,
             // Probed only when the origin had to be ASSUMED, exactly as the real
             // resolution reports it; a registered origin stands in for a real
             // IC-served app, so the evidence is there when it is looked for.
@@ -3216,8 +3283,9 @@ mod tests {
         assert_eq!(declared_derivation_origin("<!doctype html>"), None);
     }
 
-    // ii-alternative-origins parsing is tolerant and bounded, and sanitizes
-    // entries; a non-conforming body yields an empty list.
+    // ii-alternative-origins parsing follows Internet Identity: only entries
+    // written as bare https origins count, an over-long list counts for nothing,
+    // and a non-conforming body yields an empty list.
     #[test]
     fn parse_alternative_origins_reads_the_list() {
         let body = r#"{"alternativeOrigins":["https://multidex.ai","https://hcv4s-uaaaa-aaabq-qaaba-cai.icp0.io"]}"#;
@@ -3227,15 +3295,44 @@ mod tests {
         );
         assert!(parse_alternative_origins("<!doctype html>").is_empty());
         assert!(parse_alternative_origins(r#"{"other":1}"#).is_empty());
-        // Fail-closed + normalize: a path is reduced to the bare origin, and a
-        // non-https / unparseable entry is dropped rather than surfaced.
+        // An entry is dropped, never repaired, and takes no other entry with it.
+        for not_bare in [
+            "https://a.example/",
+            "https://a.example/some/path",
+            "https://a.example?query",
+            "https://a.example#fragment",
+            "https://a.example:443",
+            "https://user@a.example",
+            "https://A.example",
+            "HTTPS://a.example",
+            " https://a.example",
+            "a.example",
+            "http://a.example",
+            "ftp://a.example",
+            "not a url",
+            "",
+            "https://hcv4s-uaaaa-aaabq-qaaba-cai.icp0.io/path",
+        ] {
+            let body = serde_json::json!({
+                "alternativeOrigins": [not_bare, "https://b.example:8443"],
+            });
+            assert_eq!(
+                parse_alternative_origins(&body.to_string()),
+                vec!["https://b.example:8443"],
+                "{not_bare:?}"
+            );
+        }
+        // At the limit the whole list counts; past it, none of it does.
+        let listing = |count: usize| {
+            let origins: Vec<String> =
+                (0..count).map(|n| format!("https://a{n}.example")).collect();
+            serde_json::json!({ "alternativeOrigins": origins }).to_string()
+        };
         assert_eq!(
-            parse_alternative_origins(
-                r#"{"alternativeOrigins":["https://a.example/some/path","http://insecure.example","ftp://x","not a url"]}"#
-            ),
-            // Path reduced to bare origin; http:// / non-https / unparseable dropped.
-            vec!["https://a.example"]
+            parse_alternative_origins(&listing(MAX_ALTERNATIVE_ORIGINS)).len(),
+            MAX_ALTERNATIVE_ORIGINS
         );
+        assert!(parse_alternative_origins(&listing(MAX_ALTERNATIVE_ORIGINS + 1)).is_empty());
     }
 
     // A cross-origin derivation_origin declaration is honored ONLY when the
@@ -3272,6 +3369,75 @@ mod tests {
                 "https://app.example.evil".into()
             ]
         ));
+    }
+
+    // One canister's addresses on the official gateway domains are one origin, on
+    // either side of the check, as in Internet Identity's `validateDerivationOrigin`.
+    // Nothing else is relaxed: another canister, a named host, a port, a scheme or a
+    // lookalike domain still has to match exactly.
+    #[test]
+    fn derivation_origin_authorized_treats_gateway_domains_as_one_origin() {
+        use super::derivation_origin_authorized;
+        const CANISTER: &str = "6rhur-lyaaa-aaaao-qqoyq-cai";
+        const OTHER_CANISTER: &str = "hcv4s-uaaaa-aaabq-qaaba-cai";
+        let gateways = ["ic0.app", "icp0.io", "icp.net"];
+        for app_gateway in gateways {
+            let app = format!("https://{CANISTER}.{app_gateway}");
+            for other_gateway in gateways {
+                let same = format!("https://{CANISTER}.{other_gateway}");
+                let other = format!("https://{OTHER_CANISTER}.{other_gateway}");
+                // A self-declaration through another gateway needs no list.
+                assert!(derivation_origin_authorized(&app, &same, &[]), "{app} {same}");
+                // Listing the app under any gateway covers it under all of them.
+                assert!(
+                    derivation_origin_authorized(
+                        &app,
+                        "https://oisy.com",
+                        std::slice::from_ref(&same)
+                    ),
+                    "{app} {same}"
+                );
+                // Another canister is another origin, declared or listed.
+                assert!(!derivation_origin_authorized(&app, &other, &[]), "{app} {other}");
+                assert!(
+                    !derivation_origin_authorized(
+                        &app,
+                        "https://oisy.com",
+                        std::slice::from_ref(&other)
+                    ),
+                    "{app} {other}"
+                );
+            }
+        }
+        let app = format!("https://{CANISTER}.icp0.io");
+        for unrelated in [
+            format!("https://{CANISTER}.ic0.app:8443"),
+            format!("http://{CANISTER}.ic0.app"),
+            format!("https://{CANISTER}.ic0.app.evil.example"),
+            format!("https://{CANISTER}.evil.example"),
+            format!("https://{CANISTER}.raw.ic0.app"),
+            format!("https://evil.{CANISTER}.ic0.app"),
+        ] {
+            assert!(!derivation_origin_authorized(&app, &unrelated, &[]), "{unrelated}");
+        }
+        // Named gateway hosts are not canister addresses.
+        assert!(!derivation_origin_authorized("https://nns.icp0.io", "https://nns.ic0.app", &[]));
+    }
+
+    // A canister's list is read from `icp.net`: its gateway address may not serve
+    // it on `ic0.app`, the canonical form apps declare. Any other origin is asked
+    // itself.
+    #[test]
+    fn alternative_origins_are_read_from_icp_net_for_a_canister_address() {
+        use super::alternative_origins_source;
+        let served = "https://6rhur-lyaaa-aaaao-qqoyq-cai.icp.net";
+        for gateway in ["ic0.app", "icp0.io", "icp.net"] {
+            let declared = format!("https://6rhur-lyaaa-aaaao-qqoyq-cai.{gateway}");
+            assert_eq!(alternative_origins_source(&declared), served);
+        }
+        for origin in ["https://nns.ic0.app", "https://oisy.com", "https://app.example:8443"] {
+            assert_eq!(alternative_origins_source(origin), origin);
+        }
     }
 
     // The full resolver decision (given the parsed declared origin + its
@@ -3591,8 +3757,8 @@ mod tests {
 
     // A loopback stand-in for an app's web server, so a test doesn't depend on
     // what any live site happens to serve. It answers each request by its path
-    // from `routes` (status, body), answers anything else with a 404, and
-    // returns the origin to probe.
+    // from `routes` (status, body; a 3xx also sends its body as the `Location`),
+    // answers anything else with a 404, and returns the origin to probe.
     fn serve_paths(routes: Vec<(&'static str, u16, String)>) -> String {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
@@ -3613,8 +3779,13 @@ mod tests {
                     .iter()
                     .find(|(p, ..)| *p == path)
                     .map_or((404, ""), |(_, status, body)| (*status, body.as_str()));
+                let location = if (300..400).contains(&status) {
+                    format!("location: {body}\r\n")
+                } else {
+                    String::new()
+                };
                 let head = format!(
-                    "HTTP/1.1 {status} {}\r\ncontent-type: text/html\r\ncontent-length: {}\r\n\
+                    "HTTP/1.1 {status} {}\r\n{location}content-type: text/html\r\ncontent-length: {}\r\n\
                      connection: close\r\n\r\n",
                     if status == 200 { "OK" } else { "Not Found" },
                     body.len()
@@ -3630,6 +3801,22 @@ mod tests {
 
     fn loopback_client() -> reqwest::Client {
         reqwest::Client::builder().no_proxy().build().expect("client")
+    }
+
+    // Only a 200 from the list's own URL authorizes, as in Internet Identity: a
+    // redirect is not followed to a list, not even within the same origin.
+    #[tokio::test]
+    async fn only_a_direct_200_lists_alternative_origins() {
+        const LIST_PATH: &str = "/.well-known/ii-alternative-origins";
+        let list = r#"{"alternativeOrigins":["https://a.example"]}"#.to_string();
+        let served = |routes| async move {
+            super::read_alternative_origins(&loopback_client(), &serve_paths(routes)).await
+        };
+        assert_eq!(served(vec![(LIST_PATH, 200, list.clone())]).await, vec!["https://a.example"]);
+        assert!(served(vec![(LIST_PATH, 203, list.clone())]).await.is_empty());
+        assert!(served(vec![(LIST_PATH, 404, list.clone())]).await.is_empty());
+        let redirected = vec![(LIST_PATH, 302, "/moved".to_string()), ("/moved", 200, list)];
+        assert!(served(redirected).await.is_empty());
     }
 
     // An app whose SPA serves its index.html for every path, the Layer 5 one
@@ -3694,6 +3881,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    // Networked: the production fetch reads the list of a canister declared at its
+    // `ic0.app` address from `icp.net`. MULTI/DEX's canister answers 400 on
+    // `ic0.app`, so asking the declared address itself would yield no list. The
+    // control request tells a network blip (skipped, so it doesn't fail CI) from a
+    // fetch that asked the wrong gateway.
+    #[tokio::test]
+    async fn a_canister_address_list_is_fetched_from_icp_net_live() {
+        const DECLARED: &str = "https://hcv4s-uaaaa-aaabq-qaaba-cai.ic0.app";
+        const SERVED: &str =
+            "https://hcv4s-uaaaa-aaabq-qaaba-cai.icp.net/.well-known/ii-alternative-origins";
+        const LISTED_APP: &str = "https://multidex.ai";
+        const UNLISTED_APP: &str = "https://unlisted.example";
+        // The deadline the production client has: a stalled gateway is a blip too.
+        const CONTROL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+        match reqwest::Client::new().get(SERVED).timeout(CONTROL_TIMEOUT).send().await {
+            Ok(control) if control.status().is_success() => {}
+            _ => return,
+        }
+        let alts = fetch_alternative_origins(DECLARED).await;
+        assert!(super::derivation_origin_authorized(LISTED_APP, DECLARED, &alts), "{alts:?}");
+        assert!(!super::derivation_origin_authorized(UNLISTED_APP, DECLARED, &alts), "{alts:?}");
     }
 
     // #3: the capability probe + data-access handle attach ONLY to the app's own
