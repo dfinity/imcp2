@@ -82,6 +82,17 @@ fn named_types() -> Vec<(&'static str, Check)> {
         ("PurgeFilter", assert_equal::<PurgeFilter>),
         ("PurgeJob", assert_equal::<PurgeJob>),
         ("PurgeJobResult", assert_equal::<PurgeJobResult>),
+        ("DeployKey", assert_equal::<DeployKey>),
+        ("DeployRecord", assert_equal::<DeployRecord>),
+        ("DeployPutMode", assert_equal::<DeployPutMode>),
+        ("DeployPut", assert_equal::<DeployPut>),
+        ("PutDeployRecordsArg", assert_equal::<PutDeployRecordsArg>),
+        ("DeployPutOutcome", assert_equal::<DeployPutOutcome>),
+        ("PutDeployRecordsErrorCase", assert_equal::<PutDeployRecordsErrorCase>),
+        ("PutDeployRecordsError", assert_equal::<PutDeployRecordsError>),
+        ("PutDeployRecordsResult", assert_equal::<PutDeployRecordsResult>),
+        ("GetDeployRecordsArg", assert_equal::<GetDeployRecordsArg>),
+        ("GetDeployRecordsResult", assert_equal::<GetDeployRecordsResult>),
         ("NamespaceCount", assert_equal::<NamespaceCount>),
         ("CallerStats", assert_equal::<CallerStats>),
         ("Counters", assert_equal::<Counters>),
@@ -144,6 +155,32 @@ fn as_icp_sends(method: &str, text: &str) -> Result<Vec<u8>, String> {
     let func = env.get_method(&actor, method).map_err(|e| e.to_string())?;
     let args = candid_parser::parse_idl_args(text).map_err(|e| e.to_string())?;
     args.to_bytes_with_types(&env, &func.args).map_err(|e| e.to_string())
+}
+
+// The deploy caps as an operator sets them (the runbook's Appendix B): typed
+// against the `.did` as icp types them, both reach the patch, and nothing
+// else is set by it.
+#[test]
+fn the_deploy_caps_are_set_as_the_runbook_shows() {
+    use candid::Decode;
+
+    let text = "(record { max_deploy_records = opt (100000 : nat64); \
+                max_deploy_bytes = opt (2147483648 : nat64) })";
+    let sent = as_icp_sends("admin_update_config", text).expect("the patch type-checks");
+    let patch = Decode!(&sent, ConfigPatch).expect("decodes");
+    assert_eq!(
+        patch,
+        ConfigPatch {
+            max_deploy_records: Some(100_000),
+            max_deploy_bytes: Some(2_147_483_648),
+            ..ConfigPatch::default()
+        }
+    );
+    // A misspelled cap is dropped by the typing, as any field the type does
+    // not declare: the patch then changes nothing, which the answer shows.
+    let misspelled = text.replace("max_deploy_records", "max_deploy_record");
+    let sent = as_icp_sends("admin_update_config", &misspelled).expect("still type-checks");
+    assert_eq!(Decode!(&sent, ConfigPatch).unwrap().max_deploy_records, None);
 }
 
 // A purge filter cannot be widened by a typo: every field is a required

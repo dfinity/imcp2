@@ -52,7 +52,7 @@
 //! keeps tests free of `.await` noise. Clones are handles to the same
 //! canister; the thread ends when the last handle is dropped.
 //!
-//! **Each canister costs about 104 MiB**: `State` gives each of its 13 stable
+//! **Each canister costs about 128 MiB**: `State` gives each of its 16 stable
 //! structures its own 8 MiB bucket, zero-filled. A snapshot and a frozen query
 //! view are deep copies of the same size. Tests run in parallel, so keep
 //! canisters and copies few per test.
@@ -126,9 +126,10 @@ use std::time::Duration;
 
 use candid::{CandidType, Principal};
 use imcp2_session_api::{
-    ConfigPatch, ConfigResult, GetKeyChecksArg, GetSessionsArg, GetSessionsResult, GetStatusArg,
-    InstallArg, Key, KeyCheck, KeyChecksResult, ListChangesArg, ListChangesResult, PurgeFilter,
-    PurgeJobResult, Status, TouchSessionsArg,
+    ConfigPatch, ConfigResult, DeployKey, GetDeployRecordsArg, GetDeployRecordsResult,
+    GetKeyChecksArg, GetSessionsArg, GetSessionsResult, GetStatusArg, InstallArg, Key, KeyCheck,
+    KeyChecksResult, ListChangesArg, ListChangesResult, PurgeFilter, PurgeJobResult, Status,
+    TouchSessionsArg,
 };
 use imcp2_session_canister::{Env, State, VectorMemory};
 use serde::de::DeserializeOwned;
@@ -163,11 +164,23 @@ pub(crate) fn test_principal(n: u8) -> Principal {
 
 /// A query's reply, decoded, as [`MemoryCanister::set_query_hook`] may rewrite
 /// it before it is encoded and sent: forge tombstones or absences, drop or
-/// invent changes, move the epoch or the head. The two queries are the hint
-/// twins, `get_sessions_non_replicated` and `list_changes_non_replicated`.
+/// invent changes, move the epoch or the head. The queries are the hint
+/// twins, `get_sessions_non_replicated`, `list_changes_non_replicated` and
+/// `get_deploy_records_non_replicated`.
 pub(crate) enum QueryReply<'a> {
-    GetSessions { keys: &'a [Key], reply: &'a mut GetSessionsResult },
-    ListChanges { arg: &'a ListChangesArg, reply: &'a mut ListChangesResult },
+    GetSessions {
+        keys: &'a [Key],
+        reply: &'a mut GetSessionsResult,
+    },
+    ListChanges {
+        arg: &'a ListChangesArg,
+        reply: &'a mut ListChangesResult,
+    },
+    GetDeployRecords {
+        #[allow(dead_code)] // For a hook that lies about some keys only.
+        keys: &'a [DeployKey],
+        reply: &'a mut GetDeployRecordsResult,
+    },
 }
 
 /// A lying-query hook: called with the caller and the reply of each query.
@@ -794,6 +807,11 @@ impl Actor {
             method::LIST_CHANGES | method::LIST_CHANGES_NON_REPLICATED => {
                 reply(&state.list_changes(&env, argument(arg)?))
             }
+            method::PUT_DEPLOY_RECORDS => reply(&state.put_deploy_records(&env, argument(arg)?)),
+            method::GET_DEPLOY_RECORDS | method::GET_DEPLOY_RECORDS_NON_REPLICATED => {
+                let arg: GetDeployRecordsArg = argument(arg)?;
+                reply(&state.get_deploy_records(&env, arg.keys))
+            }
             method::GET_KEY_CHECKS => {
                 let GetKeyChecksArg {} = argument(arg)?;
                 reply(&state.get_key_checks(&env))
@@ -821,7 +839,12 @@ impl Actor {
             | method::GET_SESSIONS
             | method::GET_SESSIONS_NON_REPLICATED
             | method::LIST_CHANGES
-            | method::LIST_CHANGES_NON_REPLICATED => state.get_sessions(&env, Vec::new()).is_ok(),
+            | method::LIST_CHANGES_NON_REPLICATED
+            | method::PUT_DEPLOY_RECORDS
+            | method::GET_DEPLOY_RECORDS
+            | method::GET_DEPLOY_RECORDS_NON_REPLICATED => {
+                state.get_sessions(&env, Vec::new()).is_ok()
+            }
             method::GET_KEY_CHECKS | method::GET_STATUS => state.get_key_checks(&env).is_ok(),
             _ => return Err(no_such_method(name)),
         };
@@ -859,11 +882,20 @@ impl Actor {
                 lie(hook, &caller, QueryReply::ListChanges { arg: &page, reply: &mut result })?;
                 reply(&result)
             }
+            method::GET_DEPLOY_RECORDS_NON_REPLICATED => {
+                let GetDeployRecordsArg { keys } = argument(arg)?;
+                let mut result = state.get_deploy_records(&env, keys.clone());
+                let shown = QueryReply::GetDeployRecords { keys: &keys, reply: &mut result };
+                lie(hook, &caller, shown)?;
+                reply(&result)
+            }
             method::PUT_SESSION
             | method::CONSUME_CODE
             | method::TOUCH_SESSIONS
             | method::GET_SESSIONS
             | method::LIST_CHANGES
+            | method::PUT_DEPLOY_RECORDS
+            | method::GET_DEPLOY_RECORDS
             | method::GET_KEY_CHECKS
             | method::GET_STATUS => {
                 Err(CallError::Reject(format!("CanisterMethodNotFound: {name} is not a query")))
@@ -1316,8 +1348,8 @@ mod tests {
         let status = canister.status();
         assert_eq!(status.config.authorized, vec![test_principal(1), test_principal(2)]);
         // The cost the module docs warn about: a header page and one 8 MiB
-        // bucket for each of the 13 stable structures.
-        assert_eq!(status.stable_memory_bytes, (1 + 13 * 128) * 65_536);
+        // bucket for each of the 16 stable structures.
+        assert_eq!(status.stable_memory_bytes, (1 + 16 * 128) * 65_536);
         // Publishing a keyring again replaces nothing it already matches.
         canister.publish_key_checks(
             &SealingKeys::parse(&format!("1:{}", test_vectors::K1_STD_B64)).unwrap(),

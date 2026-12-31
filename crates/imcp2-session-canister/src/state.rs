@@ -39,12 +39,15 @@ use ic_stable_structures::{BTreeMap, Cell, Memory};
 use imcp2_session_api::{
     evictable, idle_deadline, idle_purge_cutoff, idle_purge_enabled, CallerStats, Change,
     ChangesPage, CommonError, CommonErrorCase, Config, ConfigPatch, ConfigResult, ConsumeCodeArg,
-    ConsumeCodeError, ConsumeCodeErrorCase, ConsumeCodeResult, GetSessionsOk, GetSessionsResult,
+    ConsumeCodeError, ConsumeCodeErrorCase, ConsumeCodeResult, Counters, DeployKey, DeployPutMode,
+    DeployPutOutcome, GetDeployRecordsOk, GetDeployRecordsResult, GetSessionsOk, GetSessionsResult,
     InstallArg, Key, KeyCheck, KeyChecks, KeyChecksResult, ListChangesArg, ListChangesResult,
-    Lookup, NamespaceCount, PurgeFilter, PurgeJob, PurgeJobResult, PutSessionArg, PutSessionError,
-    PutSessionErrorCase, PutSessionResult, Status, StatusResult, Touch, TouchOk, TouchResult,
-    ABANDON_AFTER, CODE_LOCK_LEN, CODE_PROOF_LEN, CONSUME_WINDOW, DEFAULT_PAGE_LIMIT,
-    EVICTION_SCAN, ID_LEN, KEY_CHECK_LEN, KEY_LEN, MAX_GET_KEYS, MAX_GRANT_ACCEPTED,
+    Lookup, NamespaceCount, PurgeFilter, PurgeJob, PurgeJobResult, PutDeployRecordsArg,
+    PutDeployRecordsError, PutDeployRecordsErrorCase, PutDeployRecordsOk, PutDeployRecordsResult,
+    PutSessionArg, PutSessionError, PutSessionErrorCase, PutSessionResult, Status, StatusResult,
+    Touch, TouchOk, TouchResult, ABANDON_AFTER, CODE_LOCK_LEN, CODE_PROOF_LEN, CONSUME_WINDOW,
+    DEFAULT_PAGE_LIMIT, EVICTION_SCAN, ID_LEN, KEY_CHECK_LEN, KEY_LEN, MAX_DEPLOY_GET_KEYS,
+    MAX_DEPLOY_PUTS, MAX_DEPLOY_SEALED_LEN, MAX_DEPLOY_TTL, MAX_GET_KEYS, MAX_GRANT_ACCEPTED,
     MAX_NAMESPACES, MAX_PAGE_LIMIT, MAX_SEALED_LEN, MAX_TOUCH_BATCH, MIN_SEALED_LEN, NAMESPACE_LEN,
     REASON_ADMIN_PURGE, REASON_EVICTED, REASON_IDLE, SEALED_KID_OFFSET, TOMBSTONE_GRACE,
 };
@@ -52,11 +55,12 @@ use sha2::{Digest, Sha256};
 
 use crate::history::History;
 use crate::storage::{
-    namespace, ActiveKey, CallerRec, CheckValue, Consumed, Header, Live, Namespace, NsCount,
-    PurgeState, Rec, RecKey, StoredConfig, StoredPurgeJob, TimeKey, Tomb, BY_GRANT_EXP_MEMORY,
-    BY_LAST_ACTIVE_MEMORY, BY_SEQ_MEMORY, CALLERS_MEMORY, CONFIG_MEMORY, HEADER_MEMORY,
-    KEY_CHECKS_MEMORY, NS_COUNTS_MEMORY, PURGE_JOB_MEMORY, RECORDS_MEMORY, RETIRED_KIDS_MEMORY,
-    SCHEMA, TOMB_GC_MEMORY, UNCONSUMED_MEMORY,
+    namespace, ActiveKey, CallerRec, CheckValue, Consumed, DeployRec, DeployRecKey, DeployStats,
+    Header, Live, Namespace, NsCount, PurgeState, Rec, RecKey, StoredConfig, StoredPurgeJob,
+    TimeKey, Tomb, BY_GRANT_EXP_MEMORY, BY_LAST_ACTIVE_MEMORY, BY_SEQ_MEMORY, CALLERS_MEMORY,
+    CONFIG_MEMORY, DEPLOY_BY_EXPIRY_MEMORY, DEPLOY_RECORDS_MEMORY, DEPLOY_STATS_MEMORY,
+    HEADER_MEMORY, KEY_CHECKS_MEMORY, NS_COUNTS_MEMORY, PURGE_JOB_MEMORY, RECORDS_MEMORY,
+    RETIRED_KIDS_MEMORY, SCHEMA, TOMB_GC_MEMORY, UNCONSUMED_MEMORY,
 };
 
 /// The crate version, reported by `get_status`.
@@ -157,7 +161,10 @@ impl Access {
             | "get_sessions"
             | "get_sessions_non_replicated"
             | "list_changes"
-            | "list_changes_non_replicated" => Some(Access::Authorized),
+            | "list_changes_non_replicated"
+            | "put_deploy_records"
+            | "get_deploy_records"
+            | "get_deploy_records_non_replicated" => Some(Access::Authorized),
             "get_key_checks" | "get_status" => Some(Access::AuthorizedOrController),
             "admin_update_config"
             | "admin_set_key_check"
@@ -207,6 +214,10 @@ pub struct State<M: Memory> {
     retired_kids: BTreeMap<u8, (), Mem<M>>,
     callers: BTreeMap<Principal, CallerRec, Mem<M>>,
     purge_job: Cell<StoredPurgeJob, Mem<M>>,
+    deploy_records: BTreeMap<DeployRecKey, DeployRec, Mem<M>>,
+    /// `expires ‖ key` of every deploy record, one entry each.
+    deploy_by_expiry: BTreeMap<TimeKey, (), Mem<M>>,
+    deploy_stats: Cell<DeployStats, Mem<M>>,
     /// When a timer run last read the canister history (IC seconds), kept in
     /// the heap only: see [`Self::eviction_trusted`].
     probed_at: Option<u64>,
@@ -260,6 +271,9 @@ impl<M: Memory + Clone> State<M> {
             retired_kids: BTreeMap::init(mm.get(RETIRED_KIDS_MEMORY)),
             callers: BTreeMap::init(mm.get(CALLERS_MEMORY)),
             purge_job: Cell::init(mm.get(PURGE_JOB_MEMORY), StoredPurgeJob(None)),
+            deploy_records: BTreeMap::init(mm.get(DEPLOY_RECORDS_MEMORY)),
+            deploy_by_expiry: BTreeMap::init(mm.get(DEPLOY_BY_EXPIRY_MEMORY)),
+            deploy_stats: Cell::init(mm.get(DEPLOY_STATS_MEMORY), DeployStats::default()),
             probed_at: None,
         }
     }
@@ -514,6 +528,233 @@ impl<M: Memory + Clone> State<M> {
         Ok(GetSessionsOk { items, epoch: self.header.get().epoch, now_ns: env.now_ns })
     }
 
+    /// Stores, replaces or releases deploy records, all of the puts or none
+    /// (see [`DeployPutMode`]). What each record is the canister cannot tell
+    /// and need not: it keeps a sealed blob under a key with who stored it, a
+    /// revision and an expiry, and consensus orders the calls. So of two
+    /// backends that `Create` under one key, one stores, and the other is
+    /// answered with what the first stored.
+    ///
+    /// A record past its expiry counts as absent here, purged or not: a put
+    /// that finds one stores over it. A put in conflict leaves the whole call
+    /// unapplied and is answered `Ok`, with the record in its way: that is an
+    /// answer a backend acts on, not a failure. A release is never in
+    /// conflict: it removes the caller's own record at the revision it names,
+    /// and leaves anything else as it is. At a cap a call that would
+    /// add is refused, and nothing is evicted to make room: a record given up
+    /// before its time would let the deploy it stands for run again. Records
+    /// past their expiry are removed first, within one purge batch.
+    pub fn put_deploy_records(
+        &mut self,
+        env: &Env,
+        arg: PutDeployRecordsArg,
+    ) -> PutDeployRecordsResult {
+        if !self.admits(Access::Authorized, env) {
+            return Err(PutDeployRecordsError::of(PutDeployRecordsErrorCase::Unauthorized));
+        }
+        self.check_restore(env);
+        self.note_caller(env, |_| {});
+        let now = env.now();
+        let invalid = PutDeployRecordsError::invalid_argument;
+        if arg.puts.is_empty() || arg.puts.len() > MAX_DEPLOY_PUTS {
+            return Err(invalid(format!(
+                "puts: 1 to {MAX_DEPLOY_PUTS} per call, got {}",
+                arg.puts.len()
+            )));
+        }
+        let mut keys: Vec<DeployRecKey> = Vec::with_capacity(arg.puts.len());
+        let mut incoming = 0u64;
+        for (i, put) in arg.puts.iter().enumerate() {
+            let key = fixed_named(&put.key, || format!("puts[{i}].key")).map_err(invalid)?;
+            if keys.contains(&key) {
+                return Err(invalid(format!("puts[{i}].key: the same key twice in one call")));
+            }
+            keys.push(key);
+            // Neither stores anything: their `ttl_secs` and `sealed` are not
+            // read.
+            if matches!(put.mode, DeployPutMode::Release | DeployPutMode::Absent) {
+                continue;
+            }
+            // At least the envelope's header, as for a session: the key id
+            // is readable in every record (`SEALED_KID_OFFSET`).
+            if !(MIN_SEALED_LEN..=MAX_DEPLOY_SEALED_LEN).contains(&put.sealed.len()) {
+                return Err(invalid(format!(
+                    "puts[{i}].sealed: expected {MIN_SEALED_LEN}..={MAX_DEPLOY_SEALED_LEN} \
+                     bytes, got {}",
+                    put.sealed.len()
+                )));
+            }
+            if !(1..=MAX_DEPLOY_TTL).contains(&put.ttl_secs) {
+                return Err(invalid(format!(
+                    "puts[{i}].ttl_secs: must be in 1..={MAX_DEPLOY_TTL}, got {}",
+                    put.ttl_secs
+                )));
+            }
+            incoming += put.sealed.len() as u64;
+        }
+        // Room is made of what has lapsed before anything is decided, so
+        // that what is read below is what is written over.
+        let (records_cap, bytes_cap) =
+            (self.config().deploy_records_cap(), self.config().deploy_bytes_cap());
+        let stats = self.deploy_stats.get().clone();
+        if stats.records + arg.puts.len() as u64 > records_cap || stats.bytes + incoming > bytes_cap
+        {
+            let mut budget = self.config().purge_batch;
+            self.purge_deploy_records(now, &mut budget);
+        }
+
+        // What each put does, decided for all of them before any is applied.
+        let mut steps = Vec::with_capacity(keys.len());
+        let mut outcomes = Vec::with_capacity(keys.len());
+        for (put, key) in arg.puts.iter().zip(&keys) {
+            let stored = self.deploy_records.get(key);
+            let live = stored.as_ref().filter(|rec| rec.expires > now);
+            let own = live.is_some_and(|rec| rec.owner == env.caller);
+            // The caller's own record, as this put would store it: a retry.
+            let same =
+                live.is_some_and(|rec| own && rec.rev == put.rev && rec.sealed == put.sealed);
+            let step = match (put.mode, live) {
+                (DeployPutMode::Release | DeployPutMode::Absent, None) => Some(DeployStep::Leave),
+                (_, None) => Some(DeployStep::Store),
+                // A put that only checks: any record under its key, whoever
+                // stored it and at whatever revision, keeps the call from
+                // being applied. It has no retry to tell apart, since it
+                // stores nothing.
+                (DeployPutMode::Absent, Some(_)) => None,
+                (DeployPutMode::Keep, Some(_)) => Some(DeployStep::Leave),
+                (DeployPutMode::Create, Some(_)) => same.then_some(DeployStep::Leave),
+                // The same revision again stores the record again: that is
+                // how a lease is renewed under the revision it was taken
+                // with, which is what its release names.
+                (DeployPutMode::Update, Some(rec)) => {
+                    (own && put.rev >= rec.rev).then_some(DeployStep::Replace)
+                }
+                // Only the very state the caller names: a release that comes
+                // late, after its owner stored the record anew for something
+                // else, removes nothing. Nor does one of another backend's
+                // record, and neither is a conflict: what a release asks for,
+                // that its caller hold the record no more, is so either way.
+                (DeployPutMode::Release, Some(rec)) => Some(match own && rec.rev == put.rev {
+                    true => DeployStep::Remove,
+                    false => DeployStep::Leave,
+                }),
+            };
+            outcomes.push(DeployPutOutcome {
+                conflict: step.is_none(),
+                existing: live.map(|rec| rec.to_record(key)),
+            });
+            steps.push((step, stored));
+        }
+        if outcomes.iter().any(|outcome| outcome.conflict) {
+            return Ok(PutDeployRecordsOk { applied: false, outcomes, now_ns: env.now_ns });
+        }
+
+        // What the call leaves stored, against the caps: a call is held to
+        // a cap only in what it adds to on balance, all of its puts taken
+        // together. One that leaves the store no fuller goes through on a
+        // store that a lowered cap left over it, though one of its puts
+        // stores a record: it releases as much as it stores.
+        let before = self.deploy_stats.get().clone();
+        let mut after = before.clone();
+        for ((step, stored), put) in steps.iter().zip(&arg.puts) {
+            let held = stored.as_ref().map_or(0, |rec| rec.sealed.len() as u64);
+            match step {
+                Some(DeployStep::Store | DeployStep::Replace) => {
+                    let new = put.sealed.len() as u64;
+                    match stored {
+                        // Stored over one past its expiry: that one is gone.
+                        Some(_) if matches!(step, Some(DeployStep::Store)) => after.removed += 1,
+                        Some(_) => {}
+                        None => after.records += 1,
+                    }
+                    after.bytes = after.bytes.saturating_sub(held) + new;
+                    after.stored += 1;
+                }
+                Some(DeployStep::Remove) => {
+                    after.records = after.records.saturating_sub(1);
+                    after.bytes = after.bytes.saturating_sub(held);
+                    after.removed += 1;
+                }
+                Some(DeployStep::Leave) | None => {}
+            }
+        }
+        let over = |after: u64, before: u64, cap: u64| after > cap && after > before;
+        if over(after.records, before.records, records_cap)
+            || over(after.bytes, before.bytes, bytes_cap)
+        {
+            self.update_deploy_stats(|stats| stats.refused += 1);
+            return Err(PutDeployRecordsError::new(
+                PutDeployRecordsErrorCase::CapacityExceeded,
+                format!(
+                    "the deploy records are at capacity ({} of {records_cap} records, {} of \
+                     {bytes_cap} bytes)",
+                    after.records, after.bytes
+                ),
+            ));
+        }
+
+        for (((step, stored), put), key) in steps.into_iter().zip(arg.puts).zip(&keys) {
+            match step {
+                Some(DeployStep::Store | DeployStep::Replace) => {
+                    if let Some(old) = &stored {
+                        self.deploy_by_expiry.remove(&TimeKey { at: old.expires, key: *key });
+                    }
+                    let created = match (&step, &stored) {
+                        (Some(DeployStep::Replace), Some(old)) => old.created,
+                        _ => now,
+                    };
+                    let expires = now.saturating_add(put.ttl_secs);
+                    self.deploy_by_expiry.insert(TimeKey { at: expires, key: *key }, ());
+                    self.deploy_records.insert(
+                        *key,
+                        DeployRec {
+                            owner: env.caller,
+                            rev: put.rev,
+                            created,
+                            updated: now,
+                            expires,
+                            sealed: put.sealed,
+                        },
+                    );
+                }
+                Some(DeployStep::Remove) => {
+                    if let Some(old) = &stored {
+                        self.deploy_by_expiry.remove(&TimeKey { at: old.expires, key: *key });
+                    }
+                    self.deploy_records.remove(key);
+                }
+                Some(DeployStep::Leave) | None => {}
+            }
+        }
+        self.deploy_stats.set(after);
+        Ok(PutDeployRecordsOk { applied: true, outcomes, now_ns: env.now_ns })
+    }
+
+    /// Looks deploy records up by key: each one within its time, or `None`.
+    pub fn get_deploy_records(&self, env: &Env, keys: Vec<DeployKey>) -> GetDeployRecordsResult {
+        if !self.admits(Access::Authorized, env) {
+            return Err(CommonError::of(CommonErrorCase::Unauthorized));
+        }
+        if keys.len() > MAX_DEPLOY_GET_KEYS {
+            return Err(CommonError::invalid_argument(format!(
+                "at most {MAX_DEPLOY_GET_KEYS} keys per call, got {}",
+                keys.len()
+            )));
+        }
+        let now = env.now();
+        let items = keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| {
+                let key: DeployRecKey = fixed_named(key, || format!("keys[{i}]"))?;
+                let live = self.deploy_records.get(&key).filter(|rec| rec.expires > now);
+                Ok(live.map(|rec| rec.to_record(&key)))
+            })
+            .collect::<Result<_, String>>()
+            .map_err(CommonError::invalid_argument)?;
+        Ok(GetDeployRecordsOk { items, epoch: self.header.get().epoch, now_ns: env.now_ns })
+    }
+
     /// A page of the compacted change feed: the current state of each key with
     /// a feed position after `after`, in position order.
     ///
@@ -575,6 +816,7 @@ impl<M: Memory + Clone> State<M> {
         }
         let config = self.config().clone();
         let h = self.header.get();
+        let deploys = self.deploy_stats.get().clone();
         let per_namespace: Vec<NamespaceCount> = self
             .ns_counts
             .iter()
@@ -613,12 +855,19 @@ impl<M: Memory + Clone> State<M> {
             key_checks: self.key_checks_view(env),
             callers,
             purge_job: self.purge_job.get().0.as_ref().map(|s| s.job.clone()),
-            counters: h.counters.clone(),
+            counters: Counters {
+                deploy_stored: Some(deploys.stored),
+                deploy_removed: Some(deploys.removed),
+                deploy_refused: Some(deploys.refused),
+                ..h.counters.clone()
+            },
             last_purge_at: h.last_purge_at,
             purge_backlog_secs: self.purge_backlog(env.now(), &config),
             cycle_balance: Nat::from(env.cycle_balance),
             stable_memory_bytes: env.stable_memory_bytes,
             now_ns: env.now_ns,
+            deploy_records: Some(deploys.records),
+            deploy_bytes: Some(deploys.bytes),
             config,
         })
     }
@@ -762,9 +1011,11 @@ impl<M: Memory + Clone> State<M> {
     ///    `history_observed` (below).
     /// 4. **Tombstones** past `grant_exp + TOMBSTONE_GRACE`, collected with
     ///    their feed position.
-    /// 5. The **admin purge** job, if one runs: a resumable scan. While it
+    /// 5. **Deploy records** past their expiry, removed silently: each counts
+    ///    as absent from its expiry on, so this only frees the room.
+    /// 6. The **admin purge** job, if one runs: a resumable scan. While it
     ///    runs, half the budget is held back for it, and it also gets what
-    ///    phases 1 to 4 leave: otherwise a backlog of routine removals could
+    ///    phases 1 to 5 leave: otherwise a backlog of routine removals could
     ///    take every unit, run after run, and keep an emergency purge waiting.
     ///
     /// `history_observed` says whether this run's restore probe read the
@@ -803,6 +1054,7 @@ impl<M: Memory + Clone> State<M> {
             self.purge_idle(env, &mut left);
         }
         self.collect_tombstones(now, &mut left);
+        self.purge_deploy_records(now, &mut left);
         // The routine phases may have run out of their share with removals
         // still due while the admin purge then finishes on fewer units than it
         // was given: the units left over do not mean nothing is due.
@@ -1250,6 +1502,38 @@ impl<M: Memory + Clone> State<M> {
         }
     }
 
+    /// Removes the deploy records past their expiry, the longest past first.
+    fn purge_deploy_records(&mut self, now: u64, left: &mut u32) {
+        let (mut removed, mut bytes) = (0u64, 0u64);
+        while *left > 0 {
+            let Some(head) = self.deploy_by_expiry.keys().next() else { break };
+            if head.at > now {
+                break;
+            }
+            self.deploy_by_expiry.remove(&head);
+            *left -= 1;
+            // Each record has one entry, at its own expiry: a put that
+            // stores over a record takes that record's entry out.
+            if let Some(rec) = self.deploy_records.remove(&head.key) {
+                removed += 1;
+                bytes += rec.sealed.len() as u64;
+            }
+        }
+        if removed > 0 {
+            self.update_deploy_stats(|stats| {
+                stats.records = stats.records.saturating_sub(removed);
+                stats.bytes = stats.bytes.saturating_sub(bytes);
+                stats.removed += removed;
+            });
+        }
+    }
+
+    fn update_deploy_stats(&mut self, update: impl FnOnce(&mut DeployStats)) {
+        let mut stats = self.deploy_stats.get().clone();
+        update(&mut stats);
+        self.deploy_stats.set(stats);
+    }
+
     fn purge_idle(&mut self, env: &Env, left: &mut u32) {
         let now = env.now();
         let idle = self.config().idle_timeout_secs;
@@ -1407,6 +1691,7 @@ impl<M: Memory + Clone> State<M> {
         due(&self.unconsumed, ABANDON_AFTER)
             || due(&self.by_grant_exp, 0)
             || due(&self.tomb_gc, 0)
+            || due(&self.deploy_by_expiry, 0)
             || (idle_purge_enabled(now, floor, idle) && {
                 let cutoff = idle_purge_cutoff(now, idle);
                 self.ns_counts.keys().any(|ns| {
@@ -1435,6 +1720,7 @@ impl<M: Memory + Clone> State<M> {
             head(&self.unconsumed).map(|at| at.saturating_add(ABANDON_AFTER)),
             head(&self.by_grant_exp),
             head(&self.tomb_gc),
+            head(&self.deploy_by_expiry),
             running_job.map(|s| s.job.started_at),
         ]
         .into_iter()
@@ -1445,6 +1731,19 @@ impl<M: Memory + Clone> State<M> {
         .max()
         .unwrap_or(0)
     }
+}
+
+/// What a put of a deploy record does, once it is known to meet no conflict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeployStep {
+    /// Store it: none is there, or only one past its expiry.
+    Store,
+    /// Replace the caller's own, which keeps when it was created.
+    Replace,
+    /// Remove the caller's own.
+    Remove,
+    /// Change nothing.
+    Leave,
 }
 
 /// Whether a live record matches every condition of a purge job's filter

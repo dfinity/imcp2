@@ -229,11 +229,19 @@ pub(crate) struct Spec {
     /// Where the servers call the IC (Internet Identity, and a deploy's
     /// calls), when not at the default address nothing listens on.
     pub(crate) ic_url: Option<String>,
+    /// What every server is told of its deploy tools.
+    pub(crate) deploy: crate::deploy::DeployConfig,
 }
 
 impl Default for Spec {
     fn default() -> Self {
-        Self { adopted_cap: 1_000, node_keys: Vec::new(), beta: false, ic_url: None }
+        Self {
+            adopted_cap: 1_000,
+            node_keys: Vec::new(),
+            beta: false,
+            ic_url: None,
+            deploy: Default::default(),
+        }
     }
 }
 
@@ -250,8 +258,10 @@ pub(crate) struct Node {
     /// The servers' routers, composed as the binary serves them.
     pub(crate) app: Router,
     /// The process's state directory, of its own as on every host (a server
-    /// locks the one it runs over). Each start gets a fresh one: shared mode
-    /// keeps nothing there that a restart would need.
+    /// locks the one it runs over). A restart gets a fresh one: shared mode
+    /// keeps nothing there that a restart would need. Or the one it had
+    /// ([`Deployment::restart_keeping`]), for what a node that shares its
+    /// deploys does keep there: its uploads, and its deploys' records.
     _state: tempfile::TempDir,
 }
 
@@ -312,6 +322,7 @@ pub(crate) struct Deployment {
     adopted_cap: usize,
     beta: bool,
     ic_url: Option<String>,
+    deploy: crate::deploy::DeployConfig,
     pub(crate) nodes: Vec<Node>,
 }
 
@@ -335,6 +346,7 @@ impl Deployment {
             adopted_cap: spec.adopted_cap,
             beta: spec.beta,
             ic_url: spec.ic_url,
+            deploy: spec.deploy,
             nodes: Vec::new(),
         };
         for i in 0..NODES {
@@ -361,6 +373,20 @@ impl Deployment {
     /// Node `i` as its process starts: an engine with nothing in memory, and
     /// its servers attached to it.
     fn build_node(&self, i: usize, keys: SealingKeys) -> Node {
+        let state = tempfile::tempdir().expect("a state directory");
+        self.build_node_over(i, keys, state)
+            .unwrap_or_else(|(_, e)| panic!("the server builds: {e}"))
+    }
+
+    /// [`Self::build_node`], over the state directory `state`: handed back
+    /// with the error if the server does not build, which is how a directory
+    /// another process still holds shows.
+    fn build_node_over(
+        &self,
+        i: usize,
+        keys: SealingKeys,
+        state: tempfile::TempDir,
+    ) -> Result<Node, (tempfile::TempDir, std::io::Error)> {
         let principal = principal_of(i);
         let mut cfg = SharedSessionsConfig::new(test_agent(), test_principal(0xCA), keys.clone());
         cfg.adopted_cap = self.adopted_cap;
@@ -373,19 +399,53 @@ impl Deployment {
         );
         // Built as the binary builds them: production on the engine, and
         // beta, when served, as its sibling.
-        let state = tempfile::tempdir().expect("a state directory");
-        let server = McpServer::with_shared_sessions_and_registrar(
-            PROD.config_at(state.path(), self.ic_url.as_deref()),
+        let mut config = PROD.config_at(state.path(), self.ic_url.as_deref());
+        config.deploy = self.deploy.clone();
+        let built = McpServer::with_shared_sessions_and_registrar(
+            config,
             &shared,
             Registrar::Stub(self.ii.clone()),
-        )
-        .expect("the server builds");
+        );
+        let server = match built {
+            Ok(server) => server,
+            Err(e) => return Err((state, e)),
+        };
         let beta = self.beta.then(|| server.sibling(BETA.instance(), BETA.path));
         let app = match &beta {
             Some(beta) => app(&[&server, beta]),
             None => app(&[&server]),
         };
-        Node { principal, keys, shared, server, beta, app, _state: state }
+        Ok(Node { principal, keys, shared, server, beta, app, _state: state })
+    }
+
+    /// Restart node `i` over the state directory it had: its server shuts
+    /// down, its process goes with everything it held in memory, and a new
+    /// one starts on the same identity and keyring over what the old one
+    /// left on disk (not started either). A directory is one process's at a
+    /// time, so this waits for whatever of the old one still holds it to
+    /// let go, as the old process's exit would: its caller drops what it
+    /// holds of the node first.
+    pub(crate) async fn restart_keeping(&mut self, i: usize) {
+        self.nodes[i].server.shutdown();
+        if let Some(beta) = &self.nodes[i].beta {
+            beta.shutdown();
+        }
+        let Node { keys, _state: mut state, .. } = self.nodes.remove(i);
+        let started = std::time::Instant::now();
+        let fresh = loop {
+            match self.build_node_over(i, keys.clone(), state) {
+                Ok(node) => break node,
+                Err((kept, e)) => {
+                    assert!(
+                        started.elapsed() < Duration::from_secs(20),
+                        "the state directory of node {i} is still another process's: {e}"
+                    );
+                    state = kept;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        };
+        self.nodes.insert(i, fresh);
     }
 
     /// Restart node `i`: its server shuts down, its process goes with
@@ -409,8 +469,13 @@ impl Deployment {
         &self.nodes[i]
     }
 
+    /// The session canister, for a test to stage what it answers.
+    pub(crate) fn canister(&self) -> &MemoryCanister {
+        &self.canister
+    }
+
     /// Let `by` pass, waking whatever waits on the pacer.
-    fn advance(&self, by: Duration) {
+    pub(crate) fn advance(&self, by: Duration) {
         self.pacer.0.advance(by);
     }
 

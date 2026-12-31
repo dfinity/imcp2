@@ -17,6 +17,45 @@ pub trait DeployObserver: Send + Sync {
     fn refused(&self, why: Refused);
     /// A deploy that held a slot gave it back, `lasted` after it took it.
     fn ended(&self, how: Ended, lasted: Duration);
+    /// Where deploys are shared between nodes: what became of a deploy's
+    /// claim, made before it created anything. Counted by those who care to.
+    fn claimed(&self, _how: Claiming) {}
+    /// Where deploys are shared between nodes: a deploy was interrupted
+    /// because its session's lease could not be renewed.
+    fn lease_lost(&self) {}
+}
+
+/// What became of a deploy's claim with the other nodes of its server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Claiming {
+    /// Claimed: the deploy ran here.
+    Claimed,
+    /// Another node had begun it (or this one, under an earlier process):
+    /// nothing ran, and the call was answered from that deploy.
+    Begun,
+    /// A deploy had used the upload up, on whichever node: refused, as a
+    /// call for an upload that is gone is.
+    UsedUp,
+    /// The session's lease was another deploy's: refused.
+    SessionBusy,
+    /// The claim could not be made (the store did not answer, or refused):
+    /// nothing was begun. A rate of these is deploys lost to the store.
+    Unavailable,
+}
+
+impl Claiming {
+    pub const ALL: [Self; 5] =
+        [Self::Claimed, Self::Begun, Self::UsedUp, Self::SessionBusy, Self::Unavailable];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Claimed => "claimed",
+            Self::Begun => "begun",
+            Self::UsedUp => "used_up",
+            Self::SessionBusy => "session_busy",
+            Self::Unavailable => "unavailable",
+        }
+    }
 }
 
 /// Why a deploy was not begun.

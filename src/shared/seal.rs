@@ -65,6 +65,9 @@ pub(crate) enum Purpose {
     Code,
     /// An access token (`imcp2_at1.`).
     AccessToken,
+    /// A deploy record in the canister (raw bytes, no text form): what a
+    /// deploy has come to, a pointer to one, or a session's lease.
+    DeployRecord,
 }
 
 impl Purpose {
@@ -75,6 +78,7 @@ impl Purpose {
             Self::Connect => 2,
             Self::Code => 3,
             Self::AccessToken => 4,
+            Self::DeployRecord => 5,
         }
     }
 
@@ -85,13 +89,14 @@ impl Purpose {
             Self::Connect => b"connect",
             Self::Code => b"code",
             Self::AccessToken => b"access-token",
+            Self::DeployRecord => b"deploy-record",
         }
     }
 
     /// The two-letter family of the text form; records have none.
     const fn family(self) -> Option<&'static str> {
         match self {
-            Self::Record => None,
+            Self::Record | Self::DeployRecord => None,
             Self::Connect => Some("cx"),
             Self::Code => Some("ac"),
             Self::AccessToken => Some("at"),
@@ -361,8 +366,13 @@ mod tests {
     use super::super::test_vectors::{self as tv, keys};
     use super::*;
 
-    const ALL: [Purpose; 4] =
-        [Purpose::Record, Purpose::Connect, Purpose::Code, Purpose::AccessToken];
+    const ALL: [Purpose; 5] = [
+        Purpose::Record,
+        Purpose::Connect,
+        Purpose::Code,
+        Purpose::AccessToken,
+        Purpose::DeployRecord,
+    ];
     const TEXT: [Purpose; 3] = [Purpose::Connect, Purpose::Code, Purpose::AccessToken];
 
     /// The synthetic-IV token of `test_vectors::token()` under kid 1, ctx `ns`

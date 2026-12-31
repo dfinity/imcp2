@@ -93,6 +93,8 @@ struct Collectors {
     canister_cycles: Gauge,
     canister_stable_memory: IntGauge,
     canister_purge_backlog: IntGauge,
+    canister_deploy_records: IntGauge,
+    canister_deploy_bytes: IntGauge,
 }
 
 impl SharedMetrics {
@@ -306,6 +308,19 @@ impl SharedMetrics {
         c.canister_cycles.set(cycles);
         c.canister_stable_memory.set(gauge_value(status.stable_memory_bytes));
         c.canister_purge_backlog.set(gauge_value(status.purge_backlog_secs));
+        // A canister from before the deploy records reports none of these:
+        // the gauges stay 0 and the events are left out.
+        c.canister_deploy_records.set(gauge_value(status.deploy_records.unwrap_or(0)));
+        c.canister_deploy_bytes.set(gauge_value(status.deploy_bytes.unwrap_or(0)));
+        for (event, value) in [
+            ("deploy_stored", counters.deploy_stored),
+            ("deploy_removed", counters.deploy_removed),
+            ("deploy_refused", counters.deploy_refused),
+        ] {
+            if let Some(value) = value {
+                c.canister_events.with_label_values(&[event]).set(gauge_value(value));
+            }
+        }
     }
 }
 
@@ -443,6 +458,16 @@ impl Collectors {
                 "Age of the canister's oldest record overdue for removal; growth means its \
                  purge timer is falling behind.",
             )?,
+            canister_deploy_records: IntGauge::new(
+                shared_metric!("canister_deploy_records"),
+                "Deploy records in the canister (jobs, pointers and leases, those past their \
+                 time and not yet removed included), as last read; 0 from a canister without \
+                 them.",
+            )?,
+            canister_deploy_bytes: IntGauge::new(
+                shared_metric!("canister_deploy_bytes"),
+                "Bytes of sealed deploy records in the canister, as last read.",
+            )?,
         })
     }
 
@@ -471,6 +496,8 @@ impl Collectors {
             Box::new(self.canister_cycles.clone()),
             Box::new(self.canister_stable_memory.clone()),
             Box::new(self.canister_purge_backlog.clone()),
+            Box::new(self.canister_deploy_records.clone()),
+            Box::new(self.canister_deploy_bytes.clone()),
         ]
     }
 }
@@ -487,6 +514,7 @@ fn purpose_label(purpose: Purpose) -> &'static str {
         Purpose::Connect => "connect",
         Purpose::Code => "code",
         Purpose::AccessToken => "access_token",
+        Purpose::DeployRecord => "deploy_record",
     }
 }
 
@@ -513,7 +541,7 @@ mod tests {
     use super::*;
 
     /// Every series name this module defines.
-    const NAMES: [&str; 22] = [
+    const NAMES: [&str; 24] = [
         shared_metric!("up"),
         shared_metric!("ready"),
         shared_metric!("canister_calls_total"),
@@ -536,6 +564,8 @@ mod tests {
         shared_metric!("canister_cycles"),
         shared_metric!("canister_stable_memory_bytes"),
         shared_metric!("canister_purge_backlog_seconds"),
+        shared_metric!("canister_deploy_records"),
+        shared_metric!("canister_deploy_bytes"),
     ];
 
     const PROD_NS: [u8; 16] = [1; 16];
@@ -571,6 +601,8 @@ mod tests {
             cycle_balance: Nat::from(20_000_000_000_000u64),
             stable_memory_bytes: 4_096,
             now_ns: 0,
+            deploy_records: None,
+            deploy_bytes: None,
         }
     }
 
@@ -683,6 +715,32 @@ mod tests {
             assert!(out.lines().any(|l| l == line), "missing {line}\n{out}");
         }
 
+        // A canister from before the deploy records counts none: the gauges
+        // read 0, and its events have no deploy series.
+        for line in
+            [r#"imcp2_shared_canister_deploy_records 0"#, r#"imcp2_shared_canister_deploy_bytes 0"#]
+        {
+            assert!(out.lines().any(|l| l == line), "missing {line}\n{out}");
+        }
+        assert!(!out.contains("deploy_stored"), "{out}");
+        let mut holding = status();
+        holding.deploy_records = Some(4);
+        holding.deploy_bytes = Some(900);
+        holding.counters.deploy_stored = Some(6);
+        holding.counters.deploy_removed = Some(2);
+        holding.counters.deploy_refused = Some(1);
+        metrics.set_canister_status(&holding, &[(PROD_NS, "prod")]);
+        let out = encode(&registry);
+        for line in [
+            r#"imcp2_shared_canister_deploy_records 4"#,
+            r#"imcp2_shared_canister_deploy_bytes 900"#,
+            r#"imcp2_shared_canister_events_total{event="deploy_stored"} 6"#,
+            r#"imcp2_shared_canister_events_total{event="deploy_removed"} 2"#,
+            r#"imcp2_shared_canister_events_total{event="deploy_refused"} 1"#,
+        ] {
+            assert!(out.lines().any(|l| l == line), "missing {line}\n{out}");
+        }
+
         // A node behind the canister reads negative.
         metrics.set_clock_skew(0, 2_500_000_000);
         assert!(encode(&registry).contains("imcp2_shared_clock_skew_seconds -2.5"));
@@ -763,6 +821,7 @@ mod tests {
         assert_eq!(purpose_label(Purpose::Connect), "connect");
         assert_eq!(purpose_label(Purpose::Code), "code");
         assert_eq!(purpose_label(Purpose::AccessToken), "access_token");
+        assert_eq!(purpose_label(Purpose::DeployRecord), "deploy_record");
         for (state, label) in [
             (KidState::Verified, "verified"),
             (KidState::Mismatch, "mismatch"),

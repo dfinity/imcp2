@@ -591,8 +591,13 @@ mod tests {
                 let seed = keyring.peer_tls_seed(kid, &name).expect("held kid");
                 assert!(seen.insert(seed.to_vec()), "{name} under kid {kid} is distinct");
             }
-            for purpose in [Purpose::Record, Purpose::Connect, Purpose::Code, Purpose::AccessToken]
-            {
+            for purpose in [
+                Purpose::Record,
+                Purpose::Connect,
+                Purpose::Code,
+                Purpose::AccessToken,
+                Purpose::DeployRecord,
+            ] {
                 let subkey = keyring.subkey(kid, purpose).expect("held kid");
                 assert!(!seen.contains(&subkey.to_vec()), "apart from the sealing subkeys");
             }

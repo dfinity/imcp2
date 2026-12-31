@@ -23,7 +23,10 @@
 //! | 10 | map | retired kid → `()` |
 //! | 11 | map | caller principal → [`CallerRec`] |
 //! | 12 | cell | [`StoredPurgeJob`] |
-//! | 13–31 | — | reserved |
+//! | 13 | map | deploy record key → [`DeployRec`] |
+//! | 14 | map | [`TimeKey`] `expires ‖ key` of every deploy record |
+//! | 15 | cell | [`DeployStats`]: how many deploy records, their bytes, counters |
+//! | 16–31 | — | reserved |
 //!
 //! **Ids are never reused.** A structure that is dropped keeps its id retired,
 //! and a new one takes the next free id: an older module rolled back onto newer
@@ -55,8 +58,8 @@ use candid::Principal;
 use ic_stable_structures::memory_manager::MemoryId;
 use ic_stable_structures::storable::{Bound, Storable};
 use imcp2_session_api::{
-    Config, Counters, PurgeFilter, PurgeJob, SessionRecord, Tombstone, CODE_LOCK_LEN, ID_LEN,
-    KEY_CHECK_LEN, KEY_LEN, NAMESPACE_LEN,
+    Config, Counters, DeployRecord, PurgeFilter, PurgeJob, SessionRecord, Tombstone, CODE_LOCK_LEN,
+    DEPLOY_KEY_LEN, ID_LEN, KEY_CHECK_LEN, KEY_LEN, NAMESPACE_LEN,
 };
 
 // --- Memory ids -----------------------------------------------------------------
@@ -74,6 +77,9 @@ pub(crate) const KEY_CHECKS_MEMORY: MemoryId = MemoryId::new(9);
 pub(crate) const RETIRED_KIDS_MEMORY: MemoryId = MemoryId::new(10);
 pub(crate) const CALLERS_MEMORY: MemoryId = MemoryId::new(11);
 pub(crate) const PURGE_JOB_MEMORY: MemoryId = MemoryId::new(12);
+pub(crate) const DEPLOY_RECORDS_MEMORY: MemoryId = MemoryId::new(13);
+pub(crate) const DEPLOY_BY_EXPIRY_MEMORY: MemoryId = MemoryId::new(14);
+pub(crate) const DEPLOY_STATS_MEMORY: MemoryId = MemoryId::new(15);
 
 /// The schema this module reads and writes, stored in [`Header::schema`].
 ///
@@ -88,6 +94,10 @@ const LAYOUT_V1: u8 = 1;
 
 /// A record key: `namespace ‖ SHA-256(..)[..16]`.
 pub(crate) type RecKey = [u8; KEY_LEN];
+/// A deploy record's key. As long as a session's, so the two share
+/// [`TimeKey`] for their timed removals.
+pub(crate) type DeployRecKey = [u8; DEPLOY_KEY_LEN];
+const _: () = assert!(DEPLOY_KEY_LEN == KEY_LEN);
 /// A namespace, the first [`NAMESPACE_LEN`] bytes of a record key.
 pub(crate) type Namespace = [u8; NAMESPACE_LEN];
 /// A published key check.
@@ -596,6 +606,10 @@ impl Header {
                 admin_purged: r.u64()?,
                 tombstones_collected: r.u64()?,
                 restores_detected: r.u64()?,
+                // Counted beside the deploy records, not here (`State::status`).
+                deploy_stored: None,
+                deploy_removed: None,
+                deploy_refused: None,
             },
             history_canister: r.appended(|r| r.opt(|r| r.principal()))?.flatten(),
             consume_fence_at: r.appended(|r| r.u64())?.unwrap_or(0),
@@ -626,10 +640,13 @@ pub(crate) struct StoredConfig(pub Config);
 
 impl StoredConfig {
     /// `v1 ‖ idle ‖ max_sessions ‖ max_per_ns ‖ purge_interval ‖ purge_batch ‖
-    /// authorized (u16 count, then each principal length-prefixed)`.
+    /// authorized (u16 count, then each principal length-prefixed) ‖
+    /// max_deploy_records? ‖ max_deploy_bytes?`. The last two were appended:
+    /// a value written before them reads as both unset, and a module from
+    /// before them drops them when it writes the configuration.
     fn encode(&self) -> Vec<u8> {
         let c = &self.0;
-        let mut w = Writer::new(3 * 8 + 2 * 4 + 2 + c.authorized.len() * 31);
+        let mut w = Writer::new(3 * 8 + 2 * 4 + 2 + c.authorized.len() * 31 + 2 * 9);
         w.u64(c.idle_timeout_secs);
         w.u64(c.max_sessions);
         w.u64(c.max_sessions_per_namespace);
@@ -639,6 +656,8 @@ impl StoredConfig {
         for p in &c.authorized {
             w.bytes(p.as_slice());
         }
+        w.opt(c.max_deploy_records.as_ref(), |w, v| w.u64(*v));
+        w.opt(c.max_deploy_bytes.as_ref(), |w, v| w.u64(*v));
         w.finish()
     }
 
@@ -651,6 +670,8 @@ impl StoredConfig {
         let purge_batch = r.u32()?;
         let n = r.u16()?;
         let authorized = (0..n).map(|_| r.principal()).collect::<Decoded<Vec<_>>>()?;
+        let max_deploy_records = r.appended(|r| r.opt(|r| r.u64()))?.flatten();
+        let max_deploy_bytes = r.appended(|r| r.opt(|r| r.u64()))?.flatten();
         Ok(StoredConfig(Config {
             authorized,
             idle_timeout_secs,
@@ -658,6 +679,8 @@ impl StoredConfig {
             max_sessions_per_namespace,
             purge_interval_secs,
             purge_batch,
+            max_deploy_records,
+            max_deploy_bytes,
         }))
     }
 }
@@ -673,6 +696,146 @@ impl Storable for StoredConfig {
 
     fn from_bytes(bytes: Cow<'_, [u8]>) -> Self {
         decoded("Config", Self::decode(&bytes))
+    }
+
+    /// Only ever stored in a cell, which has no use for a bound.
+    const BOUND: Bound = Bound::Unbounded;
+}
+
+/// A deploy record (memory 13): a sealed blob with who stored it, its
+/// revision and its times. What it is (a deploy's result, a pointer to one, a
+/// session's lease) the canister cannot tell.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct DeployRec {
+    pub owner: Principal,
+    pub rev: u64,
+    pub created: u64,
+    pub updated: u64,
+    /// From then on absent to every put and read; also its index entry
+    /// (memory 14).
+    pub expires: u64,
+    pub sealed: Vec<u8>,
+}
+
+impl fmt::Debug for DeployRec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeployRec")
+            .field("owner", &self.owner)
+            .field("rev", &self.rev)
+            .field("created", &self.created)
+            .field("updated", &self.updated)
+            .field("expires", &self.expires)
+            .field("sealed", &format_args!("<{} bytes>", self.sealed.len()))
+            .finish()
+    }
+}
+
+impl DeployRec {
+    /// `v1 ‖ owner (length-prefixed) ‖ rev ‖ created ‖ updated ‖ expires ‖
+    /// sealed (u32 length, then the bytes)`.
+    fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new(2 + 29 + 4 * 8 + 4 + self.sealed.len());
+        w.bytes(self.owner.as_slice());
+        w.u64(self.rev);
+        w.u64(self.created);
+        w.u64(self.updated);
+        w.u64(self.expires);
+        w.long_bytes(&self.sealed);
+        w.finish()
+    }
+
+    fn decode(bytes: &[u8]) -> Decoded<Self> {
+        let mut r = Reader::versioned(bytes)?;
+        Ok(DeployRec {
+            owner: r.principal()?,
+            rev: r.u64()?,
+            created: r.u64()?,
+            updated: r.u64()?,
+            expires: r.u64()?,
+            sealed: r.long_bytes()?.to_vec(),
+        })
+    }
+
+    /// The record as the interface returns it.
+    pub(crate) fn to_record(&self, key: &DeployRecKey) -> DeployRecord {
+        DeployRecord {
+            key: key.to_vec(),
+            owner: self.owner,
+            rev: self.rev,
+            created_at: self.created,
+            updated_at: self.updated,
+            expires_at: self.expires,
+            sealed: self.sealed.clone(),
+        }
+    }
+}
+
+impl Storable for DeployRec {
+    fn to_bytes(&self) -> Cow<'_, [u8]> {
+        Cow::Owned(self.encode())
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.encode()
+    }
+
+    fn from_bytes(bytes: Cow<'_, [u8]>) -> Self {
+        decoded("DeployRec", Self::decode(&bytes))
+    }
+
+    const BOUND: Bound = Bound::Unbounded;
+}
+
+/// What the deploy records come to (memory 15). A cell of its own, not
+/// fields appended to [`Header`]: a module from before the deploy records,
+/// rolled back onto this memory, rewrites the header without what it does not
+/// know, and would leave the counts at zero under the records it left alone.
+/// This cell it never touches.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DeployStats {
+    /// Records stored, those past their expiry and not yet purged included.
+    pub records: u64,
+    /// What their sealed blobs come to together.
+    pub bytes: u64,
+    /// Lifetime counters: records created or replaced, records removed (at
+    /// their expiry or released), and calls refused at a cap.
+    pub stored: u64,
+    pub removed: u64,
+    pub refused: u64,
+}
+
+impl DeployStats {
+    fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new(5 * 8);
+        for v in [self.records, self.bytes, self.stored, self.removed, self.refused] {
+            w.u64(v);
+        }
+        w.finish()
+    }
+
+    fn decode(bytes: &[u8]) -> Decoded<Self> {
+        let mut r = Reader::versioned(bytes)?;
+        Ok(DeployStats {
+            records: r.u64()?,
+            bytes: r.u64()?,
+            stored: r.u64()?,
+            removed: r.u64()?,
+            refused: r.u64()?,
+        })
+    }
+}
+
+impl Storable for DeployStats {
+    fn to_bytes(&self) -> Cow<'_, [u8]> {
+        Cow::Owned(self.encode())
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.encode()
+    }
+
+    fn from_bytes(bytes: Cow<'_, [u8]>) -> Self {
+        decoded("DeployStats", Self::decode(&bytes))
     }
 
     /// Only ever stored in a cell, which has no use for a bound.
@@ -822,6 +985,17 @@ impl Writer {
         self.raw(b);
     }
 
+    /// `u32 length ‖ bytes`: for a deploy record's sealed blob, which a `u16`
+    /// does not count. Bounded by validation before it is stored, as the
+    /// rest is.
+    fn long_bytes(&mut self, b: &[u8]) {
+        match u32::try_from(b.len()) {
+            Ok(n) => self.u32(n),
+            Err(_) => panic!("stable encoding: {} does not fit a u32 length prefix", b.len()),
+        }
+        self.raw(b);
+    }
+
     /// `0`, or `1 ‖ value`.
     fn opt<T>(&mut self, v: Option<&T>, write: impl FnOnce(&mut Self, &T)) {
         match v {
@@ -911,6 +1085,11 @@ impl<'a> Reader<'a> {
     fn bytes(&mut self) -> Decoded<&'a [u8]> {
         let n = self.u16()?;
         self.take(usize::from(n))
+    }
+
+    fn long_bytes(&mut self) -> Decoded<&'a [u8]> {
+        let n = self.u32()?;
+        self.take(usize::try_from(n).map_err(|_| "length does not fit this platform")?)
     }
 
     fn principal(&mut self) -> Decoded<Principal> {
@@ -1006,12 +1185,18 @@ mod tests {
                 admin_purged: 13,
                 tombstones_collected: 14,
                 restores_detected: 15,
+                ..Counters::default()
             },
             history_canister: Some(Principal::from_slice(&[16; 10])),
             consume_fence_at: 17,
         });
         round_trip(Header::default());
         round_trip(StoredConfig(Config::default()));
+        round_trip(StoredConfig(Config {
+            max_deploy_records: Some(7),
+            max_deploy_bytes: Some(u64::MAX),
+            ..Config::default()
+        }));
         round_trip(StoredConfig(Config {
             authorized: vec![Principal::from_slice(&[1; 29]), Principal::from_slice(&[2])],
             ..Config::default()
@@ -1119,6 +1304,31 @@ mod tests {
             Header::decode(older),
             Ok(Header { history_canister: None, consume_fence_at: 0, ..header })
         );
+    }
+
+    /// A configuration written before the deploy caps were appended (or by
+    /// an older module after a rollback) ends at the allow-list: it reads
+    /// with both unset, so the defaults are in effect. One written with a
+    /// single cap reads with that one.
+    #[test]
+    fn a_config_from_before_the_deploy_caps_reads_without_them() {
+        let config = Config {
+            authorized: vec![Principal::from_slice(&[1; 29])],
+            max_deploy_records: Some(7),
+            max_deploy_bytes: Some(1 << 20),
+            ..Config::default()
+        };
+        let bytes = StoredConfig(config.clone()).into_bytes();
+        let cap = 1 + 8;
+        let one_cap = &bytes[..bytes.len() - cap];
+        assert_eq!(
+            StoredConfig::decode(one_cap),
+            Ok(StoredConfig(Config { max_deploy_bytes: None, ..config.clone() }))
+        );
+        let older = &bytes[..bytes.len() - 2 * cap];
+        let read = StoredConfig::decode(older).expect("an older configuration decodes").0;
+        assert_eq!(read, Config { max_deploy_records: None, max_deploy_bytes: None, ..config });
+        assert_eq!(read.deploy_records_cap(), imcp2_session_api::DEFAULT_MAX_DEPLOY_RECORDS);
     }
 
     #[test]

@@ -111,8 +111,8 @@ use axum::{
 };
 use futures_util::{StreamExt, TryStreamExt};
 use imcp2_core::deploy::{
-    ClientGone, DeploySlots, HandBack, IcDeployTools, ReceiveError, Received, Uploads, WithDeploy,
-    DEPLOY_TOOL, TICKET_HEADER, UPLOAD_TOOL,
+    ClientGone, DeploySlots, HandBack, IcDeployTools, ReceiveError, Received, RunsOn, Uploads,
+    WithDeploy, DEPLOY_TOOL, TICKET_HEADER, UPLOAD_TOOL,
 };
 use rmcp::transport::{
     streamable_http_server::{session::local::LocalSessionManager, tower::StreamableHttpService},
@@ -197,6 +197,15 @@ pub struct DeployConfig {
     /// holds a deploy, so nothing else ends one that hangs, and it would
     /// hold one of [`Self::concurrent`] for ever.
     pub max_duration: Duration,
+    /// Whether uploaded bundles outlive the process: a start then holds
+    /// again what the run before left whole and within its time, where it
+    /// otherwise removes it all
+    /// (`imcp2_core::deploy::Uploads::kept_across_restarts`). Only for a
+    /// server whose sessions outlive it too and whose deploys are shared
+    /// with its other nodes ([`Deploys::share_through`]): a bundle is its
+    /// session's alone, and a bundle held again beside its copies is
+    /// deployed once at a time only because of the session's lease.
+    pub keep_uploads: bool,
 }
 
 impl Default for DeployConfig {
@@ -213,6 +222,7 @@ impl Default for DeployConfig {
             plugin_limits: PluginLimits::default(),
             answer_within: imcp2_core::deploy::DEFAULT_ANSWER_WITHIN,
             max_duration: imcp2_core::deploy::DEFAULT_MAX_DURATION,
+            keep_uploads: false,
         }
     }
 }
@@ -308,6 +318,18 @@ impl imcp2_core::deploy::DeployObserver for Reporting {
             metrics.ended(how, lasted);
         }
     }
+
+    fn claimed(&self, how: imcp2_core::deploy::Claiming) {
+        if let Some(metrics) = self.0.get() {
+            metrics.claimed(how);
+        }
+    }
+
+    fn lease_lost(&self) {
+        if let Some(metrics) = self.0.get() {
+            metrics.lease_lost();
+        }
+    }
 }
 
 /// The file in the deploy directory whose lock says a process owns it.
@@ -356,14 +378,23 @@ impl Deploys {
         // The store holds the lock too, for as long as it or a thread
         // extracting a bundle into it lives: an upload outlives the request
         // that started it, and so may outlive every handle on this.
-        let uploads =
-            Uploads::with_budget(dir.join("uploads"), config.limits(), config.stored_bytes())
-                .allowing(plugins)
-                .held_with(owned.clone());
+        let open = match config.keep_uploads {
+            true => Uploads::kept_across_restarts,
+            false => Uploads::with_budget,
+        };
+        let uploads = open(dir.join("uploads"), config.limits(), config.stored_bytes())
+            .allowing(plugins)
+            .held_with(owned.clone());
         // Read before anything runs: the deploys an earlier process had
         // begun, each with its result, and each one it was stopped in ended
         // now, with the canisters it had recorded.
         let jobs = imcp2_core::deploy::Jobs::kept_in(&dir.join("jobs"))?;
+        // What its deploys name are uploads, said before anything of them
+        // is shared: a start publishes the results it kept as soon as it is
+        // given where to (`Self::share_through`), which can be before the
+        // first router is built, and a success published then must carry
+        // the word that its upload is used up.
+        jobs.of_uploads();
         let cut_off = imcp2_core::deploy::prune_abandoned_deploys(&dir);
         if cut_off > 0 {
             tracing::info!(
@@ -413,6 +444,37 @@ impl Deploys {
         fleet.stop_calls_with(Arc::new(move |session: &str, request: &str, by_client: bool| {
             stop_named(&in_flight, session, request, !by_client)
         }));
+    }
+
+    /// Share this process's deploys with the other nodes of the deployment
+    /// through `shared`'s session canister, as the node `node`
+    /// (`docs/scoping-shared-deploys.md` §7.10): each deploy is claimed there
+    /// before it begins, with its session's lease, and published as it goes,
+    /// so every node answers for it and none begins it twice. What the
+    /// process already holds of its own is published now, and again whenever
+    /// the canister is rewound to a snapshot. Call it once, before the
+    /// process serves; with a fleet, `node` is this node's name in it.
+    pub fn share_through(&self, shared: &crate::shared::SharedSessions, node: &str) {
+        self.share_through_timed(shared, node, imcp2_core::deploy::ShareTiming::default());
+    }
+
+    /// [`Self::share_through`], working by `timing`: tests shorten it.
+    pub(crate) fn share_through_timed(
+        &self,
+        shared: &crate::shared::SharedSessions,
+        node: &str,
+        timing: imcp2_core::deploy::ShareTiming,
+    ) {
+        self.jobs.shared_through(shared.deploy_share_timed(node, timing));
+        // A weak hold: the engine keeps this callback, and the registry
+        // keeps the engine (through what it shares by), so a strong one
+        // would keep both for ever, with the lock on the jobs' directory.
+        let jobs = self.jobs.downgrade();
+        shared.on_new_epoch(move || {
+            if let Some(jobs) = jobs.upgrade() {
+                jobs.republish();
+            }
+        });
     }
 
     /// The deploys this process has begun, each by what was asked, with
@@ -784,7 +846,7 @@ async fn dispatch(State(mcp): State<Arc<DeployMcp>>, request: Request) -> Respon
     {
         // Kept among the calls while the fence is asked, so a cancellation
         // that comes meanwhile stops it before it begins.
-        let call = Call::track(&mcp, Some(sid.clone()), &bytes);
+        let call = Call::track(&mcp, Some(sid.clone()), &bytes).forwarded(&parts);
         // A call for a deploy this node has begun is this node's to answer,
         // whatever the fence says of the upload by now.
         if follows(&mcp, sid, &bytes) {
@@ -899,7 +961,7 @@ async fn deploy_at_holder(
     fleet: &Arc<Fleet>,
     sid: &str,
     upload_id: &str,
-    parts: axum::http::request::Parts,
+    mut parts: axum::http::request::Parts,
     bytes: axum::body::Bytes,
 ) -> Response {
     let mut holders = fleet.in_order(&deploy_fleet::copies::holders_of(upload_id));
@@ -915,12 +977,77 @@ async fn deploy_at_holder(
     if follows(mcp, sid, &bytes) {
         return serve_call(mcp, parts, bytes, call).await;
     }
+    // A deploy this node does not know may be one another node began. Where
+    // the nodes share their deploys, their records say (a look that takes a
+    // result in, which this node then answers with like any it knows), and
+    // say where a deploy that has not ended runs.
+    // Under the call's own end and its own time, as everything it waits on
+    // is: a canister slow to answer holds neither a cancelled call nor one
+    // whose time is up. The call's time began when it reached this node, and
+    // what is spent here is not given to it again where it is served.
+    //
+    // A look that ran out of time says nothing, and the call goes on to the
+    // holders as it does where nothing is shared: the look is a hint, and a
+    // canister slow to answer must not cost the call the node that runs its
+    // deploy, which answers at once. A holder asked with no time left is
+    // given a moment to do so, and no more ([`Call::hop_by`]).
+    let runner = tokio::select! {
+        runner = shared_runner(mcp, sid, &bytes) => runner,
+        _ = call.stop.cancelled() => return cancelled_before_it_began(&bytes),
+        () = tokio::time::sleep_until(call.answer_by) => None,
+    };
+    if follows(mcp, sid, &bytes) {
+        return serve_call(mcp, parts, bytes, call).await;
+    }
     // Once this server is stopping, it starts no holder's attempt, and the
     // one under way has until a deploy stopped here would have ended to
     // answer and to stream its answer back: one deadline, for the routing
     // and the relaying, so that holders which never answer cannot hold the
     // drain past it.
     let mut cut = drain_deadline(mcp, fleet.timing.drain);
+    // The node that runs the deploy is asked first, past the holders and the
+    // fence: the call begins nothing, and only that node can follow the
+    // deploy as it goes. A node that cannot be reached, or no longer knows
+    // the deploy, leaves the call to be answered here, from the record. So
+    // does a record that names no node to ask (none at all, none of this
+    // fleet, or one that has gone silent): the holders are not asked for a
+    // deploy that began, since one of them would take the call for a new
+    // one and answer for its upload, not for the deploy.
+    let name = match runner {
+        Some(RunsOn::Node(name)) if name != fleet.own() && fleet.is_node(&name) => Some(name),
+        Some(RunsOn::Node(_) | RunsOn::Record) => {
+            return serve_call(mcp, parts, bytes, call).await;
+        }
+        None => None,
+    };
+    if let Some(name) = name {
+        let watch = watch_relayed(mcp, fleet, &name, &bytes, sid, &call.stop);
+        let body = Body::from(bytes.clone());
+        call.stamp(&mut parts);
+        let by = call.hop_by(fleet.timing.connect);
+        let forwarded = tokio::select! {
+            forwarded = fleet.forward(&name, Route::Deploy, &parts, &mcp.mcp_path, body) => {
+                forwarded
+            }
+            () = &mut cut => return stopping_before_it_answered(&bytes, &name),
+            // The call's time, not the fleet's wait for a head: a node that
+            // took the hop and says nothing holds the call no longer.
+            () = tokio::time::sleep_until(by) => return runner_out_of_time(&bytes, &name),
+        };
+        return match forwarded {
+            Ok(response)
+                if response.status() != StatusCode::MISDIRECTED_REQUEST
+                    && response.status() != StatusCode::GONE =>
+            {
+                let ends_by = call.ends_by(fleet.timing.head);
+                relayed(response, watch, call.registered, cut, ends_by)
+            }
+            _ => {
+                drop(watch);
+                serve_call(mcp, parts, bytes, call).await
+            }
+        };
+    }
     let mut refusal: Option<String> = None;
     let mut unreachable: Option<String> = None;
     for (i, name) in holders.iter().enumerate() {
@@ -959,12 +1086,24 @@ async fn deploy_at_holder(
         // A stop of the call while this node waits for `name`, or relays its
         // answer, goes on to `name`.
         let watch = watch_relayed(mcp, fleet, name, &bytes, sid, &call.stop);
+        call.stamp(&mut parts);
+        let by = call.hop_by(fleet.timing.connect);
         let forwarded = tokio::select! {
             forwarded = fleet.forward(name, Route::Deploy, &parts, &mcp.mcp_path, body) => {
-                forwarded
+                Some(forwarded)
             }
             // `name` was told to stop the call, if it has begun it there.
             () = &mut cut => return stopping_before_it_answered(&bytes, name),
+            () = tokio::time::sleep_until(by) => None,
+        };
+        let Some(forwarded) = forwarded else {
+            // The call's time is up, and `name` has not begun its answer.
+            // No other holder is asked: the call has no time to hear one,
+            // and this one may have begun the deploy. That is what the call
+            // is told, whatever a holder asked before it refused the call
+            // for: a refusal says nothing was begun, which is not known of
+            // this one.
+            return holder_out_of_time(&bytes, name);
         };
         match forwarded {
             // Held there, and not that node's to deploy now: why, read as
@@ -974,16 +1113,38 @@ async fn deploy_at_holder(
                     why = refusal_of(response, name) => why,
                     _ = call.stop.cancelled() => return cancelled_before_it_began(&bytes),
                     () = &mut cut => return stopping_before_it_began(&bytes),
+                    () = tokio::time::sleep_until(by) => {
+                        format!("{name} holds it, but may not deploy it now; retry later")
+                    }
                 };
                 refusal = Some(why);
             }
             // Not held there.
             Ok(response) if response.status() == StatusCode::GONE => {}
-            Ok(response) => return relayed(response, watch, call.registered, cut),
+            Ok(response) => {
+                let ends_by = call.ends_by(fleet.timing.head);
+                return relayed(response, watch, call.registered, cut, ends_by);
+            }
             Err(_) => {
                 unreachable
                     .get_or_insert(format!("the node holding this upload ({name}) is unavailable"));
             }
+        }
+    }
+    // Held nowhere, by every holder's own word. Where the nodes share their
+    // deploys that is the deploy tool's to say, not this routing's: the look
+    // above went by a hint, which may have shown nothing of a deploy that a
+    // node ran before it came back without its upload or its records. The
+    // tool reads what all of the canister holds first (it holds no such
+    // upload either, so it deploys nothing), and answers from that.
+    if refusal.is_none() && unreachable.is_none() && mcp.deploy.shares_deploys() {
+        let verdict = tokio::select! {
+            verdict = fleet.verdict(upload_id, sid) => verdict,
+            _ = call.stop.cancelled() => return cancelled_before_it_began(&bytes),
+            () = &mut cut => return stopping_before_it_began(&bytes),
+        };
+        if let deploy_fleet::copies::Verdict::NotHere = verdict {
+            return serve_call(mcp, parts, bytes, call).await;
         }
     }
     // What to do differs with what stood in the way, and the wrong advice
@@ -1017,6 +1178,16 @@ async fn deploy_at_holder(
     tool_error(&bytes, &text)
 }
 
+/// Where the `icp_deploy` call in `body` is answered when the session `sid`
+/// makes it, by the records the nodes share ([`IcDeployTools::runs_on`]):
+/// `None` where deploys are not shared, the node knows the deploy itself, or
+/// the records show none that has not ended. A result found there is taken
+/// in by the look.
+async fn shared_runner(mcp: &DeployMcp, sid: &str, body: &[u8]) -> Option<RunsOn> {
+    let message = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    mcp.deploy.runs_on(sid, &message["params"]["arguments"]).await
+}
+
 /// Whether the `icp_deploy` call in `body`, made by the session `sid`, asks
 /// for a deploy this process has begun, running or ended
 /// ([`IcDeployTools::follows`]): the same call made again, which is how a
@@ -1040,6 +1211,10 @@ struct Call {
     /// ends: a relaying node's stop of the call says so.
     hand_back: HandBack,
     registered: Option<Registered>,
+    /// By when it is to be answered: its time runs from when it reached this
+    /// node, or the node that forwarded it here, through whatever routing
+    /// spends finding where it goes.
+    answer_by: tokio::time::Instant,
 }
 
 impl Call {
@@ -1047,7 +1222,52 @@ impl Call {
         let (stop, hand_back) = (CancellationToken::new(), HandBack::default());
         let registered =
             session.and_then(|session| register(&mcp.in_flight, session, bytes, &stop, &hand_back));
-        Self { stop, hand_back, registered }
+        let answer_by = tokio::time::Instant::now() + mcp.deploy.answers_within();
+        Self { stop, hand_back, registered, answer_by }
+    }
+
+    /// As a call a peer forwarded here, which says how much of its time is
+    /// left (`parts` are a peer's: nothing a client sends is read for this).
+    /// Never more than a call gets here.
+    fn forwarded(mut self, parts: &axum::http::request::Parts) -> Self {
+        let left = parts
+            .headers
+            .get(deploy_fleet::ANSWER_IN)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|millis| millis.parse::<u64>().ok())
+            .map(Duration::from_millis);
+        if let Some(left) = left {
+            self.answer_by = self.answer_by.min(tokio::time::Instant::now() + left);
+        }
+        self
+    }
+
+    /// By when a node this call is forwarded to is to have begun its
+    /// answer: the call's own time, and `floor` from now at the least. The
+    /// fleet's own wait for a hop's answer is longer, and is how a node is
+    /// found down; it is not the call's to wait out. A node asked with no
+    /// time left answers at once if it is there (the hop says how much is
+    /// left, [`Self::stamp`]), so it is given a moment to: without one, a
+    /// call whose time went on finding where it goes would never hear the
+    /// node that has its answer.
+    fn hop_by(&self, floor: Duration) -> tokio::time::Instant {
+        self.answer_by.max(tokio::time::Instant::now() + floor)
+    }
+
+    /// By when the answer a node relays for this call is to be over: the
+    /// call's own time, and `past` more. The node that answers was told the
+    /// call's time and answers by it, so a relay that ended the stream at
+    /// that very moment would cut off every answer that comes just then:
+    /// the margin is what the fleet gives a node to begin an answer.
+    fn ends_by(&self, past: Duration) -> tokio::time::Instant {
+        self.answer_by + past
+    }
+
+    /// Say in `parts`, about to be forwarded to a peer, how much of the
+    /// call's time is left.
+    fn stamp(&self, parts: &mut axum::http::request::Parts) {
+        let left = self.answer_by.saturating_duration_since(tokio::time::Instant::now());
+        parts.headers.insert(deploy_fleet::ANSWER_IN, (left.as_millis() as u64).into());
     }
 }
 
@@ -1079,6 +1299,34 @@ fn stopping_before_it_answered(body: &[u8], name: &str) -> Response {
             "this server stopped before the node holding this upload ({name}) answered. If the \
              deploy began there it is running: call icp_deploy again with the same arguments \
              shortly, to follow it or to begin it"
+        ),
+    )
+}
+
+/// The answer to a deploy call whose time ran out while the node that runs
+/// its deploy (`name`, by the record the nodes share) had not begun to
+/// answer: the deploy is that node's, and nothing was begun for the call.
+fn runner_out_of_time(body: &[u8], name: &str) -> Response {
+    tool_error(
+        body,
+        &format!(
+            "this deploy was begun by an earlier call and runs on another server of this \
+             deployment ({name}), which did not answer in the time this call has; nothing new \
+             was begun. Call icp_deploy again with EXACTLY the same arguments to follow it, and \
+             do not upload or deploy again before it has answered"
+        ),
+    )
+}
+
+/// The answer to a deploy call whose time ran out while the holder `name`
+/// had not begun to answer: it took the call, and may have begun the deploy.
+fn holder_out_of_time(body: &[u8], name: &str) -> Response {
+    tool_error(
+        body,
+        &format!(
+            "the node holding this upload ({name}) did not answer in the time this call has. \
+             If the deploy began there it is running: call icp_deploy again with the same \
+             arguments shortly, to follow it or to begin it, and do not upload again meanwhile"
         ),
     )
 }
@@ -1154,16 +1402,32 @@ fn watch_relayed(
 /// stream goes, or `cut` resolves: once this server is stopping, the stream
 /// ends at the latest when a deploy stopped here would have ended, so a peer
 /// that never confirms its stop cannot hold the drain.
+///
+/// Nor past `ends_by`, stopping or not: the peer was told how much time the
+/// call has, and answers by then. One that began its answer and stalls it
+/// would otherwise hold the call for as long as the client waits. The
+/// stream is ended, as at a stop: an answer that has begun cannot be taken
+/// back for another, and the deploy is not the call's to stop. The same
+/// call made again follows it.
 fn relayed(
     response: Response,
     watch: tokio_util::sync::DropGuard,
     registered: Option<Registered>,
     cut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+    ends_by: tokio::time::Instant,
 ) -> Response {
     let (parts, body) = response.into_parts();
     let guard = (watch, registered);
+    let over = Box::pin(async move {
+        tokio::select! {
+            () = cut => {}
+            () = tokio::time::sleep_until(ends_by) => {
+                tracing::warn!("a relayed deploy's answer was not over in the call's time: ended");
+            }
+        }
+    });
     let stream = futures_util::stream::unfold(
-        (body.into_data_stream().take_until(cut), guard),
+        (body.into_data_stream().take_until(over), guard),
         |(mut data, guard)| async move { data.next().await.map(|item| (item, (data, guard))) },
     );
     Response::from_parts(parts, Body::from_stream(stream))
@@ -1243,6 +1507,7 @@ async fn serve_call(
     let mut request = Request::from_parts(parts, Body::from(bytes));
     request.extensions_mut().insert(ClientGone(call.stop.clone()));
     request.extensions_mut().insert(call.hand_back.clone());
+    request.extensions_mut().insert(imcp2_core::deploy::AnswerBy(call.answer_by));
     let response = mcp.sse.handle(request).await;
     cancel_on_drop(response.into_response(), call.stop, call.registered)
 }
@@ -2494,6 +2759,82 @@ mod tests {
         // A sweep leaves a recent record where it is.
         deploys.sweep();
         assert!(ids.is_file());
+    }
+
+    /// A server told to keep its uploads holds them again when it starts
+    /// over the same directory, for the session that uploaded them; one that
+    /// is not removes them, as a start always did.
+    #[tokio::test]
+    async fn a_server_told_to_keep_its_uploads_holds_them_again_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeping = DeployConfig { keep_uploads: true, ..config() };
+        let upload_id = {
+            let deploys = Deploys::new(&keeping, dir.path()).unwrap();
+            let ticket = deploys.uploads.mint("the session").await.ticket;
+            let body = std::io::Cursor::new(bundle());
+            deploys.uploads.receive(&ticket, None, body).await.unwrap().upload_id
+        };
+        let deploys = Deploys::new(&keeping, dir.path()).unwrap();
+        assert_eq!(deploys.gauges().2.uploads, 1, "held again");
+        assert!(deploys.uploads.take(&upload_id, "another session").await.is_err());
+        drop(deploys);
+
+        // Told otherwise, the next start removes it.
+        let deploys = Deploys::new(&config(), dir.path()).unwrap();
+        assert_eq!(deploys.gauges().2.uploads, 0);
+        assert!(deploys.uploads.take(&upload_id, "the session").await.is_err());
+        let left: Vec<_> =
+            std::fs::read_dir(dir.path().join("deploys/uploads")).unwrap().flatten().collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// What the deploy tools tell their observer of a claim, and of a lease
+    /// lost, reaches the collectors: the tools report through this state,
+    /// which passes on every event and not only the two it began with.
+    #[test]
+    fn a_deploys_claim_and_a_lost_lease_are_counted() {
+        use imcp2_core::deploy::{Claiming, DeployObserver};
+        use prometheus::{Encoder, Registry, TextEncoder};
+        let dir = tempfile::tempdir().unwrap();
+        let deploys = Deploys::new(&config(), dir.path()).unwrap();
+        let registry = Registry::new();
+        deploys.report_to(DeployMetrics::register(&registry).unwrap());
+        deploys.metrics.claimed(Claiming::Claimed);
+        deploys.metrics.claimed(Claiming::Claimed);
+        deploys.metrics.claimed(Claiming::Unavailable);
+        deploys.metrics.lease_lost();
+        let mut out = Vec::new();
+        TextEncoder::new().encode(&registry.gather(), &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        for series in [
+            r#"imcp2_deploy_claims_total{outcome="claimed"} 2"#,
+            r#"imcp2_deploy_claims_total{outcome="unavailable"} 1"#,
+            r#"imcp2_deploy_claims_total{outcome="begun"} 0"#,
+            "imcp2_deploy_lease_lost_total 1",
+        ] {
+            assert!(out.lines().any(|line| line == series), "no {series} in:\n{out}");
+        }
+    }
+
+    /// A deploy state that shares its deploys through an engine goes when
+    /// its last handle does, and its directory is free for the next: what
+    /// the engine holds of it (to be told of a snapshot load) does not keep
+    /// it, though it keeps the engine in turn.
+    #[tokio::test]
+    async fn a_state_that_shares_its_deploys_lets_go_of_its_directory() {
+        use crate::shared::test_support::TestCluster;
+        let dir = tempfile::tempdir().unwrap();
+        let cluster = TestCluster::new(1);
+        cluster.start().await;
+        let deploys = Deploys::new(&config(), dir.path()).unwrap();
+        deploys.share_through(&cluster.node(0).shared, "node-0");
+        assert!(Deploys::new(&config(), dir.path()).is_err(), "in use");
+        drop(deploys);
+        let started = std::time::Instant::now();
+        while Deploys::new(&config(), dir.path()).is_err() {
+            assert!(started.elapsed() < Duration::from_secs(5), "the directory was never let go");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// A second server over a state directory in use is refused before it

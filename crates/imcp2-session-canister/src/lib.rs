@@ -91,10 +91,11 @@ use ic_cdk::call::Call;
 use ic_cdk::{init, inspect_message, post_upgrade, query, trap, update};
 use ic_cdk_timers::{clear_timer, set_timer, set_timer_interval_serial, TimerId};
 use imcp2_session_api::{
-    ConfigPatch, ConfigResult, ConsumeCodeArg, ConsumeCodeResult, GetKeyChecksArg, GetSessionsArg,
-    GetSessionsResult, GetStatusArg, InstallArg, KeyCheck, KeyChecksResult, ListChangesArg,
-    ListChangesResult, PurgeFilter, PurgeJobResult, PutSessionArg, PutSessionResult, RetireKidArg,
-    SetKeyCheckArg, StatusResult, TouchResult, TouchSessionsArg,
+    ConfigPatch, ConfigResult, ConsumeCodeArg, ConsumeCodeResult, GetDeployRecordsArg,
+    GetDeployRecordsResult, GetKeyChecksArg, GetSessionsArg, GetSessionsResult, GetStatusArg,
+    InstallArg, KeyCheck, KeyChecksResult, ListChangesArg, ListChangesResult, PurgeFilter,
+    PurgeJobResult, PutDeployRecordsArg, PutDeployRecordsResult, PutSessionArg, PutSessionResult,
+    RetireKidArg, SetKeyCheckArg, StatusResult, TouchResult, TouchSessionsArg,
 };
 
 /// The memory types a [`State`] runs on: [`DefaultMemoryImpl`] is the
@@ -251,6 +252,28 @@ fn list_changes(arg: ListChangesArg) -> ListChangesResult {
 fn list_changes_non_replicated(arg: ListChangesArg) -> ListChangesResult {
     let env = env();
     with_state(|s| s.list_changes(&env, arg))
+}
+
+/// Store, replace or release deploy records, all of the puts or none: what
+/// begins a deploy once and gives a session one deploy at a time.
+#[update]
+fn put_deploy_records(arg: PutDeployRecordsArg) -> PutDeployRecordsResult {
+    let env = env();
+    with_state_mut(|s| s.put_deploy_records(&env, arg))
+}
+
+/// Agreed by consensus.
+#[update]
+fn get_deploy_records(arg: GetDeployRecordsArg) -> GetDeployRecordsResult {
+    let env = env();
+    with_state(|s| s.get_deploy_records(&env, arg.keys))
+}
+
+/// The same answer from one replica: a hint (see the interface's docs).
+#[query]
+fn get_deploy_records_non_replicated(arg: GetDeployRecordsArg) -> GetDeployRecordsResult {
+    let env = env();
+    with_state(|s| s.get_deploy_records(&env, arg.keys))
 }
 
 // --- Authorized backends and controllers --------------------------------------------

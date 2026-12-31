@@ -41,6 +41,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
+pub(super) mod shared;
+
+pub use shared::{
+    Began, Claim, Claimed, Confirmed, FoundRecord, FoundRecords, Lease, LeaseOp, NotPublished,
+    ShareTiming, Shared, SharedRecord, StoredRecord, Takeover, WeakJobs, SHARED_RECORD_BYTES,
+};
+
 /// How many attempts the same deploy gets: `attempt` is 1 to this. A deploy
 /// asked for again with nothing changed is told from the first by its
 /// `attempt`, and a bundle that has failed this many times is not tried
@@ -97,6 +104,22 @@ const UNREADABLE: &str = "unreadable";
 
 /// The file in a registry's directory whose lock says a process owns it.
 const LOCK_FILE: &str = ".lock";
+
+/// The file in a registry's directory that keeps the uploads known to be
+/// used up ([`Jobs::use_up`]).
+const USED_UP_FILE: &str = ".used-up";
+
+/// How long the word that an upload is used up is kept: well past the time
+/// a copy of an upload can outlive, on any node, the deploy that used it up
+/// (a bundle a deploy had taken is held again by a start for about half an
+/// hour at the most, and then waits minutes). Where deploys are shared, the
+/// store keeps the same word for as long ([`SharedRecord::used_up`]).
+pub const USED_UP_FOR: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// The most uploads known to be used up at once. Past it the one whose time
+/// is up soonest gives way: what is kept of each is a key and a time, held
+/// to this bound whatever the results a registry remembers come to.
+const MAX_USED_UP: usize = 4096;
 
 /// A digest (hex) of `fields`, each by name, in the order given.
 fn digest(fields: &[(&str, &str)]) -> String {
@@ -184,6 +207,18 @@ pub struct Job {
     /// the nodes it shares the upload with that the deploy ran
     /// ([`Jobs::interrupt`]).
     lost_contact: std::sync::atomic::AtomicBool,
+    /// Its deploy was interrupted because its server could no longer renew
+    /// the session's lease ([`Jobs::hold_lease`]).
+    lost_lease: std::sync::atomic::AtomicBool,
+    /// It is on record with the other nodes as this node's
+    /// ([`Jobs::claim`]): its checkpoints and its end are published.
+    claimed: std::sync::atomic::AtomicBool,
+    /// A publish is waiting for its turn, and takes the job as it stands
+    /// when the turn comes: no other need be queued behind it.
+    share_pending: std::sync::atomic::AtomicBool,
+    /// Held while the job is published: one at a time, each numbered after
+    /// the one before.
+    sharing: tokio::sync::Mutex<()>,
     /// The bundle it deploys, as its server names it: an upload's key, or a
     /// path. What a server that holds copies of uploads finds the deploys of
     /// one by ([`Jobs::results_of`]).
@@ -214,6 +249,60 @@ struct JobState {
     /// The deploy's working directory, once it has one: where the id store
     /// records each canister as it is created.
     workdir: Option<String>,
+    /// The node that runs it, or ran it, where deploys are shared between
+    /// nodes ([`Jobs::shared_through`]): this one's name for a job begun
+    /// here, another's for a result taken in from it.
+    node: Option<String>,
+    /// The process that began it, where deploys are shared: by it a node
+    /// tells a deploy of its own that an earlier process ran, and left
+    /// running on record, from one it has itself just given up.
+    boot: Option<String>,
+    /// What the last publish of it was numbered ([`Jobs::claim`]).
+    rev: u64,
+    /// What the first publish of it by this process was numbered: with
+    /// `rev`, the numbers its record can be stored under by this job's
+    /// doing, which is what a withdrawal of it names.
+    first_rev: u64,
+    /// Its number stays what it is: the one its record was read at, for a
+    /// deploy an earlier process left running and this one ends
+    /// ([`Jobs::recovered`]).
+    rev_pinned: bool,
+    /// Its end is what a start made of a deploy an earlier process left
+    /// running on this disk ([`Jobs::kept_in`]), and has not been set
+    /// against what the nodes share yet: the result that process published
+    /// may be there, where its write of it here failed. Not published
+    /// before it has been ([`Jobs::republish`]).
+    presumed: bool,
+    /// Such an end has been set against the shared record by this process
+    /// ([`Jobs::settle`]), whatever came of that. In memory alone: each
+    /// process asks the record again, and until it has, what this job says
+    /// of its deploy may be less than the record does.
+    settled: bool,
+    /// Until when something this job sent to be stored may yet be stored,
+    /// unknown to this node: its claim, or a publish of it, that got no
+    /// answer or was given up on, for as long as the call that carried it
+    /// can still be taken ([`Jobs::withdraw`]).
+    may_land_until: Option<Instant>,
+    /// The session whose lease its deploy holds, from its claim to its end,
+    /// and the number that claim gave the lease. In memory alone: nothing of
+    /// a session is written.
+    lease: Option<(String, u64)>,
+    /// It was taken in from another node ([`Jobs::adopt`]), which ran its
+    /// deploy: that node's to publish, not this one's. Whatever else is
+    /// kept here is this node's own, under whatever name it ran: a node's
+    /// name is where calls are sent, and can change.
+    adopted: bool,
+    /// When the claim that took that lease was sent: the store counts the
+    /// lease from when the claim reached it, which is no earlier, and so
+    /// does whatever watches over its renewal ([`Jobs::hold_lease`]).
+    claimed_at: Option<Instant>,
+    /// That lease as the store names it ([`Shared::lease_ref`]), and its
+    /// number: written with the record and shared with it, from the claim
+    /// until the lease has been given up. By it a later process of this node
+    /// gives up the lease of a deploy the earlier one was cut off in, which
+    /// would otherwise stand for as long as a lease does, with every other
+    /// node refusing the session its next deploy.
+    lease_ref: Option<(String, u64)>,
 }
 
 impl Job {
@@ -242,6 +331,17 @@ impl Job {
     /// with the nodes it shares the upload with ([`Jobs::interrupt`]).
     pub fn lost_contact(&self) -> bool {
         self.lost_contact.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether the deploy was interrupted for its server being unable to
+    /// renew the session's lease ([`Jobs::hold_lease`]).
+    pub fn lost_lease(&self) -> bool {
+        self.lost_lease.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The node that runs it, or ran it, where deploys are shared.
+    pub fn node(&self) -> Option<String> {
+        self.state().node.clone()
     }
 
     /// Note the deploy's working directory.
@@ -330,6 +430,14 @@ impl Job {
             ids: state.ids.clone(),
             log: state.log.clone(),
             end: state.end.clone(),
+            node: state.node.clone(),
+            boot: state.boot.clone(),
+            rev: state.rev,
+            pinned: state.rev_pinned,
+            presumed: state.presumed,
+            partial: false,
+            lease: state.lease_ref.clone(),
+            adopted: state.adopted,
         }
     }
 
@@ -343,6 +451,10 @@ impl Job {
             saving: tokio::sync::Mutex::new(()),
             bytes: Default::default(),
             lost_contact: Default::default(),
+            lost_lease: Default::default(),
+            claimed: Default::default(),
+            share_pending: Default::default(),
+            sharing: tokio::sync::Mutex::new(()),
             bundle: record.bundle,
             environment: record.environment,
             attempt: record.attempt,
@@ -357,6 +469,18 @@ impl Job {
                 ended_at: record.ended_at,
                 alias: record.alias.map(JobKey),
                 workdir: record.workdir,
+                node: record.node,
+                boot: record.boot,
+                rev: record.rev,
+                first_rev: 0,
+                rev_pinned: record.pinned,
+                presumed: record.presumed,
+                settled: false,
+                may_land_until: None,
+                lease: None,
+                adopted: record.adopted,
+                claimed_at: None,
+                lease_ref: record.lease,
             }),
             changed,
         }
@@ -389,6 +513,42 @@ struct Record {
     ids: BTreeMap<String, String>,
     log: Vec<String>,
     end: Option<JobEnd>,
+    /// The node that runs the deploy, or ran it, where deploys are shared.
+    #[serde(default)]
+    node: Option<String>,
+    /// The process that began it ([`JobState::boot`]).
+    #[serde(default)]
+    boot: Option<String>,
+    /// What this state of it was numbered as it was last shared.
+    #[serde(default)]
+    rev: u64,
+    /// Its number is to stay `rev`: this is the end a node gave a deploy its
+    /// earlier process left running, stored at the revision the record was
+    /// read at ([`Jobs::recovered`]). Written with the result, so that a
+    /// process that starts over it publishes it under that number still,
+    /// and never over a newer state of the record.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pinned: bool,
+    /// Its end is a start's reading of a deploy an earlier process left
+    /// running here, not yet set against what the nodes share
+    /// ([`JobState::presumed`]). Written with it, so that a process that
+    /// starts before that was done does it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    presumed: bool,
+    /// Cut down to fit what is shared: it says that the deploy began, where,
+    /// and how it ended, and holds neither its mapping nor its log. Nothing
+    /// is answered from it but that ([`SHARED_RECORD_BYTES`]).
+    #[serde(default)]
+    partial: bool,
+    /// The lease its deploy holds, as the store names it, and the number it
+    /// was claimed with ([`JobState::lease_ref`]): no session is named by
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lease: Option<(String, u64)>,
+    /// Taken in from the node that ran its deploy ([`JobState::adopted`]):
+    /// said of what is kept here, and never of what is handed on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    adopted: bool,
 }
 
 fn now() -> u64 {
@@ -423,6 +583,43 @@ struct Inner {
     /// Held while results from another node are taken in, one hand-over at
     /// a time ([`Jobs::adopt`]).
     adopting: tokio::sync::Mutex<()>,
+    /// Through what the deploys are shared with the other nodes, when they
+    /// are ([`Jobs::shared_through`]).
+    shared: std::sync::OnceLock<Arc<dyn Shared>>,
+    /// What names this registry among those a node has had, one per process.
+    boot: Boot,
+    /// The last number given to a record or a lease that was shared
+    /// ([`Jobs::next_rev`]).
+    last_rev: std::sync::atomic::AtomicU64,
+    /// The uploads known to be used up, each until when (Unix seconds),
+    /// where nothing else kept here says so ([`Jobs::use_up`]).
+    used_up: Mutex<HashMap<String, u64>>,
+    /// Held while they are written to disk: one write at a time, each of
+    /// the set as it stands when its turn comes.
+    writing_used_up: tokio::sync::Mutex<()>,
+    /// Whether the bundles the jobs name are uploads ([`Jobs::of_uploads`]).
+    of_uploads: std::sync::atomic::AtomicBool,
+    /// Run once, just before a result taken in takes its place: for a test
+    /// to begin a deploy in that moment.
+    #[cfg(test)]
+    before_adopting: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+/// A name of its own for each registry: random, so that two processes of one
+/// node never share it.
+struct Boot(String);
+
+impl Default for Boot {
+    fn default() -> Self {
+        let mut bytes = [0u8; 8];
+        // Without randomness the time does: two starts of one node are never
+        // in the same nanosecond.
+        if getrandom::fill(&mut bytes).is_err() {
+            let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos());
+            bytes = (nanos.unwrap_or_default() as u64).to_be_bytes();
+        }
+        Self(hex::encode(bytes))
+    }
 }
 
 /// What [`Jobs::find_or_begin`] found.
@@ -475,9 +672,10 @@ impl Jobs {
         }
         let (mut jobs, mut aliases) = (HashMap::new(), HashMap::new());
         let mut retained = 0;
+        let mut numbered = 0u64;
         for entry in std::fs::read_dir(dir)?.flatten() {
             let path = entry.path();
-            if entry.file_name() == LOCK_FILE {
+            if entry.file_name() == LOCK_FILE || entry.file_name() == USED_UP_FILE {
                 continue;
             }
             if path.extension().is_some_and(|e| e == UNREADABLE) {
@@ -509,6 +707,10 @@ impl Jobs {
             };
             if record.ended_at.is_none() {
                 cut_off(&mut record);
+                // This disk's last word of it, which may not be its last:
+                // the nodes' shared record is asked before this end goes
+                // there.
+                record.presumed = true;
                 if let Err(e) = write_record(dir, &record) {
                     tracing::warn!(%e, "the record of a deploy cut off could not be rewritten");
                 }
@@ -518,6 +720,11 @@ impl Jobs {
                 let _ = std::fs::remove_file(&path);
                 continue;
             }
+            // The highest number an earlier process gave a record or a
+            // lease, as far as this disk has it: what this one shares is
+            // numbered after it.
+            let leased = record.lease.as_ref().map_or(0, |(_, rev)| *rev);
+            numbered = numbered.max(record.rev).max(leased);
             let bytes = record_bytes(&record);
             let job = Job::from_record(record);
             job.bytes.store(bytes, std::sync::atomic::Ordering::SeqCst);
@@ -540,6 +747,18 @@ impl Jobs {
                 _owned: Some(owned),
                 retained: retained.into(),
                 adopting: Default::default(),
+                shared: Default::default(),
+                boot: Boot::default(),
+                // Numbers follow the clock, and a clock can have been set
+                // back since the process that wrote these records: begun at
+                // zero, this one would number a record below the state the
+                // store holds of it, and the store would refuse it.
+                last_rev: numbered.into(),
+                used_up: Mutex::new(read_used_up(dir)),
+                writing_used_up: Default::default(),
+                of_uploads: Default::default(),
+                #[cfg(test)]
+                before_adopting: Default::default(),
             }),
         })
     }
@@ -629,10 +848,19 @@ impl Jobs {
             saving: tokio::sync::Mutex::new(()),
             bytes: Default::default(),
             lost_contact: Default::default(),
+            lost_lease: Default::default(),
+            claimed: Default::default(),
+            share_pending: Default::default(),
+            sharing: tokio::sync::Mutex::new(()),
             bundle: bundle.to_string(),
             environment: environment.to_string(),
             attempt,
-            state: Mutex::new(JobState { ids: given.clone(), ..Default::default() }),
+            state: Mutex::new(JobState {
+                ids: given.clone(),
+                node: self.inner.shared.get().map(|shared| shared.node()),
+                boot: Some(self.inner.boot.0.clone()),
+                ..Default::default()
+            }),
             given,
             began: Instant::now(),
             began_at: now(),
@@ -661,6 +889,98 @@ impl Jobs {
         aliases.insert(alias.clone(), job.key.clone());
         job.state().alias = Some(alias);
         None
+    }
+
+    /// Say that the bundles the deploys kept here name are uploads, each
+    /// used up by a deploy of it that succeeds. What the nodes share then
+    /// says so too, under the upload's own key ([`SharedRecord::upload`]):
+    /// a node that never heard of that deploy is refused its claim of
+    /// another one of the upload.
+    pub fn of_uploads(&self) {
+        self.inner.of_uploads.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether a deploy of `bundle` is known to have succeeded: an upload
+    /// is used up by that, wherever it ran and whatever a store still holds
+    /// under its name. By a result kept here, or by the word alone
+    /// ([`Self::use_up`]).
+    pub fn used_up(&self, bundle: &str) -> bool {
+        let by_word = {
+            let used_up = self.inner.used_up.lock().unwrap_or_else(|e| e.into_inner());
+            used_up.get(bundle).is_some_and(|until| *until > now())
+        };
+        by_word
+            || self.jobs().values().any(|job| {
+                job.bundle == bundle
+                    && matches!(job.state().end, Some(JobEnd::Ran { is_error: false, .. }))
+            })
+    }
+
+    /// Keep the word that a deploy of `bundle` succeeded, which the record
+    /// the nodes share says, where the result itself is not kept here: it
+    /// is another node's and too large to share whole, or there was no room
+    /// to take it in, or what this disk has of the deploy says less. The
+    /// upload is used up all the same ([`Self::used_up`]), and a copy of it
+    /// that outlived the deploy on this node is not deployed again, under
+    /// whatever arguments.
+    ///
+    /// The word is the upload's, not a result's: a key and a time, kept for
+    /// [`USED_UP_FOR`], [`MAX_USED_UP`] of them at the most, and counted
+    /// against no deploy's place in the registry. On disk where records
+    /// are, so that a start has it before it can ask anything.
+    pub(super) async fn use_up(&self, bundle: &str) {
+        let now = now();
+        {
+            let mut used_up = self.inner.used_up.lock().unwrap_or_else(|e| e.into_inner());
+            used_up.retain(|_, until| *until > now);
+            if used_up.contains_key(bundle) {
+                return;
+            }
+            if used_up.len() >= MAX_USED_UP {
+                let soonest = used_up.iter().min_by_key(|(_, until)| **until);
+                if let Some(soonest) = soonest.map(|(bundle, _)| bundle.clone()) {
+                    used_up.remove(&soonest);
+                }
+            }
+            used_up.insert(bundle.to_string(), now.saturating_add(USED_UP_FOR.as_secs()));
+        }
+        let Some(dir) = self.inner.dir.clone() else { return };
+        // On a task of its own: whoever keeps the word may be a call under
+        // a deadline, or one its client gives up. Dropped while it waited
+        // for its turn, it would leave the word in memory alone, where no
+        // later call writes it (it is there already); dropped while the
+        // write ran, it would let the next write begin beside that one.
+        let jobs = self.clone();
+        let writing = tokio::spawn(async move {
+            // One write at a time, of the set as it stands when the write's
+            // turn comes, not as it stood when this word was added: two
+            // that come at once would otherwise share one file to write to,
+            // and the one written last could be the older, without the
+            // other's word.
+            let _writing = jobs.inner.writing_used_up.lock().await;
+            let kept = jobs.inner.used_up.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            match tokio::task::spawn_blocking(move || write_used_up(&dir, &kept)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    tracing::warn!(%e, "that an upload is used up is kept in memory alone")
+                }
+                Err(e) => tracing::warn!(%e, "writing the used-up uploads panicked"),
+            }
+        });
+        let _ = writing.await;
+    }
+
+    /// Whether what this registry says of a deploy of `bundle` may be less
+    /// than the record the nodes share does: an end a start made of it has
+    /// not been set against that record by this process yet
+    /// ([`Self::republish`]). The deploy may have succeeded there, and used
+    /// the upload up. Never where nothing is shared.
+    pub fn unsettled(&self, bundle: &str) -> bool {
+        self.is_shared()
+            && self.jobs().values().any(|job| {
+                let state = job.state();
+                job.bundle == bundle && state.presumed && !state.settled
+            })
     }
 
     /// Whether another job than `job` asks for the same deploy: one that may
@@ -741,12 +1061,21 @@ impl Jobs {
         } else {
             self.forget(job);
         }
+        let ran = matches!(end, JobEnd::Ran { .. });
         {
             let mut state = job.state();
             state.end = Some(end);
             state.ended_at = Some(ended_at);
         }
         tidy();
+        // Where deploys are shared, the other nodes are told before anyone
+        // following is: the result, with the session's lease given up, or
+        // that a deploy refused before it ran is off the record. Whoever
+        // hears the end next can then deploy again through any node.
+        match ran {
+            true => self.share_end(job).await,
+            false => self.withdraw(job).await,
+        }
         job.bump();
     }
 
@@ -781,10 +1110,18 @@ impl Jobs {
     pub fn results_of(&self, bundle: &str) -> Vec<serde_json::Value> {
         let of_bundle: Vec<Arc<Job>> =
             self.jobs().values().filter(|job| job.bundle == bundle).cloned().collect();
+        // Where deploys are shared, an end a start made of a deploy and has
+        // not yet set against the shared record ([`Self::republish`]) is not
+        // handed on: the record may hold what the deploy really came to, and
+        // a node that took this end in would know the deploy by it, and
+        // take in nothing after. Such a node finds the deploy on the shared
+        // record meanwhile, where its claim finds it too.
+        let unsettled = |record: &Record| self.is_shared() && record.presumed;
         let mut records: Vec<Record> = of_bundle
             .iter()
             .map(|job| job.record())
             .filter(|record| matches!(record.end, Some(JobEnd::Ran { .. })))
+            .filter(|record| !unsettled(record))
             .map(handed)
             .collect();
         // The newest first: what is left out, if anything is, is the oldest.
@@ -822,15 +1159,49 @@ impl Jobs {
     /// place being taken and the result being shown would otherwise leave
     /// there a job that never ends, which every later call would follow.
     pub async fn adopt(&self, results: Vec<serde_json::Value>) -> usize {
+        self.adopt_as(results, false).await
+    }
+
+    /// [`Self::adopt`], for results that the record the nodes share holds,
+    /// which are kept here only to answer with: as far as there is room.
+    /// Past the bounds a deploy is begun within ([`MAX_JOBS`],
+    /// [`MAX_RETAINED_BYTES`], and for the result's owner
+    /// [`MAX_JOBS_PER_OWNER`]) a result is not taken in, and whoever asked
+    /// for it answers from the record itself. Nothing is given up by that:
+    /// the record holds the result, and the claim of the same call finds it
+    /// there. Taken in without bound, the results of every node's deploys
+    /// would come to be kept on whichever node is asked for them, and leave
+    /// it no room to begin a deploy of its own.
+    ///
+    /// What a node hands on with an upload ([`Self::adopt`]) is not held to
+    /// this: where nothing is shared it is the one way the result gets here.
+    pub(super) async fn adopt_if_room(&self, results: Vec<serde_json::Value>) -> usize {
+        self.adopt_as(results, true).await
+    }
+
+    async fn adopt_as(&self, results: Vec<serde_json::Value>, within_bounds: bool) -> usize {
         let jobs = self.clone();
-        let adopting = tokio::spawn(async move { jobs.adopt_all(results).await });
+        let adopting = tokio::spawn(async move { jobs.adopt_all(results, within_bounds).await });
         adopting.await.unwrap_or_else(|e| {
             tracing::error!(%e, "taking in the results of another node's deploys failed");
             0
         })
     }
 
-    async fn adopt_all(&self, results: Vec<serde_json::Value>) -> usize {
+    /// Whether a result of `owner`'s may be taken in among `jobs`, within
+    /// the bounds a deploy is begun within ([`Self::find_or_begin`]).
+    fn has_room_for(&self, jobs: &HashMap<JobKey, Arc<Job>>, owner: &str) -> bool {
+        let retained = self.inner.retained.load(std::sync::atomic::Ordering::SeqCst);
+        jobs.len() < MAX_JOBS
+            && retained < MAX_RETAINED_BYTES
+            && jobs.values().filter(|job| job.owner == owner).count() < MAX_JOBS_PER_OWNER
+    }
+
+    async fn adopt_all(&self, results: Vec<serde_json::Value>, within_bounds: bool) -> usize {
+        if within_bounds {
+            // What has lapsed is room.
+            self.sweep();
+        }
         // One hand-over at a time: the same results come from more than one
         // node, and by more than one way, and two takings-in of one would
         // write one file.
@@ -851,6 +1222,16 @@ impl Jobs {
             if !ended || lapsed || !named || known {
                 continue;
             }
+            // Passed over early where there is no room, before anything is
+            // made for it. Whether it is taken in is said again below, in
+            // the step that takes its place.
+            if within_bounds && !self.has_room_for(&self.jobs(), &record.owner) {
+                continue;
+            }
+            // Another node's, by how it came here: said of it on this disk
+            // too, so that a later process does not publish it as its own.
+            let mut record = record;
+            record.adopted = true;
             // Its place is taken first, with nothing yet to read in it: a
             // call for the same deploy that comes meanwhile follows this job
             // and begins no other, so nothing else writes under the key. The
@@ -863,12 +1244,24 @@ impl Jobs {
             let job = Arc::new(Job::from_record(hidden));
             let saving = job.saving.lock().await;
             let alias = job.state().alias.clone();
+            #[cfg(test)]
+            if let Some(meanwhile) = self.inner.before_adopting.lock().unwrap().take() {
+                meanwhile();
+            }
             {
                 let mut aliases = self.aliases();
                 let mut jobs = self.jobs();
                 // A deploy begun under the key meanwhile is the one that
                 // stands.
                 if jobs.contains_key(&job.key) {
+                    continue;
+                }
+                // And one begun meanwhile may have taken the last place
+                // there was, the registry's or its owner's: judged here,
+                // with the place taken in the same step, since nothing
+                // keeps a deploy from beginning while a result is taken in.
+                // Left out, the result is answered from the record.
+                if within_bounds && !self.has_room_for(&jobs, &job.owner) {
                     continue;
                 }
                 jobs.insert(job.key.clone(), job.clone());
@@ -970,6 +1363,11 @@ fn handed_log(log: Vec<String>) -> Vec<String> {
 /// `record` as it is handed to another node: the end of its log, in the
 /// record and in the result it carries.
 fn handed(mut record: Record) -> Record {
+    // What a start made of it is this node's to set against the shared
+    // record: to another node it is a result like any other. Nor does it
+    // go on as one taken in: whoever takes it in says so for itself.
+    record.presumed = false;
+    record.adopted = false;
     record.log = handed_log(std::mem::take(&mut record.log));
     if let Some(JobEnd::Ran { output, .. }) = &mut record.end {
         let log = output.get("log").cloned().and_then(|log| serde_json::from_value(log).ok());
@@ -1047,6 +1445,39 @@ fn record_bytes(record: &Record) -> usize {
 
 fn record_path(dir: &Path, key: &str) -> PathBuf {
     dir.join(format!("{key}.json"))
+}
+
+/// The uploads an earlier process kept as used up ([`Jobs::use_up`]), less
+/// the ones whose time is up. None where there is no such file, or it does
+/// not read: the word is one more guard, and nothing is answered from it.
+fn read_used_up(dir: &Path) -> HashMap<String, u64> {
+    let read = std::fs::read(dir.join(USED_UP_FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<HashMap<String, u64>>(&bytes).ok());
+    let now = now();
+    let mut used_up = read.unwrap_or_default();
+    used_up.retain(|_, until| *until > now);
+    used_up
+}
+
+/// Write the uploads kept as used up, whole or not at all.
+fn write_used_up(dir: &Path, used_up: &HashMap<String, u64>) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(used_up).map_err(std::io::Error::other)?;
+    let partial = dir.join(format!("{USED_UP_FILE}.partial"));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    {
+        use std::io::Write;
+        let mut file = options.open(&partial)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&partial, dir.join(USED_UP_FILE))
 }
 
 /// Write `record` whole or not at all: to a file of its own, then moved into

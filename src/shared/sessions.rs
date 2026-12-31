@@ -246,6 +246,13 @@ pub(super) struct Inner {
     /// Serializes touch flushes (the loop's and [`SharedSessions::flush`]).
     pub(super) flush_lock: tokio::sync::Mutex<()>,
     attachments: Mutex<Attachments>,
+    /// Called at each new epoch the canister shows (a snapshot load), after
+    /// the mirror has been told to rebuild ([`SharedSessions::on_new_epoch`]).
+    pub(super) epoch_watchers: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
+    /// Whether this node shares its deploys through the canister
+    /// ([`SharedSessions::deploy_share`]): what the status read checks the
+    /// canister's interface for.
+    pub(super) deploys_shared: AtomicBool,
     /// Cancelled when the engine is dropped; each loop runs under a child.
     root: CancellationToken,
     running: Mutex<Option<Running>>,
@@ -343,6 +350,8 @@ impl SharedSessions {
             feed_lock: tokio::sync::Mutex::new(()),
             flush_lock: tokio::sync::Mutex::new(()),
             attachments: Mutex::new(Attachments::default()),
+            epoch_watchers: Mutex::new(Vec::new()),
+            deploys_shared: AtomicBool::new(false),
             root: CancellationToken::new(),
             running: Mutex::new(None),
             #[cfg(test)]
@@ -350,6 +359,13 @@ impl SharedSessions {
             #[cfg(test)]
             cache_hook: Mutex::new(None),
         }))
+    }
+
+    /// Call `watcher` each time the canister shows a new epoch: its state was
+    /// rewound to a snapshot, and whatever this process stored there since
+    /// is to be stored again.
+    pub fn on_new_epoch(&self, watcher: impl Fn() + Send + Sync + 'static) {
+        lock(&self.0.epoch_watchers).push(Arc::new(watcher));
     }
 
     /// Register the `imcp2_shared_*` collectors into `registry`. All or
@@ -851,8 +867,8 @@ impl SharedSessions {
         self.0.adopted_cap
     }
 
-    /// The engine itself, for the loop's tests.
-    #[cfg(test)]
+    /// The engine itself: for the loop's tests, and for what else of this
+    /// module calls the canister (`deploy_records.rs`).
     pub(super) fn inner(&self) -> &Arc<Inner> {
         &self.0
     }

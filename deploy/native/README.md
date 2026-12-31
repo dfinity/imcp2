@@ -548,6 +548,17 @@ What else to know on the host:
   listener to finish the answers it carries. That is up to 36 s, past
   `TimeoutStopSec=30`, so set `TimeoutStopSec=45` under `[Service]` in the same
   file.
+- **Deploy records need no second node.** With `IMCP2_DEPLOY_SHARED_RECORDS=1`
+  (runbook 6.6) imcp2 stores each deploy's record, and a lease per session, in the
+  session canister, and keeps uploaded bundles across a restart. On this host that
+  means a deploy interrupted by an update is answered as `interrupted` afterwards,
+  and the next `icp_deploy` with the same `bundle_upload` runs with no new upload,
+  if the restart is over within the upload's five minutes. Add the line in another
+  file of `imcp2.service.d/` and to the check command above, which then prints
+  `deploy records: shared through the session canister, …`. Upgrade the canister
+  first: against a module without the deploy-record methods every deploy is
+  refused, and imcp2 logs an error saying so. No deploy begins while the canister
+  cannot be reached.
 
 ### The session canister
 

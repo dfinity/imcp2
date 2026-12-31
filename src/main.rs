@@ -117,6 +117,8 @@ Deploy fleet (with sharing on: routes each session's deploy to one node, and cop
   IMCP2_DEPLOY_SELF               this node's name in that list
   IMCP2_DEPLOY_PEER_LISTEN        the address this node's peer listener binds (e.g. 0.0.0.0:8443)
   IMCP2_DEPLOY_UPLOAD_COPIES      nodes holding each upload, the home included (default 3; 1..=255)
+  IMCP2_DEPLOY_SHARED_RECORDS     share each deploy's record, and a lease per session, through
+                                  the session canister (default off; with a fleet or without)
   The first three are set together or not at all. The peer channel is mutual TLS keyed by
   the keyring: nothing more to provision.
 
@@ -698,9 +700,11 @@ async fn serve(started_at: u64) -> anyhow::Result<()> {
     // running, not ready), but the keyring and the node identity are read now.
     // `imcp2 shared-config-check` runs this same `load_config` and stops, which
     // is how a deploy learns, before restarting, that this step will pass.
+    let mut share_deploys = false;
     let (shared, fleet_config) = match shared_setup::load_config(&shared_setup::process_env)? {
         Some(config) => {
             let fleet = config.settings.fleet.clone();
+            share_deploys = config.settings.share_deploys;
             (Some(shared_setup::build_engine(config).await?), fleet)
         }
         None => {
@@ -751,7 +755,13 @@ async fn serve(started_at: u64) -> anyhow::Result<()> {
         state_dir: state_dir(),
         require_resource: require_resource(),
         cimd_enabled: cimd_on,
-        deploy: deploy_config()?,
+        // With the deploys shared, an upload outlives a restart of its node:
+        // its session does too, and the session's lease keeps it to one
+        // deploy at a time beside its copies.
+        deploy: imcp2::deploy::DeployConfig {
+            keep_uploads: share_deploys && shared.is_some(),
+            ..deploy_config()?
+        },
     })?
     .with_max_request_body(max_request_body);
     prod.spawn_session_reaper();
@@ -789,6 +799,24 @@ async fn serve(started_at: u64) -> anyhow::Result<()> {
         }
         _ => None,
     };
+
+    // The deploys' records and a lease per session, shared through the
+    // session canister when the node is told to: every node then answers for
+    // every deploy, one node begins each, and a session has one at a time,
+    // with a fleet or without. Before the process serves, as the fleet is.
+    if let (true, Some(shared)) = (share_deploys, &shared) {
+        let node = match &fleet {
+            Some(fleet) => fleet.own().to_string(),
+            // Without a fleet the node has no name but its identity.
+            None => shared.status().node_principal,
+        };
+        deploys.share_through(shared, &node);
+        tracing::info!(
+            node,
+            "deploy records are shared through the session canister: a deploy is claimed \
+             there before it begins, with its session's lease"
+        );
+    }
 
     // Every served instance, in one list — the metrics constructor and the
     // origin-global auth-callback allow-list both want it.
@@ -1581,6 +1609,7 @@ mod tests {
             "IMCP2_DEPLOY_SELF",
             "IMCP2_DEPLOY_PEER_LISTEN",
             "IMCP2_DEPLOY_UPLOAD_COPIES",
+            "IMCP2_DEPLOY_SHARED_RECORDS",
             "shared-config-check",
             "shared-key-check",
             "/ready/shared",

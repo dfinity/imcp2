@@ -63,7 +63,7 @@ const ANSWER_LIMIT: usize = 64 * 1024;
 /// The headers a forward carries: what the transport, the bearer gate and the
 /// upload route read. Everything else, hop-by-hop headers and `Host` among
 /// them, stays behind.
-const FORWARDED_HEADERS: [HeaderName; 9] = [
+const FORWARDED_HEADERS: [HeaderName; 10] = [
     header::AUTHORIZATION,
     header::CONTENT_TYPE,
     header::CONTENT_LENGTH,
@@ -73,7 +73,15 @@ const FORWARDED_HEADERS: [HeaderName; 9] = [
     HeaderName::from_static("mcp-session-id"),
     HeaderName::from_static("last-event-id"),
     HeaderName::from_static("x-deploy-upload-ticket"),
+    ANSWER_IN,
 ];
+
+/// How long the call a hop carries still has to be answered in, in
+/// milliseconds, as the node that forwards it counts: the call's time began
+/// when it reached that node, and what it spent there finding where the call
+/// goes is not given to it again here. Read from a peer alone; a client's own
+/// is written over before the hop goes out.
+pub(crate) const ANSWER_IN: HeaderName = HeaderName::from_static("imcp2-answer-in-ms");
 
 /// The response headers a forward does not pass back: the hop-by-hop ones.
 const HOP_BY_HOP: [HeaderName; 5] = [

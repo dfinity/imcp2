@@ -18,6 +18,23 @@ use crate::shared::multi_instance_tests::{
     app, json, text, Deployment, Session, Spec, HOST, NODES, PROD, PUBLIC_URL,
 };
 
+/// Bind `address` again, which a listener told to stop held a moment ago: as
+/// soon as its accept loop has let go of it, however long that takes on a
+/// machine that is busy.
+async fn bound_again(address: std::net::SocketAddr) -> TcpListener {
+    let started = std::time::Instant::now();
+    loop {
+        match TcpListener::bind(address).await {
+            Ok(listener) => return listener,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                assert!(started.elapsed() < Duration::from_secs(20), "{address} stays taken");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => panic!("{address} could not be bound again: {e}"),
+        }
+    }
+}
+
 /// The name of node `i`.
 fn name(i: usize) -> String {
     format!("node-{i}")
@@ -41,6 +58,17 @@ fn timing() -> Timing {
     }
 }
 
+/// How the nodes share their deploys in these tests: as in production, but a
+/// call following a deploy that runs elsewhere looks again five times a
+/// second.
+fn share_timing() -> imcp2_core::deploy::ShareTiming {
+    imcp2_core::deploy::ShareTiming {
+        wait: Duration::from_secs(2),
+        poll: Duration::from_millis(200),
+        ..Default::default()
+    }
+}
+
 /// The harness's nodes, every one a node of one fleet.
 struct Fleets {
     d: Deployment,
@@ -51,6 +79,8 @@ struct Fleets {
     peers: String,
     timing: Timing,
     copies: String,
+    /// Whether the nodes share their deploys through the session canister.
+    sharing: bool,
 }
 
 impl Fleets {
@@ -66,7 +96,31 @@ impl Fleets {
 
     /// [`Self::calling`], every fleet working by `timing`.
     async fn with(copies: &str, ic_url: Option<String>, timing: Timing) -> Self {
-        let d = Deployment::started(Spec { ic_url, ..Spec::default() }).await;
+        Self::of(Spec { ic_url, ..Spec::default() }, copies, timing, false).await
+    }
+
+    /// Every node started and sharing its deploys through the session
+    /// canister, in a fleet holding `copies` of each upload; a call follows
+    /// its deploy for two seconds.
+    async fn sharing(copies: &str) -> Self {
+        Self::sharing_and_calling(copies, None).await
+    }
+
+    /// [`Self::sharing`], the servers calling the IC at `ic_url` when given.
+    /// A node that shares its deploys keeps its uploads across a restart,
+    /// as the binary has it.
+    async fn sharing_and_calling(copies: &str, ic_url: Option<String>) -> Self {
+        let deploy = crate::deploy::DeployConfig {
+            answer_within: Duration::from_secs(2),
+            keep_uploads: true,
+            ..Default::default()
+        };
+        Self::of(Spec { deploy, ic_url, ..Spec::default() }, copies, timing(), true).await
+    }
+
+    /// The deployment `spec` describes, its nodes in one fleet.
+    async fn of(spec: Spec, copies: &str, timing: Timing, sharing: bool) -> Self {
+        let d = Deployment::started(spec).await;
         let mut listeners = Vec::new();
         for _ in 0..NODES {
             listeners.push(TcpListener::bind("127.0.0.1:0").await.expect("a port"));
@@ -79,8 +133,8 @@ impl Fleets {
             })
             .collect::<Vec<_>>()
             .join(",");
-        let mut f =
-            Self { d, fleets: Vec::new(), stops: Vec::new(), peers, timing, copies: copies.into() };
+        let (fleets, stops, copies) = (Vec::new(), Vec::new(), copies.to_string());
+        let mut f = Self { d, fleets, stops, peers, timing, copies, sharing };
         for (i, listener) in listeners.into_iter().enumerate() {
             let (fleet, stop) = f.join(i, listener);
             f.fleets.push(fleet);
@@ -98,6 +152,9 @@ impl Fleets {
         let keys = node.shared.peer_keys(&config.own, &config.names()).unwrap();
         let fleet = Fleet::with_keys(config, keys, PUBLIC_URL, self.timing.clone()).unwrap();
         node.server.deploys().join_fleet(fleet.clone());
+        if self.sharing {
+            node.server.deploys().share_through_timed(&node.shared, &name(i), share_timing());
+        }
         // The routers read the fleet as they are made.
         node.app = app(&[&node.server]);
         let peer_app =
@@ -119,10 +176,46 @@ impl Fleets {
         self.cut_off(i).await;
         self.d.restart(i);
         self.d.nodes[i].start().await;
-        let listener = TcpListener::bind(address).await.expect("the same address");
+        let listener = bound_again(address).await;
         let (fleet, stop) = self.join(i, listener);
         self.fleets[i] = fleet;
         self.stops[i] = stop;
+    }
+
+    /// Restart node `i` over the state directory it had: its process goes,
+    /// with everything it held in memory, and a new one starts on what the
+    /// old one left on disk, at the same address, and joins the fleet. As a
+    /// node is upgraded where its data outlives the process.
+    async fn restart_keeping(&mut self, i: usize) {
+        let address = self.fleets[i].config().listen;
+        self.cut_off(i).await;
+        // The old process's hold on its directory goes with it: what this
+        // harness holds of it is let go of first.
+        drop(self.fleets.remove(i));
+        self.d.restart_keeping(i).await;
+        self.d.nodes[i].start().await;
+        let listener = bound_again(address).await;
+        let (fleet, stop) = self.join(i, listener);
+        self.fleets.insert(i, fleet);
+        self.stops[i] = stop;
+    }
+
+    /// `icp_deploy` of `upload_id` on `node`, as the attempt `attempt`: the
+    /// text of its result.
+    async fn deploy_attempt(
+        &self,
+        node: usize,
+        session: &Session,
+        upload_id: &str,
+        attempt: u32,
+    ) -> String {
+        let call = json!({
+            "name": "icp_deploy",
+            "arguments": { "bundle_upload": upload_id, "environment": "ic", "attempt": attempt },
+        });
+        let message = json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": call });
+        let answer = text(self.rpc(node, session, message).await).await;
+        result_of(&answer)
     }
 
     /// The index of the node named `node`.
@@ -696,6 +789,40 @@ async fn a_handed_back_upload_brings_the_results_of_its_deploys() {
     assert_eq!(f.state_on(rank[1], &key), HolderState::Held, "its copy is left to deploy");
 }
 
+// How many deploys took an upload goes to its copies with how many of them
+// never began: a copy counts only the ones that ran against the five the
+// upload gets. Here its home was asked for it five times and began none
+// (each claim was refused), and the copies are left able to deploy it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_is_told_how_many_deploys_never_began() {
+    let f = Fleets::new("3").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let upload_id = f.uploaded(rank[3], &session).await;
+    let key = upload_key(&upload_id).to_string();
+    f.until_held(&held_by(&rank[..3]), "the home and two copies hold it").await;
+
+    let most = imcp2_core::deploy::MAX_DEPLOYS_PER_UPLOAD;
+    let home = f.store_on(rank[0]);
+    for _ in 0..most {
+        let mut taken = home.take(&upload_id, &session.sid).await.expect("still there");
+        taken.not_begun();
+    }
+    assert_eq!(home.counts_of(&key), (most, most));
+    for copy in &rank[1..3] {
+        let store = f.store_on(*copy);
+        let started = std::time::Instant::now();
+        while store.counts_of(&key) != (most, most) {
+            let counts = store.counts_of(&key);
+            assert!(started.elapsed() < Duration::from_secs(20), "node {copy} has {counts:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    // And one of them deploys it, were the home to go.
+    let taken = f.store_on(rank[1]).take(&upload_id, &session.sid).await;
+    assert!(taken.is_ok_and(|taken| !taken.is_last()), "never deployed, and still deployable");
+}
+
 // A node that runs a deploy and can tell none of the upload's other holders
 // so ends the deploy itself: to them it is a node that is gone, and once the
 // fence has run out one of them deploys its copy. The deploy has ended by
@@ -824,8 +951,7 @@ impl Fleets {
     /// Serve node `i`'s peer listener again at its address, after
     /// [`Self::cut_off`]: the same process, reachable again.
     async fn reconnect(&mut self, i: usize) {
-        let listener =
-            TcpListener::bind(self.fleets[i].config().listen).await.expect("its address");
+        let listener = bound_again(self.fleets[i].config().listen).await;
         let fleet = self.fleets[i].clone();
         let peer_app = Router::new()
             .nest_service(PROD.path, self.d.nodes[i].server.mcp_router())
@@ -840,7 +966,7 @@ impl Fleets {
     async fn hang(&self, i: usize) {
         let address = self.fleets[i].config().listen;
         self.cut_off(i).await;
-        let silent = TcpListener::bind(address).await.expect("its address");
+        let silent = bound_again(address).await;
         tokio::spawn(async move {
             let mut held = Vec::new();
             while let Ok((connection, _)) = silent.accept().await {
@@ -1184,8 +1310,7 @@ impl Fleets {
         Fut: std::future::Future<Output = Response> + Send + 'static,
     {
         self.cut_off(i).await;
-        let listener =
-            TcpListener::bind(self.fleets[i].config().listen).await.expect("its address");
+        let listener = bound_again(self.fleets[i].config().listen).await;
         let fleet = self.fleets[i].clone();
         let peer_app = Router::new()
             .nest_service(PROD.path, self.d.nodes[i].server.mcp_router())
@@ -2808,4 +2933,727 @@ async fn a_relayed_call_for_another_deploy_is_told_of_the_one_that_runs() {
     assert!(!answer.contains("upload the bundle again"), "{answer}");
     assert_eq!(f.running()[rank[0]], 1, "the first deploy runs on");
     running.abort();
+}
+
+// ---- Deploys shared through the session canister ---------------------------
+
+impl Fleets {
+    /// What node `i` shares its deploys through.
+    fn share(&self, i: usize) -> Arc<dyn imcp2_core::deploy::Shared> {
+        self.d.nodes[i].shared.deploy_share_timed(&name(i), share_timing())
+    }
+
+    /// The record of the deploy of `upload_id` that `session` asks for, as
+    /// node `i` shares it: begun three seconds ago by an earlier process,
+    /// with one canister created, and ended as `status` says or still
+    /// running.
+    fn shared_record(
+        &self,
+        i: usize,
+        session: &Session,
+        upload_id: &str,
+        status: Option<&str>,
+        rev: u64,
+    ) -> imcp2_core::deploy::SharedRecord {
+        self.shared_record_as(i, &name(i), session, upload_id, status, rev)
+    }
+
+    /// [`Self::shared_record`], as node `i` shared it while it was named
+    /// `node`.
+    fn shared_record_as(
+        &self,
+        i: usize,
+        node: &str,
+        session: &Session,
+        upload_id: &str,
+        status: Option<&str>,
+        rev: u64,
+    ) -> imcp2_core::deploy::SharedRecord {
+        let arguments = json!({ "bundle_upload": upload_id, "environment": "ic" });
+        let server = &self.d.nodes[i].server;
+        let key = server.deploy_tools(server.deploys()).names(&session.sid, &arguments).unwrap();
+        let now =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let end = status.map(|status| {
+            let output = json!({
+                "status": status, "environment": "ic", "network": "ic",
+                "canisters": ["backend"],
+                "created": [{ "name": "backend", "canister_id": "aaaaa-aa" }],
+                "canister_ids": { "backend": "aaaaa-aa" },
+                "log": ["  create backend: ok"], "attempt": 1, "elapsed_secs": 3,
+            });
+            json!({ "Ran": { "output": output, "is_error": status != "deployed" } })
+        });
+        // The lease its claim takes, as a claim names it in its record.
+        let lease = json!([self.share(i).lease_ref(&session.sid), 1]);
+        let record = json!({
+            "key": key, "asked": "what was asked", "bundle": upload_key(upload_id),
+            "environment": "ic", "attempt": 1,
+            "began_at": now - 3, "ended_at": status.map(|_| now),
+            "given": {}, "ids": { "backend": "aaaaa-aa" }, "log": ["  create backend: ok"],
+            "end": end, "node": node, "boot": "an earlier process", "rev": rev,
+            "lease": status.is_none().then_some(lease),
+        });
+        imcp2_core::deploy::SharedRecord {
+            key,
+            asked: "what was asked".into(),
+            rev,
+            ttl: Duration::from_secs(3_600),
+            bytes: serde_json::to_vec(&record).unwrap(),
+            upload: Some(upload_key(upload_id).to_string()),
+            used_up: status == Some("deployed"),
+        }
+    }
+
+    /// Node `i` claims the deploy of `upload_id` for `session`, as its run
+    /// would before it created anything: the record it shares from then on.
+    async fn claimed(
+        &self,
+        i: usize,
+        session: &Session,
+        upload_id: &str,
+    ) -> imcp2_core::deploy::SharedRecord {
+        self.claimed_as(i, &name(i), session, upload_id).await
+    }
+
+    /// [`Self::claimed`], by node `i` while it was named `node`.
+    async fn claimed_as(
+        &self,
+        i: usize,
+        node: &str,
+        session: &Session,
+        upload_id: &str,
+    ) -> imcp2_core::deploy::SharedRecord {
+        use imcp2_core::deploy::{Claimed, Lease, Takeover};
+        let record = self.shared_record_as(i, node, session, upload_id, None, 1);
+        let lease = Lease {
+            session: session.sid.clone(),
+            job: record.key.clone(),
+            rev: 1,
+            ttl: Duration::from_secs(120),
+        };
+        let claimed = self.share(i).claim(&record, &lease, Takeover::default()).await;
+        assert!(matches!(claimed, Claimed::Ours), "{claimed:?}");
+        record
+    }
+}
+
+// A node's name can change: turning a fleet on gives every node one. A deploy
+// its earlier process left running on record under the name it had then is
+// still its own, by the identity that stored the record, and it ends that
+// deploy as it ends any it was cut off in: the call is answered with what
+// had been shared, and the record says so from then on, under the name the
+// node has now. Taken for another node's by its name, the deploy would be
+// followed on a node that does not exist, and never ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_ends_its_own_deploy_left_running_under_an_earlier_name() {
+    let f = Fleets::sharing("1").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let upload_id = f.uploaded(home, &session).await;
+    let record = f.claimed_as(home, "an-earlier-name", &session, &upload_id).await;
+
+    let answer = f.deploy(home, &session, &upload_id).await;
+    assert!(answer.contains("interrupted") && answer.contains("aaaaa-aa"), "{answer}");
+    assert!(answer.contains("this server was stopped while the deploy ran"), "{answer}");
+    assert!(!answer.contains("in_progress"), "{answer}");
+    assert_eq!(f.running(), [0; NODES], "nothing ran");
+    // Shared as ended, and as this node's by the name it has.
+    let started = std::time::Instant::now();
+    loop {
+        let found = f.share(others[0]).find(&record.key, None, None).await.job;
+        let shared: Value =
+            found.map(|found| serde_json::from_slice(&found.bytes).unwrap()).unwrap();
+        if shared["end"]["Ran"]["output"]["status"] == "interrupted" {
+            assert_eq!(shared["node"], name(home), "{shared}");
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(5), "{shared}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+// A result reaches every node through the canister, not only the holders of
+// the upload's copies. Here the upload has no copy at all and the node that
+// ran its deploy is gone: the same call, through any other node, is answered
+// with that deploy's result, where it could only be told to call again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_the_nodes_share_is_answered_where_no_copy_went() {
+    use imcp2_core::deploy::LeaseOp;
+    let f = Fleets::sharing("1").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let upload_id = f.uploaded(others[0], &session).await;
+    let key = upload_key(&upload_id).to_string();
+
+    // Its deploy ran at the home and was interrupted, as the home shared it.
+    f.claimed(home, &session, &upload_id).await;
+    let ended = f.shared_record(home, &session, &upload_id, Some("interrupted"), 2);
+    f.share(home)
+        .publish(&ended, LeaseOp::Release { session: session.sid.clone(), rev: 1 })
+        .await
+        .unwrap();
+    f.cut_off(home).await;
+
+    let answer = f.deploy(others[1], &session, &upload_id).await;
+    assert!(answer.contains("interrupted") && answer.contains("aaaaa-aa"), "{answer}");
+    assert_eq!(f.results_on(others[1], &key), 1, "taken in: it answers for it from now on");
+    assert_eq!(f.results_on(others[2], &key), 0, "a node nobody asked has not looked");
+    assert_eq!(f.running(), [0; NODES], "nothing ran");
+    // The same from a node that has it by now, with no look at the canister.
+    let again = f.deploy(others[1], &session, &upload_id).await;
+    assert!(again.contains("interrupted") && again.contains("aaaaa-aa"), "{again}");
+}
+
+// A node keeps a result the canister holds only while it has room for it,
+// within the bounds it begins a deploy within. Past them the call is
+// answered all the same, from the record, and nothing of it is kept: the
+// same call reads the record again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_a_node_has_no_room_for_is_answered_from_the_record() {
+    use imcp2_core::deploy::LeaseOp;
+    let f = Fleets::sharing("1").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let upload_id = f.uploaded(others[0], &session).await;
+    let key = upload_key(&upload_id).to_string();
+    f.claimed(home, &session, &upload_id).await;
+    let ended = f.shared_record(home, &session, &upload_id, Some("deployed"), 2);
+    f.share(home)
+        .publish(&ended, LeaseOp::Release { session: session.sid.clone(), rev: 1 })
+        .await
+        .unwrap();
+    f.cut_off(home).await;
+
+    // The node asked holds as many results of that owner as one owner gets
+    // (the record names none, and neither do these).
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let kept: Vec<Value> = (0..imcp2_core::deploy::MAX_JOBS_PER_OWNER)
+        .map(|n| {
+            let output = json!({ "status": "failed" });
+            json!({
+                "key": format!("{n:064x}"), "asked": format!("asked {n}"), "bundle": "another",
+                "environment": "ic", "attempt": 1, "began_at": now - 3, "ended_at": now,
+                "given": {}, "ids": {}, "log": [],
+                "end": { "Ran": { "output": output, "is_error": true } },
+            })
+        })
+        .collect();
+    let jobs = f.d.nodes[others[1]].server.deploys().jobs();
+    assert_eq!(jobs.adopt(kept).await, imcp2_core::deploy::MAX_JOBS_PER_OWNER);
+
+    for _ in 0..2 {
+        let answer = f.deploy(others[1], &session, &upload_id).await;
+        assert!(answer.contains("deployed") && answer.contains("aaaaa-aa"), "{answer}");
+        assert_eq!(f.results_on(others[1], &key), 0, "nothing of it is kept");
+    }
+    assert_eq!(f.running(), [0; NODES], "and nothing was begun for it");
+    // A node with room keeps it, as before.
+    let answer = f.deploy(others[2], &session, &upload_id).await;
+    assert!(answer.contains("deployed"), "{answer}");
+    assert_eq!(f.results_on(others[2], &key), 1);
+}
+
+// A deploy that runs on a node the call cannot be sent to is followed from
+// what that node last shared of it: how far it has got, for as long as the
+// call has, and its result once the node has shared that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deploy_whose_node_cannot_be_reached_is_followed_from_its_record() {
+    use imcp2_core::deploy::LeaseOp;
+    let f = Fleets::sharing("1").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let upload_id = f.uploaded(others[0], &session).await;
+    f.claimed(home, &session, &upload_id).await;
+    f.cut_off(home).await;
+
+    let asked = std::time::Instant::now();
+    let answer = f.deploy(others[1], &session, &upload_id).await;
+    assert!(answer.contains("in_progress") && answer.contains("aaaaa-aa"), "{answer}");
+    assert!(answer.contains("EXACTLY the same arguments"), "told to follow it: {answer}");
+    assert!(asked.elapsed() >= Duration::from_secs(1), "followed for the call's time");
+    assert_eq!(f.running(), [0; NODES], "and nothing was begun for it");
+
+    // Its node shares the end while a call follows: answered with it at once.
+    let ended = f.shared_record(home, &session, &upload_id, Some("deployed"), 2);
+    let share = f.share(home);
+    let sid = session.sid.clone();
+    let ending = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        share.publish(&ended, LeaseOp::Release { session: sid, rev: 1 }).await.unwrap();
+    });
+    let asked = std::time::Instant::now();
+    let answer = f.deploy(others[2], &session, &upload_id).await;
+    ending.await.unwrap();
+    assert!(answer.contains("deployed") && !answer.contains("in_progress"), "{answer}");
+    assert!(asked.elapsed() < Duration::from_millis(1_900), "before the call's time was up");
+}
+
+// A call following a deploy from its record is held by its own time, not by
+// the canister's: a look at the record that the canister is slow to answer
+// is given up when the call's time is up, and the call answers with what it
+// read last.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_canister_holds_a_followed_call_no_longer_than_its_time() {
+    let f = Fleets::sharing("1").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let upload_id = f.uploaded(others[0], &session).await;
+    f.claimed(home, &session, &upload_id).await;
+    f.cut_off(home).await;
+
+    let asked = std::time::Instant::now();
+    // The first looks are answered at once; from here on each takes far
+    // longer than the call has (two seconds in this harness).
+    let slow = async {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        f.d.canister().set_delay(Duration::from_secs(8));
+    };
+    let (answer, ()) = tokio::join!(f.deploy(others[1], &session, &upload_id), slow);
+    f.d.canister().set_delay(Duration::ZERO);
+    assert!(answer.contains("in_progress") && answer.contains("aaaaa-aa"), "{answer}");
+    assert!(asked.elapsed() < Duration::from_secs(5), "held for {:?}", asked.elapsed());
+}
+
+// A node asked to deploy an upload that is held nowhere says so only once
+// all of the canister agrees that no deploy of it was begun. Here one was,
+// on a node that is not among the upload's holders by now, the home is back
+// without the upload or a record, and the replicas the nodes ask show
+// nothing: the call is told that the deploy runs, not to upload again. And
+// with the canister out of reach nothing is said of the upload at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_without_the_upload_asks_the_canister_before_saying_so() {
+    use crate::shared::memory_canister::QueryReply;
+    let mut f = Fleets::sharing("1").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let upload_id = f.uploaded(others[0], &session).await;
+    f.claimed(others[2], &session, &upload_id).await;
+    f.restart(home).await;
+    f.d.canister().set_query_hook(|_, reply| {
+        if let QueryReply::GetDeployRecords { reply: Ok(ok), .. } = reply {
+            ok.items.iter_mut().for_each(|item| *item = None);
+        }
+    });
+
+    let answer = f.deploy(others[1], &session, &upload_id).await;
+    assert!(answer.contains("running on another server"), "{answer}");
+    assert!(answer.contains("do not upload again"), "{answer}");
+    assert_eq!(f.running(), [0; NODES], "and nothing was begun for it");
+
+    // Nothing is known: neither that it runs, nor that it never began.
+    f.d.canister().set_down(true);
+    let answer = f.deploy(others[1], &session, &upload_id).await;
+    assert!(answer.contains("could not find out"), "{answer}");
+    assert!(answer.contains("do not upload again"), "{answer}");
+    f.d.canister().set_down(false);
+
+    // An upload no deploy was begun of is said to be gone, as before.
+    f.d.canister().clear_query_hook();
+    let never = f.uploaded(others[0], &session).await;
+    f.restart(home).await;
+    let answer = f.deploy(others[1], &session, &never).await;
+    assert!(answer.contains("upload the archive again"), "{answer}");
+}
+
+// The first look at what the nodes share is under the call's own time, as
+// everything a call waits on is. A call whose time runs out before the
+// canister has answered begins nothing and says so: it is not held for the
+// look's own, longer bound, to begin a deploy for a caller that has been
+// told nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_whose_time_is_up_before_the_first_look_begins_nothing() {
+    let deploy = crate::deploy::DeployConfig {
+        answer_within: Duration::from_millis(600),
+        ..Default::default()
+    };
+    let f = Fleets::of(Spec { deploy, ..Spec::default() }, "1", timing(), true).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let upload_id = f.uploaded(others[0], &session).await;
+    f.d.canister().set_delay(Duration::from_secs(8));
+    let asked = std::time::Instant::now();
+    let answer = f.deploy(home, &session, &upload_id).await;
+    let took = asked.elapsed();
+    f.d.canister().set_delay(Duration::ZERO);
+    assert!(answer.contains("could not be established in time"), "{answer}");
+    assert!(answer.contains("Nothing was begun"), "{answer}");
+    // Its time is one, from when it reached the node: what finding where it
+    // goes spends on the canister is under it, and is not given to it again
+    // where it is served.
+    assert!(took < Duration::from_millis(1_500), "answered after {took:?}");
+    assert_eq!(f.running(), [0; NODES]);
+    assert_eq!(f.held()[home], 1, "and the upload waits for the call that follows");
+}
+
+// A call's time is one across the nodes it passes through. The node it came
+// to says, with the hop, how much of that is left, and the node it is
+// forwarded to gives it no more: here the canister is slow to answer either,
+// the call comes to a node that holds no copy, and it is answered in its own
+// time, not in one for each node.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forwarded_call_is_given_what_is_left_of_its_time() {
+    let deploy =
+        crate::deploy::DeployConfig { answer_within: Duration::from_secs(2), ..Default::default() };
+    let f = Fleets::of(Spec { deploy, ..Spec::default() }, "1", timing(), true).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    // Through the node the deploy is then asked of, which knows the session
+    // by that and does not ask the canister whose it is.
+    let upload_id = f.uploaded(others[1], &session).await;
+    f.d.canister().set_delay(Duration::from_secs(8));
+    let asked = std::time::Instant::now();
+    let answer = f.deploy(others[1], &session, &upload_id).await;
+    let took = asked.elapsed();
+    f.d.canister().set_delay(Duration::ZERO);
+    assert!(answer.contains("could not be established in time"), "{answer}");
+    assert!(answer.contains("Nothing was begun"), "{answer}");
+    assert!(took < Duration::from_millis(3_200), "answered after {took:?}");
+    assert_eq!(f.running(), [0; NODES]);
+    assert_eq!(f.held()[home], 1, "and the upload waits for the call that follows");
+}
+
+// A holder that takes a relayed deploy and says nothing holds the call for
+// the call's own time, not for the fleet's wait for a hop's answer, which is
+// how a node is found down and is longer. The call is told that the holder
+// did not answer, and that the deploy may have begun there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_holder_that_never_answers_holds_a_call_for_its_own_time() {
+    let deploy =
+        crate::deploy::DeployConfig { answer_within: Duration::from_secs(3), ..Default::default() };
+    let mut f = Fleets::of(Spec { deploy, ..Spec::default() }, "1", timing(), false).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let upload_id = f.uploaded(others[1], &session).await;
+    f.serve_through(home, |request, next: axum::middleware::Next| async move {
+        if is_forwarded_hop(&request) {
+            std::future::pending::<()>().await;
+        }
+        next.run(request).await
+    })
+    .await;
+
+    let asked = std::time::Instant::now();
+    let answer = f.deploy(others[1], &session, &upload_id).await;
+    let took = asked.elapsed();
+    assert!(answer.contains(&format!("({}) did not answer in the time this call has", name(home))));
+    assert!(answer.contains("If the deploy began there it is running"), "{answer}");
+    assert!(answer.contains("do not upload again"), "{answer}");
+    assert!(took >= Duration::from_millis(2_500), "its own time, whole: {took:?}");
+    assert!(took < Duration::from_secs(6), "not the wait for a hop's answer: {took:?}");
+    assert!(took < timing().head);
+}
+
+// A holder that did not answer in the call's time is what the call is told
+// of, whatever a holder asked before it refused the call for: a refusal says
+// that nothing was begun, which is not known of the one that took the call
+// and said nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_holder_out_of_time_is_said_over_an_earlier_holders_refusal() {
+    let deploy =
+        crate::deploy::DeployConfig { answer_within: Duration::from_secs(3), ..Default::default() };
+    let mut f = Fleets::of(Spec { deploy, ..Spec::default() }, "2", timing(), false).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let upload_id = f.uploaded(rank[3], &session).await;
+    f.until_held(&holding(&rank[..2]), "the upload and its copy").await;
+    // The home refuses the call, and the copy takes it and says nothing.
+    f.serve_through(rank[0], |request, next: axum::middleware::Next| async move {
+        if is_forwarded_hop(&request) {
+            let why = "it holds the upload, but may not deploy it now; retry later";
+            return (StatusCode::MISDIRECTED_REQUEST, why).into_response();
+        }
+        next.run(request).await
+    })
+    .await;
+    f.serve_through(rank[1], |request, next: axum::middleware::Next| async move {
+        if is_forwarded_hop(&request) {
+            std::future::pending::<()>().await;
+        }
+        next.run(request).await
+    })
+    .await;
+
+    let asked = std::time::Instant::now();
+    let answer = f.deploy(rank[3], &session, &upload_id).await;
+    let took = asked.elapsed();
+    let silent = format!("({}) did not answer in the time this call has", name(rank[1]));
+    assert!(answer.contains(&silent), "{answer}");
+    assert!(answer.contains("If the deploy began there it is running"), "{answer}");
+    assert!(!answer.contains("Nothing was begun"), "{answer}");
+    assert!(took < Duration::from_secs(6), "{took:?}");
+}
+
+// A node that begins its answer to a relayed deploy and then stalls it holds
+// the call no longer than the call's time and the margin a node is given to
+// answer in: the relay ends the stream, where it would otherwise stay open
+// for as long as the client waits. Nothing is stopped by that: the deploy is
+// not the call's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relayed_answer_that_stalls_is_ended_in_the_calls_time() {
+    let deploy =
+        crate::deploy::DeployConfig { answer_within: Duration::from_secs(1), ..Default::default() };
+    let head = Duration::from_secs(2);
+    let spec = Spec { deploy, ..Spec::default() };
+    let mut f = Fleets::of(spec, "1", Timing { head, ..timing() }, false).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let upload_id = f.uploaded(others[1], &session).await;
+    f.serve_through(home, |request, next: axum::middleware::Next| async move {
+        let hop = is_forwarded_hop(&request);
+        let response = next.run(request).await;
+        match hop {
+            true => stalled_body(response),
+            false => response,
+        }
+    })
+    .await;
+
+    let asked = std::time::Instant::now();
+    let answer = f.d.send(others[1], f.deploy_request(&session, &upload_id)).await;
+    assert_eq!(answer.status(), StatusCode::OK, "the answer had begun");
+    let body = tokio::time::timeout(Duration::from_secs(10), text(answer))
+        .await
+        .expect("ended by the relay, though the node never ends it");
+    let took = asked.elapsed();
+    assert!(took >= Duration::from_millis(2_500), "not before the margin was up: {took:?}");
+    assert!(took < Duration::from_secs(8), "{took:?}");
+    assert!(!body.contains("\"result\""), "{body}");
+}
+
+// So does the node that runs a deploy, by the record the nodes share, when a
+// call that follows the deploy is sent to it: the call is told that the
+// deploy runs there and to make the same call again, in its own time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_runner_that_never_answers_holds_a_call_for_its_own_time() {
+    let deploy =
+        crate::deploy::DeployConfig { answer_within: Duration::from_secs(3), ..Default::default() };
+    let mut f = Fleets::of(Spec { deploy, ..Spec::default() }, "1", timing(), true).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let upload_id = f.uploaded(others[1], &session).await;
+    f.claimed(home, &session, &upload_id).await;
+    f.serve_through(home, |request, next: axum::middleware::Next| async move {
+        if is_forwarded_hop(&request) {
+            std::future::pending::<()>().await;
+        }
+        next.run(request).await
+    })
+    .await;
+
+    let asked = std::time::Instant::now();
+    let answer = f.deploy(others[1], &session, &upload_id).await;
+    let took = asked.elapsed();
+    assert!(answer.contains("runs on another server of this deployment"), "{answer}");
+    assert!(answer.contains(&format!("({})", name(home))), "{answer}");
+    assert!(answer.contains("did not answer in the time this call has"), "{answer}");
+    assert!(answer.contains("EXACTLY the same arguments"), "{answer}");
+    assert!(took >= Duration::from_millis(2_500), "its own time, whole: {took:?}");
+    assert!(took < Duration::from_secs(6), "not the wait for a hop's answer: {took:?}");
+    assert_eq!(f.running(), [0; NODES], "and nothing was begun for it");
+}
+
+// A deploy that has ended on a record too small to carry what it came to is
+// its node's alone to answer for. While that node cannot be asked, the call
+// is told so at once: looking at the record again brings nothing more, so
+// the call is not held for its whole time to be told the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_only_its_node_holds_is_said_so_at_once() {
+    use imcp2_core::deploy::LeaseOp;
+    let f = Fleets::sharing("1").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let upload_id = f.uploaded(others[0], &session).await;
+    f.claimed(home, &session, &upload_id).await;
+    let mut ended = f.shared_record(home, &session, &upload_id, Some("deployed"), 2);
+    let mut record: Value = serde_json::from_slice(&ended.bytes).unwrap();
+    record["partial"] = json!(true);
+    ended.bytes = serde_json::to_vec(&record).unwrap();
+    f.share(home)
+        .publish(&ended, LeaseOp::Release { session: session.sid.clone(), rev: 1 })
+        .await
+        .unwrap();
+    f.cut_off(home).await;
+
+    let asked = std::time::Instant::now();
+    let answer = f.deploy(others[1], &session, &upload_id).await;
+    let took = asked.elapsed();
+    assert!(answer.contains("which holds its result and cannot be asked for it"), "{answer}");
+    assert!(answer.contains("nothing new was begun"), "{answer}");
+    assert!(took < Duration::from_millis(1_500), "held for {took:?}");
+    assert_eq!(f.running(), [0; NODES], "and nothing was begun for it");
+}
+
+// A deploy whose node went down while it ran, and stays down, is not followed
+// for ever. Once its record has not been written for as long as a lease
+// stands, the same call through any node is answered at once: interrupted,
+// with what that node had shared, and told what that may be missing. Nothing
+// is kept of the answer, so when the node is back and shares what the deploy
+// came to, that is the answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deploy_whose_node_stays_down_is_answered_as_interrupted_from_its_record() {
+    use imcp2_core::deploy::LeaseOp;
+    let f = Fleets::sharing("1").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let upload_id = f.uploaded(others[0], &session).await;
+    f.claimed(home, &session, &upload_id).await;
+    f.cut_off(home).await;
+    // A lease's time passes, by the canister's clock, with no sign of it.
+    f.d.advance(Duration::from_secs(121));
+
+    let asked = std::time::Instant::now();
+    let answer = f.deploy(others[1], &session, &upload_id).await;
+    assert!(answer.contains("interrupted") && answer.contains("aaaaa-aa"), "{answer}");
+    assert!(answer.contains("has given no sign of it"), "{answer}");
+    assert!(!answer.contains("in_progress"), "{answer}");
+    assert!(asked.elapsed() < Duration::from_millis(1_900), "at once, not followed");
+    assert_eq!(f.running(), [0; NODES], "and nothing was begun for it");
+    let key = upload_key(&upload_id).to_string();
+    assert_eq!(f.results_on(others[1], &key), 0, "nothing of it is kept");
+
+    // Back, the node shares what the deploy came to.
+    let ended = f.shared_record(home, &session, &upload_id, Some("failed"), 2);
+    f.share(home)
+        .publish(&ended, LeaseOp::Release { session: session.sid.clone(), rev: 1 })
+        .await
+        .unwrap();
+    let answer = f.deploy(others[1], &session, &upload_id).await;
+    assert!(answer.contains("failed") && !answer.contains("no sign of it"), "{answer}");
+    assert_eq!(f.results_on(others[1], &key), 1, "taken in, as any result");
+}
+
+// A call for a deploy that runs elsewhere goes to the node that runs it,
+// past the holders and the fence. Here that node is back from a restart
+// with none of its records: the deploy is its own by the record, begun by a
+// process that is gone, so it answers as for any deploy cut off, with what
+// had been shared, and shares that end. Nothing runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_back_without_its_records_answers_its_deploy_as_cut_off() {
+    let f = Fleets::sharing("1").await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let (home, others) = f.home_of(&session);
+    let upload_id = f.uploaded(others[0], &session).await;
+    let record = f.claimed(home, &session, &upload_id).await;
+    let key = upload_key(&upload_id).to_string();
+    assert_eq!(f.results_on(home, &key), 0, "the home knows nothing of it");
+
+    let answer = f.deploy(others[1], &session, &upload_id).await;
+    assert!(answer.contains("interrupted") && answer.contains("aaaaa-aa"), "{answer}");
+    assert!(answer.contains("this server was stopped while the deploy ran"), "{answer}");
+    assert_eq!(f.results_on(home, &key), 1, "the home answers for it from now on");
+    assert_eq!(f.running(), [0; NODES], "nothing ran");
+    // The lease the process that went had left is given up with that end:
+    // the session's next deploy is any node's to claim at once, where it
+    // would be refused for as long as a lease stands.
+    {
+        use imcp2_core::deploy::{Claimed, Lease, Takeover};
+        let next = f.shared_record(others[2], &session, "the-next-upload", None, 7);
+        let lease = Lease {
+            session: session.sid.clone(),
+            job: next.key.clone(),
+            rev: 7,
+            ttl: Duration::from_secs(120),
+        };
+        let started = std::time::Instant::now();
+        loop {
+            let claimed = f.share(others[2]).claim(&next, &lease, Takeover::default()).await;
+            if matches!(claimed, Claimed::Ours) {
+                break;
+            }
+            assert!(matches!(claimed, Claimed::SessionBusy { .. }), "{claimed:?}");
+            assert!(started.elapsed() < Duration::from_secs(5), "the lease still stands");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    // Shared as ended, for every node to read.
+    let started = std::time::Instant::now();
+    loop {
+        let found = f.share(others[2]).find(&record.key, None, None).await.job;
+        let shared: Value =
+            found.map(|found| serde_json::from_slice(&found.bytes).unwrap()).unwrap();
+        if shared["end"]["Ran"]["output"]["status"] == "interrupted" {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(5), "{shared}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+// An upload outlives a restart of every node that holds it, where a node's
+// data outlives its process: each holder, back over its own disk, holds the
+// bundle again, and the next deploy of the upload runs with nothing uploaded
+// again. Here the home and its copy are restarted in turn, and the deploy
+// begins on the home.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_outlives_a_restart_of_every_node_that_holds_it() {
+    let (_silent, ic_url) = silent_ic();
+    let mut f = Fleets::sharing_and_calling("2", Some(ic_url)).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let upload_id = f.uploaded(rank[3], &session).await;
+    let held = held_by(&rank[..2]);
+    f.until_held(&held, "the home and its copy hold the upload").await;
+    for holder in [rank[0], rank[1]] {
+        f.restart_keeping(holder).await;
+        assert_eq!(f.held(), held, "held again by {} from its start", name(holder));
+    }
+    // Deployed from where it is held again: by the home, which ranks first.
+    let calling = tokio::spawn(f.d.send(rank[3], f.deploy_request(&session, &upload_id)));
+    f.until_running(rank[0], 1, "the home deploys the upload it holds again").await;
+    assert_eq!(f.running(), held_by(&rank[..1]), "and no other node does");
+    let deploys = f.d.nodes[rank[0]].server.deploys().clone();
+    deploys.stop();
+    assert!(deploys.stopped().await);
+    let _ = calling.await;
+}
+
+// A node that kept its bundle across a restart does not deploy an upload
+// another node has deployed. The copy's deploy of the upload succeeded, and
+// is on record; the home never heard of it (the node that ran a deploy tells
+// the other holders, and a node that is down, or back with nothing in
+// memory, misses it). Back over its own disk, the home holds its bundle
+// again, and is asked for another deploy of the upload, the next attempt:
+// another job, with no record of its own, for an upload this node holds. It
+// is refused as any call for an upload that is gone is, before anything
+// begins, and the bundle goes from every node that still held it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_back_with_its_bundle_deploys_no_upload_its_copy_used_up() {
+    use imcp2_core::deploy::LeaseOp;
+    // A deploy that did begin would wait here, and show as running.
+    let (_silent, ic_url) = silent_ic();
+    let mut f = Fleets::sharing_and_calling("2", Some(ic_url)).await;
+    let session = f.d.sign_in(0, 0, 0).await;
+    let rank = f.ranking(&session);
+    let (home, copy) = (rank[0], rank[1]);
+    let upload_id = f.uploaded(rank[3], &session).await;
+    f.until_held(&held_by(&rank[..2]), "the home and its copy hold the upload").await;
+
+    // The copy's deploy, as its run leaves the record: claimed, and ended in
+    // success, with the session's lease given up.
+    f.claimed(copy, &session, &upload_id).await;
+    let succeeded = f.shared_record(copy, &session, &upload_id, Some("deployed"), 2);
+    f.share(copy)
+        .publish(&succeeded, LeaseOp::Release { session: session.sid.clone(), rev: 1 })
+        .await
+        .unwrap();
+    f.restart_keeping(home).await;
+    assert_eq!(f.held()[home], 1, "the home holds its bundle again");
+    let key = upload_key(&upload_id).to_string();
+    assert_eq!(f.results_on(home, &key), 0, "and knows nothing of that deploy");
+
+    let answer = f.deploy_attempt(rank[3], &session, &upload_id, 2).await;
+    assert!(answer.contains("no upload") && answer.contains("used up"), "{answer}");
+    assert_eq!(f.running(), [0; NODES], "nothing began");
+    assert_eq!(f.held()[home], 0, "and the home let its bundle go");
+    // Nor from the copy this test left on the other holder, which a deploy
+    // that had really run there would have used up: asked for, it is refused
+    // and goes too.
+    let answer = f.deploy_attempt(rank[3], &session, &upload_id, 3).await;
+    assert!(answer.contains("no upload") && answer.contains("used up"), "{answer}");
+    assert_eq!(f.running(), [0; NODES], "nothing began");
+    f.until_held(&[0; NODES], "the upload is held nowhere").await;
+    // The call that succeeded is still answered with what it came to.
+    let answer = f.deploy(rank[3], &session, &upload_id).await;
+    assert!(answer.contains("deployed") && answer.contains("aaaaa-aa"), "{answer}");
 }

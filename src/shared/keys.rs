@@ -706,7 +706,13 @@ mod tests {
     #[test]
     fn subkeys_are_separate_per_kid_and_purpose() {
         let keys = keys();
-        let purposes = [Purpose::Record, Purpose::Connect, Purpose::Code, Purpose::AccessToken];
+        let purposes = [
+            Purpose::Record,
+            Purpose::Connect,
+            Purpose::Code,
+            Purpose::AccessToken,
+            Purpose::DeployRecord,
+        ];
         let mut seen = BTreeSet::new();
         for kid in [1, 2] {
             for purpose in purposes {
@@ -714,7 +720,7 @@ mod tests {
                 assert!(seen.insert(*keys.nonce_subkey(kid, purpose).unwrap()));
             }
         }
-        assert_eq!(seen.len(), 16);
+        assert_eq!(seen.len(), 20);
         assert!(keys.subkey(3, Purpose::Record).is_none());
         assert!(keys.nonce_subkey(3, Purpose::Record).is_none());
     }

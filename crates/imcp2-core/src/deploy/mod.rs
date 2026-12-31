@@ -115,11 +115,15 @@ pub use host::{
     occupies, AllowedPlugins, BundleLimits, PluginLimits, BLOCK_BYTES, ENTRY_BYTES, KNOWN_PLUGINS,
 };
 use identity::RefreshingIdentity;
-use jobs::{Found, Job, JobEnd, JobKey, JobView, MAX_JOBS_PER_OWNER};
+use jobs::{Began, Claim, Confirmed};
 pub use jobs::{
-    Jobs, CUT_OFF, DEFAULT_ANSWER_WITHIN, DEFAULT_MAX_DURATION, JOB_RECORD_TTL, MAX_ATTEMPTS,
+    Claimed, FoundRecord, FoundRecords, Jobs, Lease, LeaseOp, NotPublished, ShareTiming, Shared,
+    SharedRecord, StoredRecord, Takeover, WeakJobs, CUT_OFF, DEFAULT_ANSWER_WITHIN,
+    DEFAULT_MAX_DURATION, JOB_RECORD_TTL, MAX_ATTEMPTS, MAX_JOBS_PER_OWNER, SHARED_RECORD_BYTES,
+    USED_UP_FOR,
 };
-pub use observe::{DeployObserver, Ended, Refused};
+use jobs::{Found, Job, JobEnd, JobKey, JobView};
+pub use observe::{Claiming, DeployObserver, Ended, Refused};
 pub use run::{
     deploy_bundle, may_have_created_unlisted, prune_abandoned_deploys, remove_old_deploy_records,
     BundleSource, DeployOutcome, DeployRequest, RequestError, Status, Watch, STOP_GRACE,
@@ -155,6 +159,15 @@ const PATH_STEP: &str = "(2) pass that bundle's absolute path as `bundle_path`;"
 /// on.
 #[derive(Clone, Debug)]
 pub struct ClientGone(pub CancellationToken);
+
+/// A transport's word of when a call is to be answered by, where the call's
+/// time began before it reached the tool: a server that routes calls between
+/// its nodes spends some of it finding where the call goes, and that is the
+/// call's time too. Left in the HTTP request's extensions, as [`ClientGone`]
+/// is. Without it, and never later than it, a call has
+/// [`IcDeployTools::answers_within`] from when the tool takes it.
+#[derive(Clone, Copy, Debug)]
+pub struct AnswerBy(pub tokio::time::Instant);
 
 /// Whether a deploy that was sent no progress token reports its phases as
 /// log messages: the word of the handler serving the tools ([`WithDeploy`]),
@@ -509,6 +522,18 @@ fn given_ids(args: &DeployBundleArgs) -> BTreeMap<String, String> {
 
 /// The bundle `args` name, as this server names it: an upload by its key
 /// (what its id comes to, whichever nodes the id says hold it), or a path.
+/// What a call is told that names an upload this server does not hold for
+/// its session, or one a deploy has used up.
+fn no_such_upload(bundle: &str) -> String {
+    format!(
+        "no upload '{bundle}' for this session: it may have expired ({} minutes after the upload, \
+         or after the last deploy of it), been used up (by a deploy that succeeded, or by its \
+         {MAX_DEPLOYS_PER_UPLOAD}th deploy) or been replaced by a newer upload; call {UPLOAD_TOOL} \
+         and upload the archive again",
+        UPLOAD_TTL.as_secs() / 60
+    )
+}
+
 fn bundle_of(args: &DeployBundleArgs, uploads: bool) -> String {
     if uploads {
         upload_key(args.bundle_upload.as_deref().unwrap_or_default().trim()).to_string()
@@ -558,6 +583,19 @@ fn asked(args: &DeployBundleArgs, attempt: u32, uploads: bool) -> String {
 fn alias_of(principal: &Principal, asked: &str) -> JobKey {
     JobKey::new(&format!("principal:{}", principal.to_text()), asked)
 }
+
+/// What a call is told whose time ran out, or that ended, before the
+/// servers that share their deploys said whether this one was begun.
+const WHERE_IT_RUNS: &str = "whether this deploy was already begun on another server of this \
+    deployment could not be established in time. Nothing was begun. Call icp_deploy again with \
+    the same arguments; do not upload again";
+
+/// What a call is told when this server holds no such upload and could not
+/// find out whether the deploy was begun elsewhere.
+const NOT_KNOWN_ELSEWHERE: &str = "this server does not hold the upload, and could not find out \
+    from the servers it shares deploys with whether this deploy was already begun on one of \
+    them. Nothing was deployed. Call icp_deploy again with the same arguments in a minute, and \
+    do not upload again before it has answered";
 
 /// What a call is told when who is asking could not be established in the
 /// time a call has, for a deploy that may be theirs.
@@ -820,6 +858,57 @@ impl DeployClaim {
 
 /// What a session is told when it asks for a deploy while another of its
 /// own runs.
+/// What a call is told whose deploy another node of this server began and
+/// still runs: nothing was begun, and the same call follows it.
+const RUNS_ELSEWHERE: &str = "this deploy was begun by an earlier call and is running on another \
+    server of this deployment; nothing new was begun. Call icp_deploy again with EXACTLY the same \
+    arguments to follow it, and do not upload again";
+
+/// What a call is told whose deploy another node began and no longer gives a
+/// sign of, when it is the claim that finds this: nothing was begun, and the
+/// same call reads what that deploy had come to.
+const STALLED_ELSEWHERE: &str = "this deploy was begun by an earlier call on another server of \
+    this deployment, which has given no sign of it since; nothing new was begun. Call icp_deploy \
+    again with EXACTLY the same arguments to read what that deploy had come to, and do not \
+    upload or deploy again before it has answered";
+
+/// What a job comes to here that stands for a deploy begun before, on
+/// another node or by an earlier process of this one: that deploy's result
+/// where it has one, and otherwise the word to make the same call again.
+fn began_elsewhere(began: Began) -> JobEnd {
+    match began {
+        Began::Ended(end) | Began::CutOff(end) => end,
+        Began::Running { .. } => JobEnd::Refused(RUNS_ELSEWHERE.into()),
+        Began::Stalled { .. } => JobEnd::Refused(STALLED_ELSEWHERE.into()),
+        Began::Elsewhere { .. } => JobEnd::Refused(RESULT_ELSEWHERE.into()),
+    }
+}
+
+/// Where a call for a deploy that another node began is answered
+/// ([`IcDeployTools::runs_on`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunsOn {
+    /// On that node: it follows the deploy as it goes, or holds a result too
+    /// large to share. Should it not be reachable, the call is answered from
+    /// the record.
+    Node(String),
+    /// From the record, by the node the call came to: no node is named for
+    /// the deploy, or the one that is has gone silent.
+    Record,
+}
+
+/// What a call is told whose deploy another node began, where the record the
+/// nodes share is too small for its result: that node has it.
+const RESULT_ELSEWHERE: &str = "this deploy was begun by an earlier call on another server of \
+    this deployment, which holds its result and cannot be asked for it just now; nothing new was \
+    begun. Call icp_deploy again with EXACTLY the same arguments in a minute, and do not upload \
+    or deploy again until it has answered";
+
+/// What a deploy is said to have ended in that its server stopped because it
+/// could not renew the session's lease.
+const LEASE_LOST: &str = "this server could no longer confirm, with the servers it shares \
+    deploys with, that this deploy was the session's only one, and stopped it.";
+
 const SESSION_BUSY: &str = "another deploy is already running for this session, asked for with \
     other arguments (another bundle, mapping or attempt); nothing new was begun. Call icp_deploy \
     with that deploy's exact arguments to follow it to its end, write the mapping it returns \
@@ -981,6 +1070,9 @@ impl IcDeployTools {
     /// this the server remembers its deploys for as long as it lives.
     pub fn with_jobs(mut self, jobs: Jobs) -> Self {
         self.jobs = jobs;
+        if self.uploads.is_some() {
+            self.jobs.of_uploads();
+        }
         self
     }
 
@@ -1108,7 +1200,24 @@ impl IcDeployTools {
     /// Without this, it is the other way round and the tool is not listed.
     pub fn with_uploads(mut self, uploads: Uploads, upload_url: String) -> Self {
         self.uploads = Some((uploads, upload_url));
+        // What the deploys kept name are uploads from here on, each used up
+        // by a deploy of it that succeeds.
+        self.jobs.of_uploads();
         self
+    }
+
+    /// How long a call has to be answered in ([`Self::answering_within`]):
+    /// for a server that spends some of that before the tool is reached, to
+    /// say by when ([`AnswerBy`]).
+    pub fn answers_within(&self) -> std::time::Duration {
+        self.answer_within
+    }
+
+    /// Whether this server shares its deploys with other nodes
+    /// ([`Jobs::shared_through`]): what a deploy came to may then be on
+    /// record where this server knows nothing of it.
+    pub fn shares_deploys(&self) -> bool {
+        self.jobs.is_shared()
     }
 
     /// Whether this server receives its bundles by upload, not by path.
@@ -1213,7 +1322,14 @@ impl IcDeployTools {
         };
         // One time for the whole call, whatever it spends it on: finding
         // whose deploy this is, and following it.
-        let deadline = tokio::time::Instant::now() + self.answer_within;
+        let deadline = {
+            let whole = tokio::time::Instant::now() + self.answer_within;
+            let told = ctx
+                .extensions
+                .get::<http::request::Parts>()
+                .and_then(|parts| parts.extensions.get::<AnswerBy>());
+            told.map_or(whole, |by| by.0.min(whole))
+        };
         // What has lapsed is forgotten before anything is looked up: a
         // result past its time answers no call, under whatever session.
         self.jobs.sweep();
@@ -1247,25 +1363,74 @@ impl IcDeployTools {
         if let Some(job) = theirs {
             return Ok(self.follow(&job, &ctx, deadline).await);
         }
+        // A deploy this server does not know may be one another node of it
+        // began, or one this node began before it lost its records. What the
+        // nodes share says: a result is taken in, and found below like any
+        // other; a deploy that runs elsewhere is followed from its record.
+        // It is one replica's word, which can answer a call and begins
+        // nothing: no record there means only that the call goes on, and the
+        // claim settles whether a deploy begins.
+        let mut unkept = None;
+        if self.jobs.is_shared() && self.jobs.get(&own).is_none() {
+            let wait = self.jobs.share_timing().wait;
+            // And whether a deploy has used the upload up, which this node
+            // may never have heard (it was down as another node deployed a
+            // copy): kept by the look, so that the deploy below finds the
+            // upload gone before it takes it.
+            let upload = self.has_uploads().then(|| bundle_of(&args, true));
+            let looking = self.jobs.find_shared_of(&own, Some(&asked), upload.as_deref());
+            // Under the call's own time and its end too, as everything a
+            // call waits on is. A look given up for its own bound (`wait`)
+            // lets the call go on, and the claim says whether a deploy
+            // begins. One the call's time or its end cut short begins
+            // nothing: the caller is told to ask again. So is a call that
+            // came with no time left, though its look was answered at once.
+            let looking = tokio::time::timeout(wait, looking);
+            let Some(found) = while_called(call_over(&ctx), deadline, looking).await else {
+                return Ok(err(WHERE_IT_RUNS.into()));
+            };
+            let found = found.unwrap_or_default();
+            unkept = found.unkept;
+            match found.own {
+                Some(
+                    began @ (Began::Running { .. }
+                    | Began::Stalled { .. }
+                    | Began::Elsewhere { .. }),
+                ) => return Ok(self.follow_elsewhere(&own, began, &ctx, deadline).await),
+                // A result this server had no room to take in is answered
+                // from the record, and nothing of it is kept here: the
+                // same call reads the record again.
+                Some(began @ (Began::Ended(_) | Began::CutOff(_)))
+                    if self.jobs.get(&own).is_none() =>
+                {
+                    return Ok(self.follow_elsewhere(&own, began, &ctx, deadline).await);
+                }
+                _ => {}
+            }
+        }
         let lands = Lands::of(&args).ok();
+        // The result of this very call under another session, which this
+        // server had no room to keep: the caller's own if the alias its
+        // record gives is the one their principal gives. It is answered
+        // from the record then, and kept nowhere here. Anybody else's is
+        // nothing of theirs, and the call goes on.
+        if let (Some((alias, end)), Some(lands)) = (unkept, lands.as_ref()) {
+            let asking = self.is_the_alias_of(&sid, &asked, lands, alias.as_deref());
+            let theirs = while_called(call_over(&ctx), deadline, asking).await;
+            match theirs {
+                Some(Ok(true)) => return Ok(answer_with(end)),
+                Some(Ok(false)) => {}
+                Some(Err(why)) => return rejected(why),
+                None => return Ok(err(WHO_IS_ASKING.into())),
+            }
+        }
         if let Some(lands) =
             lands.filter(|_| self.jobs.get(&own).is_none() && self.jobs.knows_asked(&asked))
         {
             // Ended with the call, however the transport says the call is
             // over: the waits here are on the network.
-            let gone = client_gone(&ctx);
-            let client_gone = async {
-                match &gone {
-                    Some(gone) => gone.cancelled().await,
-                    None => std::future::pending().await,
-                }
-            };
-            let theirs = tokio::select! {
-                theirs = self.begun_by_the_user_of(&sid, &asked, &lands) => Some(theirs),
-                _ = ctx.ct.cancelled() => None,
-                () = client_gone => None,
-                () = tokio::time::sleep_until(deadline) => None,
-            };
+            let asking = self.begun_by_the_user_of(&sid, &asked, &lands);
+            let theirs = while_called(call_over(&ctx), deadline, asking).await;
             match theirs {
                 Some(Ok(Some(job))) => {
                     self.jobs.found_as(own, &job);
@@ -1400,6 +1565,140 @@ impl IcDeployTools {
         answer(&job.view())
     }
 
+    /// Follow a deploy that runs on another node, by its shared record: look
+    /// at it again every so often until the call's time is up, and answer
+    /// with the result if it has ended by then (taken in, as any result
+    /// another node hands on), and otherwise with how far its record says it
+    /// has got. The record follows the deploy by a write or two, so the
+    /// answer can be a little behind what the node running it would say.
+    ///
+    /// A deploy whose node has gone silent is answered at once, as
+    /// interrupted with what that node had published ([`Began::Stalled`]):
+    /// nothing is kept of that answer here, so the same call made once the
+    /// node is back reads what it publishes then.
+    async fn follow_elsewhere(
+        &self,
+        key: &JobKey,
+        mut began: Began,
+        ctx: &RequestContext<RoleServer>,
+        deadline: tokio::time::Instant,
+    ) -> CallToolResult {
+        let poll = self.jobs.share_timing().poll;
+        let gone = client_gone(ctx);
+        let over = async {
+            let client_gone = async {
+                match &gone {
+                    Some(gone) => gone.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                _ = ctx.ct.cancelled() => {}
+                () = client_gone => {}
+                () = tokio::time::sleep_until(deadline) => {}
+            }
+        };
+        tokio::pin!(over);
+        loop {
+            // Nothing more comes of looking again: a result, a deploy whose
+            // node has gone silent, or one that has ended on a record too
+            // small to carry what it came to.
+            if let Began::Ended(_)
+            | Began::CutOff(_)
+            | Began::Stalled { .. }
+            | Began::Elsewhere { ended: true, .. } = &began
+            {
+                break;
+            }
+            tokio::select! {
+                biased;
+                () = &mut over => break,
+                () = tokio::time::sleep(poll) => {}
+            }
+            // The look is under the call's time and its cancellation too: a
+            // store slow to answer holds neither a call whose time is up nor
+            // one whose client has gone.
+            let found = tokio::select! {
+                biased;
+                () = &mut over => break,
+                found = self.jobs.find_shared(key, None) => found,
+            };
+            match found.own {
+                Some(next) => began = next,
+                // Gone from the record, or not read this time: what was read
+                // last is what there is to say.
+                None => break,
+            }
+        }
+        match began {
+            Began::Running { view, .. } => answer(&view),
+            Began::Stalled { node, view, silent } => {
+                let end = jobs::shared::stalled_end(&view, node.as_deref(), silent);
+                answer(&JobView { end: Some(end), ..view })
+            }
+            Began::Elsewhere { .. } => err(RESULT_ELSEWHERE.into()),
+            Began::Ended(end) | Began::CutOff(end) => match self.jobs.get(key) {
+                Some(job) => answer(&job.view()),
+                None => answer_with(end),
+            },
+        }
+    }
+
+    /// Where the call is answered that asks, as `session`, for the deploy
+    /// `arguments` (an `icp_deploy` call's) name, by what the nodes share,
+    /// where this server does not know that deploy itself and it has not
+    /// ended on record: for a server that routes calls, to send this one to
+    /// the node that can follow the deploy as it goes, and to keep it from
+    /// the nodes that would take it for a new deploy. `None` where nothing
+    /// is shared, the deploy is known here (a result found is taken in by
+    /// the look), or no record of it is read. A result this server had no
+    /// room to take in is on the record still, and is answered from it
+    /// here. A hint, like everything read there.
+    pub async fn runs_on(&self, session: &str, arguments: &serde_json::Value) -> Option<RunsOn> {
+        if !self.jobs.is_shared() {
+            return None;
+        }
+        let args = serde_json::from_value::<DeployBundleArgs>(arguments.clone()).ok()?;
+        let attempt = attempt_of(&args).ok()?;
+        let asked = asked(&args, attempt, self.has_uploads());
+        let own = job_key(session, &asked);
+        if self.jobs.get(&own).is_some() {
+            return None;
+        }
+        let wait = self.jobs.share_timing().wait;
+        // By what was asked too: the same user under a later session has
+        // another key, and finds the result by the pointer. It is taken in
+        // by the look, and the caller then finds this server knows what was
+        // asked ([`Self::follows`]), with no holder of the upload to ask.
+        let looking = self.jobs.find_shared(&own, Some(&asked));
+        let found = tokio::time::timeout(wait, looking).await.ok()?;
+        // A result under another session that this server had no room to
+        // take in is on the record still, and the caller's if the alias it
+        // gives is theirs: that is this server's to establish and to answer
+        // ([`Self::deploy`]), not a holder's. The upload is the earlier
+        // session's, so a holder has nothing to deploy for this call, and
+        // one that cannot be reached would have the call told so, with the
+        // result found.
+        if found.own.is_none() && found.unkept.is_some() {
+            return Some(RunsOn::Record);
+        }
+        match found.own? {
+            Began::Running { node: Some(node), .. } | Began::Elsewhere { node: Some(node), .. } => {
+                Some(RunsOn::Node(node))
+            }
+            Began::Running { .. } | Began::Elsewhere { .. } | Began::Stalled { .. } => {
+                Some(RunsOn::Record)
+            }
+            // Taken in by the look, and this server's to answer with: or,
+            // where it had no room for it, answered from the record, which
+            // is here too and no holder's to say.
+            Began::Ended(_) | Began::CutOff(_) => match self.jobs.get(&own) {
+                Some(_) => None,
+                None => Some(RunsOn::Record),
+            },
+        }
+    }
+
     /// Run the deploy of `job`, begun by a call with `args` from the session
     /// `sid`, to its end, and end the job with what came of it. On a task of
     /// the server's own: no call holds it.
@@ -1463,6 +1762,22 @@ impl IcDeployTools {
         Ok(self.jobs.by_alias(&alias_of(&principal, asked)))
     }
 
+    /// Whether `alias`, which the record of a deploy asked for with `asked`
+    /// gives, is the one the user of the session `sid` gives: the deploy is
+    /// theirs then, begun under another session. No alias is nobody's, and
+    /// asks for no identity. An error is their principal not being had.
+    async fn is_the_alias_of(
+        &self,
+        sid: &str,
+        asked: &str,
+        lands: &Lands,
+        alias: Option<&str>,
+    ) -> Result<bool, String> {
+        let Some(alias) = alias else { return Ok(false) };
+        let identity = self.signing_as(sid.to_string(), lands).await?;
+        Ok(alias_of(&identity.sender()?, asked).as_str() == alias)
+    }
+
     /// The job that is the same deploy as `job` under an earlier session of
     /// the user who signs as `identity`, if there is one
     /// ([`Jobs::claim_alias`]); otherwise `job` is from now on found by that
@@ -1484,6 +1799,9 @@ impl IcDeployTools {
     ) -> (Option<JobEnd>, Told) {
         let refused = |why: String, told: Told| (Some(JobEnd::Refused(why)), told);
         let rejected = |why: String| (Some(JobEnd::Refused(why)), Told::Ended(Ended::Rejected));
+        // Whose lease the deploy takes, where deploys are shared between
+        // nodes.
+        let session = sid.clone();
         // A server on its way out begins nothing it would have to interrupt.
         if self.stopping.as_ref().is_some_and(|s| s.is_cancelled()) {
             return refused(
@@ -1568,7 +1886,7 @@ impl IcDeployTools {
         let hand_back = HandBack::default();
         let (source, (limits, plugins), mut upload) = match &self.uploads {
             None => (
-                BundleSource::Path(Utf8PathBuf::from(bundle)),
+                BundleSource::Path(Utf8PathBuf::from(bundle.clone())),
                 (BundleLimits::LOCAL, AllowedPlugins::Any),
                 None,
             ),
@@ -1576,6 +1894,31 @@ impl IcDeployTools {
                 // Handed back to its other holders by this server's own stop,
                 // or (below) by its losing contact with them: no call's stop
                 // is the deploy's.
+                // An upload a deploy has used up is gone, whatever the store
+                // holds under its name: the record beside a bundle can
+                // outlast the deploy that used it up (a disk that took no
+                // write as it succeeded), and the next start then holds the
+                // bundle again. What that deploy came to says so, known
+                // here or taken in from the other nodes, and the bundle
+                // goes now: the call is told what a call for any upload
+                // used up is. By the upload's own part of the id, which is
+                // what a job keeps: in a fleet the id names the nodes that
+                // hold the upload before it.
+                //
+                // A deploy of it that this server took for cut off at its
+                // start may be that one: until the record the nodes share
+                // has been asked what it came to, nothing takes the upload.
+                if self.jobs.unsettled(upload_key(&bundle)) {
+                    let why = RequestError::server_fault(
+                        "this server has restarted, and is still finding out what an earlier \
+                         deploy of this upload came to; nothing was deployed and the upload is \
+                         kept. Call icp_deploy again with the same arguments in a few seconds",
+                    );
+                    return (Some(JobEnd::Refused(why.0)), Told::Ended(Ended::SetupFailed));
+                }
+                if self.jobs.used_up(upload_key(&bundle)) {
+                    uploads.discard(&bundle);
+                }
                 let taken = match uploads.take_for(&bundle, &sid, hand_back.clone()).await {
                     Ok(taken) => taken,
                     Err(TakeError::NoSuchUpload) => {
@@ -1592,27 +1935,74 @@ impl IcDeployTools {
                         // That is asked only where a deploy asked for with
                         // these arguments is known at all: where none is,
                         // there is nothing of theirs to find.
-                        if self.jobs.asked_besides(&job) {
+                        // Nor are they told so on a hint that showed no
+                        // record of this deploy: another node may run it, or
+                        // hold what it came to, and a replica can lag or
+                        // withhold. What all of the store holds says, under
+                        // this session's key and, by what was asked, under
+                        // an earlier one's: a result found that way is taken
+                        // in, and is theirs or not by the check below.
+                        let elsewhere = match until(&stop, self.jobs.confirm(&job)).await {
+                            Some(Confirmed::Absent) => None,
+                            Some(Confirmed::Asked { alias, end }) => Some((alias, end)),
+                            Some(Confirmed::Began(began)) => {
+                                drop(claim);
+                                return (Some(began_elsewhere(began)), Told::Nothing);
+                            }
+                            Some(Confirmed::Unknown(e)) => {
+                                tracing::warn!(%e, "whether a deploy began elsewhere is not known");
+                                let why = RequestError::server_fault(NOT_KNOWN_ELSEWHERE);
+                                return (Some(JobEnd::Refused(why.0)), Told::Nothing);
+                            }
+                            None => return interrupted_before_it_began(),
+                        };
+                        if self.jobs.asked_besides(&job) || elsewhere.is_some() {
                             match until(&stop, self.signing_as(sid, &lands)).await {
                                 Some(Ok(identity)) => {
+                                    let mine = identity
+                                        .sender()
+                                        .ok()
+                                        .map(|principal| alias_of(&principal, job.asked()));
                                     let first = self.begun_before(&job, identity.as_ref());
                                     if let Some(first) = first {
                                         drop(claim);
                                         return same_as(&first, &stop).await;
+                                    }
+                                    // A deploy of theirs that has not ended,
+                                    // by another node's record: told to make
+                                    // the same call again, which the node
+                                    // that runs it follows. One whose record
+                                    // names nobody is not taken for no
+                                    // deploy at all.
+                                    let theirs = |alias: &String| {
+                                        mine.as_ref().is_some_and(|mine| mine.as_str() == alias)
+                                    };
+                                    // One of theirs that has ended, which
+                                    // this server had no room to keep: what
+                                    // it came to is what this call comes to,
+                                    // as for one found here ([`same_as`]).
+                                    let end = match elsewhere {
+                                        Some((Some(alias), Some(end))) if theirs(&alias) => {
+                                            Some(end)
+                                        }
+                                        Some((Some(alias), None)) if theirs(&alias) => {
+                                            Some(JobEnd::Refused(RUNS_ELSEWHERE.into()))
+                                        }
+                                        Some((None, _)) => {
+                                            Some(JobEnd::Refused(WHO_IS_ASKING.into()))
+                                        }
+                                        _ => None,
+                                    };
+                                    if let Some(end) = end {
+                                        drop(claim);
+                                        return (Some(end), Told::Nothing);
                                     }
                                 }
                                 Some(Err(e)) => return rejected(e),
                                 None => return interrupted_before_it_began(),
                             }
                         }
-                        return rejected(format!(
-                            "no upload '{bundle}' for this session: it may have expired ({} \
-                             minutes after the upload, or after the last deploy of it), been \
-                             used up (by a deploy that succeeded, or by its {MAX_DEPLOYS_PER_UPLOAD}th \
-                             deploy) or been replaced by a newer upload; call {UPLOAD_TOOL} and \
-                             upload the archive again",
-                            UPLOAD_TTL.as_secs() / 60
-                        ));
+                        return rejected(no_such_upload(&bundle));
                     }
                     Err(TakeError::NoRoom) => {
                         let why = format!(
@@ -1624,6 +2014,14 @@ impl IcDeployTools {
                             UPLOAD_TTL.as_secs() / 60
                         );
                         return refused(why, Told::Refused(Refused::NoRoom));
+                    }
+                    Err(TakeError::NotRecorded) => {
+                        let why = RequestError::server_fault(
+                            "it could not record that this deploy takes the upload, so nothing \
+                             was deployed and the upload is kept. Call icp_deploy again with the \
+                             same arguments in a few minutes",
+                        );
+                        return (Some(JobEnd::Refused(why.0)), Told::Ended(Ended::SetupFailed));
                     }
                 };
                 match Utf8PathBuf::from_path_buf(taken.dir().to_path_buf()) {
@@ -1697,6 +2095,73 @@ impl IcDeployTools {
             );
             return (Some(JobEnd::Refused(why.0)), Told::Ended(Ended::SetupFailed));
         }
+        // And claimed with the other nodes of this server, where there are
+        // any, before it creates anything: the record that says this deploy
+        // began, and the session's lease, are stored in one step or not at
+        // all. A deploy that another node has begun is not begun here, and
+        // neither is a second one of the session, whichever node the call
+        // came to and whatever the nodes have managed to tell each other. A
+        // claim that cannot be made begins nothing: what was created would
+        // be known to this node alone.
+        let claimed = self.jobs.claim(&job, &session).await;
+        if let (true, Some(observer)) = (self.jobs.is_shared(), &self.observer) {
+            observer.claimed(match &claimed {
+                Claim::Ours => Claiming::Claimed,
+                Claim::Began(_) => Claiming::Begun,
+                Claim::UsedUp => Claiming::UsedUp,
+                Claim::SessionBusy => Claiming::SessionBusy,
+                Claim::Unavailable(_) => Claiming::Unavailable,
+            });
+        }
+        // A claim that keeps the deploy from beginning leaves the upload as it
+        // was: this was no deploy of it, and is not counted as one of those
+        // it gets. Asking again, as each of these answers says to, would
+        // otherwise use it up.
+        let spare = |upload: &mut Option<TakenUpload>| {
+            keep(upload);
+            if let Some(upload) = upload {
+                upload.not_begun();
+            }
+        };
+        match claimed {
+            Claim::Ours => {}
+            Claim::Began(began) => {
+                spare(&mut upload);
+                drop((upload, claim));
+                return (Some(began_elsewhere(began)), Told::Nothing);
+            }
+            // A deploy of this upload succeeded on a node this one never
+            // heard it from (it was down as that node deployed a copy, and
+            // holds its own bundle again since). The upload is used up: the
+            // bundle held here goes, with the word of it to the other
+            // holders, and the call is told what a call for any upload that
+            // is gone is.
+            Claim::UsedUp => {
+                if let Some(upload) = &upload {
+                    let _ = upload.used_up();
+                }
+                drop((upload, claim));
+                return rejected(no_such_upload(&bundle));
+            }
+            Claim::SessionBusy => {
+                spare(&mut upload);
+                return refused(SESSION_BUSY.into(), Told::Refused(Refused::SessionBusy));
+            }
+            Claim::Unavailable(e) => {
+                tracing::error!(%e, "deploy not begun: it could not be claimed");
+                spare(&mut upload);
+                let why = RequestError::server_fault(
+                    "it could not record the deploy with the servers it shares deploys with \
+                     before beginning it, so nothing was deployed. Call icp_deploy again with \
+                     the same arguments in a few minutes",
+                );
+                return (Some(JobEnd::Refused(why.0)), Told::Ended(Ended::SetupFailed));
+            }
+        }
+        // The lease is renewed for as long as the deploy runs. A node that
+        // cannot renew it stops the deploy, so that the lease lapses on a
+        // deploy that has ended.
+        let lease = self.jobs.hold_lease(&job);
         // Each line and each new id goes to the job as it comes, for the
         // calls following it; the ids, and where the deploy works, to the
         // record too.
@@ -1715,6 +2180,9 @@ impl IcDeployTools {
             if let Err(e) = jobs.save(&job).await {
                 tracing::error!(%e, "a running deploy's record on disk is behind");
             }
+            // And to the other nodes, on a task of its own: the deploy does
+            // not wait for it.
+            jobs.publish_soon(&job);
         };
         let (ids, mut mapped) = tokio::sync::watch::channel(BTreeMap::new());
         let mapping = {
@@ -1817,6 +2285,13 @@ impl IcDeployTools {
                             output.error.unwrap_or_default()
                         ));
                     }
+                    if job.lost_lease() && status == Status::Interrupted && !gave_way {
+                        output.error =
+                            Some(format!("{LEASE_LOST} {}", output.error.unwrap_or_default()));
+                        if let Some(observer) = &self.observer {
+                            observer.lease_lost();
+                        }
+                    }
                     // A server that is stopping does not keep the upload: it
                     // hands it to the nodes that hold copies, or, alone, it
                     // goes with the server.
@@ -1843,6 +2318,17 @@ impl IcDeployTools {
                 // that is stopping waits for its slots to be free, and then
                 // for its store's hand-backs to go out.
                 let end = ran(&output, unfinished);
+                // An upload this deploy used up is off the store's record
+                // before the result is on the registry's: a process that
+                // went between the two would otherwise find the bundle
+                // again, with a result that says it is used up.
+                if let (false, Some(upload)) = (unfinished, &upload) {
+                    // Should its record stand all the same, the result says
+                    // the upload is used up, and no deploy takes it again.
+                    let _ = upload.used_up();
+                }
+                // No renewal from here on: the end gives the lease up.
+                drop(lease);
                 let tidy = || {
                     drop(upload);
                     claim.release_session();
@@ -1978,6 +2464,45 @@ async fn until<T>(
     }
 }
 
+/// Done when the call `ctx` is of is over, however the transport says so:
+/// cancelled, or its client gone.
+async fn call_over(ctx: &RequestContext<RoleServer>) {
+    match client_gone(ctx) {
+        Some(gone) => tokio::select! {
+            _ = ctx.ct.cancelled() => {}
+            () = gone.cancelled() => {}
+        },
+        None => ctx.ct.cancelled().await,
+    }
+}
+
+/// What `work` comes to for a call, unless the call is over first: it has
+/// `ended`, or `deadline`, the time it was given, has passed. `None` then,
+/// whatever the work had come to: the call's end is looked at first, in
+/// this order, so a call that is over is not served by a wait that happened
+/// to be answered in the same moment. Chosen between at random, a call that
+/// came with no time left could go on to begin a deploy it has no time to
+/// answer for.
+async fn while_called<T>(
+    ended: impl std::future::Future<Output = ()>,
+    deadline: tokio::time::Instant,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    // Asked of the clock, not of a timer alone: one set for a moment that
+    // has only just passed is not done until its next tick.
+    let out_of_time = async {
+        if tokio::time::Instant::now() < deadline {
+            tokio::time::sleep_until(deadline).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = ended => None,
+        () = out_of_time => None,
+        out = work => Some(out),
+    }
+}
+
 /// Tie `stop` to each of `sources` for as long as the returned guard lives:
 /// the deploy stops when any of them is cancelled, and the ties are undone
 /// when the deploy returns.
@@ -2109,6 +2634,20 @@ fn ran(output: &DeployBundleOutput, is_error: bool) -> JobEnd {
     JobEnd::Ran { output: serde_json::to_value(output).unwrap_or_default(), is_error }
 }
 
+/// The answer to a call for a deploy that came to `end` and that this server
+/// keeps nothing of: read from the record the nodes share, for this call.
+fn answer_with(end: JobEnd) -> CallToolResult {
+    answer(&JobView {
+        environment: String::new(),
+        attempt: 1,
+        elapsed: std::time::Duration::ZERO,
+        log: Vec::new(),
+        given: BTreeMap::new(),
+        ids: BTreeMap::new(),
+        end: Some(end),
+    })
+}
+
 /// The answer to a call following a job seen as `view`: the deploy's result
 /// once it has ended, the refusal of one that never began, and otherwise how
 /// far it has got, which is no error.
@@ -2148,9 +2687,9 @@ const UPLOAD_NOT_KEPT_HERE: &str = "This server did not keep the upload (it was 
 fn about_upload(upload: &TakenUpload) -> String {
     if upload.is_last() {
         format!(
-            "This was the upload's {MAX_DEPLOYS_PER_UPLOAD}th deploy, the most one upload gets: \
-             the server has removed the bundle. To deploy again, call {UPLOAD_TOOL} and upload \
-             it again."
+            "This was the last deploy this upload gets ({MAX_DEPLOYS_PER_UPLOAD} that run, at \
+             the most): the server has removed the bundle. To deploy again, call {UPLOAD_TOOL} \
+             and upload it again."
         )
     } else {
         format!(
@@ -2716,6 +3255,12 @@ mod tests {
         fn ended(&self, how: Ended, _lasted: std::time::Duration) {
             self.0.lock().unwrap().push(format!("ended:{}", how.as_str()));
         }
+        fn claimed(&self, how: Claiming) {
+            self.0.lock().unwrap().push(format!("claim:{}", how.as_str()));
+        }
+        fn lease_lost(&self) {
+            self.0.lock().unwrap().push("lease_lost".into());
+        }
     }
 
     #[tokio::test]
@@ -3152,6 +3697,355 @@ mod tests {
         }
     }
 
+    /// Two servers that share their deploys through one store, each with a
+    /// directory of its own, and what each tells its observer.
+    fn sharing(
+        dir: &std::path::Path,
+    ) -> (Arc<jobs::shared::testing::Store>, [(IcDeployTools, Arc<Tally>); 2]) {
+        let store = Arc::new(jobs::shared::testing::Store::default());
+        let node = |name: &str| {
+            let (tools, tally) = deploying(&dir.join(name));
+            tools.jobs.shared_through(store.node(name, jobs::shared::testing::quick()));
+            (tools, tally)
+        };
+        let nodes = [node("a"), node("b")];
+        (store, nodes)
+    }
+
+    // Where deploys are shared, a deploy is claimed before it runs and
+    // published when it ends, with its session's lease given up. The same
+    // call reaching another server then runs nothing there: it is answered
+    // with the first server's result, which that server now holds too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deploy_another_server_ran_is_answered_and_not_run_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, [(a, tally_a), (b, tally_b)]) = sharing(dir.path());
+        let path = dir.path().join("app.tar.gz");
+        std::fs::write(&path, app_bundle()).unwrap();
+        let call = |attempt: u32| {
+            serde_json::json!({
+                "bundle_path": path, "environment": "ic", "no_create": true, "attempt": attempt,
+            })
+        };
+        let first = begun_and_run(&a, "s", call(1)).await;
+        let (output, _) = ended(&first);
+        assert_eq!(output["status"], "failed");
+        let key = key_of("s", call(1));
+        let shared = store.job(&key).expect("its result is shared");
+        assert_eq!(shared["node"], "a");
+        assert_eq!(shared["end"]["Ran"]["output"]["status"], "failed");
+        assert_eq!(store.lease_of("s"), None, "the lease is given up with the end");
+
+        // The same call on the other server: begun there, claimed, and found
+        // to have run already.
+        let again = begun_and_run(&b, "s", call(1)).await;
+        assert_eq!(ended(&again).0, output, "the first server's result");
+        assert_eq!(*tally_b.0.lock().unwrap(), ["claim:begun"], "nothing ran on the second");
+        assert_eq!(*tally_a.0.lock().unwrap(), ["claim:claimed", "ended:failed"]);
+        assert!(b.follows("s", &call(1)), "and it answers for it from now on");
+        assert_eq!(b.jobs.get(&key).unwrap().node().as_deref(), Some("a"));
+        assert_eq!(store.job(&key).unwrap()["node"], "a", "which stays the first server's");
+
+        // Another attempt is another deploy, and the second server's to run.
+        let next = begun_and_run(&b, "s", call(2)).await;
+        assert_eq!(ended(&next).0["attempt"], 2);
+        assert_eq!(*tally_b.0.lock().unwrap(), ["claim:begun", "claim:claimed", "ended:failed"]);
+        assert_eq!(store.job(&key_of("s", call(2))).unwrap()["node"], "b");
+    }
+
+    // A call for a deploy another server began goes where it can be
+    // answered: to that server while it gives signs of the deploy, and to
+    // the record once it has gone silent, where the call is answered by
+    // whichever server it came to. Nothing begins for it, though the claim
+    // be what finds it, and nothing of it is kept: the same call reads the
+    // record afresh.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deploy_whose_server_went_silent_is_answered_from_its_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, [(a, _), (b, tally_b)]) = sharing(dir.path());
+        let path = dir.path().join("app.tar.gz");
+        std::fs::write(&path, app_bundle()).unwrap();
+        let call = serde_json::json!({
+            "bundle_path": path, "environment": "ic", "no_create": true, "attempt": 1,
+        });
+        let key = key_of("s", call.clone());
+        let found =
+            a.jobs.find_or_begin(key.clone(), "s", "asked", "bundle", "ic", 1, BTreeMap::new());
+        let Found::Begun(running) = found else { panic!("known") };
+        assert!(matches!(a.jobs.claim(&running, "s").await, Claim::Ours));
+        assert_eq!(b.runs_on("s", &call).await, Some(RunsOn::Node("a".into())));
+        assert_eq!(a.runs_on("s", &call).await, None, "its own server knows it");
+
+        let lease_ttl = jobs::shared::testing::quick().lease_ttl;
+        tokio::time::sleep(lease_ttl + std::time::Duration::from_millis(100)).await;
+        assert_eq!(b.runs_on("s", &call).await, Some(RunsOn::Record));
+        let refused = begun_and_run(&b, "s", call.clone()).await;
+        match &refused.end {
+            Some(JobEnd::Refused(why)) => assert_eq!(why, STALLED_ELSEWHERE),
+            other => panic!("a deploy another server began ran again: {other:?}"),
+        }
+        assert_eq!(*tally_b.0.lock().unwrap(), ["claim:begun"], "nothing ran");
+        assert!(b.jobs.get(&key).is_none(), "forgotten");
+        assert_eq!(store.job(&key).unwrap()["node"], "a", "the first server's record stands");
+    }
+
+    // The same user under a later session has another key for the deploy,
+    // and finds its result by what was asked. A server that routes calls
+    // looks there too: the result is taken in by the look, so the server
+    // answers the call itself, with no holder of the upload to ask.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_result_under_another_session_is_found_by_what_was_asked_when_routing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_store, [(a, _), (b, _)]) = sharing(dir.path());
+        let path = dir.path().join("app.tar.gz");
+        std::fs::write(&path, app_bundle()).unwrap();
+        let call = serde_json::json!({
+            "bundle_path": path, "environment": "ic", "no_create": true, "attempt": 1,
+        });
+        let first = begun_and_run(&a, "s", call.clone()).await;
+        assert_eq!(ended(&first).0["status"], "failed");
+
+        assert!(!b.follows("a later session", &call), "nothing of it is known here");
+        assert_eq!(b.runs_on("a later session", &call).await, None, "it runs nowhere");
+        assert!(b.follows("a later session", &call), "taken in by the look");
+        assert!(b.jobs.get(&key_of("s", call.clone())).is_some_and(|job| job.has_ended()));
+    }
+
+    // A deploy that its claim keeps from beginning is none of the deploys
+    // its upload gets. The caller is told to ask again, and does, more times
+    // than an upload has deploys: the upload is still there for the deploy
+    // that begins.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_claim_that_refuses_a_deploy_does_not_use_its_upload_up() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(jobs::shared::testing::Store::default());
+        let limits = BundleLimits::new(1 << 20, 1 << 20);
+        let uploads = Uploads::new(dir.path().join("uploads"), limits);
+        let (tools, tally) = deploying(&dir.path().join("a"));
+        let tools = tools.with_uploads(uploads.clone(), "https://example.com/upload".into());
+        tools.jobs.shared_through(store.node("a", jobs::shared::testing::quick()));
+        let ticket = uploads.mint("s").await.ticket;
+        let body = std::io::Cursor::new(app_bundle());
+        let upload_id = uploads.receive(&ticket, None, body).await.unwrap().upload_id;
+        let call = serde_json::json!({
+            "bundle_upload": upload_id, "environment": "ic", "no_create": true,
+        });
+
+        store.down.store(true, SeqCst);
+        for asked in 0..=MAX_DEPLOYS_PER_UPLOAD {
+            let refused = begun_and_run(&tools, "s", call.clone()).await;
+            match &refused.end {
+                Some(JobEnd::Refused(why)) => {
+                    assert!(why.contains("could not record the deploy"), "{asked}: {why}")
+                }
+                other => panic!("{asked}: a deploy that could not be claimed ran: {other:?}"),
+            }
+            assert_eq!(uploads.held().uploads, 1, "{asked}: the upload waits as it was");
+        }
+        store.down.store(false, SeqCst);
+        let ran = begun_and_run(&tools, "s", call).await;
+        assert_eq!(ended(&ran).0["status"], "failed", "it ran, from the same upload");
+        assert!(tally.0.lock().unwrap().iter().any(|event| event == "claim:claimed"));
+    }
+
+    // A user who signed in again makes the same call at a server that holds
+    // neither the upload nor a record, while the deploy their earlier
+    // session began runs on another: the replicas show nothing of it. They
+    // are not told there is no such upload. What all of the store holds is
+    // read by what was asked, and the deploy found there is theirs by the
+    // principal they deploy as: they are told that it runs. Somebody else's,
+    // found the same way, is nothing of theirs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_users_running_deploy_under_an_earlier_session_is_not_taken_for_no_upload() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(jobs::shared::testing::Store::default());
+        let node = |name: &str| {
+            let limits = BundleLimits::new(1 << 20, 1 << 20);
+            let uploads = Uploads::new(dir.path().join(name).join("uploads"), limits);
+            let (tools, _) = deploying(&dir.path().join(name));
+            let tools = tools.with_uploads(uploads, "https://example.com/upload".into());
+            tools.jobs.shared_through(store.node(name, jobs::shared::testing::quick()));
+            tools
+        };
+        let (a, b) = (node("a"), node("b"));
+        // The deploy runs on the first server, begun under the session "s"
+        // by the user the tests sign as, or by somebody else.
+        let running_for = |upload: &str, principal: Principal| {
+            let call = serde_json::json!({ "bundle_upload": upload, "environment": "ic" });
+            let args = args(call.clone());
+            let asked = asked(&args, attempt_of(&args).unwrap(), true);
+            let key = job_key("s", &asked);
+            let (bundle, given) = (bundle_of(&args, true), given_ids(&args));
+            let found = a.jobs.find_or_begin(key, "s", &asked, &bundle, "ic", 1, given);
+            let Found::Begun(job) = found else { panic!("known") };
+            assert!(a.jobs.claim_alias(&job, alias_of(&principal, &asked)).is_none());
+            (call, job)
+        };
+        let (theirs, job) = running_for(&"a".repeat(64), Principal::anonymous());
+        assert!(matches!(a.jobs.claim(&job, "s").await, Claim::Ours));
+        let (anothers, job) = running_for(&"b".repeat(64), Principal::management_canister());
+        assert!(matches!(a.jobs.claim(&job, "u").await, Claim::Ours));
+        store.withheld.store(true, SeqCst);
+
+        let told = begun_and_run(&b, "a later session", theirs).await;
+        match &told.end {
+            Some(JobEnd::Refused(why)) => assert_eq!(why, RUNS_ELSEWHERE),
+            other => panic!("{other:?}"),
+        }
+        let told = begun_and_run(&b, "a later session", anothers).await;
+        match &told.end {
+            Some(JobEnd::Refused(why)) => {
+                assert!(why.contains("upload the archive again"), "{why}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // The same for a deploy of theirs that has ended, at a server that has
+    // no room to keep its result: they are answered with what it came to,
+    // not told to upload again. Somebody else's is nothing of theirs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_users_result_under_an_earlier_session_is_answered_where_it_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(jobs::shared::testing::Store::default());
+        let node = |name: &str| {
+            let limits = BundleLimits::new(1 << 20, 1 << 20);
+            let uploads = Uploads::new(dir.path().join(name).join("uploads"), limits);
+            let (tools, _) = deploying(&dir.path().join(name));
+            let tools = tools.with_uploads(uploads, "https://example.com/upload".into());
+            tools.jobs.shared_through(store.node(name, jobs::shared::testing::quick()));
+            tools
+        };
+        let (a, b) = (node("a"), node("b"));
+        // A deploy the first server ran and ended, begun under `session` by
+        // the user the tests sign as, or by somebody else.
+        let ended_for = |upload: &str, session: &'static str, principal: Principal| {
+            let call = serde_json::json!({ "bundle_upload": upload, "environment": "ic" });
+            let args = args(call.clone());
+            let asked = asked(&args, attempt_of(&args).unwrap(), true);
+            let key = job_key(session, &asked);
+            let (bundle, given) = (bundle_of(&args, true), given_ids(&args));
+            let found = a.jobs.find_or_begin(key, session, &asked, &bundle, "ic", 1, given);
+            let Found::Begun(job) = found else { panic!("known") };
+            assert!(a.jobs.claim_alias(&job, alias_of(&principal, &asked)).is_none());
+            (call, job)
+        };
+        let result = || JobEnd::Ran {
+            output: serde_json::json!({ "status": "deployed", "canister_ids": { "app": "aaaaa-aa" } }),
+            is_error: false,
+        };
+        let (theirs, job) = ended_for(&"a".repeat(64), "s", Principal::anonymous());
+        assert!(matches!(a.jobs.claim(&job, "s").await, Claim::Ours));
+        a.jobs.end(&job, result()).await;
+        let (anothers, job) = ended_for(&"b".repeat(64), "u", Principal::management_canister());
+        assert!(matches!(a.jobs.claim(&job, "u").await, Claim::Ours));
+        a.jobs.end(&job, result()).await;
+        // The second server keeps as many jobs of each of those sessions as
+        // one session gets.
+        for session in ["s", "u"] {
+            for n in 0..MAX_JOBS_PER_OWNER {
+                let (key, asked) = (job_key(session, &format!("other {n}")), format!("other {n}"));
+                let found =
+                    b.jobs.find_or_begin(key, session, &asked, "b", "ic", 1, BTreeMap::new());
+                assert!(matches!(found, Found::Begun(_)));
+            }
+        }
+
+        // A server that routes the call answers it itself, from the record:
+        // no holder of the upload is asked for a result that was found.
+        assert_eq!(b.runs_on("a later session", &theirs).await, Some(RunsOn::Record));
+        let told = begun_and_run(&b, "a later session", theirs.clone()).await;
+        let (output, is_error) = ended(&told);
+        assert_eq!((output["status"].as_str(), is_error), (Some("deployed"), false), "{output}");
+        assert_eq!(output["canister_ids"]["app"], "aaaaa-aa");
+        // One with room takes the result in by that look, and answers from
+        // what it then knows.
+        let c = node("c");
+        assert_eq!(c.runs_on("a later session", &theirs).await, None);
+        assert!(c.jobs.knows_asked(&asked(&args(theirs.clone()), 1, true)));
+        let told = begun_and_run(&b, "a later session", anothers).await;
+        match &told.end {
+            Some(JobEnd::Refused(why)) => {
+                assert!(why.contains("upload the archive again"), "{why}")
+            }
+            other => panic!("{other:?}"),
+        }
+        // Whose a deploy is, by the alias its record gives: no alias is
+        // nobody's.
+        let args = args(theirs);
+        let asked = asked(&args, attempt_of(&args).unwrap(), true);
+        let lands = Lands::of(&args).unwrap();
+        let mine = alias_of(&Principal::anonymous(), &asked);
+        let anothers = alias_of(&Principal::management_canister(), &asked);
+        let is_mine =
+            |alias: Option<&'static str>| b.is_the_alias_of("later", &asked, &lands, alias);
+        let mine: &'static str = Box::leak(mine.as_str().to_string().into_boxed_str());
+        let anothers: &'static str = Box::leak(anothers.as_str().to_string().into_boxed_str());
+        assert_eq!(is_mine(Some(mine)).await, Ok(true));
+        assert_eq!(is_mine(Some(anothers)).await, Ok(false));
+        assert_eq!(is_mine(None).await, Ok(false));
+    }
+
+    // A second deploy of a session is refused while the lease of its first
+    // stands, on whichever server it is asked of; and a deploy that cannot
+    // be claimed is not begun. Neither leaves a job behind: the same call
+    // asks afresh.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deploy_that_cannot_be_claimed_is_refused_and_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, [(a, _), (b, tally_b)]) = sharing(dir.path());
+        let path = dir.path().join("app.tar.gz");
+        std::fs::write(&path, app_bundle()).unwrap();
+        let call = |attempt: u32| {
+            serde_json::json!({
+                "bundle_path": path, "environment": "ic", "no_create": true, "attempt": attempt,
+            })
+        };
+        // A deploy of the session runs on the first server: claimed there,
+        // as its run would claim it.
+        let running = match a.jobs.find_or_begin(
+            key_of("s", call(1)),
+            "s",
+            "asked",
+            "bundle",
+            "ic",
+            1,
+            BTreeMap::new(),
+        ) {
+            Found::Begun(job) => job,
+            _ => panic!("known"),
+        };
+        assert!(matches!(a.jobs.claim(&running, "s").await, Claim::Ours));
+
+        let refused = begun_and_run(&b, "s", call(2)).await;
+        match &refused.end {
+            Some(JobEnd::Refused(why)) => assert_eq!(why, SESSION_BUSY),
+            other => panic!("a second deploy of the session ran: {other:?}"),
+        }
+        assert_eq!(*tally_b.0.lock().unwrap(), ["claim:session_busy", "refused:session_busy"]);
+        assert!(b.jobs.get(&key_of("s", call(2))).is_none(), "forgotten");
+        assert!(store.job(&key_of("s", call(2))).is_none(), "and nowhere on record");
+
+        // The store out of reach: nothing is begun, and the call says so.
+        store.down.store(true, std::sync::atomic::Ordering::SeqCst);
+        let refused = begun_and_run(&b, "t", call(1)).await;
+        match &refused.end {
+            Some(JobEnd::Refused(why)) => {
+                assert!(why.contains("could not record the deploy"), "{why}");
+                assert!(why.contains("nothing was deployed"), "{why}");
+            }
+            other => panic!("a deploy ran unclaimed: {other:?}"),
+        }
+        assert!(tally_b.0.lock().unwrap().contains(&"claim:unavailable".to_string()));
+        assert!(b.jobs.get(&key_of("t", call(1))).is_none());
+        store.down.store(false, std::sync::atomic::Ordering::SeqCst);
+        // Back in reach, the same call runs.
+        let ran = begun_and_run(&b, "t", call(1)).await;
+        assert_eq!(ended(&ran).0["status"], "failed");
+    }
+
     // The deploy is the server's, not a call's: begun, it runs to its end
     // with nobody following it, and the same call made again reads the same
     // result without anything running. Another attempt is another deploy.
@@ -3491,6 +4385,187 @@ mod tests {
         assert_eq!(ended(&deployed(&tools, "s", call(1)).await).0["attempt"], 1);
     }
 
+    // A deploy whose taking of its upload cannot be put on record (the store
+    // keeps its bundles across restarts, and can write nothing beside this
+    // one) is not begun, and says so as the server's doing: the upload is
+    // kept, and the same call deploys it once the record can be written.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deploy_that_cannot_record_taking_its_upload_is_not_begun() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (tools, _tally) = deploying(dir.path());
+        let root = dir.path().join("uploads");
+        let limits = BundleLimits::new(1 << 20, 1 << 20);
+        let uploads = Uploads::kept_across_restarts(root.clone(), limits, 8 << 20);
+        let tools = tools.with_uploads(uploads.clone(), "https://mcp.example/deploy/upload".into());
+        let bundle = app_bundle();
+        let ticket = uploads.mint("s").await.ticket;
+        let id = uploads
+            .receive(&ticket, Some(bundle.len() as u64), std::io::Cursor::new(bundle))
+            .await
+            .unwrap()
+            .upload_id;
+        let call = serde_json::json!({
+            "bundle_upload": id, "environment": "ic", "no_create": true,
+        });
+        let mode = |mode: u32| {
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o500);
+        // Whoever may write anywhere is not kept out by that, and has
+        // nothing to see here.
+        if std::fs::write(root.join("probe"), b"").is_ok() {
+            mode(0o700);
+            return;
+        }
+        let refused = deployed(&tools, "s", call.clone()).await;
+        mode(0o700);
+        match &refused.end {
+            Some(JobEnd::Refused(why)) => {
+                assert!(
+                    why.contains("could not record that this deploy takes the upload"),
+                    "{why}"
+                );
+                assert!(why.contains("the upload is kept"), "{why}");
+                assert!(why.contains("same arguments"), "{why}");
+            }
+            other => panic!("a deploy that could not be recorded was begun: {other:?}"),
+        }
+        assert_eq!(uploads.held().uploads, 1, "kept for the call that follows");
+        // Which deploys it, with no new upload and all five deploys to go.
+        let view = deployed(&tools, "s", call).await;
+        let (output, _) = ended(&view);
+        assert_eq!(output["status"], "failed", "{output}");
+        assert!(output["next"].as_str().unwrap().contains("needs no new upload"), "{output}");
+    }
+
+    // An upload a deploy has used up is not deployed again, though the
+    // store holds it. The record beside a bundle can outlast the deploy that
+    // used it up (a disk that took no write as it succeeded), and the next
+    // start then holds the bundle again. What that deploy came to says the
+    // upload is used up: the bundle goes, and the call is told so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_upload_a_deploy_used_up_is_not_deployed_again_though_it_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tools, tally) = deploying(dir.path());
+        let uploads = Uploads::new(dir.path().join("uploads"), BundleLimits::new(1 << 20, 1 << 20));
+        let tools = tools.with_uploads(uploads.clone(), "https://mcp.example/deploy/upload".into());
+        let bundle = app_bundle();
+        let ticket = uploads.mint("s").await.ticket;
+        let id = uploads
+            .receive(&ticket, Some(bundle.len() as u64), std::io::Cursor::new(bundle))
+            .await
+            .unwrap()
+            .upload_id;
+        let call = |attempt: u8| {
+            serde_json::json!({
+                "bundle_upload": id, "environment": "ic", "no_create": true, "attempt": attempt,
+            })
+        };
+        // A deploy of it that did not succeed leaves it to be deployed again.
+        let failed = deployed(&tools, "s", call(1)).await;
+        assert_eq!(ended(&failed).0["status"], "failed");
+        assert!(!tools.jobs.used_up(upload_key(&id)));
+        assert_eq!(uploads.held().uploads, 1);
+
+        // One that succeeded, as this server knows of it: its own result, or
+        // one taken in from the node that ran it.
+        let now =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let succeeded = serde_json::json!({
+            "key": "a".repeat(64), "asked": "asked before", "bundle": upload_key(&id),
+            "environment": "ic", "attempt": 2, "began_at": now - 3, "ended_at": now,
+            "given": {}, "ids": { "backend": "aaaaa-aa" }, "log": [],
+            "end": { "Ran": { "output": { "status": "deployed" }, "is_error": false } },
+        });
+        assert_eq!(tools.jobs.adopt(vec![succeeded]).await, 1);
+        assert!(tools.jobs.used_up(upload_key(&id)));
+        assert_eq!(uploads.held().uploads, 1, "held still, as a start would hold it again");
+
+        // Asked for by the id a fleet gives it, which names the nodes that
+        // hold the upload before the part that is the upload's own.
+        let before = tally.0.lock().unwrap().len();
+        let mut by_fleet_id = call(3);
+        by_fleet_id["bundle_upload"] = format!("node-0.node-1.{}", upload_key(&id)).into();
+        let refused = deployed(&tools, "s", by_fleet_id).await;
+        match &refused.end {
+            Some(JobEnd::Refused(why)) => {
+                assert!(why.contains("no upload") && why.contains("used up"), "{why}");
+            }
+            other => panic!("an upload that was used up was deployed again: {other:?}"),
+        }
+        assert_eq!(uploads.held().uploads, 0, "and the bundle is gone");
+        let told = tally.0.lock().unwrap()[before..].to_vec();
+        assert!(!told.iter().any(|told| told.starts_with("ended:failed")), "{told:?}");
+    }
+
+    // A server that restarted takes a deploy its disk says was running for
+    // cut off, and asks the record the nodes share what it came to. Until it
+    // has, no deploy takes that deploy's upload: it may have succeeded, and
+    // used the upload up. The call is told to ask again, and the upload is
+    // kept for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_upload_is_not_taken_before_its_earlier_deploy_is_settled() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(jobs::shared::testing::Store::default());
+        let uploads = Uploads::new(dir.path().join("uploads"), BundleLimits::new(1 << 20, 1 << 20));
+        let serving = || {
+            let (tools, _) = deploying(dir.path());
+            let jobs = Jobs::kept_in(&dir.path().join("deploys/jobs")).unwrap();
+            let url = "https://mcp.example/deploy/upload".to_string();
+            tools.with_jobs(jobs).with_uploads(uploads.clone(), url)
+        };
+        let bundle = app_bundle();
+        let ticket = uploads.mint("s").await.ticket;
+        let id = uploads
+            .receive(&ticket, Some(bundle.len() as u64), std::io::Cursor::new(bundle))
+            .await
+            .unwrap()
+            .upload_id;
+        let call = |attempt: u8| {
+            serde_json::json!({
+                "bundle_upload": id, "environment": "ic", "no_create": true, "attempt": attempt,
+            })
+        };
+        // The process that began a deploy of it goes with the deploy running.
+        {
+            let tools = serving();
+            let args = args(call(1));
+            let asked = asked(&args, attempt_of(&args).unwrap(), true);
+            let (bundle, given) = (bundle_of(&args, true), given_ids(&args));
+            let key = job_key("s", &asked);
+            let found = tools.jobs.find_or_begin(key, "s", &asked, &bundle, "ic", 1, given);
+            let Found::Begun(job) = found else { panic!("known") };
+            tools.jobs.save(&job).await.unwrap();
+        }
+        // The next one cannot ask the record yet.
+        store.down.store(true, SeqCst);
+        let tools = serving();
+        tools.jobs.shared_through(store.node("a", jobs::shared::testing::quick()));
+        let refused = deployed(&tools, "s", call(2)).await;
+        match &refused.end {
+            Some(JobEnd::Refused(why)) => {
+                assert!(why.contains("still finding out what an earlier deploy"), "{why}");
+                assert!(why.contains("the upload is kept"), "{why}");
+            }
+            other => panic!("the upload was taken before that deploy was settled: {other:?}"),
+        }
+        assert_eq!(uploads.held().uploads, 1);
+
+        // Once it has asked, the upload is deployed: that deploy was cut
+        // off, and left it.
+        store.down.store(false, SeqCst);
+        let asked = std::time::Instant::now();
+        while tools.jobs.unsettled(upload_key(&id)) {
+            assert!(asked.elapsed() < std::time::Duration::from_secs(10), "never settled");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let view = deployed(&tools, "s", call(2)).await;
+        assert_eq!(ended(&view).0["status"], "failed", "it ran, from the same upload");
+    }
+
     // A deploy refused before it ran uses its upload up, as it always did,
     // and says so; and another session's deploy of an upload is a refusal
     // that leaves it where it is.
@@ -3520,5 +4595,127 @@ mod tests {
         let Some(JobEnd::Refused(why)) = &refused.end else { panic!("{:?}", refused.end) };
         assert!(why.contains("nope") && why.contains("used the upload up"), "{why}");
         assert_eq!(uploads.held().uploads, 0);
+    }
+
+    // A node that kept its bundle across a restart does not deploy an upload
+    // another node deployed while it was down. The node stopped holding the
+    // upload; a copy of it was deployed elsewhere, and succeeded; the node is
+    // back, holds its bundle again, and has heard nothing of that deploy.
+    // Asked for another deploy of the upload (the next attempt), it is
+    // refused as any call for an upload that is gone is, runs nothing, and
+    // lets the bundle go. By the look a call takes first where the replica
+    // shows the word, and by the claim where it does not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_back_with_its_bundle_deploys_no_upload_another_node_used_up() {
+        use std::sync::atomic::Ordering::SeqCst;
+        for by_the_look in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(jobs::shared::testing::Store::default());
+            // One process of the node `name`, over its own directory, as a
+            // server that shares its deploys starts: its uploads kept.
+            let process = |name: &str| {
+                let home = dir.path().join(name);
+                let (tools, tally) = deploying(&home);
+                let jobs = Jobs::kept_in(&home.join("deploys/jobs")).unwrap();
+                jobs.shared_through(store.node(name, jobs::shared::testing::quick()));
+                let uploads = Uploads::kept_across_restarts(
+                    home.join("deploys/uploads"),
+                    BundleLimits::new(1 << 20, 1 << 20),
+                    1 << 26,
+                );
+                let url = "https://mcp.example/deploy/upload".to_string();
+                // Given its registry and its uploads in either order.
+                let tools = match name {
+                    "a" => tools.with_jobs(jobs).with_uploads(uploads.clone(), url),
+                    _ => tools.with_uploads(uploads.clone(), url).with_jobs(jobs),
+                };
+                (tools, uploads, tally)
+            };
+            let id = {
+                let (_a, uploads, _) = process("a");
+                let bundle = app_bundle();
+                let ticket = uploads.mint("s").await.ticket;
+                uploads
+                    .receive(&ticket, Some(bundle.len() as u64), std::io::Cursor::new(bundle))
+                    .await
+                    .unwrap()
+                    .upload_id
+            };
+            let call = |attempt: u8| {
+                serde_json::json!({
+                    "bundle_upload": id, "environment": "ic", "no_create": true, "attempt": attempt,
+                })
+            };
+            // While the node is down, another deploys its copy of the upload,
+            // and succeeds: on record as its run leaves it.
+            {
+                let (b, _, _) = process("b");
+                let asked = asked(&args(call(1)), 1, true);
+                let key = job_key("s", &asked);
+                let found = b.jobs.find_or_begin(
+                    key,
+                    "s",
+                    &asked,
+                    upload_key(&id),
+                    "ic",
+                    1,
+                    BTreeMap::new(),
+                );
+                let Found::Begun(job) = found else { panic!("known") };
+                assert!(matches!(b.jobs.claim(&job, "s").await, Claim::Ours));
+                let output = serde_json::json!({ "status": "deployed" });
+                b.jobs.end(&job, JobEnd::Ran { output, is_error: false }).await;
+            }
+            assert!(store.used_up(upload_key(&id)), "the word is on record");
+
+            // Back: the bundle is held again, and nothing here says that a
+            // deploy used it up.
+            let (a, uploads, tally) = process("a");
+            assert_eq!(uploads.held().uploads, 1, "held again");
+            assert!(!a.jobs.used_up(upload_key(&id)));
+            store.withheld.store(!by_the_look, SeqCst);
+            let asked = asked(&args(call(2)), 2, true);
+            let found = a
+                .jobs
+                .find_shared_of(&job_key("s", &asked), Some(&asked), Some(upload_key(&id)))
+                .await;
+            assert_eq!(found.used_up, by_the_look);
+            let refused = deployed(&a, "s", call(2)).await;
+            match &refused.end {
+                Some(JobEnd::Refused(why)) => {
+                    assert!(why.contains("no upload") && why.contains("used up"), "{why}");
+                }
+                other => panic!("an upload another node used up was deployed again: {other:?}"),
+            }
+            assert_eq!(uploads.held().uploads, 0, "and the bundle is gone");
+            assert!(a.jobs.used_up(upload_key(&id)), "known here from now on");
+            let told = tally.0.lock().unwrap().clone();
+            assert!(!told.iter().any(|told| told.starts_with("ended:failed")), "{told:?}");
+            // Refused by the look before anything was claimed, or by the
+            // claim itself.
+            let claimed = told.iter().any(|told| told == "claim:used_up");
+            assert_eq!(claimed, !by_the_look, "{told:?}");
+        }
+    }
+
+    // A call that is over is not served by a wait that was answered in the
+    // same moment: its time being up, or its having ended, is looked at
+    // first. A call forwarded with no time left then begins nothing, though
+    // the look it takes first is answered at once.
+    #[tokio::test]
+    async fn a_call_that_is_over_is_not_served_by_a_wait_answered_at_once() {
+        let now = tokio::time::Instant::now();
+        let later = now + std::time::Duration::from_secs(3_600);
+        let (never, done) = (std::future::pending::<()>, std::future::ready::<()>);
+        // Often enough that a choice made at random would show.
+        for _ in 0..200 {
+            assert_eq!(
+                while_called(never(), now, std::future::ready(1)).await,
+                None,
+                "out of time"
+            );
+            assert_eq!(while_called(done(()), later, std::future::ready(1)).await, None, "ended");
+        }
+        assert_eq!(while_called(never(), later, std::future::ready(1)).await, Some(1));
     }
 }

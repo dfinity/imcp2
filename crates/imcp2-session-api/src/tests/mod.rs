@@ -54,6 +54,8 @@ fn config_patch() -> ConfigPatch {
         max_sessions_per_namespace: Some(250_000),
         purge_interval_secs: Some(30),
         purge_batch: Some(1_000),
+        max_deploy_records: Some(10_000),
+        max_deploy_bytes: Some(268_435_456),
     }
 }
 
@@ -129,13 +131,40 @@ fn status() -> Status {
             admin_purged: 7,
             tombstones_collected: 8,
             restores_detected: 9,
+            deploy_stored: Some(10),
+            deploy_removed: Some(11),
+            deploy_refused: Some(12),
         },
         last_purge_at: 1_700_000_880,
         purge_backlog_secs: 15,
         cycle_balance: Nat::from(12_345_678_901_234_u64),
         stable_memory_bytes: 536_870_912,
         now_ns: 1_700_000_900_000_000_000,
+        deploy_records: Some(42),
+        deploy_bytes: Some(1_048_576),
     }
+}
+
+/// A deploy record's key, distinguished by `n`.
+fn deploy_key(n: u8) -> DeployKey {
+    vec![n; DEPLOY_KEY_LEN]
+}
+
+fn deploy_record() -> DeployRecord {
+    DeployRecord {
+        key: deploy_key(0xD1),
+        owner: node(1),
+        rev: 1_700_000_100_000_000_000,
+        created_at: 1_700_000_000,
+        updated_at: 1_700_000_100,
+        expires_at: 1_700_086_500,
+        sealed: vec![0x01, 0x05, 0x02, 0xC0, 0xFF, 0xEE],
+    }
+}
+
+fn deploy_put(mode: DeployPutMode) -> DeployPut {
+    let record = deploy_record();
+    DeployPut { key: record.key, mode, rev: record.rev, ttl_secs: 86_400, sealed: record.sealed }
 }
 
 /// `Debug` must never print a code proof or a sealed session: the bytes below
@@ -159,7 +188,9 @@ fn debug_redacts_secrets() {
                 code_lock: id(3),
             }
         ),
-        format!("{:?}", Change::Live(SessionRecord { sealed: secret, ..record() })),
+        format!("{:?}", Change::Live(SessionRecord { sealed: secret.clone(), ..record() })),
+        format!("{:?}", DeployRecord { sealed: secret.clone(), ..deploy_record() }),
+        format!("{:?}", DeployPut { sealed: secret, ..deploy_put(DeployPutMode::Create) }),
     ];
     for r in rendered {
         assert!(!r.contains("238"), "secret bytes in Debug output: {r}");
